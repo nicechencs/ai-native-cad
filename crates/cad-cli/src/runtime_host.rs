@@ -43,20 +43,93 @@ pub(crate) struct LiveClient {
     token: String,
 }
 
-/// Probe the workspace for an active desktop Live-Attach host unless `headless` is set.
-pub(crate) fn try_live_client(workspace: &Path, headless: bool) -> Option<LiveClient> {
+/// Probe the workspace for an active desktop Live-Attach host unless `headless` is set
+/// or an explicit `--project` points to a different document than the active live host.
+pub(crate) fn try_live_client(
+    workspace: &Path,
+    project: Option<&Path>,
+    headless: bool,
+) -> Option<LiveClient> {
     if headless {
         return None;
     }
-    let _target = crate::live_proxy::try_attach(workspace)?;
+    let _target = crate::live_proxy::try_attach(workspace, project)?;
     let info = read_runtime_discovery(workspace).ok()?;
+    if !discovery_matches_explicit_project(workspace, project, &info) {
+        return None;
+    }
     let (port, path) = parse_loopback_endpoint(&info.ipc_endpoint)?;
     let token = resolve_bearer_token(&info)?;
     Some(LiveClient { port, path, token })
 }
 
+pub(crate) fn strip_windows_verbatim(path: &Path) -> PathBuf {
+    let text = path.to_string_lossy();
+    if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
+        PathBuf::from(format!(r"\\{rest}"))
+    } else if let Some(rest) = text.strip_prefix(r"\\?\") {
+        PathBuf::from(rest)
+    } else {
+        path.to_path_buf()
+    }
+}
+
+fn normalize_for_project_compare(path: &Path) -> PathBuf {
+    let stripped = strip_windows_verbatim(path);
+    #[cfg(windows)]
+    {
+        PathBuf::from(
+            stripped
+                .to_string_lossy()
+                .replace('/', "\\")
+                .to_ascii_lowercase(),
+        )
+    }
+    #[cfg(not(windows))]
+    {
+        stripped
+    }
+}
+
+fn normalize_project_identity(workspace: &Path, candidate: &Path) -> Option<PathBuf> {
+    if candidate.as_os_str().is_empty() {
+        return None;
+    }
+    let stripped = strip_windows_verbatim(candidate);
+    let resolved = resolve_in_workspace(workspace, &stripped).ok()?;
+    Some(normalize_for_project_compare(&resolved))
+}
+
+pub(crate) fn discovery_matches_explicit_project(
+    workspace: &Path,
+    project: Option<&Path>,
+    info: &RuntimeDiscoveryInfo,
+) -> bool {
+    let Some(explicit) = project else {
+        return true;
+    };
+    let active = info.active_project.trim();
+    if active.is_empty() {
+        return false;
+    }
+    let Some(norm_explicit) = normalize_project_identity(workspace, explicit) else {
+        return false;
+    };
+    let Some(norm_active) = normalize_project_identity(workspace, Path::new(active)) else {
+        return false;
+    };
+    norm_explicit == norm_active
+}
+
 impl LiveClient {
     pub(crate) fn call_tool(&self, name: &str, arguments: Value) -> Result<Value, HostError> {
+        let span = tracing::info_span!(
+            "live_mcp_tool",
+            component = "cad-cli",
+            operation = name
+        );
+        let _entered = span.enter();
+        let started = std::time::Instant::now();
         let request = json!({
             "jsonrpc": "2.0",
             "id": 1,
@@ -67,9 +140,29 @@ impl LiveClient {
             }
         });
         let raw = post_json(self, &request.to_string()).map_err(|err| {
+            let duration_ms = started.elapsed().as_secs_f64() * 1000.0;
+            tracing::error!(
+                duration_ms,
+                code = cad_observe::codes::R011_IPC_FAILED,
+                error_type = "LiveAttachToolError",
+                "live-attach MCP tool `{name}` failed: {}",
+                cad_observe::sanitize_message(&err.to_string())
+            );
             HostError::new("E_IO", format!("live-attach MCP tool `{name}` failed: {err}"))
         })?;
-        parse_mcp_tool_response(name, &raw)
+        let parsed = parse_mcp_tool_response(name, &raw);
+        let duration_ms = started.elapsed().as_secs_f64() * 1000.0;
+        match &parsed {
+            Ok(_) => tracing::info!(duration_ms, "live-attach MCP tool ok"),
+            Err(err) => tracing::error!(
+                duration_ms,
+                code = cad_observe::codes::R011_IPC_FAILED,
+                error_type = %err.code,
+                "{}",
+                cad_observe::sanitize_message(&err.message)
+            ),
+        }
+        parsed
     }
 }
 
@@ -90,6 +183,14 @@ pub(crate) fn open_existing(
     let resolved =
         resolve_in_workspace(runtime.workspace_root(), project).map_err(HostError::from_runtime)?;
     if !resolved.is_file() {
+        tracing::error!(
+            component = "cad-cli",
+            operation = "runtime_open_existing",
+            code = cad_observe::codes::R016_IO_ERROR,
+            error_type = "ProjectNotFound",
+            path = %resolved.display(),
+            "headless .aicad project does not exist"
+        );
         return Err(HostError::new(
             "E_IO",
             format!("project `{}` does not exist", project.display()),
@@ -98,13 +199,22 @@ pub(crate) fn open_existing(
     tracing::debug!(
         component = "cad-cli",
         operation = "runtime_open_existing",
-        eval_path = "graph_evaluator",
-        project = %resolved.display(),
+        path = %resolved.display(),
         "opening existing headless .aicad session"
     );
-    runtime
-        .open_session(&resolved)
-        .map_err(HostError::from_runtime)
+    runtime.open_session(&resolved).map_err(|err| {
+        let host_err = HostError::from_runtime(err);
+        tracing::error!(
+            component = "cad-cli",
+            operation = "runtime_open_existing",
+            code = cad_observe::codes::R016_IO_ERROR,
+            error_type = %host_err.code,
+            path = %resolved.display(),
+            "{}",
+            cad_observe::sanitize_message(&host_err.message)
+        );
+        host_err
+    })
 }
 
 pub(crate) fn open_or_create(
@@ -118,15 +228,32 @@ pub(crate) fn open_or_create(
         tracing::debug!(
             component = "cad-cli",
             operation = "runtime_open_or_create",
-            eval_path = "graph_evaluator",
-            project = %resolved.display(),
+            path = %resolved.display(),
             "opening existing headless .aicad session"
         );
-        return runtime
-            .open_session(&resolved)
-            .map_err(HostError::from_runtime);
+        return runtime.open_session(&resolved).map_err(|err| {
+            let host_err = HostError::from_runtime(err);
+            tracing::error!(
+                component = "cad-cli",
+                operation = "runtime_open_or_create",
+                code = cad_observe::codes::R016_IO_ERROR,
+                error_type = %host_err.code,
+                path = %resolved.display(),
+                "{}",
+                cad_observe::sanitize_message(&host_err.message)
+            );
+            host_err
+        });
     }
     if resolved.exists() {
+        tracing::error!(
+            component = "cad-cli",
+            operation = "runtime_open_or_create",
+            code = cad_observe::codes::R016_IO_ERROR,
+            error_type = "InvalidProjectPath",
+            path = %resolved.display(),
+            "project path is not a file"
+        );
         return Err(HostError::new(
             "E_IO",
             format!("project path `{}` is not a file", resolved.display()),
@@ -134,6 +261,15 @@ pub(crate) fn open_or_create(
     }
     if let Some(parent) = resolved.parent() {
         std::fs::create_dir_all(parent).map_err(|err| {
+            tracing::error!(
+                component = "cad-cli",
+                operation = "runtime_open_or_create",
+                code = cad_observe::codes::R016_IO_ERROR,
+                error_type = "CreateParentDirError",
+                path = %parent.display(),
+                "{}",
+                cad_observe::sanitize_message(&err.to_string())
+            );
             HostError::new(
                 "E_IO",
                 format!("cannot create `{}`: {err}", parent.display()),
@@ -143,13 +279,24 @@ pub(crate) fn open_or_create(
     tracing::debug!(
         component = "cad-cli",
         operation = "runtime_open_or_create",
-        eval_path = "graph_evaluator",
-        project = %resolved.display(),
+        path = %resolved.display(),
         "creating headless .aicad session"
     );
     runtime
         .create_session(&resolved, project_name(&resolved))
-        .map_err(HostError::from_runtime)
+        .map_err(|err| {
+            let host_err = HostError::from_runtime(err);
+            tracing::error!(
+                component = "cad-cli",
+                operation = "runtime_open_or_create",
+                code = cad_observe::codes::R016_IO_ERROR,
+                error_type = %host_err.code,
+                path = %resolved.display(),
+                "{}",
+                cad_observe::sanitize_message(&host_err.message)
+            );
+            host_err
+        })
 }
 
 /// Run one MCP tool against `session` and return the tool JSON payload.
@@ -158,6 +305,13 @@ pub(crate) fn mcp_tool_call(
     name: &str,
     arguments: Value,
 ) -> Result<Value, HostError> {
+    let span = tracing::info_span!(
+        "mcp_tool_call",
+        component = "cad-cli",
+        operation = name
+    );
+    let _entered = span.enter();
+    let started = std::time::Instant::now();
     let mut server = McpServer::from_session(session);
     let request = json!({
         "jsonrpc": "2.0",
@@ -171,7 +325,19 @@ pub(crate) fn mcp_tool_call(
     let raw = server
         .handle_message(&request.to_string())
         .ok_or_else(|| HostError::new("E_IO", format!("MCP tool `{name}` returned no response")))?;
-    parse_mcp_tool_response(name, &raw)
+    let parsed = parse_mcp_tool_response(name, &raw);
+    let duration_ms = started.elapsed().as_secs_f64() * 1000.0;
+    match &parsed {
+        Ok(_) => tracing::info!(duration_ms, "headless MCP tool ok"),
+        Err(err) => tracing::error!(
+            duration_ms,
+            code = cad_observe::codes::R011_IPC_FAILED,
+            error_type = %err.code,
+            "{}",
+            cad_observe::sanitize_message(&err.message)
+        ),
+    }
+    parsed
 }
 
 fn parse_mcp_tool_response(name: &str, raw: &str) -> Result<Value, HostError> {
@@ -479,4 +645,580 @@ fn project_name(path: &Path) -> String {
 
 pub(crate) fn display_path(path: &Path) -> PathBuf {
     path.canonicalize().unwrap_or_else(|_| path.to_path_buf())
+}
+
+pub(crate) struct DaemonSessionError {
+    pub(crate) invalid_params: bool,
+    pub(crate) message: String,
+}
+
+impl DaemonSessionError {
+    fn from_runtime(err: cad_runtime::RuntimeError) -> Self {
+        match err {
+            cad_runtime::RuntimeError::Invalid(message) => Self {
+                invalid_params: true,
+                message,
+            },
+            cad_runtime::RuntimeError::PathEscape { .. } => Self {
+                invalid_params: true,
+                message: err.to_string(),
+            },
+            other => Self {
+                invalid_params: false,
+                message: format!("{}: {other}", other.code()),
+            },
+        }
+    }
+
+    fn from_host(err: HostError) -> Self {
+        let invalid_params = matches!(
+            err.code.as_str(),
+            "E400_INVALID_ARGUMENT" | "E400_INVALID_COMMAND"
+        );
+        Self {
+            invalid_params,
+            message: format!("{}: {}", err.code, err.message),
+        }
+    }
+
+    fn invalid(message: impl Into<String>) -> Self {
+        Self {
+            invalid_params: true,
+            message: message.into(),
+        }
+    }
+
+    fn internal(message: impl std::fmt::Display) -> Self {
+        Self {
+            invalid_params: false,
+            message: format!("{message:#}"),
+        }
+    }
+}
+
+fn parse_daemon_verify_profile(
+    raw: Option<&str>,
+) -> Result<cad_runtime::VerificationProfile, DaemonSessionError> {
+    match raw.map(str::trim).filter(|value| !value.is_empty()) {
+        None => Ok(cad_runtime::VerificationProfile::Release),
+        Some(value) if value.eq_ignore_ascii_case("release") => {
+            Ok(cad_runtime::VerificationProfile::Release)
+        }
+        Some(value) if value.eq_ignore_ascii_case("fast") => {
+            Ok(cad_runtime::VerificationProfile::Fast)
+        }
+        Some(other) => Err(DaemonSessionError::invalid(format!(
+            "unsupported verification profile `{other}`; expected fast or release"
+        ))),
+    }
+}
+
+pub(crate) fn daemon_compile_cms2(
+    source: &str,
+    graph: Option<&cad_ir::CanonicalGraph>,
+    preview_only: bool,
+    cms2_version: Option<u32>,
+    workspace_root: &Path,
+    resolver: &cad_evaluator::FsAssetResolver,
+    kernel: &dyn cad_kernel_occt::GeometryKernel,
+    cache: &mut cad_evaluator::MerkleEvalCache,
+) -> Result<Value, HostError> {
+    use cad_evaluator::{GraphEvaluator, graph_report_to_evaluation_output};
+    use cad_kcl_bridge::{KclSourceFlavor, bridge_error_diagnostic, diagnostic_error};
+    use cad_render::{CompactScene, encode_cms2_envelope};
+
+    let span = tracing::info_span!(
+        "daemon_compile_cms2",
+        component = "cad-cli.daemon",
+        operation = "compile_cms2"
+    );
+    let _entered = span.enter();
+    let started = std::time::Instant::now();
+    let from_graph = graph.is_some();
+    let readiness = graph
+        .is_none()
+        .then(|| cad_kcl_bridge::inspect_graph_eval_readiness(source));
+    let graph = graph.or_else(|| {
+        let readiness = readiness.as_ref()?;
+        readiness
+            .graph
+            .as_ref()
+            .filter(|_| readiness.is_graph_ready())
+    });
+    let mut cache_stats = json!({"hits": 0, "misses": 0});
+    let eval = if let Some(graph) = graph {
+        // File contents can change independently of downstream Merkle keys.
+        let cacheable = graph.external_refs.is_empty()
+            && graph
+                .nodes
+                .values()
+                .all(|node| node.kind != cad_ir::NodeKind::ImportAsset);
+        let mut evaluator = GraphEvaluator::with_merkle_cache(
+            kernel,
+            if cacheable {
+                std::mem::take(cache)
+            } else {
+                cad_evaluator::MerkleEvalCache::with_capacity(0)
+            },
+        );
+        evaluator.set_resolver(resolver);
+        evaluator.set_external_ref_roots(None, Some(workspace_root.to_path_buf()));
+        evaluator.set_kernel_fingerprint(cad_container::KernelFingerprint::new(
+            kernel.backend_name(),
+            kernel.kernel_metadata().version,
+        ));
+        let report = evaluator.evaluate(graph);
+        if cacheable {
+            *cache = std::mem::take(evaluator.merkle_cache_mut());
+        }
+        match report {
+            Ok(report) => {
+                cache_stats = json!({"hits": report.cache_hits, "misses": report.cache_misses});
+                let mut output = graph_report_to_evaluation_output(
+                    graph,
+                    report,
+                    kernel,
+                    started.elapsed().as_secs_f64() * 1000.0,
+                );
+                if readiness
+                    .as_ref()
+                    .is_some_and(|report| report.flavor == KclSourceFlavor::DslV02)
+                {
+                    // Preserve native direct-edit metadata from the one-shot compiler.
+                    if output.status_ok
+                        && output.check_report.watertight
+                        && !output.is_assembly
+                        && matches!(
+                            output.solid.payload,
+                            cad_kernel_occt::KernelPayload::Occt(_)
+                        )
+                        && output
+                            .solid
+                            .faces
+                            .iter()
+                            .any(|face| face.surface_type == cad_kernel_occt::SurfaceType::Cylinder)
+                    {
+                        let enriched = cad_evaluator::evaluate_graph_source_output(
+                            source,
+                            KclSourceFlavor::DslV02,
+                            graph,
+                            resolver,
+                            Some(workspace_root),
+                            kernel,
+                            started,
+                        );
+                        output.scene_mesh.edit_handles = enriched.scene_mesh.edit_handles;
+                        output.scene_mesh.hole_offsets = enriched.scene_mesh.hole_offsets;
+                    } else {
+                        let mut resolved = graph.clone();
+                        let _ = resolved.evaluate_formulas();
+                        output.scene_mesh.edit_handles = cad_evaluator::extract_source_edit_handles(
+                            source.trim_start_matches('\u{feff}'),
+                            &resolved,
+                        );
+                    }
+                }
+                output
+            }
+            Err(err) => crate::empty_error_output(
+                graph.graph_id.clone(),
+                vec![diagnostic_error("E002_SYNTAX_ERROR", err.to_string())],
+                kernel,
+                started,
+            ),
+        }
+    } else {
+        let readiness = readiness.expect("source compilation has a readiness report");
+        let diagnostic = readiness.bridge_error.as_ref().map_or_else(
+            || {
+                diagnostic_error(
+                    "E402_GRAPH_EVAL_UNSUPPORTED",
+                    format!(
+                        "GraphEvaluator cannot evaluate unsupported constructs: {}",
+                        readiness.fallback_reasons.join("; "),
+                    ),
+                )
+            },
+            bridge_error_diagnostic,
+        );
+        crate::empty_error_output("unknown", vec![diagnostic], kernel, started)
+    };
+    if let Some(diagnostic) = eval
+        .diagnostics
+        .iter()
+        .find(|d| d.code == "E502_UNSAFE_ASSET_PATH")
+    {
+        tracing::error!(
+            duration_ms = started.elapsed().as_secs_f64() * 1000.0,
+            diagnostic_code = %diagnostic.code,
+            error_type = "UnsafeAssetPath",
+            "{}",
+            cad_observe::sanitize_message(&diagnostic.message)
+        );
+        return Err(HostError::new(
+            diagnostic.code.clone(),
+            diagnostic.message.clone(),
+        ));
+    }
+    let mut diagnostics = crate::build_cli_json("inline.kcl", &eval, None);
+    diagnostics
+        .pmi_records
+        .extend(crate::bound_parameter_pmi(source, &eval.solid));
+    let diagnostics_value = serde_json::to_value(&diagnostics)
+        .map_err(|err| HostError::new("E_IO", err.to_string()))?;
+    let mut cm2e_bytes = Value::Null;
+    if eval.status_ok || (preview_only && !eval.scene_mesh.faces.is_empty()) {
+        let scene = &eval.scene_mesh;
+        let metadata = crate::Cms2CliMetadata {
+            diagnostics,
+            elapsed_ms: eval.compile_time_ms,
+            trace_id: cad_observe::current_trace_id().map(str::to_owned),
+            format_version: "0.1",
+            edit_handles: &scene.edit_handles,
+            hole_offsets: &scene.hole_offsets,
+            components: &scene.components,
+            topo_node_ids: &scene.topo_node_ids,
+            pmi_annotations: &scene.pmi_annotations,
+            datum_overlay: scene.datum_overlay.as_ref(),
+        };
+        let metadata =
+            serde_json::to_vec(&metadata).map_err(|err| HostError::new("E_IO", err.to_string()))?;
+        let compact = CompactScene::from_solid_shape(&eval.solid);
+        let cms2 = if cms2_version == Some(2) {
+            compact.to_cms2_v2()
+        } else {
+            compact.encode_cms2()
+        };
+        let envelope =
+            encode_cms2_envelope(&metadata, &cms2).map_err(|err| HostError::new("E_IO", err))?;
+        cm2e_bytes = Value::String(encode_base64(&envelope));
+    }
+    let mut result = json!({
+        "cm2e_bytes": cm2e_bytes,
+        "diagnostics": diagnostics_value,
+        "cache_stats": cache_stats,
+    });
+    if from_graph {
+        result["kcl_source"] = json!(source);
+    }
+    tracing::info!(
+        duration_ms = started.elapsed().as_secs_f64() * 1000.0,
+        "daemon compile cms2 completed (kernel={}, status_ok={}, cache_hits={}, cache_misses={})",
+        eval.kernel_backend,
+        eval.status_ok,
+        cache_stats["hits"],
+        cache_stats["misses"]
+    );
+    Ok(result)
+}
+
+fn encode_base64(bytes: &[u8]) -> String {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut encoded = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let first = chunk[0];
+        let second = chunk.get(1).copied().unwrap_or(0);
+        let third = chunk.get(2).copied().unwrap_or(0);
+        encoded.push(ALPHABET[(first >> 2) as usize] as char);
+        encoded.push(ALPHABET[((first & 3) << 4 | second >> 4) as usize] as char);
+        encoded.push(if chunk.len() > 1 {
+            ALPHABET[((second & 15) << 2 | third >> 6) as usize] as char
+        } else {
+            '='
+        });
+        encoded.push(if chunk.len() > 2 {
+            ALPHABET[(third & 63) as usize] as char
+        } else {
+            '='
+        });
+    }
+    encoded
+}
+
+fn open_daemon_session(
+    ws_root: &Path,
+    abs_path: &Path,
+    create_if_missing: bool,
+    kernel: std::sync::Arc<dyn cad_kernel_occt::GeometryKernel + Send + Sync>,
+    merkle_cache: &cad_evaluator::MerkleEvalCache,
+) -> Result<DocumentSession, DaemonSessionError> {
+    if !create_if_missing && !abs_path.is_file() {
+        tracing::error!(
+            component = "cad-cli.daemon",
+            operation = "open_daemon_session",
+            code = cad_observe::codes::R016_IO_ERROR,
+            error_type = "ProjectNotFound",
+            path = %abs_path.display(),
+            "daemon project does not exist"
+        );
+        return Err(DaemonSessionError::internal(format!(
+            "E_IO: project `{}` does not exist",
+            abs_path.display()
+        )));
+    }
+    if create_if_missing && !abs_path.exists() {
+        let parent = crate::file_parent(abs_path);
+        std::fs::create_dir_all(parent).map_err(|err| {
+            tracing::error!(
+                component = "cad-cli.daemon",
+                operation = "open_daemon_session",
+                code = cad_observe::codes::R016_IO_ERROR,
+                error_type = "CreateParentDirError",
+                path = %parent.display(),
+                "{}",
+                cad_observe::sanitize_message(&err.to_string())
+            );
+            DaemonSessionError::internal(err)
+        })?;
+    }
+    let runtime = DocumentRuntime::headless(ws_root)
+        .map_err(DaemonSessionError::from_runtime)?
+        .with_kernel(kernel);
+    // Keep the daemon's warm cache if opening or creating this session fails.
+    let cache = merkle_cache.clone();
+    let session_res = if abs_path.is_file() {
+        runtime.open_session_with_cache(abs_path, cache)
+    } else if abs_path.exists() {
+        return Err(DaemonSessionError::invalid(format!(
+            "project path `{}` is not a file",
+            abs_path.display()
+        )));
+    } else {
+        runtime.create_session_with_cache(abs_path, project_name(abs_path), cache)
+    };
+    session_res.map_err(DaemonSessionError::from_runtime)
+}
+
+fn with_daemon_session<T>(
+    ws_root: &Path,
+    abs_path: &Path,
+    create_if_missing: bool,
+    kernel: std::sync::Arc<dyn cad_kernel_occt::GeometryKernel + Send + Sync>,
+    merkle_cache: &mut cad_evaluator::MerkleEvalCache,
+    f: impl FnOnce(&mut DocumentSession) -> Result<T, DaemonSessionError>,
+) -> Result<T, DaemonSessionError> {
+    let mut session =
+        open_daemon_session(ws_root, abs_path, create_if_missing, kernel, merkle_cache)?;
+    let res = f(&mut session);
+    *merkle_cache = session.into_merkle_cache();
+    res
+}
+
+pub(crate) fn daemon_call_mcp_tool(
+    ws_root: &Path,
+    abs_path: &Path,
+    kernel: std::sync::Arc<dyn cad_kernel_occt::GeometryKernel + Send + Sync>,
+    merkle_cache: &mut cad_evaluator::MerkleEvalCache,
+    name: &str,
+    arguments: Value,
+) -> Result<Value, DaemonSessionError> {
+    let session = open_daemon_session(ws_root, abs_path, false, kernel, merkle_cache)?;
+    let mut server = McpServer::from_session(session);
+    let request = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": {
+            "name": name,
+            "arguments": arguments,
+        }
+    });
+    let raw = server.handle_message(&request.to_string());
+    *merkle_cache = server.into_session().into_merkle_cache();
+    let raw = raw.ok_or_else(|| {
+        DaemonSessionError::internal(format!("MCP tool `{name}` returned no response"))
+    })?;
+    parse_mcp_tool_response(name, &raw).map_err(DaemonSessionError::from_host)
+}
+
+pub(crate) fn daemon_api_apply(
+    ws_root: &Path,
+    abs_path: &Path,
+    kernel: std::sync::Arc<dyn cad_kernel_occt::GeometryKernel + Send + Sync>,
+    merkle_cache: &mut cad_evaluator::MerkleEvalCache,
+    commands: Value,
+    expected_revision: Option<u64>,
+    branch: Option<&str>,
+    actor: Option<Value>,
+) -> Result<Value, DaemonSessionError> {
+    let commands =
+        crate::api_cmd::parse_commands_value(commands).map_err(DaemonSessionError::from_host)?;
+    let actor: Option<cad_runtime::Actor> = match actor {
+        Some(value) => Some(
+            serde_json::from_value(value)
+                .map_err(|err| DaemonSessionError::invalid(err.to_string()))?,
+        ),
+        None => None,
+    };
+    with_daemon_session(ws_root, abs_path, true, kernel, merkle_cache, |session| {
+        let outcome =
+            crate::api_cmd::apply_batch(session, commands, expected_revision, branch, actor)
+                .map_err(DaemonSessionError::from_runtime)?;
+        serde_json::to_value(outcome).map_err(DaemonSessionError::internal)
+    })
+}
+
+pub(crate) fn daemon_query_summary(
+    ws_root: &Path,
+    abs_path: &Path,
+    kernel: std::sync::Arc<dyn cad_kernel_occt::GeometryKernel + Send + Sync>,
+    merkle_cache: &mut cad_evaluator::MerkleEvalCache,
+) -> Result<Value, DaemonSessionError> {
+    with_daemon_session(ws_root, abs_path, false, kernel, merkle_cache, |session| {
+        Ok(crate::agent_cmd::query_summary_payload(session))
+    })
+}
+
+pub(crate) fn daemon_query_explain(
+    ws_root: &Path,
+    abs_path: &Path,
+    kernel: std::sync::Arc<dyn cad_kernel_occt::GeometryKernel + Send + Sync>,
+    merkle_cache: &mut cad_evaluator::MerkleEvalCache,
+    target: &str,
+) -> Result<Value, DaemonSessionError> {
+    with_daemon_session(ws_root, abs_path, false, kernel, merkle_cache, |session| {
+        crate::agent_cmd::explain(session, target).map_err(DaemonSessionError::from_host)
+    })
+}
+
+pub(crate) fn daemon_verify_project(
+    ws_root: &Path,
+    abs_path: &Path,
+    kernel: std::sync::Arc<dyn cad_kernel_occt::GeometryKernel + Send + Sync>,
+    merkle_cache: &mut cad_evaluator::MerkleEvalCache,
+    profile: Option<&str>,
+    branch: Option<&str>,
+) -> Result<Value, DaemonSessionError> {
+    let profile = parse_daemon_verify_profile(profile)?;
+    if let Some(branch) = branch.map(str::trim).filter(|name| !name.is_empty()) {
+        return with_daemon_session(ws_root, abs_path, false, kernel, merkle_cache, |session| {
+            let (report, solids) = session
+                .verify_branch_with_solids(branch, profile)
+                .map_err(DaemonSessionError::from_runtime)?;
+            Ok(json!({
+                "profile": profile.as_str(),
+                "branch": branch,
+                "report": report,
+                "solids": solids,
+                "render": {
+                    "requested": false,
+                    "status": "UNKNOWN",
+                    "views": [],
+                    "images": [],
+                },
+            }))
+        });
+    }
+    daemon_call_mcp_tool(
+        ws_root,
+        abs_path,
+        kernel,
+        merkle_cache,
+        "cad_verify_and_render",
+        json!({ "profile": profile.as_str() }),
+    )
+}
+
+pub(crate) fn daemon_batch_verify_branches(
+    ws_root: &Path,
+    abs_path: &Path,
+    kernel: std::sync::Arc<dyn cad_kernel_occt::GeometryKernel + Send + Sync>,
+    merkle_cache: &mut cad_evaluator::MerkleEvalCache,
+    branches: &[String],
+    profile: Option<&str>,
+) -> Result<Value, DaemonSessionError> {
+    let profile = parse_daemon_verify_profile(profile)?;
+    if branches.is_empty() {
+        return Err(DaemonSessionError::invalid("branches must not be empty"));
+    }
+    let outcomes = with_daemon_session(ws_root, abs_path, false, kernel, merkle_cache, |session| {
+        session
+            .verify_branches_concurrent(branches, profile)
+            .map_err(DaemonSessionError::from_runtime)
+    })?;
+    let gpu_backend = cad_gpu_compute::GpuComputeBackend::shared_auto().backend_name();
+    if gpu_backend == "wgpu" {
+        tracing::info!(
+            component = "cad-cli.daemon",
+            operation = "batch_verify_branches",
+            "batch verify completed (gpu_backend={}, branches={})",
+            gpu_backend,
+            branches.len()
+        );
+    } else {
+        tracing::warn!(
+            component = "cad-cli.daemon",
+            operation = "batch_verify_branches",
+            code = cad_observe::codes::R010_GPU_FALLBACK,
+            "batch verify using CPU fallback (gpu_backend={}, branches={})",
+            gpu_backend,
+            branches.len()
+        );
+    }
+    let results: Vec<Value> = outcomes
+        .into_iter()
+        .map(|item| {
+            let overall = item.report.overall_status;
+            json!({
+                "branch": item.branch,
+                "profile": profile.as_str(),
+                "overall_status": overall,
+                "passed": overall == cad_ir::TriVerdict::Pass,
+                "report": item.report,
+                "solids": item.solids,
+            })
+        })
+        .collect();
+    Ok(json!({
+        "profile": profile.as_str(),
+        "gpu_backend": gpu_backend,
+        "results": results,
+    }))
+}
+
+pub(crate) fn daemon_branch_session_op(
+    ws_root: &Path,
+    abs_path: &Path,
+    kernel: std::sync::Arc<dyn cad_kernel_occt::GeometryKernel + Send + Sync>,
+    merkle_cache: &mut cad_evaluator::MerkleEvalCache,
+    action: &str,
+    branch_name: &str,
+) -> Result<Value, DaemonSessionError> {
+    with_daemon_session(ws_root, abs_path, false, kernel, merkle_cache, |session| {
+        match action {
+            "diff" => {
+                let diff = session
+                    .diff_branch(branch_name)
+                    .map_err(DaemonSessionError::from_runtime)?;
+                Ok(json!({ "status": "ok", "action": "diff", "diff": diff }))
+            }
+            "commit_preview" => {
+                let outcome = session
+                    .commit_preview(branch_name)
+                    .map_err(DaemonSessionError::from_runtime)?;
+                Ok(json!({
+                    "status": "ok",
+                    "action": "commit_preview",
+                    "revision": outcome.revision,
+                    "branch": outcome.branch,
+                    "summary": outcome.summary,
+                    "solids": outcome.solids,
+                }))
+            }
+            "discard_preview" => {
+                session
+                    .discard_preview(branch_name)
+                    .map_err(DaemonSessionError::from_runtime)?;
+                Ok(json!({
+                    "status": "ok",
+                    "action": "discard_preview",
+                    "branch": branch_name,
+                    "revision": session.revision(),
+                }))
+            }
+            other => Err(DaemonSessionError::invalid(format!(
+                "unsupported session branch action `{other}`"
+            ))),
+        }
+    })
 }

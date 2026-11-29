@@ -5,6 +5,7 @@
 //! call the kernel and fail with a rollback when the kernel cannot do the work.
 
 use std::collections::BTreeSet;
+use std::sync::Arc;
 
 use cad_ir::{
     BooleanOpKind, DimInput, DirectFaceEditOp, FastenerHoleStandard, FeatureSpec, HoleDepthSpec,
@@ -13,7 +14,7 @@ use cad_ir::{
 };
 use cad_kernel_occt::{
     CsgNode, DraftFacesSpec, GeometryKernel, KernelOperationError, Mat4, PmiRecord, SketchPlane,
-    SolidShape,
+    SolidShape, SurfaceType,
 };
 use cad_stdlib::{
     ClearanceClass, lookup_iso10642_csink, lookup_iso4762_cbore, lookup_metric_tap_drill,
@@ -24,10 +25,15 @@ use cad_topo::{
     TopoRef, TopoSnapshot, build_ambiguous_topo_hints, resolve_topo_ref,
 };
 
-use super::{Evaluated, FeatureError, NodeInputs, check_watertight, positive, valid_bbox};
+use super::{
+    CachedOutput, Evaluated, FeatureError, NodeInputs, check_watertight, positive, valid_bbox,
+};
+use crate::instanced_pattern::{
+    EvaluatedDatumArray, EvaluatedInstancedPattern, LinearAxisStep, MAX_FUSED_PATTERN_COPIES,
+    MAX_INSTANCED_PATTERN_COPIES, PatternTransformRule,
+};
 
 const ENTRY_MARGIN_MM: f64 = 0.5;
-const MAX_PATTERN_COPIES: usize = 256;
 const HINT_CANDIDATES: usize = 8;
 
 pub(super) fn eval_hole(
@@ -172,32 +178,118 @@ pub(super) fn eval_linear_pattern(
         count,
         spacing,
         second_direction,
+        frame,
     } = spec
     else {
         return Err("linear pattern node is missing a LinearPattern feature spec".into());
     };
-    let shape = solid_of(inputs, &solid)?;
-    let direction = unit_dir(direction, "pattern direction")?;
-    let count = pattern_count(resolve_int(inputs, &count)?, "pattern count")?;
+    let resolved_frame = frame
+        .as_ref()
+        .map(|id| super::graph_spatial::resolve_cached_frame(inputs, id))
+        .transpose()?;
+    let dir1 = match resolved_frame.as_ref() {
+        Some(f) => f.local_to_world_dir(direction),
+        None => direction,
+    };
+    let direction = unit_dir(dir1, "pattern direction")?;
+    let count = pattern_count_instanced(resolve_int(inputs, &count)?, "pattern count")?;
     let spacing = resolve_dim(inputs, &spacing, IrType::Length)?;
     require_spacing(spacing, count, "pattern spacing")?;
-    let (second_dir, second_count, second_spacing) = match second_direction {
-        Some(axis) => {
-            let direction = unit_dir(axis.direction, "second pattern direction")?;
-            let count = pattern_count(resolve_int(inputs, &axis.count)?, "second pattern count")?;
-            let spacing = resolve_dim(inputs, &axis.spacing, IrType::Length)?;
-            require_spacing(spacing, count, "second pattern spacing")?;
-            (direction, count, spacing)
-        }
-        None => ([0.0, 0.0, 0.0], 1, 0.0),
+
+    let second_axis = if let Some(axis) = second_direction {
+        let dir2 = match resolved_frame.as_ref() {
+            Some(f) => f.local_to_world_dir(axis.direction),
+            None => axis.direction,
+        };
+        let direction2 = unit_dir(dir2, "second pattern direction")?;
+        let count2 =
+            pattern_count_instanced(resolve_int(inputs, &axis.count)?, "second pattern count")?;
+        let spacing2 = resolve_dim(inputs, &axis.spacing, IrType::Length)?;
+        require_spacing(spacing2, count2, "second pattern spacing")?;
+        Some((direction2, count2, spacing2))
+    } else if let Some(dir_val) = inputs.input(&["second_direction"]) {
+        let raw_dir2 = match dir_val {
+            IrValue::Vec3(v) => *v,
+            _ => return Err("second pattern direction must be a Vec3".into()),
+        };
+        let dir2 = match resolved_frame.as_ref() {
+            Some(f) => f.local_to_world_dir(raw_dir2),
+            None => raw_dir2,
+        };
+        let direction2 = unit_dir(dir2, "second pattern direction")?;
+        let raw_count2 = match inputs
+            .input(&["second_count"])
+            .ok_or("missing `second_count`")?
+        {
+            IrValue::Int(n) => *n,
+            _ => return Err("second pattern count must be an integer".into()),
+        };
+        let count2 = pattern_count_instanced(raw_count2, "second pattern count")?;
+        let spacing2 = match inputs
+            .input(&["second_spacing"])
+            .ok_or("missing `second_spacing`")?
+        {
+            IrValue::Quantity(q) => quantity_value(q, IrType::Length)?,
+            IrValue::Scalar(v) if v.is_finite() => *v,
+            IrValue::Int(v) => *v as f64,
+            _ => return Err("second pattern spacing must be a length".into()),
+        };
+        require_spacing(spacing2, count2, "second pattern spacing")?;
+        Some((direction2, count2, spacing2))
+    } else {
+        None
     };
-    let copies = count.saturating_mul(second_count);
-    if copies > MAX_PATTERN_COPIES {
-        return Err(format!("pattern copy count exceeds {MAX_PATTERN_COPIES}").into());
+
+    let second_count_u64 = second_axis.map_or(1u64, |(_, c, _)| u64::from(c));
+    let total_copies = u64::from(count)
+        .checked_mul(second_count_u64)
+        .ok_or("pattern copy count overflow")?;
+    if total_copies > MAX_INSTANCED_PATTERN_COPIES {
+        return Err(format!(
+            "pattern copy count {total_copies} exceeds {MAX_INSTANCED_PATTERN_COPIES}"
+        )
+        .into());
     }
+
+    let mut axes = vec![LinearAxisStep {
+        direction,
+        count,
+        spacing_mm: spacing,
+    }];
+    if let Some((dir2, count2, spacing2)) = second_axis {
+        axes.push(LinearAxisStep {
+            direction: dir2,
+            count: count2,
+            spacing_mm: spacing2,
+        });
+    }
+    let rule = PatternTransformRule::LinearGrid { axes };
+
+    if let Some(output) = inputs.cache.outputs.get(&solid) {
+        if let Some(res) = eval_datum_pattern(output, |_| rule.clone()) {
+            return res;
+        }
+        if let CachedOutput::InstancedPattern(pat) = output {
+            return pat
+                .chain(rule)
+                .map(|chained| Evaluated::Track(CachedOutput::InstancedPattern(chained)))
+                .map_err(FeatureError::from);
+        }
+    }
+
+    let shape = solid_of(inputs, &solid)?;
+    if total_copies > MAX_FUSED_PATTERN_COPIES as u64 {
+        return finish_instanced_solid_pattern(inputs, kernel, shape, rule);
+    }
+
+    let count_usize = count as usize;
+    let (second_dir, second_count_usize, second_spacing) =
+        second_axis.map_or(([0.0, 0.0, 0.0], 1usize, 0.0), |(d, c, s)| {
+            (d, c as usize, s)
+        });
     let mut placed = Vec::new();
-    for i in 0..count {
-        for j in 0..second_count {
+    for i in 0..count_usize {
+        for j in 0..second_count_usize {
             if i == 0 && j == 0 {
                 continue;
             }
@@ -224,22 +316,33 @@ pub(super) fn eval_polar_pattern(
         total_angle,
         radius,
         start_angle,
+        frame,
+        axis_point,
     } = spec
     else {
         return Err("polar pattern node is missing a PolarPattern feature spec".into());
     };
-    let shape = solid_of(inputs, &solid)?;
-    let axis = unit_dir(axis_direction, "pattern axis")?;
-    let count = pattern_count(resolve_int(inputs, &count)?, "pattern count")?;
+    let resolved_frame = frame
+        .as_ref()
+        .map(|id| super::graph_spatial::resolve_cached_frame(inputs, id))
+        .transpose()?;
+    let mut origin = axis_origin_mm;
+    let mut dir = axis_direction;
+    if let Some(f) = resolved_frame.as_ref() {
+        origin = f.local_to_world_point(origin);
+        dir = f.local_to_world_dir(dir);
+    }
+    if let Some(pt_id) = axis_point.as_ref() {
+        origin = super::graph_spatial::resolve_cached_point(inputs, pt_id)?;
+    }
+    let axis = unit_dir(dir, "pattern axis")?;
+    let count = pattern_count_instanced(resolve_int(inputs, &count)?, "pattern count")?;
     let angle = resolve_dim(inputs, &total_angle, IrType::Angle)?;
     if !angle.is_finite() {
         return Err("pattern angle must be finite".into());
     }
     if count > 1 && angle.abs() <= 1e-9 {
         return Err("polar pattern angle must be non-zero when count is greater than 1".into());
-    }
-    if count > MAX_PATTERN_COPIES {
-        return Err(format!("pattern copy count exceeds {MAX_PATTERN_COPIES}").into());
     }
     let radius_mm = match radius {
         Some(dim) => {
@@ -261,27 +364,89 @@ pub(super) fn eval_polar_pattern(
         }
         None => 0.0,
     };
-    let step = polar_step(angle, count);
-    let bbox = shape.csg.bbox();
-    let cx = 0.5 * (bbox.min[0] + bbox.max[0]);
-    let cy = 0.5 * (bbox.min[1] + bbox.max[1]);
-    let radial = radius_mm.filter(|_| cx.hypot(cy) < 1e-3);
+    let step = polar_step(angle, count as usize);
+    let radial_from_center = |center: [f64; 3]| -> Option<f64> {
+        let rel = sub(center, origin);
+        let perp = sub(rel, scale(axis, dot(rel, axis)));
+        let radial_dist = dot(perp, perp).sqrt();
+        radius_mm.filter(|_| radial_dist < 1e-3)
+    };
+    let make_polar_rule = |radial: Option<f64>| PatternTransformRule::PolarRing {
+        axis_origin_mm: origin,
+        axis_direction: axis,
+        count,
+        step_angle_deg: step,
+        start_angle_deg,
+        radial_offset_mm: radial,
+    };
 
+    if let Some(output) = inputs.cache.outputs.get(&solid) {
+        if let Some(res) = eval_datum_pattern(output, |pt| make_polar_rule(radial_from_center(pt)))
+        {
+            return res;
+        }
+        if let CachedOutput::InstancedPattern(pat) = output {
+            let bbox = pat.total_bbox_mm;
+            let center = [
+                0.5 * (bbox.min[0] + bbox.max[0]),
+                0.5 * (bbox.min[1] + bbox.max[1]),
+                0.5 * (bbox.min[2] + bbox.max[2]),
+            ];
+            let rule = make_polar_rule(radial_from_center(center));
+            return pat
+                .chain(rule)
+                .map(|chained| Evaluated::Track(CachedOutput::InstancedPattern(chained)))
+                .map_err(FeatureError::from);
+        }
+    }
+
+    let shape = solid_of(inputs, &solid)?;
+    let bbox = shape.csg.bbox();
+    let center = [
+        0.5 * (bbox.min[0] + bbox.max[0]),
+        0.5 * (bbox.min[1] + bbox.max[1]),
+        0.5 * (bbox.min[2] + bbox.max[2]),
+    ];
+    let radial = radial_from_center(center);
+
+    if u64::from(count) > MAX_FUSED_PATTERN_COPIES as u64 {
+        let rule = make_polar_rule(radial);
+        return finish_instanced_solid_pattern(inputs, kernel, shape, rule);
+    }
+
+    let count_usize = count as usize;
     if radial.is_none() && start_angle_deg.abs() <= 1e-9 {
         let mut placed = Vec::new();
-        for index in 1..count {
-            let matrix = rotate_about(axis_origin_mm, axis, step * index as f64);
+        for index in 1..count_usize {
+            let matrix = rotate_about(origin, axis, step * index as f64);
             placed.push(transform_solid(kernel, &shape, matrix)?);
         }
         return accept(kernel, unite(kernel, shape, placed, &inputs.node.name)?);
     }
 
-    let mut instances = Vec::with_capacity(count);
-    for index in 0..count {
+    let radial_dir = {
+        let cand = resolved_frame
+            .as_ref()
+            .map(|f| f.x_axis)
+            .unwrap_or([1.0, 0.0, 0.0]);
+        let proj = sub(cand, scale(axis, dot(cand, axis)));
+        let len = dot(proj, proj).sqrt();
+        if len > 1e-6 {
+            scale(proj, 1.0 / len)
+        } else {
+            ortho(axis).0
+        }
+    };
+    let mut instances = Vec::with_capacity(count_usize);
+    for index in 0..count_usize {
         let angle_deg = start_angle_deg + step * index as f64;
-        let rot = rotate_about(axis_origin_mm, axis, angle_deg);
+        let rot = rotate_about(origin, axis, angle_deg);
         let matrix = match radial {
-            Some(r) => rot.mul_mat(Mat4::translate(r, 0.0, 0.0)),
+            Some(r) => rot.mul_mat(Mat4::translate(
+                radial_dir[0] * r,
+                radial_dir[1] * r,
+                radial_dir[2] * r,
+            )),
             None => rot,
         };
         instances.push(transform_solid(kernel, &shape, matrix)?);
@@ -289,6 +454,56 @@ pub(super) fn eval_polar_pattern(
     let mut iter = instances.into_iter();
     let first = iter.next().ok_or("polar pattern produced no instances")?;
     accept(kernel, unite(kernel, first, iter.collect(), &inputs.node.name)?)
+}
+
+fn eval_datum_pattern(
+    output: &CachedOutput,
+    rule_for_point: impl FnOnce([f64; 3]) -> PatternTransformRule,
+) -> Option<Result<Evaluated, FeatureError>> {
+    match output {
+        CachedOutput::Point3(pt) => Some(
+            EvaluatedDatumArray::from_point(*pt, rule_for_point(*pt))
+                .map(|arr| Evaluated::Track(CachedOutput::DatumArray(arr)))
+                .map_err(FeatureError::from),
+        ),
+        CachedOutput::Frame(fr) => Some(
+            EvaluatedDatumArray::from_frame(*fr, rule_for_point(fr.origin))
+                .map(|arr| Evaluated::Track(CachedOutput::DatumArray(arr)))
+                .map_err(FeatureError::from),
+        ),
+        CachedOutput::DatumArray(arr) => {
+            let center = arr.point_at(0).unwrap_or([0.0; 3]);
+            Some(
+                arr.chain(rule_for_point(center))
+                    .map(|chained| Evaluated::Track(CachedOutput::DatumArray(chained)))
+                    .map_err(FeatureError::from),
+            )
+        }
+        _ => None,
+    }
+}
+
+fn finish_instanced_solid_pattern(
+    inputs: &NodeInputs<'_>,
+    kernel: &dyn GeometryKernel,
+    shape: SolidShape,
+    rule: PatternTransformRule,
+) -> Result<Evaluated, FeatureError> {
+    if !rule.is_guaranteed_disjoint(shape.csg.bbox()) {
+        return Err(format!(
+            "overlapping B-Rep pattern exceeds fused limit of {MAX_FUSED_PATTERN_COPIES} copies \
+             (increase spacing for zero-copy instancing up to {MAX_INSTANCED_PATTERN_COPIES} copies)"
+        )
+        .into());
+    }
+    let check = kernel.check_solid(&shape);
+    let pat = EvaluatedInstancedPattern::new(
+        inputs.node.name.clone(),
+        Arc::new(shape),
+        check,
+        rule,
+    )?;
+    Ok(Evaluated::Track(CachedOutput::InstancedPattern(pat)))
 }
 
 pub(super) fn eval_mirror(
@@ -337,9 +552,13 @@ pub(super) fn eval_draft(
         return Err("draft node is missing a Draft feature spec".into());
     };
     let shape = solid_of(inputs, &solid)?;
-    if !faces.is_empty() {
-        let _ = face_indices_for(topo_of(inputs, &solid)?, &shape, &faces, false)?;
-    }
+    let selected_indices = if faces.is_empty() {
+        Vec::new()
+    } else {
+        face_indices_for(topo_of(inputs, &solid)?, &shape, &faces, false)?
+            .into_iter()
+            .collect::<Vec<_>>()
+    };
     let pull = unit_dir(pull_direction, "draft pull direction")?;
     let angle = resolve_dim(inputs, &angle, IrType::Angle)?;
     let frame = plane_frame(inputs, &solid, &shape, &neutral_plane)?;
@@ -353,7 +572,9 @@ pub(super) fn eval_draft(
         neutral_origin_mm: origin,
         neutral_normal: normal,
     };
-    match cad_kernel_occt::draft_solid_faces(&shape, &draft, Span::default()) {
+    let selected_slice = (!selected_indices.is_empty() && selected_indices.len() < shape.faces.len())
+        .then_some(selected_indices.as_slice());
+    match kernel.try_draft_faces(&shape, &draft, selected_slice, Span::default()) {
         Ok(solid) => accept(kernel, solid),
         Err(error) => Err(error.to_string().into()),
     }
@@ -476,7 +697,7 @@ pub(super) fn eval_boolean(
             kernel.try_boolean_union_detailed(items, &inputs.node.name)?
         }
         BooleanOpKind::Subtract => {
-            kernel.try_boolean_subtract_detailed(base, tool_solids)?
+            kernel.try_boolean_cut_many(base, tool_solids)?
         }
         BooleanOpKind::Intersect => {
             let mut acc = base;
@@ -531,8 +752,8 @@ pub(super) fn eval_chamfer(
     else {
         return Err("chamfer node is missing a Chamfer feature spec".into());
     };
-    if distance2.is_some() || angle.is_some() {
-        return Err("asymmetric chamfer is not supported by the active kernel".into());
+    if distance2.is_some() && angle.is_some() {
+        return Err("chamfer cannot specify both distance2 and angle".into());
     }
     let shape = solid_of(inputs, &solid)?;
     let edge_indices = if edges.is_empty() {
@@ -544,7 +765,41 @@ pub(super) fn eval_chamfer(
         resolve_dim(inputs, &distance, IrType::Length)?,
         "chamfer distance",
     )?;
-    let solid = apply_chamfer_edges(kernel, &shape, distance, &edge_indices, Span::default())?;
+    let solid = if let Some(d2_input) = distance2 {
+        let d2 = positive(
+            resolve_dim(inputs, &d2_input, IrType::Length)?,
+            "chamfer distance2",
+        )?;
+        apply_chamfer_edges_asymmetric(
+            kernel,
+            &shape,
+            distance,
+            d2,
+            false,
+            &edge_indices,
+            common_chamfer_face_normal(&shape, &edge_indices),
+            Span::default(),
+        )?
+    } else if let Some(angle_input) = angle {
+        let angle_deg = resolve_dim(inputs, &angle_input, IrType::Angle)?;
+        if !angle_deg.is_finite() || angle_deg <= 0.0 || angle_deg >= 90.0 {
+            return Err(
+                "chamfer angle must be finite and strictly between 0 and 90 degrees".into(),
+            );
+        }
+        apply_chamfer_edges_asymmetric(
+            kernel,
+            &shape,
+            distance,
+            angle_deg,
+            true,
+            &edge_indices,
+            common_chamfer_face_normal(&shape, &edge_indices),
+            Span::default(),
+        )?
+    } else {
+        apply_chamfer_edges(kernel, &shape, distance, &edge_indices, Span::default())?
+    };
     accept(kernel, solid)
 }
 
@@ -562,19 +817,35 @@ pub(super) fn eval_shell(
     else {
         return Err("shell node is missing a Shell feature spec".into());
     };
-    if !inward {
-        return Err("outward shell is not supported by the active kernel".into());
-    }
     let shape = solid_of(inputs, &solid)?;
-    let normals = face_indices_for(topo_of(inputs, &solid)?, &shape, &open_faces, false)?
-        .into_iter()
-        .map(|index| shape.faces[index].normal_hint)
-        .collect::<Vec<_>>();
+    let indices = face_indices_for(topo_of(inputs, &solid)?, &shape, &open_faces, false)?;
+    let face_indices = indices
+        .iter()
+        .copied()
+        .map(u32::try_from)
+        .collect::<Result<Vec<u32>, _>>()
+        .map_err(|_| "shell face index exceeds the kernel's supported range")?;
     let thickness = positive(
         resolve_dim(inputs, &thickness, IrType::Length)?,
         "shell thickness",
     )?;
-    let solid = apply_shell(kernel, &shape, thickness, &normals, Span::default())?;
+    let span = Span::default();
+    let solid = match kernel.try_shell_faces(&shape, thickness, &face_indices, !inward, span) {
+        Err(KernelOperationError::Unsupported(_)) => {
+            let normals = indices
+                .into_iter()
+                .map(|index| shape.faces[index].normal_hint)
+                .collect::<Vec<_>>();
+            apply_shell_directed(kernel, &shape, thickness, &normals, inward, span)?
+        }
+        result => apply_dressup(
+            &shape,
+            "thickness",
+            thickness,
+            "E206_INVALID_SHELL_THICKNESS",
+            result,
+        )?,
+    };
     if solid.faces.is_empty() || !valid_bbox(solid.csg.bbox()) {
         return Err("kernel returned an empty solid or invalid bounding box".into());
     }
@@ -649,11 +920,84 @@ pub(super) fn apply_chamfer_edges(
     )
 }
 
-pub(super) fn apply_shell(
+#[allow(clippy::too_many_arguments)]
+fn apply_chamfer_edges_asymmetric(
+    kernel: &dyn GeometryKernel,
+    shape: &SolidShape,
+    d1: f64,
+    d2_or_angle_deg: f64,
+    is_distance_angle: bool,
+    edge_indices: &[usize],
+    ref_face_normal: Option<[f64; 3]>,
+    span: Span,
+) -> Result<SolidShape, FeatureError> {
+    let requested = if is_distance_angle {
+        d1
+    } else {
+        d1.max(d2_or_angle_deg)
+    };
+    apply_dressup(
+        shape,
+        "distance",
+        requested,
+        "E205_INVALID_FILLET_CHAMFER",
+        kernel.try_chamfer_edges_asymmetric_on_face(
+            shape,
+            d1,
+            d2_or_angle_deg,
+            is_distance_angle,
+            edge_indices,
+            ref_face_normal,
+            span,
+        ),
+    )
+}
+
+// The feature stores edge references only. Prefer a common adjacent planar
+// face, using the same +Z, +Y, +X ordering as OCCT to break ties.
+fn common_chamfer_face_normal(shape: &SolidShape, edges: &[usize]) -> Option<[f64; 3]> {
+    if edges.is_empty() {
+        return None;
+    }
+    let tol = cad_math::tolerance::LINEAR_TOLERANCE_MM;
+    shape
+        .faces
+        .iter()
+        .filter(|face| {
+            face.surface_type == SurfaceType::Plane
+                && edges.iter().all(|&index| {
+                    let edge = &shape.edges[index];
+                    edge.polyline.len() >= 6
+                        && edge.polyline.chunks_exact(3).all(|p| {
+                            let p = [p[0], p[1], p[2]];
+                            face.inner_loops
+                                .iter()
+                                .chain(std::iter::once(&face.outer_loop))
+                                .any(|ring| {
+                                    ring.iter()
+                                        .zip(ring.iter().cycle().skip(1))
+                                        .any(|(&a, &b)| {
+                                            cad_math::distance::point_segment_dist_sq_3d(p, a, b)
+                                                <= tol * tol
+                                        })
+                                })
+                        })
+                })
+        })
+        .map(|face| face.normal_hint)
+        .max_by(|a, b| {
+            a[2].total_cmp(&b[2])
+                .then(a[1].total_cmp(&b[1]))
+                .then(a[0].total_cmp(&b[0]))
+        })
+}
+
+pub(super) fn apply_shell_directed(
     kernel: &dyn GeometryKernel,
     shape: &SolidShape,
     thickness: f64,
     normals: &[[f64; 3]],
+    inward: bool,
     span: Span,
 ) -> Result<SolidShape, FeatureError> {
     apply_dressup(
@@ -661,7 +1005,7 @@ pub(super) fn apply_shell(
         "thickness",
         thickness,
         "E206_INVALID_SHELL_THICKNESS",
-        kernel.try_shell(shape, thickness, normals, span),
+        kernel.try_shell_directed(shape, thickness, normals, inward, span),
     )
 }
 
@@ -876,11 +1220,17 @@ fn apply_dressup(
     let mut feature = FeatureError::from(error);
     let limit = dressup_limit(shape, parameter);
     if is_geometry_bound(&feature.reason, limit, requested) {
+        let suggested = effective_dressup_limit(limit, requested, &feature.reason);
         feature.recovery_hint = Some(RecoveryHint::geometry_bound_exceeded(
             parameter,
-            limit,
+            suggested,
             feature.reason.clone(),
         ));
+        if let Some(detail) = feature.detail.as_mut()
+            && detail.code == "R012_KERNEL_NATIVE"
+        {
+            detail.code = code.to_owned();
+        }
     }
     if feature.detail.is_none() {
         feature.detail = Some(NodeErrorDetail {
@@ -940,10 +1290,31 @@ fn is_geometry_bound(reason: &str, limit: Option<f64>, requested: f64) -> bool {
     {
         return false;
     }
-    if lower.contains("exceed") {
+    if lower.contains("exceed")
+        || lower.contains("chfids_")
+        || lower.contains("could not produce a valid closed solid")
+        || lower.contains("did not complete")
+        || lower.contains("did not modify")
+        || lower.contains("too large")
+        || lower.contains("collapsed")
+    {
         return true;
     }
     limit.is_some_and(|limit| requested >= limit - 1e-9)
+}
+
+fn effective_dressup_limit(limit: Option<f64>, requested: f64, reason: &str) -> Option<f64> {
+    let lower = reason.to_ascii_lowercase();
+    match limit {
+        Some(bbox_limit) if requested >= bbox_limit - 1e-9 || lower.contains("exceed") => {
+            Some(bbox_limit)
+        }
+        Some(bbox_limit) if requested > 0.0 => {
+            Some((0.5 * requested).max(0.1).min(bbox_limit))
+        }
+        None if requested > 0.0 => Some((0.5 * requested).max(0.1)),
+        other => other,
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -960,8 +1331,9 @@ enum HoleCut {
 }
 
 #[derive(Clone, Copy)]
-struct AxialCyl {
+struct AxialTool {
     diameter: f64,
+    end_diameter: Option<f64>,
     start: f64,
     length: f64,
 }
@@ -1085,13 +1457,14 @@ fn hole_tools(
     depth_limit: f64,
     cut_start: f64,
     cut_end: f64,
-) -> Result<Vec<AxialCyl>, FeatureError> {
+) -> Result<Vec<AxialTool>, FeatureError> {
     let through_length = cut_end - cut_start;
     match cut {
         HoleCut::Simple { diameter } => {
             reject_diameter("diameter", diameter, cross)?;
-            Ok(vec![AxialCyl {
+            Ok(vec![AxialTool {
                 diameter,
+                end_diameter: None,
                 start: cut_start,
                 length: through_length,
             }])
@@ -1117,13 +1490,15 @@ fn hole_tools(
                 ));
             }
             Ok(vec![
-                AxialCyl {
+                AxialTool {
                     diameter: through,
+                    end_diameter: None,
                     start: cut_start,
                     length: through_length,
                 },
-                AxialCyl {
+                AxialTool {
                     diameter: bore,
+                    end_diameter: None,
                     start: cut_start,
                     length: bore_depth - cut_start,
                 },
@@ -1152,35 +1527,21 @@ fn hole_tools(
                     "E207_INVALID_FEATURE",
                 ));
             }
-            let mut tools = vec![
-                AxialCyl {
+            let half = angle_deg.to_radians() * 0.5;
+            Ok(vec![
+                AxialTool {
                     diameter: through,
+                    end_diameter: None,
                     start: cut_start,
                     length: through_length,
                 },
-                AxialCyl {
-                    diameter: sink,
+                AxialTool {
+                    diameter: sink - 2.0 * cut_start * half.tan(),
+                    end_diameter: Some(through),
                     start: cut_start,
                     length: cone_h - cut_start,
                 },
-            ];
-            // Stair-step the cone inside the bounding seat. The analytic kernel
-            // closes one coaxial step, so a non-watertight stack falls back to
-            // the through hole plus that seat.
-            const STEPS: usize = 4;
-            let sink_r = sink * 0.5;
-            let through_r = through * 0.5;
-            for step in 1..STEPS {
-                let frac = step as f64 / STEPS as f64;
-                let radius = sink_r - (sink_r - through_r) * frac;
-                let end = cone_h * (frac + 1.0 / STEPS as f64);
-                tools.push(AxialCyl {
-                    diameter: radius * 2.0,
-                    start: cone_h * frac,
-                    length: end - cone_h * frac,
-                });
-            }
-            Ok(tools)
+            ])
         }
     }
 }
@@ -1188,7 +1549,7 @@ fn hole_tools(
 fn cone_height(through: f64, sink: f64, angle_deg: f64) -> Result<f64, FeatureError> {
     let half = angle_deg.to_radians() * 0.5;
     let tan_half = half.tan();
-    if !(tan_half.is_finite() && tan_half > 1e-6) {
+    if angle_deg >= 180.0 || !(tan_half.is_finite() && tan_half > 1e-6) {
         return Err("countersink angle must be between 0 and 180 degrees".into());
     }
     Ok(((sink - through) * 0.5) / tan_half)
@@ -1213,15 +1574,9 @@ fn subtract_tools(
     base: SolidShape,
     tools: &[SolidShape],
 ) -> Result<SolidShape, FeatureError> {
-    let combined = kernel.try_boolean_subtract_detailed(base.clone(), tools.to_vec())?;
+    let combined = kernel.try_boolean_cut_many(base, tools.to_vec())?;
     if is_closed(kernel, &combined) {
         return Ok(combined);
-    }
-    if tools.len() > 2 {
-        let reduced = kernel.try_boolean_subtract_detailed(base, vec![tools[0].clone(), tools[1].clone()])?;
-        if is_closed(kernel, &reduced) {
-            return Ok(reduced);
-        }
     }
     Err("hole subtraction did not produce a watertight solid".into())
 }
@@ -1230,10 +1585,22 @@ fn place_tool(
     kernel: &dyn GeometryKernel,
     origin: [f64; 3],
     axis: [f64; 3],
-    tool: &AxialCyl,
+    tool: &AxialTool,
 ) -> Result<SolidShape, FeatureError> {
     if tool.length <= 1e-9 || tool.diameter <= 0.0 {
         return Err("hole tool is degenerate".into());
+    }
+    if let Some(end_diameter) = tool.end_diameter {
+        return kernel
+            .try_make_cone_axis(
+                tool.diameter,
+                end_diameter,
+                tool.length,
+                point_at(origin, axis, tool.start),
+                axis,
+                Span::default(),
+            )
+            .map_err(FeatureError::from);
     }
     // A downward vertical bore is rebuilt pointing +Z. The subtractor then
     // stitches the narrow and wide cylinders into one stepped bore.
@@ -1249,11 +1616,7 @@ fn place_tool(
             )
             .map_err(FeatureError::from);
     }
-    let start = [
-        origin[0] + axis[0] * tool.start,
-        origin[1] + axis[1] * tool.start,
-        origin[2] + axis[2] * tool.start,
-    ];
+    let start = point_at(origin, axis, tool.start);
     kernel
         .try_make_cylinder(tool.diameter, tool.length, start, axis, Span::default())
         .map_err(FeatureError::from)
@@ -1360,9 +1723,11 @@ fn intersect_solids(
             .try_make_box(size, min, Span::default())
             .map_err(FeatureError::from);
     }
-    cad_kernel_occt::try_boolean_intersect_detailed(left, right).map_err(|error| {
-        format!("boolean intersect is unavailable for these solids: {error}").into()
-    })
+    kernel
+        .try_boolean_intersect_detailed(left, right)
+        .map_err(|error| {
+            format!("boolean intersect is unavailable for these solids: {error}").into()
+        })
 }
 
 fn box_bounds(shape: &SolidShape) -> Option<([f64; 3], [f64; 3])> {
@@ -1416,14 +1781,16 @@ fn unite(
     copies: Vec<SolidShape>,
     name: &str,
 ) -> Result<SolidShape, FeatureError> {
-    let mut acc = base;
-    for copy in copies {
-        acc = kernel.try_boolean_union_detailed(vec![acc, copy], name)?;
+    if copies.is_empty() {
+        return Ok(base);
     }
-    Ok(acc)
+    let mut items = Vec::with_capacity(copies.len() + 1);
+    items.push(base);
+    items.extend(copies);
+    Ok(kernel.try_boolean_union_detailed(items, name)?)
 }
 
-fn accept(kernel: &dyn GeometryKernel, solid: SolidShape) -> Result<Evaluated, FeatureError> {
+pub(super) fn accept(kernel: &dyn GeometryKernel, solid: SolidShape) -> Result<Evaluated, FeatureError> {
     if solid.faces.is_empty() || !valid_bbox(solid.csg.bbox()) {
         return Err("kernel returned an empty solid or invalid bounding box".into());
     }
@@ -1465,6 +1832,14 @@ fn plane_frame(
             origin: *origin_mm,
             normal: unit_dir(*normal, "mirror plane normal")?,
         }),
+        SketchPlaneSpec::FrameRef { frame, offset } => {
+            let frame = super::graph_spatial::resolve_offset_frame(inputs, frame, offset.as_ref())?;
+            Ok(PlaneFrame::General { origin: frame.origin, normal: frame.z_axis })
+        }
+        SketchPlaneSpec::PlaneRef { plane, offset } => {
+            let plane = super::graph_spatial::resolve_offset_plane(inputs, plane, offset.as_ref())?;
+            Ok(PlaneFrame::General { origin: plane.origin, normal: plane.z_axis })
+        }
         SketchPlaneSpec::FaceRef { face, offset } => {
             let index = *face_indices_for(
                 topo_of(inputs, solid_id)?,
@@ -1540,18 +1915,18 @@ fn resolve_depth(inputs: &NodeInputs<'_>, depth: &HoleDepthSpec) -> Result<HoleD
     }
 }
 
-fn pattern_count(count: i64, label: &str) -> Result<usize, FeatureError> {
+fn pattern_count_instanced(count: i64, label: &str) -> Result<u32, FeatureError> {
     if count < 1 {
         return Err(format!("{label} must be at least 1").into());
     }
-    let count = usize::try_from(count).map_err(|_| format!("{label} is too large"))?;
-    if count > MAX_PATTERN_COPIES {
-        return Err(format!("{label} exceeds {MAX_PATTERN_COPIES}").into());
+    let count_u64 = u64::try_from(count).map_err(|_| format!("{label} is too large"))?;
+    if count_u64 > MAX_INSTANCED_PATTERN_COPIES {
+        return Err(format!("{label} exceeds {MAX_INSTANCED_PATTERN_COPIES}").into());
     }
-    Ok(count)
+    u32::try_from(count_u64).map_err(|_| format!("{label} exceeds u32 capacity").into())
 }
 
-fn require_spacing(spacing: f64, count: usize, label: &str) -> Result<(), FeatureError> {
+fn require_spacing(spacing: f64, count: u32, label: &str) -> Result<(), FeatureError> {
     if count > 1 && !(spacing.is_finite() && spacing > 0.0) {
         return Err(format!("{label} must be finite and positive").into());
     }
@@ -1568,7 +1943,7 @@ fn read_spec(inputs: &NodeInputs<'_>) -> Result<FeatureSpec, FeatureError> {
         .map_err(|error| error.to_string().into())
 }
 
-fn solid_of(inputs: &NodeInputs<'_>, id: &NodeId) -> Result<SolidShape, FeatureError> {
+pub(super) fn solid_of(inputs: &NodeInputs<'_>, id: &NodeId) -> Result<SolidShape, FeatureError> {
     inputs
         .cache
         .get(id)
@@ -1645,6 +2020,7 @@ fn int_param(inputs: &NodeInputs<'_>, param_id: &cad_ir::ParamId) -> Result<i64,
 fn resolve_sketch_dim(inputs: &NodeInputs<'_>, dim: &SketchDimValue) -> Result<f64, FeatureError> {
     match dim {
         SketchDimValue::Literal(quantity) => quantity_value(quantity, IrType::Length),
+        SketchDimValue::Driven(_) => Err("expected a driving sketch dimension".into()),
         SketchDimValue::Param { param_id } => {
             let def = inputs
                 .graph

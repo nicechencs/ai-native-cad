@@ -15,7 +15,9 @@
 #  include <BRepAlgoAPI_Cut.hxx>
 #  include <BRepAlgoAPI_Fuse.hxx>
 #  include <BRepBndLib.hxx>
+#  include <BRepCheck_Analyzer.hxx>
 #  include <BRepGProp.hxx>
+#  include <BRepGProp_Face.hxx>
 #  include <BRepMesh_IncrementalMesh.hxx>
 #  include <BRepPrimAPI_MakeBox.hxx>
 #  include <BRepPrimAPI_MakeCylinder.hxx>
@@ -25,14 +27,18 @@
 #  include <Bnd_Box.hxx>
 #  include <GProp_GProps.hxx>
 #  include <Interface_Static.hxx>
+#  include <NCollection_IndexedDataMap.hxx>
+#  include <NCollection_List.hxx>
 #  include <Poly_Triangulation.hxx>
 #  include <STEPControl_Reader.hxx>
 #  include <STEPControl_Writer.hxx>
 #  include <Standard_Failure.hxx>
 #  include <Standard_Version.hxx>
 #  include <TopAbs_Orientation.hxx>
+#  include <TopExp.hxx>
 #  include <TopExp_Explorer.hxx>
 #  include <TopLoc_Location.hxx>
+#  include <TopTools_ShapeMapHasher.hxx>
 #  include <TopoDS.hxx>
 #  include <TopoDS_Face.hxx>
 #  include <TopoDS_Shape.hxx>
@@ -40,7 +46,9 @@
 #  include <gp_Dir.hxx>
 #  include <gp_Mat.hxx>
 #  include <gp_Pnt.hxx>
+#  include <gp_Pnt2d.hxx>
 #  include <gp_Trsf.hxx>
+#  include <gp_Vec.hxx>
 #endif
 
 namespace cad_geomd {
@@ -56,6 +64,15 @@ uint32_t resolve_worker_count(uint32_t requested) noexcept {
 }
 
 #if defined(CAD_GEOMD_HAS_OCCT) && CAD_GEOMD_HAS_OCCT
+const char* occt_failure_message(const Standard_Failure& failure) noexcept {
+#  if OCC_VERSION_MAJOR >= 8
+    const char* message = failure.what();
+#  else
+    const char* message = failure.GetMessageString();
+#  endif
+    return message ? message : "unknown";
+}
+
 bool is_finite_positive(double v) noexcept {
     return std::isfinite(v) && v > 0.0;
 }
@@ -184,7 +201,7 @@ Status OcctKernelPlugin::make_box(
     } catch (const Standard_Failure& e) {
         return Status::Error(
             ErrorCode::GeometryFailure,
-            std::string("OCCT make_box exception: ") + (e.GetMessageString() ? e.GetMessageString() : "unknown"));
+            std::string("OCCT make_box exception: ") + occt_failure_message(e));
     }
 #else
     (void)dx_mm;
@@ -220,7 +237,7 @@ Status OcctKernelPlugin::make_cylinder(
     } catch (const Standard_Failure& e) {
         return Status::Error(
             ErrorCode::GeometryFailure,
-            std::string("OCCT make_cylinder exception: ") + (e.GetMessageString() ? e.GetMessageString() : "unknown"));
+            std::string("OCCT make_cylinder exception: ") + occt_failure_message(e));
     }
 #else
     (void)diameter_mm;
@@ -279,7 +296,7 @@ Status OcctKernelPlugin::boolean_op(
     } catch (const Standard_Failure& e) {
         return Status::Error(
             ErrorCode::GeometryFailure,
-            std::string("OCCT boolean_op exception: ") + (e.GetMessageString() ? e.GetMessageString() : "unknown"));
+            std::string("OCCT boolean_op exception: ") + occt_failure_message(e));
     }
 #else
     (void)base_handle;
@@ -311,12 +328,34 @@ Status OcctKernelPlugin::compute_mass_properties(
         return Status::Error(ErrorCode::InvalidHandle, "unknown shape handle");
     }
     try {
+        BRepCheck_Analyzer analyzer(shape, false);
+        bool solid_valid_and_closed = analyzer.IsValid() && TopExp_Explorer(shape, TopAbs_SOLID).More();
+        for (TopExp_Explorer shells(shape, TopAbs_SHELL); solid_valid_and_closed && shells.More(); shells.Next()) {
+            solid_valid_and_closed = BRep_Tool::IsClosed(shells.Current());
+        }
+        if (solid_valid_and_closed) {
+            NCollection_IndexedDataMap<TopoDS_Shape, NCollection_List<TopoDS_Shape>, TopTools_ShapeMapHasher> edge_faces;
+            TopExp::MapShapesAndAncestors(shape, TopAbs_EDGE, TopAbs_FACE, edge_faces);
+            for (int i = 1; i <= edge_faces.Extent(); ++i) {
+                const TopoDS_Edge edge = TopoDS::Edge(edge_faces.FindKey(i));
+                const auto& incident_faces = edge_faces.FindFromIndex(i);
+                if (BRep_Tool::Degenerated(edge) || incident_faces.Extent() >= 2) {
+                    continue;
+                }
+                if (incident_faces.IsEmpty() || !BRep_Tool::IsClosed(edge, TopoDS::Face(incident_faces.First()))) {
+                    solid_valid_and_closed = false;
+                    break;
+                }
+            }
+        }
+
         GProp_GProps vol_props;
-        BRepGProp::VolumeProperties(shape, vol_props);
+        BRepGProp::VolumeProperties(shape, vol_props, true);
         GProp_GProps surf_props;
         BRepGProp::SurfaceProperties(shape, surf_props);
 
-        out_props.volume_mm3 = vol_props.Mass();
+        out_props.watertight = solid_valid_and_closed && std::isfinite(vol_props.Mass()) && vol_props.Mass() > 0.0;
+        out_props.volume_mm3 = out_props.watertight ? vol_props.Mass() : 0.0;
         out_props.surface_area_mm2 = surf_props.Mass();
         const gp_Pnt cog = vol_props.CentreOfMass();
         out_props.centroid_mm = {cog.X(), cog.Y(), cog.Z()};
@@ -332,7 +371,10 @@ Status OcctKernelPlugin::compute_mass_properties(
         };
 
         Bnd_Box box;
-        BRepBndLib::Add(shape, box);
+        BRepBndLib::AddOptimal(shape, box, false, false);
+        if (box.IsVoid()) {
+            BRepBndLib::Add(shape, box);
+        }
         if (!box.IsVoid()) {
             double xmin = 0.0, ymin = 0.0, zmin = 0.0, xmax = 0.0, ymax = 0.0, zmax = 0.0;
             box.Get(xmin, ymin, zmin, xmax, ymax, zmax);
@@ -350,13 +392,12 @@ Status OcctKernelPlugin::compute_mass_properties(
         }
         out_props.face_count = faces;
         out_props.edge_count = edges;
-        out_props.watertight = out_props.volume_mm3 > 0.0;
         return Status::Ok();
     } catch (const Standard_Failure& e) {
         return Status::Error(
             ErrorCode::GeometryFailure,
             std::string("OCCT compute_mass_properties exception: ") +
-                (e.GetMessageString() ? e.GetMessageString() : "unknown"));
+                occt_failure_message(e));
     }
 #else
     (void)handle;
@@ -377,7 +418,7 @@ Status OcctKernelPlugin::tessellate(
     try {
         const double lin_def = params.linear_deflection_mm > 0.0 ? params.linear_deflection_mm : 0.05;
         const double ang_def = params.angular_deflection_rad > 0.0 ? params.angular_deflection_rad : 0.2;
-        BRepMesh_IncrementalMesh mesher(shape, lin_def, Standard_False, ang_def, Standard_True);
+        BRepMesh_IncrementalMesh mesher(shape, lin_def, false, ang_def, true);
         mesher.Perform();
 
         out_mesh.source_handle = handle;
@@ -393,32 +434,67 @@ Status OcctKernelPlugin::tessellate(
             const gp_Trsf trsf = loc.Transformation();
             const uint32_t base_vertex = out_mesh.vertex_count();
             const int nb_nodes = tri->NbNodes();
+            std::vector<gp_Pnt> points;
+            points.reserve(static_cast<std::size_t>(nb_nodes));
             for (int i = 1; i <= nb_nodes; ++i) {
-                gp_Pnt p = tri->Node(i).Transformed(trsf);
+                const gp_Pnt p = tri->Node(i).Transformed(trsf);
+                points.push_back(p);
                 out_mesh.positions_mm.push_back(p.X());
                 out_mesh.positions_mm.push_back(p.Y());
                 out_mesh.positions_mm.push_back(p.Z());
-                out_mesh.normals.push_back(0.0);
-                out_mesh.normals.push_back(0.0);
-                out_mesh.normals.push_back(1.0);
             }
-            const bool reversed = (face.Orientation() == TopAbs_REVERSED);
+
+            const bool flip_winding = (face.Orientation() == TopAbs_REVERSED) != trsf.IsNegative();
+            std::vector<gp_Vec> geometric_normals(points.size());
             const int nb_tris = tri->NbTriangles();
             for (int i = 1; i <= nb_tris; ++i) {
                 int n1 = 0, n2 = 0, n3 = 0;
                 tri->Triangle(i).Get(n1, n2, n3);
-                const uint32_t i0 = base_vertex + static_cast<uint32_t>(n1 - 1);
-                const uint32_t i1 = base_vertex + static_cast<uint32_t>(n2 - 1);
-                const uint32_t i2 = base_vertex + static_cast<uint32_t>(n3 - 1);
-                if (reversed) {
-                    out_mesh.indices.push_back(i0);
-                    out_mesh.indices.push_back(i2);
-                    out_mesh.indices.push_back(i1);
-                } else {
-                    out_mesh.indices.push_back(i0);
-                    out_mesh.indices.push_back(i1);
-                    out_mesh.indices.push_back(i2);
+                if (flip_winding) {
+                    std::swap(n2, n3);
                 }
+                const auto i0 = static_cast<uint32_t>(n1 - 1);
+                const auto i1 = static_cast<uint32_t>(n2 - 1);
+                const auto i2 = static_cast<uint32_t>(n3 - 1);
+                out_mesh.indices.push_back(base_vertex + i0);
+                out_mesh.indices.push_back(base_vertex + i1);
+                out_mesh.indices.push_back(base_vertex + i2);
+
+                // The cross product also weights the contribution by triangle area.
+                const gp_Vec geometric = gp_Vec(points[i0], points[i1]).Crossed(gp_Vec(points[i0], points[i2]));
+                geometric_normals[i0] += geometric;
+                geometric_normals[i1] += geometric;
+                geometric_normals[i2] += geometric;
+            }
+
+            TopLoc_Location surface_loc;
+            const bool sample_surface = tri->HasUVNodes() && !BRep_Tool::Surface(face, surface_loc).IsNull();
+            BRepGProp_Face prop_face;
+            if (sample_surface) {
+                prop_face.Load(face);
+            }
+            for (int i = 1; i <= nb_nodes; ++i) {
+                const gp_Vec& geometric = geometric_normals[static_cast<std::size_t>(i - 1)];
+                gp_Vec normal;
+                if (sample_surface) {
+                    const gp_Pnt2d uv = tri->UVNode(i);
+                    gp_Pnt surface_point;
+                    // Normal() uses the located face and accounts for its orientation.
+                    prop_face.Normal(uv.X(), uv.Y(), surface_point, normal);
+                }
+                double magnitude = normal.Magnitude();
+                if (!std::isfinite(magnitude) || magnitude <= 1e-12) {
+                    normal = geometric;
+                    magnitude = normal.Magnitude();
+                } else if (normal.Dot(geometric) < 0.0) {
+                    normal.Reverse();
+                }
+                if (!is_finite_positive(magnitude)) {
+                    return Status::Error(ErrorCode::GeometryFailure, "OCCT triangulation vertex has no usable normal");
+                }
+                out_mesh.normals.push_back(normal.X() / magnitude);
+                out_mesh.normals.push_back(normal.Y() / magnitude);
+                out_mesh.normals.push_back(normal.Z() / magnitude);
             }
         }
         out_mesh.face_count = face_count;
@@ -426,7 +502,7 @@ Status OcctKernelPlugin::tessellate(
     } catch (const Standard_Failure& e) {
         return Status::Error(
             ErrorCode::GeometryFailure,
-            std::string("OCCT tessellate exception: ") + (e.GetMessageString() ? e.GetMessageString() : "unknown"));
+            std::string("OCCT tessellate exception: ") + occt_failure_message(e));
     }
 #else
     (void)handle;
@@ -482,7 +558,7 @@ Status OcctKernelPlugin::export_step_ap242(
         return Status::Error(
             ErrorCode::GeometryFailure,
             std::string("OCCT export_step_ap242 exception: ") +
-                (e.GetMessageString() ? e.GetMessageString() : "unknown"));
+                occt_failure_message(e));
     }
 #else
     (void)handle;
@@ -517,7 +593,7 @@ Status OcctKernelPlugin::import_step_ap242(
         return Status::Error(
             ErrorCode::GeometryFailure,
             std::string("OCCT import_step_ap242 exception: ") +
-                (e.GetMessageString() ? e.GetMessageString() : "unknown"));
+                occt_failure_message(e));
     }
 #else
     (void)path_utf8;
@@ -572,7 +648,7 @@ Status OcctKernelPlugin::deserialize_native_brep(
         return Status::Error(
             ErrorCode::GeometryFailure,
             std::string("OCCT deserialize_native_brep exception: ") +
-                (e.GetMessageString() ? e.GetMessageString() : "unknown"));
+                occt_failure_message(e));
     }
 #else
     (void)bytes;

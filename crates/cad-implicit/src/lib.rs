@@ -8,6 +8,7 @@ pub mod field;
 pub mod hybrid;
 pub mod isosurface;
 pub mod primitives;
+pub mod sparse_chunk;
 pub mod tpms;
 
 pub use csg::{
@@ -25,4 +26,7 @@ pub use hybrid::{
 };
 pub use isosurface::{ImplicitMesh, estimate_volume_mm3, extract_isosurface, relative_density};
 pub use primitives::{BoxSdf, CylinderSdf, SphereSdf};
-pub use tpms::{TpmsFamily, TpmsField, TpmsSheetField};
+pub use sparse_chunk::{
+    SparseChunkConfig, SparseChunkStats, estimate_volume_parallel_mc, extract_roi_isosurface,
+};
+pub use tpms::{TpmsArraySpec, TpmsDomainKind, TpmsFamily, TpmsField, TpmsSheetField};

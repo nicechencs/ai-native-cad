@@ -61,11 +61,42 @@ pub fn failure(id: Option<&Value>, code: i32, message: impl Into<String>) -> Val
 }
 
 pub fn tool_result(payload: Value, is_error: bool) -> Value {
+    tool_result_with_images(payload, Vec::new(), is_error)
+}
+
+/// Attach PNG bytes as MCP image blocks, in the order supplied by the caller.
+pub fn tool_result_with_images(payload: Value, images: Vec<Vec<u8>>, is_error: bool) -> Value {
     let text = serde_json::to_string(&payload).unwrap_or_else(|_| "{}".to_owned());
-    json!({
-        "content": [{ "type": "text", "text": text }],
-        "isError": is_error,
-    })
+    let mut content = Vec::with_capacity(1 + images.len());
+    content.push(json!({ "type": "text", "text": text }));
+    content.extend(images.into_iter().map(
+        |png| json!({ "type": "image", "mimeType": "image/png", "data": encode_base64(&png) }),
+    ));
+    json!({ "content": content, "isError": is_error })
+}
+
+fn encode_base64(bytes: &[u8]) -> String {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let symbol = |index: u8| char::from(ALPHABET[usize::from(index)]);
+    let mut encoded = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let first = chunk[0];
+        let second = chunk.get(1).copied().unwrap_or(0);
+        let third = chunk.get(2).copied().unwrap_or(0);
+        encoded.push(symbol(first >> 2));
+        encoded.push(symbol(((first & 0b11) << 4) | (second >> 4)));
+        encoded.push(if chunk.len() >= 2 {
+            symbol(((second & 0b1111) << 2) | (third >> 6))
+        } else {
+            '='
+        });
+        encoded.push(if chunk.len() == 3 {
+            symbol(third & 0b11_1111)
+        } else {
+            '='
+        });
+    }
+    encoded
 }
 
 /// Rough upper bound for cl100k / o200k on compact JSON.

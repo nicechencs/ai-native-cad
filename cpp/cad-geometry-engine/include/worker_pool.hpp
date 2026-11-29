@@ -82,23 +82,28 @@ public:
         Stage1AssemblyGraph& out_graph,
         const CancellationToken* cancel = nullptr);
 
+    // Optional provider pins or materializes a prototype only while its job runs.
+    using PrototypeTessellator = std::function<Status(std::size_t, TriangleMesh&)>;
+
     // Stage 2: parallel per-prototype tessellation with deterministic prototype ordering.
     Status ingest_assembly_stage2(
         const Stage1AssemblyGraph& graph,
         const IBRepKernel& kernel,
         const TessellationParams& params,
         Stage2AssemblyResult& out_result,
-        const CancellationToken* cancel = nullptr);
+        const CancellationToken* cancel = nullptr,
+        const PrototypeTessellator& tessellate_prototype = {});
 
 private:
     void worker_loop(std::stop_token stop_token);
 
     uint32_t thread_count_ = 1;
-    std::vector<std::jthread> workers_;
     std::mutex queue_mutex_;
     std::condition_variable_any queue_cv_;
     std::deque<std::function<void()>> tasks_;
     bool stopping_ = false;
+    // Destroy/join workers before any queue state, including when construction fails.
+    std::vector<std::jthread> workers_;
 };
 
 } // namespace cad_geomd

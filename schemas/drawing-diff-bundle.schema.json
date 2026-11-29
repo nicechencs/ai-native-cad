@@ -1,0 +1,280 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://ai-native-cad.local/schemas/drawing-diff-bundle.schema.json",
+  "title": "Drawing Diff Bundle V1",
+  "description": "Versioned 2D HLR-to-PDF view diff, 3D STEP dimension metrology, and DFM audit payload emitted by the multi-view reconstruction auditor.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "part_name",
+    "overall_status",
+    "active_view",
+    "required_views",
+    "missing_views",
+    "views",
+    "dimension_audit",
+    "dfm_audit",
+    "dfm_findings"
+  ],
+  "properties": {
+    "schema_version": {
+      "type": "integer",
+      "minimum": 1,
+      "default": 1,
+      "description": "Drawing diff bundle schema version."
+    },
+    "part_name": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Target part identifier."
+    },
+    "overall_status": {
+      "$ref": "#/$defs/tri_verdict",
+      "description": "Aggregated tri-state verdict across views, dimensions, and DFM."
+    },
+    "active_view": {
+      "type": ["string", "null"],
+      "description": "Default or currently focused view name, or null when no views exist."
+    },
+    "required_views": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 1
+      },
+      "description": "Orthographic view roles required for complete multi-view verification."
+    },
+    "missing_views": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 1
+      },
+      "description": "Required view roles missing PDF reference or HLR SVG evidence."
+    },
+    "views": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/view_diff_entry"
+      },
+      "description": "Per-view HLR-to-PDF vector comparison results."
+    },
+    "dimension_audit": {
+      "$ref": "#/$defs/dimension_audit",
+      "description": "3D STEP B-Rep bounding-box and hole metrology audit summary."
+    },
+    "dfm_audit": {
+      "$ref": "#/$defs/dfm_audit",
+      "description": "Tri-state DFM audit status, checked domains, and findings."
+    },
+    "dfm_findings": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/dfm_finding"
+      },
+      "description": "Flat list of normalized DFM findings."
+    }
+  },
+  "$defs": {
+    "tri_verdict": {
+      "type": "string",
+      "enum": ["PASS", "FAIL", "UNKNOWN"]
+    },
+    "finding_severity": {
+      "type": "string",
+      "enum": ["info", "warning", "error"]
+    },
+    "view_diff_entry": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "view_name",
+        "status",
+        "mean_chamfer_error",
+        "p95_hausdorff_error",
+        "aspect_delta",
+        "pdf_segment_count",
+        "hlr_segment_count",
+        "missing_evidence",
+        "remediation"
+      ],
+      "properties": {
+        "view_name": {
+          "type": "string",
+          "minLength": 1
+        },
+        "status": {
+          "$ref": "#/$defs/tri_verdict"
+        },
+        "mean_chamfer_error": {
+          "type": ["number", "null"],
+          "minimum": 0
+        },
+        "p95_hausdorff_error": {
+          "type": ["number", "null"],
+          "minimum": 0
+        },
+        "aspect_delta": {
+          "type": ["number", "null"],
+          "minimum": 0
+        },
+        "pdf_segment_count": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "hlr_segment_count": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "missing_evidence": {
+          "type": "boolean"
+        },
+        "remediation": {
+          "type": "string"
+        }
+      }
+    },
+    "dimension_entry": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "label",
+        "expected_mm",
+        "measured_mm",
+        "tolerance_mm",
+        "abs_error_mm",
+        "passed"
+      ],
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "label": {
+          "type": "string",
+          "minLength": 1
+        },
+        "expected_mm": {
+          "type": "number"
+        },
+        "measured_mm": {
+          "type": "number"
+        },
+        "tolerance_mm": {
+          "type": "number",
+          "minimum": 0
+        },
+        "abs_error_mm": {
+          "type": "number",
+          "minimum": 0
+        },
+        "passed": {
+          "type": "boolean"
+        }
+      }
+    },
+    "dimension_audit": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "status",
+        "code",
+        "message",
+        "checked_count",
+        "max_abs_error_mm",
+        "dimensions",
+        "failed",
+        "missing_step"
+      ],
+      "properties": {
+        "status": {
+          "$ref": "#/$defs/tri_verdict"
+        },
+        "code": {
+          "type": "string",
+          "minLength": 1
+        },
+        "message": {
+          "type": "string"
+        },
+        "checked_count": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "max_abs_error_mm": {
+          "type": ["number", "null"],
+          "minimum": 0
+        },
+        "dimensions": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/dimension_entry"
+          }
+        },
+        "failed": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "missing_step": {
+          "type": "boolean"
+        },
+        "mass": {
+          "type": ["object", "number", "null"],
+          "properties": {
+            "expected_g": { "type": "number" },
+            "measured_g": { "type": "number" },
+            "delta_g": { "type": "number" },
+            "error_pct": { "type": "number" },
+            "tolerance_pct": { "type": "number" },
+            "passed": { "type": "boolean" }
+          },
+          "additionalProperties": true
+        }
+      }
+    },
+    "dfm_finding": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["code", "severity", "message"],
+      "properties": {
+        "code": {
+          "type": "string",
+          "minLength": 1
+        },
+        "severity": {
+          "$ref": "#/$defs/finding_severity"
+        },
+        "message": {
+          "type": "string"
+        }
+      }
+    },
+    "dfm_audit": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["status", "checked_domains", "findings"],
+      "properties": {
+        "status": {
+          "$ref": "#/$defs/tri_verdict"
+        },
+        "checked_domains": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "findings": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/dfm_finding"
+          }
+        }
+      }
+    }
+  }
+}

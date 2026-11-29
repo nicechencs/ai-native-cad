@@ -206,16 +206,17 @@ flat in float vStyle;
 uniform vec4 uDisplayParams;
 out vec4 outColor;
 void main() {
-  float shade = min(1.0, 0.32 + 0.68 * abs(dot(vNormal, vec3(0.42, -0.52, 0.74))));
+  float hemi = 0.5 + 0.5 * normalize(vNormal).y;
+  float shade = min(1.0, 0.30 + 0.56 * abs(dot(vNormal, vec3(0.42, -0.52, 0.74))) + 0.14 * hemi);
   float opacity = uDisplayParams.x;
   float hlrMode = uDisplayParams.y;
   float semanticOn = uDisplayParams.z;
-  float base = 92.0 + shade * 95.0;
-  vec3 gray = base * vec3(1.0, 1.07, 1.18);
-  vec3 bore = vec3(68.0, 135.0 + shade * 70.0, 180.0 + shade * 60.0);
+  float base = 112.0 + shade * 86.0;
+  vec3 gray = base * vec3(0.96, 1.00, 1.05);
+  vec3 bore = vec3(92.0, 148.0 + shade * 58.0, 186.0 + shade * 48.0);
   vec3 shadedRgb = mix(gray, bore, vStyle * semanticOn) / 255.0;
   float hlrTone = (230.0 + shade * 22.0) / 255.0;
-  vec3 hlrRgb = vec3(hlrTone, min(1.0, hlrTone + 0.008), min(1.0, hlrTone + 0.02));
+  vec3 hlrRgb = vec3(hlrTone, min(1.0, hlrTone + 0.005), min(1.0, hlrTone + 0.012));
   outColor = vec4(mix(shadedRgb, hlrRgb, hlrMode), opacity);
 }`;
 

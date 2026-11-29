@@ -111,6 +111,23 @@ jobs:
         if: steps.opts.outputs.cli_only != 'true'
         run: pnpm install --frozen-lockfile
 
+      - name: Cache standalone Python 3.12 runtime
+        id: python-cache
+        if: steps.opts.outputs.cli_only != 'true'
+        uses: actions/cache@v4
+        with:
+          path: runtime/python-standalone/${{ matrix.target_name }}
+          key: python-standalone-3.12-${{ matrix.target_name }}-${{ hashFiles('scripts/fetch-python-standalone.py') }}
+
+      - name: Fetch standalone Python 3.12 runtime
+        if: steps.opts.outputs.cli_only != 'true' && steps.python-cache.outputs.cache-hit != 'true'
+        shell: bash
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          PY_BIN=$(command -v python3 || command -v python)
+          "$PY_BIN" scripts/fetch-python-standalone.py --platform "${{ matrix.target_name }}"
+
       - name: Set up micromamba for OCCT
         if: steps.opts.outputs.with_occt == 'true'
         uses: mamba-org/setup-micromamba@v2
@@ -182,7 +199,9 @@ jobs:
             $pkgArgs += "-WithoutOcct"
           }
           if ("${{ steps.opts.outputs.cli_only }}" -eq "true") {
-            $pkgArgs += "-CliOnly"
+            $pkgArgs += @("-CliOnly", "-WithoutPython")
+          } else {
+            $pkgArgs += "-WithPython"
           }
           powershell -NoProfile -ExecutionPolicy Bypass -File scripts/package-release.ps1 @pkgArgs
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -206,7 +225,9 @@ jobs:
             ARGS+=(--without-occt)
           fi
           if [[ "${{ steps.opts.outputs.cli_only }}" == "true" ]]; then
-            ARGS+=(--cli-only)
+            ARGS+=(--cli-only --without-python)
+          else
+            ARGS+=(--with-python)
           fi
           ./scripts/package-release.sh "${ARGS[@]}"
 
@@ -215,7 +236,7 @@ jobs:
         run: |
           PY_BIN=$(command -v python3 || command -v python)
           "$PY_BIN" - <<'PY'
-          import json, os, subprocess, sys
+          import json, os, subprocess, sys, tempfile
           from pathlib import Path
 
           with_occt = "${{ steps.opts.outputs.with_occt }}" == "true"
@@ -234,6 +255,54 @@ jobs:
           assert (bundle / "BUILD-MANIFEST.json").is_file()
           assert (bundle / "SHA256SUMS.txt").is_file()
           assert (bundle / "services" / "cad-agent" / "src" / "cad_agent" / "cli.py").is_file()
+          assert (bundle / "packages" / "python-sdk" / "src" / "aicad" / "__init__.py").is_file()
+          assert (bundle / "schemas" / "materials.json").is_file()
+          assert (bundle / "docs" / "zh" / "workbench-guide.md").is_file()
+          assert (bundle / "skills" / "aicad-engineering" / "SKILL.md").is_file()
+          if not cli_only:
+              bundled_py = bundle / "python" / ("python.exe" if os.name == "nt" else "bin/python3")
+              assert bundled_py.is_file(), f"Missing bundled Python runtime: {bundled_py}"
+              py_ver = subprocess.run([str(bundled_py), "--version"], capture_output=True, text=True)
+              assert py_ver.returncode == 0, f"Bundled Python --version failed: {py_ver.stdout}\n{py_ver.stderr}"
+              with tempfile.TemporaryDirectory() as neutral_dir:
+                  py_env = os.environ.copy()
+                  py_env["PYTHONNOUSERSITE"] = "1"
+                  py_env["BUNDLE_ROOT"] = str(bundle)
+                  py_env.pop("PYTHONPATH", None)
+                  py_env.pop("AICAD_MATERIALS_PATH", None)
+                  py_env.pop("AICAD_REPO_ROOT", None)
+                  smoke_code = (
+                      "import os\n"
+                      "from pathlib import Path\n"
+                      "import aicad, cad_agent, fitz, PIL\n"
+                      "from PIL import Image\n"
+                      "from cad_agent.stdlib_digest import default_materials_path\n"
+                      "root = Path(os.environ['BUNDLE_ROOT']).resolve()\n"
+                      "for mod in (aicad, cad_agent, fitz, PIL):\n"
+                      "    assert Path(mod.__file__).resolve().is_relative_to(root), mod.__file__\n"
+                      "mat = default_materials_path().resolve()\n"
+                      "assert mat.is_file() and mat.is_relative_to(root), mat\n"
+                      "img = Image.new('RGB', (8, 8), 'white')\n"
+                      "assert img.size == (8, 8)\n"
+                      "doc = fitz.open()\n"
+                      "page = doc.new_page()\n"
+                      "page.insert_text((10, 20), 'aicad-smoke')\n"
+                      "pdf_bytes = doc.tobytes()\n"
+                      "doc.close()\n"
+                      "doc2 = fitz.open(stream=pdf_bytes, filetype='pdf')\n"
+                      "assert 'aicad-smoke' in doc2[0].get_text()\n"
+                      "doc2.close()\n"
+                  )
+                  py_smoke = subprocess.run(
+                      [str(bundled_py), "-X", "utf8", "-c", smoke_code],
+                      cwd=neutral_dir,
+                      env=py_env,
+                      capture_output=True,
+                      text=True,
+                  )
+                  assert py_smoke.returncode == 0, (
+                      f"Bundled Python out-of-tree smoke failed:\n{py_smoke.stdout}\n{py_smoke.stderr}"
+                  )
 
           # Isolate loader paths to the bundle directory itself so missing bundled libs fail loudly.
           env = os.environ.copy()
@@ -286,6 +355,7 @@ jobs:
             "--profile", "release",
             "--version", "${{ steps.opts.outputs.release_version }}",
             "--github-repo", "${{ github.repository }}",
+            "--with-python",
             "--skip-before-build"
           )
           $features = "custom-protocol"
@@ -339,6 +409,7 @@ jobs:
             --profile release
             --version "${{ steps.opts.outputs.release_version }}"
             --github-repo "${{ github.repository }}"
+            --with-python
             --skip-before-build
           )
           FEATURES="custom-protocol"

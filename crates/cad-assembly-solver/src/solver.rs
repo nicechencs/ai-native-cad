@@ -1,19 +1,20 @@
 //! Damped Levenberg-Marquardt solver for 6-DOF assembly mates.
 //!
-//! Free poses are packed as `[tx, ty, tz, rx, ry, rz]` with translations in
-//! millimetres and rotations in radians. Each iteration builds a centred
-//! finite-difference Jacobian and solves
-//! `(Jᵀ J + λ I) Δx = -Jᵀ r` by Gaussian elimination with partial pivoting.
+//! Free poses store translations and rotation matrices. Each iteration builds a
+//! centred finite-difference Jacobian in assembly-frame tangent coordinates
+//! `[Δtx, Δty, Δtz, ωx, ωy, ωz]` (millimetres and radians), then solves
+//! `(Jᵀ J + λ I) Δx = -Jᵀ r` using dense elimination or sparse block CG.
 //! `continuation_steps` walks scalar mate targets from the measured initial
 //! value to the requested value, warm-starting each stage from the last one.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use serde::{Deserialize, Serialize};
 
 use crate::mates::{
     AnchorRef, AssemblyMate, AssemblyMateKind, MateAnchor, ResidualKind, anchors_of, blend_target,
-    initial_scalar, push_residuals,
+    initial_scalar, push_residuals, world_anchor,
 };
 use crate::pose::{self, AssemblyComponent, RigidPose};
 
@@ -110,18 +111,96 @@ impl AssemblySystem {
     pub fn solve(&self, config: &SolveConfig) -> Result<SolveReport, AssemblySolverError> {
         validate_config(config)?;
         let model = Model::prepare(self)?;
-        let stages = config.continuation_steps.max(1);
-        let mut variables = model.pack();
-        let mut iterations = 0usize;
+        let components = connected_free_components(&model);
 
-        for stage in 1..=stages {
-            let t = stage as f64 / stages as f64;
-            let (next, used) = levenberg_marquardt(&model, &variables, t, config);
-            variables = next;
-            iterations += used;
+        let mut poses = model.template.clone();
+        let mut iterations = 0usize;
+        let mut free_dof = 0usize;
+
+        if components.is_empty() {
+            // Only grounded components exist.
+        } else if components.len() == 1 && components[0].1.len() == model.mates.len() {
+            (poses, iterations, free_dof) = solve_model(&model, config);
+        } else {
+            let mut active_submodels = Vec::new();
+            for (free_comp_indices, sub_mate_indices) in components {
+                if sub_mate_indices.is_empty() {
+                    free_dof += free_comp_indices.len() * 6;
+                } else {
+                    active_submodels.push(SubProblem::build(
+                        &model,
+                        free_comp_indices,
+                        sub_mate_indices,
+                    ));
+                }
+            }
+
+            let solve_sub = |sub: &SubProblem| -> SubSolution {
+                let (sub_poses, sub_iters, sub_dof) = solve_model(&sub.model, config);
+                let solved_free: Vec<(usize, RigidPose)> = sub
+                    .model
+                    .free_components
+                    .iter()
+                    .map(|&local_idx| {
+                        let global_comp = sub.local_to_global[local_idx];
+                        (global_comp, sub_poses[local_idx])
+                    })
+                    .collect();
+                SubSolution {
+                    iterations: sub_iters,
+                    free_dof: sub_dof,
+                    solved_free,
+                }
+            };
+
+            let solutions = if active_submodels.len() >= 2 {
+                let workers = active_submodels.len().min(available_workers());
+                let next_idx = AtomicUsize::new(0);
+                let dispatch = tracing::dispatcher::get_default(|d| d.clone());
+                let mut ordered: Vec<Option<SubSolution>> =
+                    (0..active_submodels.len()).map(|_| None).collect();
+                let chunks = std::thread::scope(|scope| {
+                    let mut handles = Vec::with_capacity(workers);
+                    for _ in 0..workers {
+                        handles.push(scope.spawn(|| {
+                            tracing::dispatcher::with_default(&dispatch, || {
+                                let mut local = Vec::new();
+                                loop {
+                                    let idx = next_idx.fetch_add(1, Ordering::Relaxed);
+                                    if idx >= active_submodels.len() {
+                                        break;
+                                    }
+                                    local.push((idx, solve_sub(&active_submodels[idx])));
+                                }
+                                local
+                            })
+                        }));
+                    }
+                    let mut all = Vec::with_capacity(active_submodels.len());
+                    for handle in handles {
+                        if let Ok(part) = handle.join() {
+                            all.extend(part);
+                        }
+                    }
+                    all
+                });
+                for (idx, sol) in chunks {
+                    ordered[idx] = Some(sol);
+                }
+                ordered.into_iter().flatten().collect::<Vec<_>>()
+            } else {
+                active_submodels.iter().map(solve_sub).collect()
+            };
+
+            for sol in solutions {
+                iterations += sol.iterations;
+                free_dof += sol.free_dof;
+                for (comp_idx, pose) in sol.solved_free {
+                    poses[comp_idx] = pose;
+                }
+            }
         }
 
-        let poses = model.unpack(&variables);
         let blocks = model.residual_blocks(&poses, 1.0);
         let flat = flatten_blocks(&blocks);
         let final_residual = l2(&flat);
@@ -137,13 +216,6 @@ impl AssemblySystem {
             mate_residuals.insert(id.clone(), norm);
         }
         conflicting_mates.sort();
-
-        let free_dof = if model.free_components.is_empty() {
-            0
-        } else {
-            let jacobian = finite_difference_jacobian(&model, &variables, 1.0);
-            numerical_nullity(&jacobian, variables.len())
-        };
 
         let mut solved_poses = BTreeMap::new();
         for (component, pose) in self.components.iter().zip(poses.iter()) {
@@ -174,10 +246,53 @@ struct Model {
     template: Vec<RigidPose>,
     /// Component indices that contribute six free variables, in input order.
     free_components: Vec<usize>,
+    /// Inverse map `component_index -> Option<free_slot>`.
+    free_slot_of: Vec<Option<usize>>,
     mates: Vec<PreparedMate>,
+    /// Deduplicated mate indices incident to each free component slot.
+    incident_mates: Vec<Vec<usize>>,
+    /// Starting row offset of each mate in the stacked residual vector.
+    mate_row_offsets: Vec<usize>,
+    total_rows: usize,
 }
 
 impl Model {
+    fn from_parts(
+        template: Vec<RigidPose>,
+        free_components: Vec<usize>,
+        mates: Vec<PreparedMate>,
+    ) -> Self {
+        let mut free_slot_of = vec![None; template.len()];
+        for (slot, &comp_idx) in free_components.iter().enumerate() {
+            free_slot_of[comp_idx] = Some(slot);
+        }
+        let mut incident_mates = vec![Vec::new(); free_components.len()];
+        let mut mate_row_offsets = Vec::with_capacity(mates.len());
+        let mut row_cursor = 0usize;
+        for (mate_idx, mate) in mates.iter().enumerate() {
+            mate_row_offsets.push(row_cursor);
+            row_cursor += mate_residual_len(&mate.kind);
+            let (comp_a, comp_b) = mate_components(&mate.kind);
+            if let Some(slot_a) = free_slot_of[comp_a] {
+                incident_mates[slot_a].push(mate_idx);
+            }
+            if comp_b != comp_a
+                && let Some(slot_b) = free_slot_of[comp_b]
+            {
+                incident_mates[slot_b].push(mate_idx);
+            }
+        }
+        Self {
+            template,
+            free_components,
+            free_slot_of,
+            mates,
+            incident_mates,
+            mate_row_offsets,
+            total_rows: row_cursor,
+        }
+    }
+
     fn prepare(system: &AssemblySystem) -> Result<Self, AssemblySolverError> {
         let mut seen_components = BTreeSet::new();
         let mut index_of = BTreeMap::new();
@@ -227,41 +342,7 @@ impl Model {
             .filter_map(|(index, component)| (!component.grounded).then_some(index))
             .collect();
 
-        Ok(Self {
-            template,
-            free_components,
-            mates,
-        })
-    }
-
-    fn pack(&self) -> Vec<f64> {
-        let mut variables = Vec::with_capacity(self.free_components.len() * 6);
-        for &index in &self.free_components {
-            let pose = self.template[index];
-            variables.extend_from_slice(&pose.translation_mm);
-            variables.push(pose.rotation_deg[0].to_radians());
-            variables.push(pose.rotation_deg[1].to_radians());
-            variables.push(pose.rotation_deg[2].to_radians());
-        }
-        variables
-    }
-
-    fn unpack(&self, variables: &[f64]) -> Vec<RigidPose> {
-        let mut poses = self.template.clone();
-        for (block, &index) in self.free_components.iter().enumerate() {
-            let offset = block * 6;
-            poses[index].translation_mm = [
-                variables[offset],
-                variables[offset + 1],
-                variables[offset + 2],
-            ];
-            poses[index].rotation_deg = [
-                variables[offset + 3].to_degrees(),
-                variables[offset + 4].to_degrees(),
-                variables[offset + 5].to_degrees(),
-            ];
-        }
-        poses
+        Ok(Self::from_parts(template, free_components, mates))
     }
 
     fn residual_blocks(&self, poses: &[RigidPose], t: f64) -> Vec<(String, Vec<f64>)> {
@@ -286,23 +367,49 @@ impl Model {
     }
 }
 
+#[derive(Clone, Copy)]
+struct PoseState {
+    translation_mm: [f64; 3],
+    rot_mat: [[f64; 3]; 3],
+}
+
+fn solve_model(model: &Model, config: &SolveConfig) -> (Vec<RigidPose>, usize, usize) {
+    let mut poses = model.template.clone();
+    let mut state: Vec<_> = model
+        .free_components
+        .iter()
+        .map(|&index| PoseState {
+            translation_mm: poses[index].translation_mm,
+            rot_mat: poses[index].rotation_matrix(),
+        })
+        .collect();
+    let mut iterations = 0;
+    let stages = config.continuation_steps.max(1);
+    for stage in 1..=stages {
+        let t = stage as f64 / stages as f64;
+        iterations += levenberg_marquardt(model, &mut state, &mut poses, t, config);
+    }
+    let jacobian = sparse_finite_difference_jacobian(model, &state, &poses, 1.0);
+    let free_dof = sparse_nullity(&jacobian, jacobian.cols);
+    (poses, iterations, free_dof)
+}
+
 fn levenberg_marquardt(
     model: &Model,
-    initial: &[f64],
+    state: &mut [PoseState],
+    poses: &mut [RigidPose],
     t: f64,
     config: &SolveConfig,
-) -> (Vec<f64>, usize) {
-    let mut variables = initial.to_vec();
-    if variables.is_empty() || model.mates.is_empty() {
-        return (variables, 0);
+) -> usize {
+    if model.mates.is_empty() {
+        return 0;
     }
 
     let mut lambda = config.initial_lambda;
     let mut iterations = 0usize;
 
     while iterations < config.max_iters {
-        let poses = model.unpack(&variables);
-        let residual = model.residuals(&poses, t);
+        let residual = model.residuals(poses, t);
         let residual_norm = l2(&residual);
         if !residual_norm.is_finite() {
             break;
@@ -321,91 +428,1066 @@ fn levenberg_marquardt(
             t,
             "assembly solver iteration"
         );
-        let jacobian = finite_difference_jacobian(model, &variables, t);
+        let jacobian = sparse_finite_difference_jacobian(model, state, poses, t);
         let mut accepted = false;
         for _attempt in 0..12 {
-            let (mut normal, mut rhs) = normal_equations(&jacobian, &residual, lambda);
-            let Some(mut step) = gaussian_elimination(&mut normal, &mut rhs) else {
+            let Some(mut step) = solve_normal_step(&jacobian, &residual, lambda) else {
                 lambda = (lambda * 10.0).min(LAMBDA_MAX);
                 continue;
             };
             limit_step(&mut step);
             if l2(&step) < 1e-14 {
-                return (variables, iterations);
+                break;
             }
-            if accept_step(model, &mut variables, &step, residual_norm, t, &mut lambda) {
+            if accept_step(model, state, poses, &step, residual_norm, t) {
+                lambda = (lambda * 0.3).max(LAMBDA_MIN);
                 accepted = true;
                 break;
             }
+            lambda = (lambda * 10.0).min(LAMBDA_MAX);
             if lambda >= LAMBDA_MAX {
-                return (variables, iterations);
+                break;
             }
         }
         if !accepted {
+            if try_break_symmetry(model, state, poses, residual_norm, t, config.residual_tol) {
+                lambda = config.initial_lambda;
+                continue;
+            }
             break;
         }
     }
 
-    (variables, iterations)
+    iterations
+}
+
+fn try_break_symmetry(
+    model: &Model,
+    state: &mut [PoseState],
+    poses: &mut [RigidPose],
+    residual_norm: f64,
+    t: f64,
+    residual_tol: f64,
+) -> bool {
+    if state.is_empty() || model.mates.is_empty() || residual_norm <= residual_tol {
+        return false;
+    }
+
+    let mut best_norm = residual_norm;
+    let mut best_candidate: Option<(usize, usize, PoseState, RigidPose)> = None;
+    let mut trial_poses = poses.to_vec();
+    let mut mate_block = Vec::with_capacity(6);
+
+    let mut try_candidate =
+        |slot: usize, comp_idx: usize, new_state: PoseState, trial_pose: RigidPose| {
+            trial_poses[comp_idx] = trial_pose;
+            let next_norm = l2(&model.residuals(&trial_poses, t));
+            trial_poses[comp_idx] = poses[comp_idx];
+            if next_norm.is_finite() && next_norm + 1e-12 < best_norm {
+                best_norm = next_norm;
+                best_candidate = Some((slot, comp_idx, new_state, trial_pose));
+            }
+        };
+
+    for mate in &model.mates {
+        let kind = blend_target(mate.kind, mate.initial_scalar, t);
+        mate_block.clear();
+        push_residuals(&kind, poses, mate.weight, &mut mate_block);
+        if l2(&mate_block) <= residual_tol {
+            continue;
+        }
+
+        match kind {
+            ResidualKind::Distance { a, b, target_mm } => {
+                if a.component_index == b.component_index {
+                    continue;
+                }
+                let (pa, na) = world_anchor(&poses[a.component_index], &a);
+                let (pb, nb) = world_anchor(&poses[b.component_index], &b);
+                if pose::length(pose::sub(pb, pa)) > 1e-5 || target_mm <= 1e-6 {
+                    continue;
+                }
+                let delta = (0.05 * target_mm).clamp(1e-3, 1.0);
+                let (u_perp, v_perp) = ortho_perp_basis(na);
+                let dirs = [
+                    na,
+                    nb,
+                    u_perp,
+                    v_perp,
+                    [1.0, 0.0, 0.0],
+                    [0.0, 1.0, 0.0],
+                    [0.0, 0.0, 1.0],
+                ];
+                for comp_idx in [b.component_index, a.component_index] {
+                    let Some(slot) = model.free_slot_of[comp_idx] else {
+                        continue;
+                    };
+                    let base_state = state[slot];
+                    for dir in dirs {
+                        let unit_dir = pose::unit(dir);
+                        if unit_dir == [0.0; 3] {
+                            continue;
+                        }
+                        for sign in [1.0, -1.0] {
+                            let new_translation =
+                                pose::add(base_state.translation_mm, pose::scale(unit_dir, sign * delta));
+                            if !pose::finite3(new_translation) {
+                                continue;
+                            }
+                            let trial_pose = RigidPose {
+                                translation_mm: new_translation,
+                                ..poses[comp_idx]
+                            };
+                            try_candidate(
+                                slot,
+                                comp_idx,
+                                PoseState {
+                                    translation_mm: new_translation,
+                                    rot_mat: base_state.rot_mat,
+                                },
+                                trial_pose,
+                            );
+                        }
+                    }
+                }
+            }
+            ResidualKind::Angle { a, b, target_deg } => {
+                if a.component_index == b.component_index {
+                    continue;
+                }
+                let (pa, na) = world_anchor(&poses[a.component_index], &a);
+                let (pb, nb) = world_anchor(&poses[b.component_index], &b);
+                if pose::length(pose::cross(na, nb)) > 1e-5 {
+                    continue;
+                }
+                let dot_ab = pose::dot(na, nb);
+                let feasible_non_extremal =
+                    (dot_ab >= 0.0 && (1e-6 < target_deg && target_deg <= 180.0 + 1e-6))
+                        || (dot_ab < 0.0 && (-1e-6..180.0 - 1e-6).contains(&target_deg));
+                if !feasible_non_extremal {
+                    continue;
+                }
+                for (anchor, anchor_world, anchor_axis) in [(b, pb, nb), (a, pa, na)] {
+                    let comp_idx = anchor.component_index;
+                    let Some(slot) = model.free_slot_of[comp_idx] else {
+                        continue;
+                    };
+                    let base_state = state[slot];
+                    let (u, v) = ortho_perp_basis(anchor_axis);
+                    for rot_axis in [u, v] {
+                        for angle in [
+                            0.1,
+                            -0.1,
+                            0.5,
+                            -0.5,
+                            std::f64::consts::FRAC_PI_2,
+                            -std::f64::consts::FRAC_PI_2,
+                            std::f64::consts::PI,
+                        ] {
+                            let omega = pose::scale(rot_axis, angle);
+                            let rot_mat = pose::orthonormalize_mat3(pose::mat3_mul(
+                                pose::so3_exp(omega),
+                                base_state.rot_mat,
+                            ));
+                            let rotated_local = RigidPose::from_matrix([0.0; 3], rot_mat)
+                                .transform_point(anchor.origin_local_mm);
+                            let new_translation = pose::sub(anchor_world, rotated_local);
+                            if !pose::finite3(new_translation) {
+                                continue;
+                            }
+                            let trial_pose = RigidPose::from_matrix(new_translation, rot_mat);
+                            try_candidate(
+                                slot,
+                                comp_idx,
+                                PoseState {
+                                    translation_mm: new_translation,
+                                    rot_mat,
+                                },
+                                trial_pose,
+                            );
+                        }
+                    }
+                }
+            }
+            ResidualKind::Coincident {
+                a,
+                b,
+                anti_aligned,
+                ..
+            } => {
+                if a.component_index == b.component_index {
+                    continue;
+                }
+                let (pa, na) = world_anchor(&poses[a.component_index], &a);
+                let (pb, nb) = world_anchor(&poses[b.component_index], &b);
+                let sign = if anti_aligned { -1.0 } else { 1.0 };
+                if pose::dot(nb, pose::scale(na, sign)) > -1.0 + 1e-5 {
+                    continue;
+                }
+                for (anchor, anchor_world, anchor_axis) in [(b, pb, nb), (a, pa, na)] {
+                    let comp_idx = anchor.component_index;
+                    let Some(slot) = model.free_slot_of[comp_idx] else {
+                        continue;
+                    };
+                    let base_state = state[slot];
+                    let (u, v) = ortho_perp_basis(anchor_axis);
+                    for rot_axis in [u, v] {
+                        for angle in [
+                            0.1,
+                            -0.1,
+                            0.5,
+                            -0.5,
+                            std::f64::consts::FRAC_PI_2,
+                            -std::f64::consts::FRAC_PI_2,
+                            std::f64::consts::PI,
+                        ] {
+                            let omega = pose::scale(rot_axis, angle);
+                            let rot_mat = pose::orthonormalize_mat3(pose::mat3_mul(
+                                pose::so3_exp(omega),
+                                base_state.rot_mat,
+                            ));
+                            let rotated_local = RigidPose::from_matrix([0.0; 3], rot_mat)
+                                .transform_point(anchor.origin_local_mm);
+                            let new_translation = pose::sub(anchor_world, rotated_local);
+                            if !pose::finite3(new_translation) {
+                                continue;
+                            }
+                            let trial_pose = RigidPose::from_matrix(new_translation, rot_mat);
+                            try_candidate(
+                                slot,
+                                comp_idx,
+                                PoseState {
+                                    translation_mm: new_translation,
+                                    rot_mat,
+                                },
+                                trial_pose,
+                            );
+                        }
+                    }
+                }
+            }
+            ResidualKind::Coaxial { .. } | ResidualKind::Parallel { .. } => {}
+        }
+    }
+
+    if let Some((slot, comp_idx, new_state, new_pose)) = best_candidate {
+        state[slot] = new_state;
+        poses[comp_idx] = new_pose;
+        true
+    } else {
+        false
+    }
+}
+
+fn ortho_perp_basis(axis: [f64; 3]) -> ([f64; 3], [f64; 3]) {
+    let unit_ax = pose::unit(axis);
+    if unit_ax == [0.0; 3] {
+        return ([1.0, 0.0, 0.0], [0.0, 1.0, 0.0]);
+    }
+    let ref_v = if unit_ax[2].abs() < 0.9 {
+        [0.0, 0.0, 1.0]
+    } else {
+        [1.0, 0.0, 0.0]
+    };
+    let u = pose::unit(pose::cross(ref_v, unit_ax));
+    let v = pose::unit(pose::cross(unit_ax, u));
+    (u, v)
 }
 
 fn accept_step(
     model: &Model,
-    variables: &mut Vec<f64>,
+    state: &mut [PoseState],
+    poses: &mut [RigidPose],
     step: &[f64],
     residual_norm: f64,
     t: f64,
-    lambda: &mut f64,
 ) -> bool {
-    let mut trial_step = step.to_vec();
+    if !step.iter().all(|v| v.is_finite()) {
+        return false;
+    }
+    let mut candidate = state.to_vec();
+    let mut trial_poses = poses.to_vec();
+    let mut scale = 1.0;
     for _halving in 0..8 {
-        let candidate = add_scaled(variables, &trial_step, 1.0);
-        if candidate.iter().all(|v| v.is_finite()) {
-            let poses = model.unpack(&candidate);
-            let next = model.residuals(&poses, t);
-            let next_norm = l2(&next);
+        for ((&index, base), (trial, delta)) in model
+            .free_components
+            .iter()
+            .zip(state.iter())
+            .zip(candidate.iter_mut().zip(step.chunks_exact(6)))
+        {
+            let translation_delta = [delta[0], delta[1], delta[2]];
+            let translation_mm =
+                pose::add(base.translation_mm, pose::scale(translation_delta, scale));
+            let omega = pose::scale([delta[3], delta[4], delta[5]], scale);
+            let rot_mat = if omega == [0.0; 3] {
+                trial_poses[index] = RigidPose {
+                    translation_mm,
+                    ..poses[index]
+                };
+                base.rot_mat
+            } else {
+                let rot_mat =
+                    pose::orthonormalize_mat3(pose::mat3_mul(pose::so3_exp(omega), base.rot_mat));
+                trial_poses[index] = RigidPose::from_matrix(translation_mm, rot_mat);
+                rot_mat
+            };
+            *trial = PoseState {
+                translation_mm,
+                rot_mat,
+            };
+        }
+        if candidate
+            .iter()
+            .all(|pose| pose::finite3(pose.translation_mm))
+        {
+            let next_norm = l2(&model.residuals(&trial_poses, t));
             if next_norm.is_finite() && next_norm < residual_norm {
-                *variables = candidate;
-                *lambda = (*lambda * 0.3).max(LAMBDA_MIN);
+                state.copy_from_slice(&candidate);
+                poses.copy_from_slice(&trial_poses);
                 return true;
             }
         }
-        for value in &mut trial_step {
-            *value *= 0.5;
-        }
+        scale *= 0.5;
     }
-    *lambda = (*lambda * 10.0).min(LAMBDA_MAX);
     false
 }
 
-fn finite_difference_jacobian(model: &Model, variables: &[f64], t: f64) -> Vec<Vec<f64>> {
-    let base_poses = model.unpack(variables);
-    let base = model.residuals(&base_poses, t);
-    let rows = base.len();
-    let cols = variables.len();
-    let mut jacobian = vec![vec![0.0; cols]; rows];
-    if rows == 0 || cols == 0 {
-        return jacobian;
+const SPARSE_JACOBIAN_PAR_COLS: usize = 48;
+const SPARSE_SOLVE_MIN_COLS: usize = 96;
+
+#[derive(Clone, Copy)]
+struct SparseEntry {
+    row: usize,
+    value: f64,
+}
+
+struct SparseJacobian {
+    rows: usize,
+    cols: usize,
+    columns: Vec<Vec<SparseEntry>>,
+}
+
+impl SparseJacobian {
+    fn to_dense(&self) -> Vec<Vec<f64>> {
+        let mut dense = vec![vec![0.0; self.cols]; self.rows];
+        for (col, entries) in self.columns.iter().enumerate() {
+            for &entry in entries {
+                dense[entry.row][col] = entry.value;
+            }
+        }
+        dense
     }
 
-    let mut plus = variables.to_vec();
-    let mut minus = variables.to_vec();
-    for col in 0..cols {
-        let step = finite_difference_step(variables[col]);
-        plus[col] = variables[col] + step;
-        minus[col] = variables[col] - step;
-        let plus_residual = model.residuals(&model.unpack(&plus), t);
-        let minus_residual = model.residuals(&model.unpack(&minus), t);
-        let span = plus[col] - minus[col];
-        for row in 0..rows {
-            let upper = plus_residual.get(row).copied().unwrap_or(0.0);
-            let lower = minus_residual.get(row).copied().unwrap_or(0.0);
-            jacobian[row][col] = (upper - lower) / span;
+    fn mul_vec(&self, x: &[f64], y: &mut [f64]) {
+        y.fill(0.0);
+        for (col, entries) in self.columns.iter().enumerate() {
+            let x_c = x[col];
+            if x_c == 0.0 {
+                continue;
+            }
+            for &entry in entries {
+                y[entry.row] += entry.value * x_c;
+            }
         }
-        plus[col] = variables[col];
-        minus[col] = variables[col];
     }
-    jacobian
+
+    fn mul_transpose_vec(&self, v: &[f64], out: &mut [f64]) {
+        for (value, entries) in out.iter_mut().zip(&self.columns) {
+            *value = entries.iter().map(|entry| entry.value * v[entry.row]).sum();
+        }
+    }
+}
+
+fn available_workers() -> usize {
+    std::thread::available_parallelism()
+        .map(usize::from)
+        .unwrap_or(4)
+        .max(1)
+}
+
+fn mate_residual_len(kind: &ResidualKind) -> usize {
+    match kind {
+        ResidualKind::Coaxial { .. } => 6,
+        ResidualKind::Coincident { .. } => 4,
+        ResidualKind::Distance { .. } | ResidualKind::Angle { .. } => 1,
+        ResidualKind::Parallel { .. } => 3,
+    }
+}
+
+fn mate_components(kind: &ResidualKind) -> (usize, usize) {
+    match kind {
+        ResidualKind::Coaxial { a, b }
+        | ResidualKind::Coincident { a, b, .. }
+        | ResidualKind::Distance { a, b, .. }
+        | ResidualKind::Parallel { a, b }
+        | ResidualKind::Angle { a, b, .. } => (a.component_index, b.component_index),
+    }
+}
+
+fn remap_kind(kind: ResidualKind, map_comp: &dyn Fn(usize) -> usize) -> ResidualKind {
+    let remap_anchor = |mut anchor: AnchorRef| -> AnchorRef {
+        anchor.component_index = map_comp(anchor.component_index);
+        anchor
+    };
+    match kind {
+        ResidualKind::Coaxial { a, b } => ResidualKind::Coaxial {
+            a: remap_anchor(a),
+            b: remap_anchor(b),
+        },
+        ResidualKind::Coincident {
+            a,
+            b,
+            offset_mm,
+            anti_aligned,
+        } => ResidualKind::Coincident {
+            a: remap_anchor(a),
+            b: remap_anchor(b),
+            offset_mm,
+            anti_aligned,
+        },
+        ResidualKind::Distance { a, b, target_mm } => ResidualKind::Distance {
+            a: remap_anchor(a),
+            b: remap_anchor(b),
+            target_mm,
+        },
+        ResidualKind::Parallel { a, b } => ResidualKind::Parallel {
+            a: remap_anchor(a),
+            b: remap_anchor(b),
+        },
+        ResidualKind::Angle { a, b, target_deg } => ResidualKind::Angle {
+            a: remap_anchor(a),
+            b: remap_anchor(b),
+            target_deg,
+        },
+    }
+}
+
+struct UnionFind {
+    parent: Vec<usize>,
+    rank: Vec<usize>,
+}
+
+impl UnionFind {
+    fn new(n: usize) -> Self {
+        Self {
+            parent: (0..n).collect(),
+            rank: vec![0; n],
+        }
+    }
+
+    fn find(&mut self, mut x: usize) -> usize {
+        let mut root = x;
+        while self.parent[root] != root {
+            root = self.parent[root];
+        }
+        while self.parent[x] != root {
+            let next = self.parent[x];
+            self.parent[x] = root;
+            x = next;
+        }
+        root
+    }
+
+    fn union(&mut self, a: usize, b: usize) {
+        let ra = self.find(a);
+        let rb = self.find(b);
+        if ra == rb {
+            return;
+        }
+        if self.rank[ra] < self.rank[rb] {
+            self.parent[ra] = rb;
+        } else if self.rank[ra] > self.rank[rb] {
+            self.parent[rb] = ra;
+        } else {
+            self.parent[rb] = ra;
+            self.rank[ra] += 1;
+        }
+    }
+}
+
+fn connected_free_components(model: &Model) -> Vec<(Vec<usize>, Vec<usize>)> {
+    let n_free = model.free_components.len();
+    if n_free == 0 {
+        return Vec::new();
+    }
+    let mut uf = UnionFind::new(n_free);
+    for mate in &model.mates {
+        let (comp_a, comp_b) = mate_components(&mate.kind);
+        if let (Some(sa), Some(sb)) = (model.free_slot_of[comp_a], model.free_slot_of[comp_b]) {
+            uf.union(sa, sb);
+        }
+    }
+    let mut group_idx_of_root: BTreeMap<usize, usize> = BTreeMap::new();
+    let mut groups: Vec<(Vec<usize>, Vec<usize>)> = Vec::new();
+    for (slot, &comp_idx) in model.free_components.iter().enumerate() {
+        let root = uf.find(slot);
+        let group_idx = match group_idx_of_root.get(&root) {
+            Some(&idx) => idx,
+            None => {
+                let idx = groups.len();
+                group_idx_of_root.insert(root, idx);
+                groups.push((Vec::new(), Vec::new()));
+                idx
+            }
+        };
+        groups[group_idx].0.push(comp_idx);
+    }
+    for (mate_idx, mate) in model.mates.iter().enumerate() {
+        let (comp_a, comp_b) = mate_components(&mate.kind);
+        let owner_slot = model.free_slot_of[comp_a].or(model.free_slot_of[comp_b]);
+        if let Some(slot) = owner_slot {
+            let root = uf.find(slot);
+            let group_idx = group_idx_of_root[&root];
+            groups[group_idx].1.push(mate_idx);
+        }
+    }
+    groups
+}
+
+struct SubProblem {
+    model: Model,
+    local_to_global: Vec<usize>,
+}
+
+struct SubSolution {
+    iterations: usize,
+    free_dof: usize,
+    solved_free: Vec<(usize, RigidPose)>,
+}
+
+impl SubProblem {
+    fn build(parent: &Model, free_global: Vec<usize>, mate_indices: Vec<usize>) -> Self {
+        let mut global_to_local: BTreeMap<usize, usize> = BTreeMap::new();
+        let mut local_to_global = Vec::new();
+        let mut intern = |g: usize| -> usize {
+            if let Some(&l) = global_to_local.get(&g) {
+                l
+            } else {
+                let l = local_to_global.len();
+                global_to_local.insert(g, l);
+                local_to_global.push(g);
+                l
+            }
+        };
+
+        let free_local: Vec<usize> = free_global.into_iter().map(&mut intern).collect();
+        for &mate_idx in &mate_indices {
+            let (comp_a, comp_b) = mate_components(&parent.mates[mate_idx].kind);
+            intern(comp_a);
+            intern(comp_b);
+        }
+        let template: Vec<RigidPose> = local_to_global
+            .iter()
+            .map(|&g| parent.template[g])
+            .collect();
+        let sub_mates: Vec<PreparedMate> = mate_indices
+            .into_iter()
+            .map(|mate_idx| {
+                let mate = &parent.mates[mate_idx];
+                PreparedMate {
+                    id: mate.id.clone(),
+                    weight: mate.weight,
+                    kind: remap_kind(mate.kind, &|g| global_to_local[&g]),
+                    initial_scalar: mate.initial_scalar,
+                }
+            })
+            .collect();
+
+        Self {
+            model: Model::from_parts(template, free_local, sub_mates),
+            local_to_global,
+        }
+    }
+}
+
+fn compute_jacobian_column(
+    model: &Model,
+    state: &[PoseState],
+    base_poses: &[RigidPose],
+    t: f64,
+    col: usize,
+) -> Vec<SparseEntry> {
+    let slot = col / 6;
+    let dof = col % 6;
+    let comp_idx = model.free_components[slot];
+    let base = state[slot];
+    let mut poses = base_poses.to_vec();
+    let (plus_pose, minus_pose, span) = if dof < 3 {
+        let value = base.translation_mm[dof];
+        let step = finite_difference_step(value);
+        let mut plus = base_poses[comp_idx];
+        let mut minus = plus;
+        plus.translation_mm[dof] = value + step;
+        minus.translation_mm[dof] = value - step;
+        (
+            plus,
+            minus,
+            plus.translation_mm[dof] - minus.translation_mm[dof],
+        )
+    } else {
+        // Centre each rotational column at zero in the current tangent space.
+        let step = finite_difference_step(0.0);
+        let perturb = |angle| {
+            let mut omega = [0.0; 3];
+            omega[dof - 3] = angle;
+            let rot = pose::mat3_mul(pose::so3_exp(omega), base.rot_mat);
+            // Adapt to the mate API at full near-pole precision.
+            RigidPose::from_matrix(base.translation_mm, rot)
+        };
+        (perturb(step), perturb(-step), 2.0 * step)
+    };
+
+    let mut entries = Vec::new();
+    let mut plus_block = Vec::with_capacity(6);
+    let mut minus_block = Vec::with_capacity(6);
+    for &mate_idx in &model.incident_mates[slot] {
+        let mate = &model.mates[mate_idx];
+        let kind = blend_target(mate.kind, mate.initial_scalar, t);
+        let row_base = model.mate_row_offsets[mate_idx];
+
+        plus_block.clear();
+        poses[comp_idx] = plus_pose;
+        push_residuals(&kind, &poses, mate.weight, &mut plus_block);
+
+        minus_block.clear();
+        poses[comp_idx] = minus_pose;
+        push_residuals(&kind, &poses, mate.weight, &mut minus_block);
+
+        poses[comp_idx] = base_poses[comp_idx];
+
+        let count = plus_block.len().max(minus_block.len());
+        for local_r in 0..count {
+            let u = plus_block.get(local_r).copied().unwrap_or(0.0);
+            let l = minus_block.get(local_r).copied().unwrap_or(0.0);
+            let deriv = (u - l) / span;
+            if deriv != 0.0 || !deriv.is_finite() {
+                entries.push(SparseEntry {
+                    row: row_base + local_r,
+                    value: deriv,
+                });
+            }
+        }
+    }
+    entries
+}
+
+fn sparse_finite_difference_jacobian(
+    model: &Model,
+    state: &[PoseState],
+    base_poses: &[RigidPose],
+    t: f64,
+) -> SparseJacobian {
+    let rows = model.total_rows;
+    let cols = state.len() * 6;
+    if rows == 0 || cols == 0 {
+        return SparseJacobian {
+            rows,
+            cols,
+            columns: vec![Vec::new(); cols],
+        };
+    }
+    let columns = if cols >= SPARSE_JACOBIAN_PAR_COLS {
+        let workers = cols.min(available_workers());
+        let next_col = AtomicUsize::new(0);
+        let mut ordered = vec![Vec::new(); cols];
+        let parts = std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(workers);
+            for _ in 0..workers {
+                handles.push(scope.spawn(|| {
+                    let mut local = Vec::new();
+                    loop {
+                        let col = next_col.fetch_add(1, Ordering::Relaxed);
+                        if col >= cols {
+                            break;
+                        }
+                        local.push((
+                            col,
+                            compute_jacobian_column(model, state, base_poses, t, col),
+                        ));
+                    }
+                    local
+                }));
+            }
+            let mut all = Vec::with_capacity(cols);
+            for handle in handles {
+                if let Ok(part) = handle.join() {
+                    all.extend(part);
+                }
+            }
+            all
+        });
+        for (col, entries) in parts {
+            ordered[col] = entries;
+        }
+        ordered
+    } else {
+        (0..cols)
+            .map(|col| compute_jacobian_column(model, state, base_poses, t, col))
+            .collect()
+    };
+    SparseJacobian {
+        rows,
+        cols,
+        columns,
+    }
+}
+
+fn solve_normal_step(jacobian: &SparseJacobian, residual: &[f64], lambda: f64) -> Option<Vec<f64>> {
+    if jacobian.cols >= SPARSE_SOLVE_MIN_COLS {
+        if let Some(step) = sparse_block_cg(jacobian, residual, lambda) {
+            return Some(step);
+        }
+    }
+    let dense = jacobian.to_dense();
+    let (mut normal, mut rhs) = normal_equations(&dense, residual, lambda);
+    gaussian_elimination(&mut normal, &mut rhs)
+}
+
+fn sparse_block_cg(jacobian: &SparseJacobian, residual: &[f64], lambda: f64) -> Option<Vec<f64>> {
+    let cols = jacobian.cols;
+    let mut rhs = vec![0.0; cols];
+    jacobian.mul_transpose_vec(residual, &mut rhs);
+    for value in &mut rhs {
+        *value = -*value;
+        if !value.is_finite() {
+            return None;
+        }
+    }
+
+    // Build diagonal and 6x6 per-component block-diagonal preconditioner of (Jᵀ J + λ I).
+    let n_blocks = cols / 6;
+    let mut block_factors = Vec::with_capacity(n_blocks);
+    let mut inv_diag = vec![0.0; cols];
+    for (col, entries) in jacobian.columns.iter().enumerate() {
+        let diag: f64 = entries.iter().map(|e| e.value * e.value).sum::<f64>() + lambda;
+        if !diag.is_finite() || diag < 1e-18 {
+            return None;
+        }
+        inv_diag[col] = 1.0 / diag;
+    }
+
+    // Factor each independent diagonal block once for all CG iterations.
+    for block in 0..n_blocks {
+        let base_col = block * 6;
+        let mut mat = [[0.0; 6]; 6];
+        for i in 0..6 {
+            for k in i..6 {
+                let ci = &jacobian.columns[base_col + i];
+                let ck = &jacobian.columns[base_col + k];
+                let mut dot = 0.0;
+                let (mut pi, mut pk) = (0, 0);
+                while pi < ci.len() && pk < ck.len() {
+                    match ci[pi].row.cmp(&ck[pk].row) {
+                        std::cmp::Ordering::Less => pi += 1,
+                        std::cmp::Ordering::Greater => pk += 1,
+                        std::cmp::Ordering::Equal => {
+                            dot += ci[pi].value * ck[pk].value;
+                            pi += 1;
+                            pk += 1;
+                        }
+                    }
+                }
+                mat[i][k] = dot;
+                mat[k][i] = dot;
+            }
+            mat[i][i] += lambda;
+        }
+        block_factors.push(cholesky_factor_6x6(mat).or_else(|| lu_factor_6x6(mat)));
+    }
+
+    let apply_precond = |r: &[f64], z: &mut [f64]| {
+        let (r_blocks, r_tail) = r.as_chunks::<6>();
+        let (z_blocks, z_tail) = z.as_chunks_mut::<6>();
+        for (block, factor) in block_factors.iter().enumerate() {
+            let r_block = &r_blocks[block];
+            z_blocks[block] = match factor {
+                Some(factor) => factor.solve(r_block),
+                None => std::array::from_fn(|i| inv_diag[block * 6 + i] * r_block[i]),
+            };
+        }
+        for (i, (zi, ri)) in z_tail.iter_mut().zip(r_tail).enumerate() {
+            *zi = inv_diag[n_blocks * 6 + i] * ri;
+        }
+    };
+
+    let mut jp = vec![0.0; jacobian.rows];
+    let mut apply_a = |p: &[f64], ap: &mut [f64]| {
+        jacobian.mul_vec(p, &mut jp);
+        jacobian.mul_transpose_vec(&jp, ap);
+        for (y, &p_i) in ap.iter_mut().zip(p) {
+            *y += lambda * p_i;
+        }
+    };
+
+    let mut x = vec![0.0; cols];
+    let mut r = rhs.clone();
+    let rhs_norm = l2(&rhs);
+    if rhs_norm == 0.0 {
+        return Some(x);
+    }
+    let tol = 1e-10 * rhs_norm.max(1.0);
+    let mut z = vec![0.0; cols];
+    let mut ap = vec![0.0; cols];
+    apply_precond(&r, &mut z);
+    let mut p = z.clone();
+    let mut rz: f64 = r.iter().zip(z.iter()).map(|(ri, zi)| ri * zi).sum();
+    if !rz.is_finite() {
+        return None;
+    }
+
+    let max_cg_iters = (cols * 2).max(200);
+    for _ in 0..max_cg_iters {
+        apply_a(&p, &mut ap);
+        let p_ap: f64 = p.iter().zip(ap.iter()).map(|(pi, api)| pi * api).sum();
+        if !p_ap.is_finite() || p_ap <= 1e-30 {
+            break;
+        }
+        let alpha = rz / p_ap;
+        if !alpha.is_finite() {
+            return None;
+        }
+        for i in 0..cols {
+            x[i] += alpha * p[i];
+            r[i] -= alpha * ap[i];
+        }
+        if l2(&r) <= tol {
+            break;
+        }
+        apply_precond(&r, &mut z);
+        let rz_next: f64 = r.iter().zip(z.iter()).map(|(ri, zi)| ri * zi).sum();
+        if !rz_next.is_finite() || rz.abs() <= 1e-30 {
+            return None;
+        }
+        let beta = rz_next / rz;
+        for i in 0..cols {
+            p[i] = z[i] + beta * p[i];
+        }
+        rz = rz_next;
+    }
+
+    apply_a(&x, &mut ap);
+    let mut residual_err_sq = 0.0;
+    for (ax_i, b_i) in ap.iter().zip(rhs.iter()) {
+        let d = ax_i - b_i;
+        residual_err_sq += d * d;
+    }
+    let rel_err = residual_err_sq.sqrt() / rhs_norm.max(1.0);
+    if rel_err.is_finite() && rel_err <= 1e-7 && x.iter().all(|v| v.is_finite()) {
+        Some(x)
+    } else {
+        None
+    }
+}
+
+enum BlockFactor {
+    Cholesky([[f64; 6]; 6]),
+    Lu {
+        factors: [[f64; 6]; 6],
+        permutation: [usize; 6],
+    },
+}
+
+impl BlockFactor {
+    fn solve(&self, rhs: &[f64; 6]) -> [f64; 6] {
+        match self {
+            Self::Cholesky(lower) => {
+                let mut x = *rhs;
+                for i in 0..6 {
+                    let sum: f64 = (0..i).map(|j| lower[i][j] * x[j]).sum();
+                    x[i] = (x[i] - sum) / lower[i][i];
+                }
+                for i in (0..6).rev() {
+                    let sum: f64 = (i + 1..6).map(|j| lower[j][i] * x[j]).sum();
+                    x[i] = (x[i] - sum) / lower[i][i];
+                }
+                x
+            }
+            Self::Lu {
+                factors,
+                permutation,
+            } => {
+                let mut x = permutation.map(|i| rhs[i]);
+                for i in 0..6 {
+                    let sum: f64 = (0..i).map(|j| factors[i][j] * x[j]).sum();
+                    x[i] -= sum;
+                }
+                for i in (0..6).rev() {
+                    let sum: f64 = (i + 1..6).map(|j| factors[i][j] * x[j]).sum();
+                    x[i] = (x[i] - sum) / factors[i][i];
+                }
+                x
+            }
+        }
+    }
+}
+
+fn cholesky_factor_6x6(mut lower: [[f64; 6]; 6]) -> Option<BlockFactor> {
+    for i in 0..6 {
+        for j in 0..=i {
+            let sum: f64 = (0..j).map(|k| lower[i][k] * lower[j][k]).sum();
+            let pivot = lower[i][j] - sum;
+            if i == j {
+                if !pivot.is_finite() || pivot <= 0.0 {
+                    return None;
+                }
+                lower[i][i] = pivot.sqrt();
+            } else {
+                lower[i][j] = pivot / lower[j][j];
+            }
+        }
+    }
+    Some(BlockFactor::Cholesky(lower))
+}
+
+fn lu_factor_6x6(mut factors: [[f64; 6]; 6]) -> Option<BlockFactor> {
+    let mut permutation = std::array::from_fn(|i| i);
+    for k in 0..6 {
+        let mut pivot = k;
+        for i in k + 1..6 {
+            if factors[i][k].abs() > factors[pivot][k].abs() {
+                pivot = i;
+            }
+        }
+        let diag = factors[pivot][k];
+        if !diag.is_finite() || diag.abs() < 1e-14 {
+            return None;
+        }
+        factors.swap(k, pivot);
+        permutation.swap(k, pivot);
+        for i in k + 1..6 {
+            factors[i][k] /= diag;
+            for j in k + 1..6 {
+                factors[i][j] -= factors[i][k] * factors[k][j];
+            }
+        }
+    }
+    Some(BlockFactor::Lu {
+        factors,
+        permutation,
+    })
+}
+
+fn sparse_nullity(jacobian: &SparseJacobian, columns: usize) -> usize {
+    if columns == 0 {
+        return 0;
+    }
+    if jacobian.rows == 0 {
+        return columns;
+    }
+    if columns < SPARSE_SOLVE_MIN_COLS {
+        let dense = jacobian.to_dense();
+        return numerical_nullity(&dense, columns);
+    }
+
+    // Sparse row-wise Givens QR preserving exact orthogonal rank in O(rows * active_nnz^2).
+    let mut rows: Vec<Vec<(usize, f64)>> = vec![Vec::new(); jacobian.rows];
+    for (col, entries) in jacobian.columns.iter().enumerate() {
+        for &entry in entries {
+            if entry.value != 0.0 {
+                rows[entry.row].push((col, entry.value));
+            }
+        }
+    }
+    let mut r_rows: Vec<Option<Vec<(usize, f64)>>> = vec![None; columns];
+    for mut row in rows {
+        while let Some(&(pivot_col, x_p)) = row.first() {
+            if x_p.abs() <= 1e-18 {
+                row.remove(0);
+                continue;
+            }
+            if let Some(r_row) = &mut r_rows[pivot_col] {
+                let r_p = r_row[0].1;
+                let norm = r_p.hypot(x_p);
+                let c = r_p / norm;
+                let s = x_p / norm;
+
+                let mut next_r = Vec::with_capacity(r_row.len() + row.len());
+                let mut next_x = Vec::with_capacity(r_row.len() + row.len());
+                let (mut i, mut j) = (0, 0);
+                while i < r_row.len() || j < row.len() {
+                    match (r_row.get(i), row.get(j)) {
+                        (Some(&(ci, vi)), Some(&(cj, vj))) if ci == cj => {
+                            let nr = c * vi + s * vj;
+                            let nx = -s * vi + c * vj;
+                            if ci == pivot_col {
+                                next_r.push((ci, norm));
+                            } else {
+                                if nr.abs() > 1e-15 {
+                                    next_r.push((ci, nr));
+                                }
+                                if nx.abs() > 1e-15 {
+                                    next_x.push((ci, nx));
+                                }
+                            }
+                            i += 1;
+                            j += 1;
+                        }
+                        (Some(&(ci, vi)), Some(&(cj, _))) if ci < cj => {
+                            let nr = c * vi;
+                            let nx = -s * vi;
+                            if ci == pivot_col {
+                                next_r.push((ci, norm));
+                            } else {
+                                if nr.abs() > 1e-15 {
+                                    next_r.push((ci, nr));
+                                }
+                                if nx.abs() > 1e-15 {
+                                    next_x.push((ci, nx));
+                                }
+                            }
+                            i += 1;
+                        }
+                        (Some(&(ci, vi)), None) => {
+                            let nr = c * vi;
+                            let nx = -s * vi;
+                            if ci == pivot_col {
+                                next_r.push((ci, norm));
+                            } else {
+                                if nr.abs() > 1e-15 {
+                                    next_r.push((ci, nr));
+                                }
+                                if nx.abs() > 1e-15 {
+                                    next_x.push((ci, nx));
+                                }
+                            }
+                            i += 1;
+                        }
+                        (Some(_), Some(&(cj, vj))) | (None, Some(&(cj, vj))) => {
+                            let nr = s * vj;
+                            let nx = c * vj;
+                            if nr.abs() > 1e-15 {
+                                next_r.push((cj, nr));
+                            }
+                            if nx.abs() > 1e-15 {
+                                next_x.push((cj, nx));
+                            }
+                            j += 1;
+                        }
+                        (None, None) => break,
+                    }
+                }
+                *r_row = next_r;
+                row = next_x;
+            } else {
+                r_rows[pivot_col] = Some(row);
+                break;
+            }
+        }
+    }
+
+    let diag: Vec<f64> = r_rows
+        .iter()
+        .filter_map(|maybe_row| {
+            maybe_row
+                .as_ref()
+                .and_then(|r| r.first())
+                .map(|e| e.1.abs())
+        })
+        .collect();
+    let r_max = diag.iter().copied().fold(0.0_f64, f64::max);
+    let tolerance = 1e-6 * r_max.max(1e-9);
+    let rank = diag.iter().filter(|&&d| d > tolerance).count();
+    columns.saturating_sub(rank)
 }
 
 fn finite_difference_step(value: f64) -> f64 {
@@ -646,13 +1728,6 @@ fn flatten_blocks(blocks: &[(String, Vec<f64>)]) -> Vec<f64> {
     blocks
         .iter()
         .flat_map(|(_, block)| block.iter().copied())
-        .collect()
-}
-
-fn add_scaled(base: &[f64], step: &[f64], scale: f64) -> Vec<f64> {
-    base.iter()
-        .zip(step.iter())
-        .map(|(value, delta)| value + scale * delta)
         .collect()
 }
 

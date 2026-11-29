@@ -1,7 +1,12 @@
 //! Develop rectangular sheet-metal parts with one upward bend per selected edge.
 
+use cad_ir::{
+    FlatPattern2D, FlatPatternBendLine, FlatPatternCircle, FlatPatternPolyline,
+};
 use cad_mesh_io::Mesh;
 use cad_stdlib::{BendAllowanceResult, compute_bend_allowance, default_k_factor, lookup_material};
+
+use crate::graph_eval::SheetMetalBodyState;
 
 /// An edge of the base rectangle in the XY plane.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -348,4 +353,527 @@ fn extend_section(
         );
     }
     section
+}
+
+/// Unfold an evaluated [`SheetMetalBodyState`] (base flange, edge flanges, curls, and holes)
+/// into a pure-data 2D flat pattern.
+pub fn unfold_sheet_metal_body(state: &SheetMetalBodyState) -> Result<FlatPattern2D, String> {
+    positive(state.thickness_mm, "thickness")?;
+    positive(state.default_bend_radius_mm, "default bend radius")?;
+    if !state.k_factor.is_finite() || state.k_factor <= 0.0 || state.k_factor >= 1.0 {
+        return Err("k_factor must be finite and within (0, 1)".to_owned());
+    }
+    if state.base_outer_loops_2d.is_empty() {
+        return Err("sheet-metal body has no base outer contour".to_owned());
+    }
+
+    let mut outer_polys: Vec<Vec<[f64; 2]>> = state
+        .base_outer_loops_2d
+        .iter()
+        .filter_map(|poly| normalize_ccw_loop(poly))
+        .collect();
+    if outer_polys.is_empty() {
+        return Err("sheet-metal body has no valid closed base outer contour".to_owned());
+    }
+
+    let mut hole_contours: Vec<FlatPatternPolyline> = state
+        .base_hole_loops_2d
+        .iter()
+        .filter_map(|poly| normalize_ccw_loop(poly))
+        .map(|points_mm| FlatPatternPolyline {
+            points_mm,
+            closed: true,
+            is_hole: true,
+        })
+        .collect();
+    let mut hole_circles: Vec<FlatPatternCircle> = state.base_hole_circles_2d.clone();
+    let mut bend_lines: Vec<FlatPatternBendLine> = Vec::with_capacity(state.bends.len());
+
+    for bend in &state.bends {
+        let net_extension = bend.bend_allowance_mm + bend.straight_leg_mm - bend.inward_shift_mm;
+        if !net_extension.is_finite() {
+            return Err(format!(
+                "bend `{}` flat extension must be finite",
+                bend.feature_id
+            ));
+        }
+
+        bend_lines.push(FlatPatternBendLine {
+            feature_id: bend.feature_id.clone(),
+            start_mm: offset(
+                bend.bend_line_start_2d,
+                bend.outward_dir_2d,
+                bend.centerline_offset_mm - bend.inward_shift_mm,
+            ),
+            end_mm: offset(
+                bend.bend_line_end_2d,
+                bend.outward_dir_2d,
+                bend.centerline_offset_mm - bend.inward_shift_mm,
+            ),
+            bend_side: bend.bend_side,
+            angle_deg: bend.angle_deg,
+            inner_radius_mm: bend.inner_radius_mm,
+            k_factor: bend.k_factor,
+            bend_allowance_mm: bend.bend_allowance_mm,
+            bend_deduction_mm: bend.bend_deduction_mm,
+            is_curl: bend.is_curl,
+        });
+
+        if let Some(custom_uv) = &bend.custom_profile_uv {
+            if !splice_custom_flange_into_outer_polys(
+                &mut outer_polys,
+                bend.bend_line_start_2d,
+                bend.bend_line_end_2d,
+                bend.outward_dir_2d,
+                bend.bend_allowance_mm - bend.inward_shift_mm,
+                bend.outside_setback_mm,
+                custom_uv,
+            ) {
+                let plate_polys = map_custom_uv_to_flat_polys(
+                    bend.bend_line_start_2d,
+                    bend.bend_line_end_2d,
+                    bend.outward_dir_2d,
+                    bend.bend_allowance_mm - bend.inward_shift_mm,
+                    bend.outside_setback_mm,
+                    custom_uv,
+                );
+                outer_polys.extend(plate_polys);
+            }
+        } else if net_extension.abs() > 1e-6 {
+            if !splice_flange_into_outer_polys(
+                &mut outer_polys,
+                bend.bend_line_start_2d,
+                bend.bend_line_end_2d,
+                bend.outward_dir_2d,
+                net_extension,
+            ) && net_extension > 0.0
+            {
+                let strip = [
+                    bend.bend_line_start_2d,
+                    bend.bend_line_end_2d,
+                    offset(bend.bend_line_end_2d, bend.outward_dir_2d, net_extension),
+                    offset(bend.bend_line_start_2d, bend.outward_dir_2d, net_extension),
+                ];
+                if let Some(ccw) = normalize_ccw_loop(&strip) {
+                    outer_polys.push(ccw);
+                }
+            }
+        }
+
+        let edge_dx = bend.bend_line_end_2d[0] - bend.bend_line_start_2d[0];
+        let edge_dy = bend.bend_line_end_2d[1] - bend.bend_line_start_2d[1];
+        let edge_len = edge_dx.hypot(edge_dy);
+        if edge_len > 1e-9 {
+            let edge_dir = [edge_dx / edge_len, edge_dy / edge_len];
+            for hole in &bend.holes {
+                let along = offset(bend.bend_line_start_2d, edge_dir, hole.u_along_edge_mm);
+                let center = offset(
+                    along,
+                    bend.outward_dir_2d,
+                    hole.v_flat_from_tangent_mm - bend.inward_shift_mm,
+                );
+                if let Some(slot_len) = hole.slot_length_mm
+                    && slot_len > hole.diameter_mm + 1e-6
+                {
+                    let axis_2d = if hole.slot_axis_along_edge {
+                        edge_dir
+                    } else {
+                        bend.outward_dir_2d
+                    };
+                    hole_contours.push(FlatPatternPolyline {
+                        points_mm: sample_obround_2d(center, axis_2d, slot_len, hole.diameter_mm),
+                        closed: true,
+                        is_hole: true,
+                    });
+                } else {
+                    hole_circles.push(FlatPatternCircle {
+                        center_mm: center,
+                        radius_mm: 0.5 * hole.diameter_mm,
+                        feature_id: bend.feature_id.clone(),
+                    });
+                }
+            }
+        }
+    }
+
+    let mut bbox_min_mm = [f64::INFINITY; 2];
+    let mut bbox_max_mm = [f64::NEG_INFINITY; 2];
+    for poly in &outer_polys {
+        for p in poly {
+            bbox_min_mm[0] = bbox_min_mm[0].min(p[0]);
+            bbox_min_mm[1] = bbox_min_mm[1].min(p[1]);
+            bbox_max_mm[0] = bbox_max_mm[0].max(p[0]);
+            bbox_max_mm[1] = bbox_max_mm[1].max(p[1]);
+        }
+    }
+    let flat_width_mm = bbox_max_mm[0] - bbox_min_mm[0];
+    let flat_height_mm = bbox_max_mm[1] - bbox_min_mm[1];
+    positive(flat_width_mm, "flat width")?;
+    positive(flat_height_mm, "flat height")?;
+
+    let outer_area: f64 = outer_polys.iter().map(|p| signed_area_2d(p).abs()).sum();
+    let hole_poly_area: f64 = hole_contours
+        .iter()
+        .map(|h| signed_area_2d(&h.points_mm).abs())
+        .sum();
+    let hole_circle_area: f64 = hole_circles
+        .iter()
+        .map(|c| std::f64::consts::PI * c.radius_mm * c.radius_mm)
+        .sum();
+    let flat_area_mm2 = (outer_area - hole_poly_area - hole_circle_area).max(0.0);
+    positive(flat_area_mm2, "flat area")?;
+
+    let outer_contours = outer_polys
+        .into_iter()
+        .map(|points_mm| FlatPatternPolyline {
+            points_mm,
+            closed: true,
+            is_hole: false,
+        })
+        .collect();
+
+    Ok(FlatPattern2D {
+        thickness_mm: state.thickness_mm,
+        default_bend_radius_mm: state.default_bend_radius_mm,
+        k_factor: state.k_factor,
+        bbox_min_mm,
+        bbox_max_mm,
+        flat_width_mm,
+        flat_height_mm,
+        flat_area_mm2,
+        outer_contours,
+        hole_contours,
+        hole_circles,
+        bend_lines,
+    })
+}
+
+fn normalize_ccw_loop(poly: &[[f64; 2]]) -> Option<Vec<[f64; 2]>> {
+    let mut pts = poly.to_vec();
+    if pts.len() >= 3
+        && let (Some(first), Some(last)) = (pts.first(), pts.last())
+        && (first[0] - last[0]).hypot(first[1] - last[1]) <= 1e-9
+    {
+        pts.pop();
+    }
+    if pts.len() < 3 {
+        return None;
+    }
+    if signed_area_2d(&pts) < 0.0 {
+        pts.reverse();
+    }
+    Some(pts)
+}
+
+pub(crate) fn signed_area_2d(poly: &[[f64; 2]]) -> f64 {
+    if poly.len() < 3 {
+        return 0.0;
+    }
+    let mut sum = 0.0;
+    for i in 0..poly.len() {
+        let j = (i + 1) % poly.len();
+        sum += poly[i][0] * poly[j][1] - poly[j][0] * poly[i][1];
+    }
+    0.5 * sum
+}
+
+fn splice_flange_into_outer_polys(
+    outer_polys: &mut [Vec<[f64; 2]>],
+    a: [f64; 2],
+    b: [f64; 2],
+    outward: [f64; 2],
+    extension: f64,
+) -> bool {
+    const TOL: f64 = 1e-2;
+    for poly in outer_polys.iter_mut() {
+        let n = poly.len();
+        for i in 0..n {
+            let p0 = poly[i];
+            let p1 = poly[(i + 1) % n];
+            let dx = p1[0] - p0[0];
+            let dy = p1[1] - p0[1];
+            let seg_len = dx.hypot(dy);
+            if seg_len <= 1e-6 {
+                continue;
+            }
+            let dir = [dx / seg_len, dy / seg_len];
+            let edge_out = [dir[1], -dir[0]];
+            if outward[0] * edge_out[0] + outward[1] * edge_out[1] < 0.9 {
+                continue;
+            }
+            let dist_a = ((a[0] - p0[0]) * edge_out[0] + (a[1] - p0[1]) * edge_out[1]).abs();
+            let dist_b = ((b[0] - p0[0]) * edge_out[0] + (b[1] - p0[1]) * edge_out[1]).abs();
+            if dist_a > TOL || dist_b > TOL {
+                continue;
+            }
+            let ta = (a[0] - p0[0]) * dir[0] + (a[1] - p0[1]) * dir[1];
+            let tb = (b[0] - p0[0]) * dir[0] + (b[1] - p0[1]) * dir[1];
+            let t_min = ta.min(tb);
+            let t_max = ta.max(tb);
+            if t_min < -TOL || t_max > seg_len + TOL {
+                continue;
+            }
+            let (s0, s1) = if ta <= tb { (a, b) } else { (b, a) };
+            let mut insert = Vec::with_capacity(4);
+            if (s0[0] - p0[0]).hypot(s0[1] - p0[1]) > 1e-3 {
+                insert.push(s0);
+            }
+            insert.push(offset(s0, outward, extension));
+            insert.push(offset(s1, outward, extension));
+            if (s1[0] - p1[0]).hypot(s1[1] - p1[1]) > 1e-3 {
+                insert.push(s1);
+            }
+            let insert_pos = i + 1;
+            poly.splice(insert_pos..insert_pos, insert);
+            return true;
+        }
+    }
+    false
+}
+
+fn clip_uv_min_v(poly: &[[f64; 2]], min_v: f64) -> Vec<[f64; 2]> {
+    if poly.is_empty() {
+        return Vec::new();
+    }
+    let mut output = poly.to_vec();
+    let inside = |p: [f64; 2]| p[1] >= min_v - 1e-9;
+    let intersect = |a: [f64; 2], b: [f64; 2]| {
+        let dv = b[1] - a[1];
+        if dv.abs() <= 1e-12 {
+            [a[0], min_v]
+        } else {
+            let t = ((min_v - a[1]) / dv).clamp(0.0, 1.0);
+            [a[0] + t * (b[0] - a[0]), min_v]
+        }
+    };
+    let input = std::mem::take(&mut output);
+    for i in 0..input.len() {
+        let prev = input[(i + input.len() - 1) % input.len()];
+        let curr = input[i];
+        match (inside(prev), inside(curr)) {
+            (true, true) => output.push(curr),
+            (false, true) => {
+                output.push(intersect(prev, curr));
+                output.push(curr);
+            }
+            (true, false) => output.push(intersect(prev, curr)),
+            (false, false) => {}
+        }
+    }
+    output
+}
+
+fn map_uv_point(
+    bend_start_2d: [f64; 2],
+    edge_dir: [f64; 2],
+    outward: [f64; 2],
+    flat_seam_offset: f64,
+    outside_setback: f64,
+    uv: [f64; 2],
+) -> [f64; 2] {
+    let along = offset(bend_start_2d, edge_dir, uv[0]);
+    offset(along, outward, flat_seam_offset + (uv[1] - outside_setback))
+}
+
+fn map_custom_uv_to_flat_polys(
+    bend_start_2d: [f64; 2],
+    bend_end_2d: [f64; 2],
+    outward: [f64; 2],
+    flat_seam_offset: f64,
+    outside_setback: f64,
+    custom_uv: &[[f64; 2]],
+) -> Vec<Vec<[f64; 2]>> {
+    let dx = bend_end_2d[0] - bend_start_2d[0];
+    let dy = bend_end_2d[1] - bend_start_2d[1];
+    let span = dx.hypot(dy);
+    if span <= 1e-6 {
+        return Vec::new();
+    }
+    let edge_dir = [dx / span, dy / span];
+    let clipped = clip_uv_min_v(custom_uv, outside_setback);
+    let mapped: Vec<[f64; 2]> = clipped
+        .into_iter()
+        .map(|uv| {
+            map_uv_point(
+                bend_start_2d,
+                edge_dir,
+                outward,
+                flat_seam_offset,
+                outside_setback,
+                uv,
+            )
+        })
+        .collect();
+    normalize_ccw_loop(&mapped).into_iter().collect()
+}
+
+fn splice_custom_flange_into_outer_polys(
+    outer_polys: &mut [Vec<[f64; 2]>],
+    a: [f64; 2],
+    b: [f64; 2],
+    outward: [f64; 2],
+    flat_seam_offset: f64,
+    outside_setback: f64,
+    custom_uv: &[[f64; 2]],
+) -> bool {
+    const TOL: f64 = 1e-2;
+    let abx = b[0] - a[0];
+    let aby = b[1] - a[1];
+    let span = abx.hypot(aby);
+    if span <= 1e-6 {
+        return false;
+    }
+    let bend_dir = [abx / span, aby / span];
+    let Some(clipped_ccw) = normalize_ccw_loop(&clip_uv_min_v(custom_uv, outside_setback)) else {
+        return false;
+    };
+
+    for poly in outer_polys.iter_mut() {
+        let n = poly.len();
+        for i in 0..n {
+            let p0 = poly[i];
+            let p1 = poly[(i + 1) % n];
+            let dx = p1[0] - p0[0];
+            let dy = p1[1] - p0[1];
+            let seg_len = dx.hypot(dy);
+            if seg_len <= 1e-6 {
+                continue;
+            }
+            let dir = [dx / seg_len, dy / seg_len];
+            let edge_out = [dir[1], -dir[0]];
+            if outward[0] * edge_out[0] + outward[1] * edge_out[1] < 0.9 {
+                continue;
+            }
+            let dist_a = ((a[0] - p0[0]) * edge_out[0] + (a[1] - p0[1]) * edge_out[1]).abs();
+            let dist_b = ((b[0] - p0[0]) * edge_out[0] + (b[1] - p0[1]) * edge_out[1]).abs();
+            if dist_a > TOL || dist_b > TOL {
+                continue;
+            }
+            let ta = (a[0] - p0[0]) * dir[0] + (a[1] - p0[1]) * dir[1];
+            let tb = (b[0] - p0[0]) * dir[0] + (b[1] - p0[1]) * dir[1];
+            if ta.min(tb) < -TOL || ta.max(tb) > seg_len + TOL {
+                continue;
+            }
+
+            // Walk perimeter of `clipped_ccw` from start_uv to end_uv along the wing side.
+            let forward = ta <= tb;
+            let s0_2d = if forward { a } else { b };
+            let s1_2d = if forward { b } else { a };
+            let s0_u = if forward { 0.0 } else { span };
+            let s1_u = if forward { span } else { 0.0 };
+
+            let seam_pts: Vec<(usize, f64)> = clipped_ccw
+                .iter()
+                .enumerate()
+                .filter(|(_, p)| (p[1] - outside_setback).abs() <= 1e-4)
+                .map(|(idx, p)| (idx, p[0]))
+                .collect();
+            if seam_pts.len() < 2 {
+                return false;
+            }
+
+            // Determine walk orientation so the perimeter steps off v = outside_setback into v > outside_setback.
+            let m = clipped_ccw.len();
+            let start_idx = seam_pts
+                .iter()
+                .min_by(|(_, u0), (_, u1)| (*u0 - s0_u).abs().total_cmp(&(*u1 - s0_u).abs()))
+                .map(|(idx, _)| *idx)
+                .unwrap_or(0);
+            let next_pt = clipped_ccw[(start_idx + 1) % m];
+            let step_forward = next_pt[1] > outside_setback + 1e-4;
+
+            let mut chain: Vec<[f64; 2]> = Vec::with_capacity(m + 4);
+            if (s0_2d[0] - p0[0]).hypot(s0_2d[1] - p0[1]) > 1e-3 {
+                chain.push(s0_2d);
+            }
+            chain.push(map_uv_point(
+                a,
+                bend_dir,
+                outward,
+                flat_seam_offset,
+                outside_setback,
+                [s0_u, outside_setback],
+            ));
+            if (clipped_ccw[start_idx][0] - s0_u).abs() > 1e-4 {
+                chain.push(map_uv_point(
+                    a,
+                    bend_dir,
+                    outward,
+                    flat_seam_offset,
+                    outside_setback,
+                    clipped_ccw[start_idx],
+                ));
+            }
+
+            for step in 1..m {
+                let idx = if step_forward {
+                    (start_idx + step) % m
+                } else {
+                    (start_idx + m - step) % m
+                };
+                let pt = clipped_ccw[idx];
+                if (pt[1] - outside_setback).abs() <= 1e-4 && (pt[0] - s1_u).abs() <= 1e-4 {
+                    break;
+                }
+                if (pt[1] - outside_setback).abs() <= 1e-4 && (pt[0] - s0_u).abs() <= 1e-4 {
+                    continue;
+                }
+                chain.push(map_uv_point(
+                    a,
+                    bend_dir,
+                    outward,
+                    flat_seam_offset,
+                    outside_setback,
+                    pt,
+                ));
+            }
+            chain.push(map_uv_point(
+                a,
+                bend_dir,
+                outward,
+                flat_seam_offset,
+                outside_setback,
+                [s1_u, outside_setback],
+            ));
+            if (s1_2d[0] - p1[0]).hypot(s1_2d[1] - p1[1]) > 1e-3 {
+                chain.push(s1_2d);
+            }
+
+            let insert_pos = i + 1;
+            poly.splice(insert_pos..insert_pos, chain);
+            return true;
+        }
+    }
+    false
+}
+
+fn sample_obround_2d(
+    center: [f64; 2],
+    axis_dir: [f64; 2],
+    slot_length: f64,
+    diameter: f64,
+) -> Vec<[f64; 2]> {
+    let radius = 0.5 * diameter;
+    let half_flat = 0.5 * (slot_length - diameter);
+    let perp = [-axis_dir[1], axis_dir[0]];
+    let mut pts = Vec::with_capacity(32);
+    let c_pos = offset(center, axis_dir, half_flat);
+    let c_neg = offset(center, axis_dir, -half_flat);
+    for k in 0..=16 {
+        let ang = -std::f64::consts::FRAC_PI_2 + std::f64::consts::PI * (k as f64 / 16.0);
+        let (s, c) = ang.sin_cos();
+        pts.push([
+            c_pos[0] + radius * (c * axis_dir[0] + s * perp[0]),
+            c_pos[1] + radius * (c * axis_dir[1] + s * perp[1]),
+        ]);
+    }
+    for k in 0..=16 {
+        let ang = std::f64::consts::FRAC_PI_2 + std::f64::consts::PI * (k as f64 / 16.0);
+        let (s, c) = ang.sin_cos();
+        pts.push([
+            c_neg[0] + radius * (c * axis_dir[0] + s * perp[0]),
+            c_neg[1] + radius * (c * axis_dir[1] + s * perp[1]),
+        ]);
+    }
+    pts
 }

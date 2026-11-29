@@ -11,9 +11,12 @@ pub mod contour_verify;
 pub mod direct_pipeline;
 pub mod field;
 pub mod gpu_slicer;
+pub mod hatch;
 pub mod marching_squares;
 pub mod sli_format;
 pub mod svg_export;
+#[cfg(feature = "wgpu-slicer")]
+mod wgpu_runner;
 
 pub use cli_format::{CliSummary, export_cli_ascii, parse_cli_ascii, parse_cli_ascii_summary};
 pub use contour_verify::{
@@ -25,10 +28,15 @@ pub use direct_pipeline::{
 };
 pub use field::{FnSliceField, SliceField};
 pub use gpu_slicer::{
-    LayerSlice, SliceError, StreamingSliceStats, TpmsLayerFieldSpec, TpmsVariant,
-    WGSL_TPMS_LAYER_SLICE_SHADER, stream_slice_to_cli,
+    LayerSlice, SliceError, SlicerComputeBackend, StreamingSliceConfig, StreamingSliceStats,
+    TpmsDomainKind, TpmsLayerFieldSpec, TpmsSliceSpec, TpmsVariant, WGSL_TPMS_LAYER_SLICE_SHADER,
+    stream_slice_to_cli, stream_slice_to_cli_with_config, stream_tpms_slice_to_cli,
+    stream_tpms_slice_to_writer, validate_streaming_slice_config, validate_tpms_slice_spec,
 };
-pub use marching_squares::{ContourLoop, SliceConfig, SliceLayer, SliceStack, slice_field};
+pub use hatch::{HatchConfig, beam_offset_mm, generate_hatch};
+pub use marching_squares::{
+    ContourLoop, SliceConfig, SliceLayer, SliceStack, slice_field, validate_slice_config,
+};
 pub use sli_format::{
     SLI_MAGIC, SLI_VERSION, SliDocument, SliHatchSegment, SliHeader, SliLayerHatches,
     export_sli_binary, export_sli_binary_with_hatches, parse_sli_binary, parse_sli_binary_summary,
@@ -53,4 +61,6 @@ pub enum SlicerError {
     InvalidCli { line: usize, reason: String },
     #[error("invalid SLI at byte offset {offset}: {reason}")]
     InvalidSli { offset: usize, reason: String },
+    #[error("I/O error while writing slice output: {0}")]
+    Io(String),
 }

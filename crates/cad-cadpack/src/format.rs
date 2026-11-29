@@ -182,14 +182,7 @@ impl CadpackWriter {
         let total_size =
             align_up(next_offset).ok_or(CadpackError::InvalidHeader("total size overflow"))?;
 
-        let mut header = [0_u8; HEADER_SIZE];
-        header[0..4].copy_from_slice(&MAGIC);
-        header[4..8].copy_from_slice(&FORMAT_VERSION.to_le_bytes());
-        header[8..16].copy_from_slice(&directory_offset.to_le_bytes());
-        header[16..20].copy_from_slice(&count.to_le_bytes());
-        header[20..24].copy_from_slice(&(DIRECTORY_ENTRY_SIZE as u32).to_le_bytes());
-        header[24..32].copy_from_slice(&total_size.to_le_bytes());
-        output.write_all(&header)?;
+        write_header(&mut output, directory_offset, count, total_size)?;
 
         for entry in &entries {
             write_directory_entry(&mut output, entry)?;
@@ -215,6 +208,142 @@ impl CadpackWriter {
     }
 }
 
+/// Writes payloads directly to a seekable output, keeping only directory metadata
+/// and a fixed-size read buffer in memory. The directory follows the payloads.
+/// Use a fresh or truncated output so no trailing bytes remain after the pack.
+#[derive(Debug)]
+pub struct CadpackStreamWriter<W: Write + Seek> {
+    writer: W,
+    entries: Vec<ChunkDirectoryEntry>,
+    chunk_ids: HashSet<ChunkId>,
+    position: u64,
+    failed: bool,
+}
+
+impl<W: Write + Seek> CadpackStreamWriter<W> {
+    /// Writes the placeholder header at offset zero.
+    pub fn start(mut writer: W) -> Result<Self, CadpackError> {
+        writer.seek(SeekFrom::Start(0))?;
+        writer.write_all(&[0; HEADER_SIZE])?;
+        Ok(Self {
+            writer,
+            entries: Vec::new(),
+            chunk_ids: HashSet::new(),
+            position: HEADER_SIZE as u64,
+            failed: false,
+        })
+    }
+
+    /// Writes a borrowed payload without copying it into a staging buffer.
+    pub fn write_chunk(
+        &mut self,
+        chunk_id: ChunkId,
+        kind: ChunkKind,
+        bytes: &[u8],
+    ) -> Result<(), CadpackError> {
+        self.append_chunk(chunk_id, kind, |writer| {
+            writer.write_all(bytes)?;
+            Ok((bytes.len() as u64, Sha256::digest(bytes).into()))
+        })
+    }
+
+    /// Reads and hashes a payload incrementally in a fixed 64 KiB buffer.
+    pub fn write_chunk_reader<R: Read>(
+        &mut self,
+        chunk_id: ChunkId,
+        kind: ChunkKind,
+        mut reader: R,
+    ) -> Result<(), CadpackError> {
+        self.append_chunk(chunk_id, kind, |writer| {
+            let mut buffer = [0; 64 * 1024];
+            let mut hasher = Sha256::new();
+            let mut length = 0_u64;
+            loop {
+                let count = match reader.read(&mut buffer) {
+                    Ok(0) => break,
+                    Ok(count) => count,
+                    Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(error) => return Err(error.into()),
+                };
+                length = length
+                    .checked_add(count as u64)
+                    .ok_or(CadpackError::ChunkTooLarge(chunk_id))?;
+                let bytes = &buffer[..count];
+                writer.write_all(bytes)?;
+                hasher.update(bytes);
+            }
+            Ok((length, hasher.finalize().into()))
+        })
+    }
+
+    fn append_chunk(
+        &mut self,
+        chunk_id: ChunkId,
+        kind: ChunkKind,
+        write_payload: impl FnOnce(&mut W) -> Result<(u64, [u8; 32]), CadpackError>,
+    ) -> Result<(), CadpackError> {
+        self.check_state()?;
+        if self.chunk_ids.contains(&chunk_id) {
+            return Err(CadpackError::DuplicateChunkId(chunk_id));
+        }
+        // An I/O failure can leave a partial payload on a sink that cannot be truncated.
+        self.failed = true;
+        let offset = self.pad_to_alignment()?;
+        let (length, sha256) = write_payload(&mut self.writer)?;
+        self.position = offset
+            .checked_add(length)
+            .ok_or(CadpackError::InvalidHeader("chunk end overflow"))?;
+        self.entries.push(ChunkDirectoryEntry {
+            chunk_id,
+            kind,
+            offset,
+            length,
+            sha256,
+        });
+        self.chunk_ids.insert(chunk_id);
+        self.failed = false;
+        Ok(())
+    }
+
+    fn check_state(&self) -> Result<(), CadpackError> {
+        if self.failed {
+            return Err(io::Error::other("a previous chunk write failed").into());
+        }
+        Ok(())
+    }
+
+    fn pad_to_alignment(&mut self) -> Result<u64, CadpackError> {
+        let aligned =
+            align_up(self.position).ok_or(CadpackError::InvalidHeader("alignment overflow"))?;
+        write_zeroes(&mut self.writer, aligned - self.position)?;
+        self.position = aligned;
+        Ok(aligned)
+    }
+
+    /// Writes the directory and header, then returns the flushed output at EOF.
+    pub fn finish(mut self) -> Result<W, CadpackError> {
+        self.check_state()?;
+        let count = u32::try_from(self.entries.len())
+            .map_err(|_| CadpackError::InvalidHeader("too many chunks"))?;
+        let directory_offset = self.pad_to_alignment()?;
+        self.position = directory_offset
+            .checked_add(u64::from(count) * ALIGNMENT)
+            .ok_or(CadpackError::InvalidHeader("directory end overflow"))?;
+        for entry in &self.entries {
+            write_directory_entry(&mut self.writer, entry)?;
+        }
+        let total_size = self.pad_to_alignment()?;
+        if self.writer.seek(SeekFrom::End(0))? != total_size {
+            return Err(CadpackError::InvalidHeader("output has trailing data"));
+        }
+        self.writer.seek(SeekFrom::Start(0))?;
+        write_header(&mut self.writer, directory_offset, count, total_size)?;
+        self.writer.seek(SeekFrom::Start(total_size))?;
+        self.writer.flush()?;
+        Ok(self.writer)
+    }
+}
+
 /// A reader that keeps the source seekable and only loads a requested chunk.
 #[derive(Debug)]
 pub struct CadpackReader<R> {
@@ -225,6 +354,11 @@ pub struct CadpackReader<R> {
 }
 
 impl<R: Read + Seek> CadpackReader<R> {
+    /// Parses and validates a complete `.cadpack` source.
+    pub fn from_reader(source: R) -> Result<Self, CadpackError> {
+        Self::new(source)
+    }
+
     /// Parses and validates a complete `.cadpack` source.
     pub fn new(mut source: R) -> Result<Self, CadpackError> {
         let file_size = source.seek(SeekFrom::End(0))?;
@@ -301,7 +435,8 @@ impl<R: Read + Seek> CadpackReader<R> {
             let end = offset
                 .checked_add(length)
                 .ok_or(CadpackError::InvalidDirectory("chunk range overflow"))?;
-            if offset < directory_end || end > file_size {
+            let overlaps_directory = offset < directory_end && end > directory_offset;
+            if offset < HEADER_SIZE as u64 || overlaps_directory || end > file_size {
                 return Err(CadpackError::InvalidDirectory(
                     "chunk range is outside source",
                 ));
@@ -426,6 +561,23 @@ fn align_up(value: u64) -> Option<u64> {
     value
         .checked_add(ALIGNMENT - 1)
         .map(|aligned| aligned / ALIGNMENT * ALIGNMENT)
+}
+
+fn write_header(
+    output: &mut impl Write,
+    directory_offset: u64,
+    count: u32,
+    total_size: u64,
+) -> Result<(), CadpackError> {
+    let mut header = [0_u8; HEADER_SIZE];
+    header[0..4].copy_from_slice(&MAGIC);
+    header[4..8].copy_from_slice(&FORMAT_VERSION.to_le_bytes());
+    header[8..16].copy_from_slice(&directory_offset.to_le_bytes());
+    header[16..20].copy_from_slice(&count.to_le_bytes());
+    header[20..24].copy_from_slice(&(DIRECTORY_ENTRY_SIZE as u32).to_le_bytes());
+    header[24..32].copy_from_slice(&total_size.to_le_bytes());
+    output.write_all(&header)?;
+    Ok(())
 }
 
 fn write_directory_entry<W: Write>(

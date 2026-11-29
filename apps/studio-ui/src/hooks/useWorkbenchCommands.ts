@@ -3,13 +3,31 @@ import { focusWorkbenchTab } from "../components/WorkbenchTabs.tsx";
 import { experimentalTracksEnabled } from "../core/session/experimentalTracks.ts";
 import { parseCommandLine } from "../core/commands/commandLineParser.ts";
 import { isCommandEnabled, matchesKeyboardEvent, type CommandContext, type CommandDefinition } from "../core/commands/commandRegistry.ts";
-import type { LayoutPreset, WorkbenchLayoutPrefs } from "../core/layout/layoutStore.ts";
-import type { PersistedLeftTab, PersistedRightTab } from "../core/layout/workbenchPrefsStore.ts";
-import type { FeatureDashboardDraft, FeatureDashboardKind } from "../core/modeling/featureDashboardModel.ts";
+import type { CommandSource } from "../core/observe/telemetryCollector.ts";
+import {
+  toggleInspectorLeftSide,
+  toggleSwapDocks,
+  type LayoutPreset,
+  type WorkbenchLayoutPrefs,
+} from "../core/layout/layoutStore.ts";
+import {
+  DEFAULT_SHORTCUT_ALIASES,
+  DEFAULT_WORKBENCH_UI_PREFS,
+  resolveShortcutOverrides,
+  type PersistedLeftTab,
+  type PersistedRightTab,
+  type WorkbenchControlPrefs,
+} from "../core/layout/workbenchPrefsStore.ts";
+import { resolveRadialMenuSlots } from "../core/viewport/navigationPreset.ts";
+import { featureDashboardValidationError, type FeatureDashboardDraft, type FeatureDashboardKind } from "../core/modeling/featureDashboardModel.ts";
 import { exitIsolate, hasActiveDisplayOverrides, setCategoryVisibility, setProjectionMode } from "../core/viewport/displayState.ts";
 import type { DatumPlane } from "../types/apiCommands.ts";
-import type { AiGenerateMode, SectionCutState } from "../types/scene.ts";
+import type { CanonicalGraph } from "../types/graphIr.ts";
+import type { WorkbenchBackend } from "../sync/workbenchBackend.ts";
+import { useEngineeringSession } from "./useEngineeringSession.ts";
+import type { AiGenerateMode, AiLlmConfig, SectionCutState } from "../types/scene.ts";
 import type { ContextMenuItem } from "../ui/chrome/StudioOverlays.tsx";
+import type { SettingsTabId } from "../ui/chrome/SettingsModal.tsx";
 import type { useWorkbenchDocument } from "./useWorkbenchDocument.ts";
 import type { useWorkbenchViewport } from "./useWorkbenchViewport.ts";
 import type { WorkbenchNotify } from "./workbenchSource.ts";
@@ -40,8 +58,9 @@ type CommandViewport = Pick<ReturnType<typeof useWorkbenchViewport>,
   | "handleShowAllEntities" | "handleClearAllOverrides"
 >;
 
-interface WorkbenchCommandOptions {
+interface WorkbenchCommandOptions extends Partial<WorkbenchControlPrefs> {
   readonly documentState: CommandDocument;
+  readonly backendKind?: WorkbenchBackend["kind"];
   readonly viewport: CommandViewport;
   readonly layoutPrefs: WorkbenchLayoutPrefs;
   readonly setLayoutPrefs: Dispatch<SetStateAction<WorkbenchLayoutPrefs>>;
@@ -52,24 +71,47 @@ interface WorkbenchCommandOptions {
   readonly notify: WorkbenchNotify;
   readonly activeDashboard: FeatureDashboardDraft | null;
   readonly hasPreview: boolean;
+  readonly hasAssemblyView?: boolean;
+  readonly documentKind?: "part" | "assembly";
   readonly onOpenFeatureDashboard: (
     kind: FeatureDashboardKind,
     options?: {
       readonly holeMode?: FeatureDashboardDraft["holeMode"];
       readonly sizeMm?: number;
       readonly datumPlane?: DatumPlane;
+      readonly graph?: CanonicalGraph | null;
     },
   ) => void;
   readonly onConfirmFeatureDashboard: () => void;
   readonly onCancelFeatureDashboard: () => void;
   readonly onSketchQuickAdd: (kind: "rect" | "circle" | "line" | "arc" | "constrain_hv" | "constrain_dim") => void;
   readonly onOpenFileBackstage: () => void;
+  readonly onOpenAppearance?: () => void;
+  readonly onOpenSettings?: (tab?: SettingsTabId) => void;
+  readonly onOpenAiSettings?: () => void;
+  readonly onOpenQuickStart?: () => void;
+  readonly experimentalEnabled?: boolean;
   readonly onOpenInlineAi: () => void;
   readonly onRegenerateModel: () => void;
+  readonly onQuickVerify: () => Promise<void>;
+  readonly buildActiveLlmConfig: () => AiLlmConfig;
+  readonly onOpenProfileImport?: () => void;
+  readonly onOpenAssetImport?: () => void;
+  readonly onOpenExportModal?: () => void;
+  readonly onNewPart?: () => void;
+  readonly onNewAssembly?: () => void;
+  readonly onCommandExecuted?: (event: {
+    readonly commandId: string;
+    readonly source: CommandSource;
+    readonly enabled: boolean;
+  }) => void;
 }
 
 export function useWorkbenchCommands({
+  shortcutOverrides = DEFAULT_WORKBENCH_UI_PREFS.shortcutOverrides,
+  radialMenuOverrides = DEFAULT_WORKBENCH_UI_PREFS.radialMenuOverrides,
   documentState,
+  backendKind,
   viewport,
   layoutPrefs,
   setLayoutPrefs,
@@ -80,14 +122,31 @@ export function useWorkbenchCommands({
   notify,
   activeDashboard,
   hasPreview,
+  hasAssemblyView,
+  documentKind,
   onOpenFeatureDashboard,
   onConfirmFeatureDashboard,
   onCancelFeatureDashboard,
   onSketchQuickAdd,
   onOpenFileBackstage,
+  onOpenAppearance,
+  onOpenSettings,
+  onOpenAiSettings,
+  onOpenQuickStart,
+  experimentalEnabled: experimentalEnabledProp,
   onOpenInlineAi,
   onRegenerateModel,
+  onQuickVerify,
+  buildActiveLlmConfig,
+  onOpenProfileImport,
+  onOpenAssetImport,
+  onOpenExportModal,
+  onNewPart,
+  onNewAssembly,
+  onCommandExecuted,
 }: WorkbenchCommandOptions) {
+  const { graphIr } = useEngineeringSession();
+  const dashboardValidationError = activeDashboard ? featureDashboardValidationError(activeDashboard, graphIr ?? null) : null;
   const {
     sourceFileInput, handleDownloadSource, model, isAssembly, canExport, exporting,
     aiGenerating, canUndo, canRedo, handleUndo, handleRedo, handleExportCommand,
@@ -128,6 +187,7 @@ export function useWorkbenchCommands({
       explodeActive: explodeFactor > 0,
       leftOpen: layoutPrefs.leftOpen,
       rightOpen: layoutPrefs.rightOpen,
+      inspectorDockSide: layoutPrefs.inspectorDockSide,
       zenMode: !layoutPrefs.leftOpen && !layoutPrefs.rightOpen,
       theme: layoutPrefs.theme,
       measurementMode,
@@ -167,8 +227,8 @@ export function useWorkbenchCommands({
     ],
   );
 
-  const experimentalEnabled = experimentalTracksEnabled();
-  const commands: readonly CommandDefinition[] = useMemo(
+  const experimentalEnabled = experimentalEnabledProp ?? experimentalTracksEnabled();
+  const defaultCommands: readonly CommandDefinition[] = useMemo(
     () => [
       // 文件 (File Backstage)
       {
@@ -181,52 +241,74 @@ export function useWorkbenchCommands({
         execute: onOpenFileBackstage,
       },
       {
-        id: "file.loadSource",
-        title: "载入 KCL 源码…",
-        description: "将本地 KCL 文件载入当前文档，可撤销。",
+        id: "file.newPart",
+        title: "新建零件 (.aicad)",
+        description: "创建一个新的单零件参数化工程文档（支持撤销）。",
         category: "文件",
-        ribbonPath: "文件 › 文档与互操作",
-        keywords: ["open", "kcl", "源码"],
+        ribbonPath: "文件",
+        keywords: ["new", "part", "aicad", "新建", "零件"],
+        icon: "cube",
+        execute: () => onNewPart?.(),
+      },
+      {
+        id: "file.newAssembly",
+        title: "新建装配体 (.aicad)",
+        description: "创建一个新的多组件装配体工程并启用装配树（支持撤销）。",
+        category: "文件",
+        ribbonPath: "文件",
+        keywords: ["new", "assembly", "component", "aicad", "新建", "装配", "组件"],
+        icon: "assembly",
+        execute: () => onNewAssembly?.(),
+      },
+      {
+        id: "file.openAicad",
+        title: "打开项目 (.aicad)…",
+        category: "文件",
+        ribbonPath: "文件",
+        keywords: ["open", "aicad", "工程", "项目", "project"],
+        icon: "fileMenu",
+        execute: () => documentState.aicadFileInput?.current?.click(),
+      },
+      {
+        id: "file.saveAicad",
+        title: "保存项目 (.aicad)",
+        category: "文件",
+        ribbonPath: "文件",
+        keywords: ["save", "aicad", "工程", "项目", "project"],
+        icon: "save",
+        shortcut: "Ctrl+S",
+        scope: "global",
+        execute: () => { void documentState.handleSaveAicadProject?.(documentKind); },
+      },
+      {
+        id: "file.loadSource",
+        title: "导入建模脚本 (.kcl)…",
+        description: "将本地 KCL 脚本导入当前工程文档，可撤销。",
+        category: "文件",
+        ribbonPath: "文件 › 导入文件",
+        keywords: ["import", "open", "kcl", "脚本", "源码"],
         icon: "code",
         execute: () => sourceFileInput.current?.click(),
       },
       {
         id: "file.downloadSource",
-        title: "保存 / 下载 KCL 源码",
+        title: "导出建模脚本 (.kcl)",
         category: "文件",
-        ribbonPath: "文件 › 文档与互操作",
-        keywords: ["save", "download", "kcl", "源码"],
-        icon: "export",
-        shortcut: "Ctrl+S",
-        scope: "global",
+        ribbonPath: "文件 › 导出文件",
+        keywords: ["export", "download", "kcl", "脚本", "源码"],
+        icon: "code",
         execute: handleDownloadSource,
       },
       {
-        id: "file.openAicad",
-        title: "打开 .aicad 工程…",
-        category: "文件",
-        keywords: ["open", "aicad", "工程", "project"],
-        icon: "code",
-        execute: () => documentState.aicadFileInput?.current?.click(),
-      },
-      {
-        id: "file.saveAicad",
-        title: "保存 .aicad 工程",
-        category: "文件",
-        keywords: ["save", "aicad", "工程", "project"],
-        icon: "export",
-        execute: () => { void documentState.handleSaveAicadProject?.(); },
-      },
-      {
         id: "file.importAsset",
-        title: "导入外部 3D 资产…",
+        title: "导入 3D 模型…",
         category: "文件",
-        ribbonPath: "文件 › 文档与互操作",
-        keywords: ["import", "step", "stl", "3mf", "obj", "gltf", "资产"],
+        ribbonPath: "装配 › 零件装配",
+        keywords: ["import", "step", "stl", "3mf", "obj", "gltf", "资产", "3d", "模型"],
         icon: "assetImport",
         shortcut: "Ctrl+I",
         scope: "global",
-        execute: () => openLeftDock("assets"),
+        execute: () => onOpenAssetImport?.(),
       },
       {
         id: "file.resetDemo",
@@ -241,7 +323,7 @@ export function useWorkbenchCommands({
         id: "export.step",
         title: "导出 STEP AP242",
         category: "文件",
-        ribbonPath: "文件 › 工程交付导出",
+        ribbonPath: "出图 › 标注与 3D 交付",
         keywords: ["step", "stp", "export", "brep", "pmi"],
         icon: "export",
         shortcut: "Ctrl+Shift+E",
@@ -254,7 +336,7 @@ export function useWorkbenchCommands({
         id: "export.dxf",
         title: "导出 DXF",
         category: "文件",
-        ribbonPath: "文件 › 工程交付导出",
+        ribbonPath: "出图 › 2D 工程图",
         keywords: ["dxf", "export", "切割"],
         icon: "export",
         when: (ctx) => ctx.canExport && !ctx.exporting,
@@ -265,7 +347,7 @@ export function useWorkbenchCommands({
         id: "export.drawing",
         title: "导出 2D 工程图 SVG",
         category: "文件",
-        ribbonPath: "标注与工程图 › 2D 关联工程图",
+        ribbonPath: "出图 › 2D 工程图",
         keywords: ["svg", "drawing", "工程图"],
         icon: "drawing2d",
         when: (ctx) => ctx.canExport && !ctx.exporting,
@@ -273,10 +355,21 @@ export function useWorkbenchCommands({
         execute: () => handleExportCommand("drawing"),
       },
       {
+        id: "export.pdf",
+        title: "导出 2D 工程图 PDF",
+        category: "文件",
+        ribbonPath: "文件 › 导出文件 › 导出交付件",
+        keywords: ["pdf", "drawing", "工程图"],
+        icon: "drawing2d",
+        when: (ctx) => backendKind === "tauri" && ctx.isHostBackend && ctx.canExport && !ctx.exporting,
+        disabledReason: (ctx) => ctx.exporting ? "已有导出任务正在运行" : backendKind !== "tauri" ? "请在工程图视图下载 PDF" : "请先使用本地编译服务编译包含有效几何的模型",
+        execute: () => handleExportCommand("pdf"),
+      },
+      {
         id: "export.3mf",
         title: "导出 3MF",
         category: "文件",
-        ribbonPath: "文件 › 工程交付导出",
+        ribbonPath: "文件 › 导出文件",
         keywords: ["3mf", "mesh", "print", "export", "3d打印"],
         icon: "export",
         when: (ctx) => ctx.canExport && ctx.isHostBackend && !ctx.exporting,
@@ -287,7 +380,7 @@ export function useWorkbenchCommands({
         id: "export.mesh",
         title: "导出 Scene-Mesh JSON",
         category: "文件",
-        ribbonPath: "文件 › 工程交付导出",
+        ribbonPath: "文件 › 导出文件",
         keywords: ["mesh", "json", "网格"],
         icon: "export",
         when: (ctx) => ctx.canExport && !ctx.exporting,
@@ -324,11 +417,11 @@ export function useWorkbenchCommands({
       },
       {
         id: "model.regenerate",
-        title: "再生重建与 L0–L4 验证 (Regenerate)",
-        description: "对标 Creo Ctrl+G：重新求值工程特征图并刷新五层三值验证报告。",
+        title: "重新生成与校验",
+        description: "重新计算模型并更新质量检查结果。",
         category: "建模",
-        ribbonPath: "建模 › 编辑与再生",
-        keywords: ["regen", "regenerate", "rebuild", "validate", "再生", "重建", "验证"],
+        ribbonPath: "建模 › 阵列与编辑",
+        keywords: ["regen", "regenerate", "rebuild", "validate", "再生", "重建", "验证", "重新生成"],
         icon: "refresh",
         shortcut: "Ctrl+G",
         scope: "global",
@@ -421,9 +514,9 @@ export function useWorkbenchCommands({
       },
       {
         id: "source.focusSelection",
-        title: "定位选中特征的 KCL 源码",
+        title: "定位到对应代码行",
         category: "编辑",
-        ribbonPath: "工具与代码 › 代码与双向投影",
+        ribbonPath: "代码与工具 › 源码与参数",
         keywords: ["source", "ast", "code", "定位"],
         icon: "code",
         shortcut: "F12",
@@ -431,52 +524,64 @@ export function useWorkbenchCommands({
         when: (ctx) => ctx.hasSelection,
         execute: () => {
           if (selectedTarget?.kind === "face") {
-            handleFocusAstSpan(selectedTarget.face.ast_span, `Face: ${selectedTarget.face.face_id}`);
+            handleFocusAstSpan(selectedTarget.face.ast_span, `面: ${selectedTarget.face.face_id}`);
           } else if (selectedTarget?.kind === "edge") {
-            handleFocusAstSpan(selectedTarget.edge.ast_span, `Edge: ${selectedTarget.edge.edge_id}`);
+            handleFocusAstSpan(selectedTarget.edge.ast_span, `边: ${selectedTarget.edge.edge_id}`);
           }
           openLeftDock("source");
           window.requestAnimationFrame(() => focusWorkbenchTab("left", "source"));
         },
       },
 
-      // 建模特征 (Feature Dashboard — Mapped 1:1 to Semantic CAD API)
+      // 建模特征
       {
         id: "model.sketch",
-        title: "新建 2D 参数化草图 (Sketch)",
+        title: "新建草图",
+        description: "在选中平面或默认平面上绘制 2D 轮廓。",
         category: "草图",
-        ribbonPath: "建模 › 草图",
+        ribbonPath: "建模 › 草图与基准",
         keywords: ["sketch", "2d", "gcs", "草图"],
         aliases: ["s", "sketch"],
         icon: "sketch",
         shortcut: "S",
         scope: "viewport",
         isActive: (ctx) => ctx.activeDashboardKind === "sketch",
-        execute: () => onOpenFeatureDashboard("sketch"),
+        execute: () => onOpenFeatureDashboard("sketch", { graph: graphIr }),
+      },
+      {
+        id: "model.importProfileImage",
+        title: "导入 2D 截面图片",
+        description: "从 PNG/JPG/SVG 图片提取轮廓并拉伸生成 3D 零件。",
+        category: "草图",
+        ribbonPath: "建模 › 草图与基准",
+        keywords: ["import", "profile", "image", "png", "svg", "2d", "截面", "型材", "导入"],
+        icon: "assetImport",
+        execute: () => onOpenProfileImport?.(),
       },
       {
         id: "model.sketch.xy",
-        title: "在 XY 基准面新建草图",
+        title: "在 XY 平面画草图",
         category: "草图",
-        ribbonPath: "建模 › 基准",
+        ribbonPath: "建模 › 草图与基准",
         keywords: ["sketch", "xy", "datum", "基准面"],
         icon: "datumPlane",
         execute: () => onOpenFeatureDashboard("sketch", { datumPlane: "xy" }),
       },
       {
         id: "model.sketch.xz",
-        title: "在 XZ 基准面新建草图",
+        title: "在 XZ 平面画草图",
         category: "草图",
-        ribbonPath: "建模 › 基准",
+        ribbonPath: "建模 › 草图与基准",
         keywords: ["sketch", "xz", "datum", "基准面"],
         icon: "datumPlane",
         execute: () => onOpenFeatureDashboard("sketch", { datumPlane: "xz" }),
       },
       {
         id: "model.extrude",
-        title: "拉伸成形 (Extrude)",
+        title: "拉伸",
+        description: "将平面轮廓拉伸成实体或从现有模型切除材料。",
         category: "建模",
-        ribbonPath: "建模 › 基础成形",
+        ribbonPath: "建模 › 基础造型",
         keywords: ["extrude", "pad", "boss", "拉伸"],
         aliases: ["e", "ext", "extrude"],
         icon: "extrude",
@@ -490,9 +595,10 @@ export function useWorkbenchCommands({
       },
       {
         id: "model.revolve",
-        title: "旋转成形 (Revolve)",
+        title: "旋转",
+        description: "将截面轮廓绕轴旋转生成圆柱或回转零件。",
         category: "建模",
-        ribbonPath: "建模 › 基础成形",
+        ribbonPath: "建模 › 基础造型",
         keywords: ["revolve", "lathe", "旋转"],
         aliases: ["r", "rev"],
         icon: "revolve",
@@ -502,10 +608,88 @@ export function useWorkbenchCommands({
         execute: () => onOpenFeatureDashboard("revolve"),
       },
       {
-        id: "model.primitiveBox",
-        title: "创建长方体基体 (Box)",
+        id: "model.sweep",
+        title: "扫掠",
+        description: "沿草图或坐标折线路径扫掠闭合截面。",
         category: "建模",
-        ribbonPath: "建模 › 基础成形",
+        ribbonPath: "建模 › 基础造型",
+        keywords: ["sweep", "扫掠"],
+        icon: "sweep",
+        isActive: (ctx) => ctx.activeDashboardKind === "sweep",
+        execute: () => onOpenFeatureDashboard("sweep", { graph: graphIr }),
+      },
+      {
+        id: "model.loft",
+        title: "放样",
+        description: "连接依序选择的两个或多个截面草图。",
+        category: "建模",
+        ribbonPath: "建模 › 基础造型",
+        keywords: ["loft", "放样"],
+        icon: "loft",
+        isActive: (ctx) => ctx.activeDashboardKind === "loft",
+        execute: () => onOpenFeatureDashboard("loft", { graph: graphIr }),
+      },
+      {
+        id: "model.datumPoint",
+        title: "基准点",
+        description: "在全局或指定坐标系内创建基准点。",
+        category: "建模",
+        ribbonPath: "建模 › 基准与位置",
+        keywords: ["datum point", "datum_point", "基准点"],
+        icon: "datumPoint",
+        isActive: (ctx) => ctx.activeDashboardKind === "datum_point",
+        execute: () => onOpenFeatureDashboard("datum_point", { graph: graphIr }),
+      },
+      {
+        id: "model.datumFrame",
+        title: "基准坐标系",
+        description: "以原点和旋转角定义一个基准坐标系。",
+        category: "建模",
+        ribbonPath: "建模 › 基准与位置",
+        keywords: ["datum frame", "datum_frame", "基准坐标系"],
+        icon: "datumFrame",
+        isActive: (ctx) => ctx.activeDashboardKind === "datum_frame",
+        execute: () => onOpenFeatureDashboard("datum_frame", { graph: graphIr }),
+      },
+      {
+        id: "model.datumPlane",
+        title: "基准参考面",
+        description: "基于坐标系偏移、三点或曲线法向创建参考平面。",
+        category: "建模",
+        ribbonPath: "建模 › 基准与位置",
+        keywords: ["datum plane", "datum_plane", "参考面", "基准面"],
+        icon: "datumPlane",
+        isActive: (ctx) => ctx.activeDashboardKind === "datum_plane",
+        execute: () => onOpenFeatureDashboard("datum_plane", { graph: graphIr }),
+      },
+      {
+        id: "model.curve3d",
+        title: "3D 空间曲线",
+        description: "通过有序 3D 基准点序列生成空间插值样条曲线。",
+        category: "建模",
+        ribbonPath: "建模 › 基准与位置",
+        keywords: ["curve_3d", "spline_3d", "spline3d", "空间样条", "3D曲线"],
+        icon: "sweep",
+        isActive: (ctx) => ctx.activeDashboardKind === "curve_3d",
+        execute: () => onOpenFeatureDashboard("curve_3d", { graph: graphIr }),
+      },
+      {
+        id: "model.transformSolid",
+        title: "移动实体",
+        description: "平移、旋转或按坐标系移动实体。",
+        category: "建模",
+        ribbonPath: "建模 › 基准与位置",
+        keywords: ["transform", "transform_solid", "移动实体"],
+        icon: "transformSolid",
+        isActive: (ctx) => ctx.activeDashboardKind === "transform_solid",
+        execute: () => onOpenFeatureDashboard("transform_solid", { graph: graphIr }),
+      },
+      {
+        id: "model.primitiveBox",
+        title: "创建长方体",
+        description: "直接输入长、宽、高快速创建长方体。",
+        category: "建模",
+        ribbonPath: "建模 › 基础造型",
         keywords: ["box", "block", "primitive", "长方体"],
         icon: "boxPrimitive",
         isActive: (ctx) => ctx.activeDashboardKind === "primitive_box",
@@ -513,9 +697,10 @@ export function useWorkbenchCommands({
       },
       {
         id: "model.primitiveCylinder",
-        title: "创建圆柱体基体 (Cylinder)",
+        title: "创建圆柱体",
+        description: "直接输入直径和高度快速创建圆柱体。",
         category: "建模",
-        ribbonPath: "建模 › 基础成形",
+        ribbonPath: "建模 › 基础造型",
         keywords: ["cylinder", "cyl", "primitive", "圆柱"],
         icon: "cylinderPrimitive",
         isActive: (ctx) => ctx.activeDashboardKind === "primitive_cylinder",
@@ -523,15 +708,16 @@ export function useWorkbenchCommands({
       },
       {
         id: "model.throughHole",
-        title: "孔 / ISO 标准孔 (Hole)",
+        title: "打孔 / 标准螺丝孔",
+        description: "在选中平面上打通孔、盲孔或标准规格孔。",
         category: "建模",
-        ribbonPath: "建模 › 工程修饰",
-        keywords: ["hole", "through", "drill", "iso", "孔"],
+        ribbonPath: "建模 › 打孔与修饰",
+        keywords: ["hole", "through", "drill", "iso", "孔", "通孔"],
         aliases: ["h", "hole"],
         icon: "throughHole",
         shortcut: "H",
         scope: "viewport",
-        isActive: (ctx) => ctx.activeDashboardKind === "hole",
+        isActive: (ctx) => ctx.activeDashboardKind === "hole" && activeDashboard?.holeMode !== "counterbore",
         execute: (args) => {
           const sizeMm = (args as { readonly sizeMm?: number } | undefined)?.sizeMm;
           if (sizeMm !== undefined) {
@@ -543,14 +729,16 @@ export function useWorkbenchCommands({
       },
       {
         id: "model.counterboreHole",
-        title: "沉头孔 / 标准沉头孔 (Counterbore)",
+        title: "沉头孔",
+        description: "在选中平面上创建带台阶沉头的螺丝安装孔。",
         category: "建模",
-        ribbonPath: "建模 › 工程修饰",
+        ribbonPath: "建模 › 打孔与修饰",
         keywords: ["counterbore", "cbore", "iso4762", "沉头"],
         aliases: ["ch", "cbore"],
         icon: "counterbore",
         shortcut: "Shift+H",
         scope: "viewport",
+        isActive: (ctx) => ctx.activeDashboardKind === "hole" && activeDashboard?.holeMode === "counterbore",
         execute: (args) => {
           const sizeMm = (args as { readonly sizeMm?: number } | undefined)?.sizeMm;
           if (sizeMm !== undefined) {
@@ -562,10 +750,11 @@ export function useWorkbenchCommands({
       },
       {
         id: "model.filletEdges",
-        title: "边缘圆角 (Fillet)",
+        title: "圆角",
+        description: "将选中的棱边打磨成光滑圆弧过渡。",
         category: "建模",
-        ribbonPath: "建模 › 工程修饰",
-        keywords: ["fillet", "round", "倒圆"],
+        ribbonPath: "建模 › 打孔与修饰",
+        keywords: ["fillet", "round", "倒圆", "圆角"],
         aliases: ["f", "fillet"],
         icon: "fillet",
         shortcut: "F",
@@ -582,10 +771,11 @@ export function useWorkbenchCommands({
       },
       {
         id: "model.chamferEdges",
-        title: "边缘倒角 (Chamfer)",
+        title: "倒角",
+        description: "将选中的棱边切出斜角边缘。",
         category: "建模",
-        ribbonPath: "建模 › 工程修饰",
-        keywords: ["chamfer", "bevel", "斜角"],
+        ribbonPath: "建模 › 打孔与修饰",
+        keywords: ["chamfer", "bevel", "斜角", "倒角"],
         aliases: ["c", "chamfer"],
         icon: "chamfer",
         shortcut: "C",
@@ -602,9 +792,10 @@ export function useWorkbenchCommands({
       },
       {
         id: "model.shell",
-        title: "薄壁抽壳 (Shell)",
+        title: "抽壳",
+        description: "将实体掏空为固定壁厚的薄壁外壳。",
         category: "建模",
-        ribbonPath: "建模 › 工程修饰",
+        ribbonPath: "建模 › 打孔与修饰",
         keywords: ["shell", "thin", "hollow", "抽壳"],
         icon: "shell",
         shortcut: "L",
@@ -617,19 +808,21 @@ export function useWorkbenchCommands({
       },
       {
         id: "model.draft",
-        title: "拔模斜度 (Draft)",
+        title: "拔模",
+        description: "为侧面添加脱模斜度，便于铸造或注塑脱模。",
         category: "建模",
-        ribbonPath: "建模 › 工程修饰",
+        ribbonPath: "建模 › 打孔与修饰",
         keywords: ["draft", "taper", "mold", "拔模"],
         icon: "draft",
         isActive: (ctx) => ctx.activeDashboardKind === "draft",
-        execute: () => onOpenFeatureDashboard("draft"),
+        execute: () => onOpenFeatureDashboard("draft", { graph: graphIr }),
       },
       {
         id: "model.pattern",
-        title: "线性 / 环形阵列 (Pattern)",
+        title: "阵列",
+        description: "按直线或圆周批量复制特征或零件。",
         category: "建模",
-        ribbonPath: "建模 › 变换与布尔",
+        ribbonPath: "建模 › 阵列与编辑",
         keywords: ["pattern", "array", "polar", "linear", "阵列"],
         icon: "pattern",
         isActive: (ctx) => ctx.activeDashboardKind === "pattern",
@@ -637,19 +830,21 @@ export function useWorkbenchCommands({
       },
       {
         id: "model.mirror",
-        title: "对称镜像 (Mirror)",
+        title: "镜像",
+        description: "沿基准平面生成对称的几何特征。",
         category: "建模",
-        ribbonPath: "建模 › 变换与布尔",
+        ribbonPath: "建模 › 阵列与编辑",
         keywords: ["mirror", "symmetry", "镜像"],
         icon: "mirror",
         isActive: (ctx) => ctx.activeDashboardKind === "mirror",
-        execute: () => onOpenFeatureDashboard("mirror"),
+        execute: () => onOpenFeatureDashboard("mirror", { graph: graphIr }),
       },
       {
         id: "model.boolean",
-        title: "布尔运算 (并 / 差 / 交)",
+        title: "布尔运算",
+        description: "将多个实体进行合并、切除或取交集。",
         category: "建模",
-        ribbonPath: "建模 › 变换与布尔",
+        ribbonPath: "建模 › 阵列与编辑",
         keywords: ["boolean", "union", "subtract", "intersect", "布尔"],
         icon: "booleanOp",
         isActive: (ctx) => ctx.activeDashboardKind === "boolean",
@@ -657,10 +852,11 @@ export function useWorkbenchCommands({
       },
       {
         id: "model.directEdit",
-        title: "同步直接编辑面 (Offset / Move)",
+        title: "调整面（推拉 / 移动）",
+        description: "直接推拉、移动或删除修补选中的实体表面。",
         category: "建模",
-        ribbonPath: "建模 › 同步直接编辑",
-        keywords: ["direct", "synchronous", "offset", "move", "同步建模", "偏移面"],
+        ribbonPath: "建模 › 阵列与编辑",
+        keywords: ["direct", "synchronous", "offset", "move", "同步建模", "偏移面", "调整面"],
         icon: "directEdit",
         shortcut: "D",
         scope: "viewport",
@@ -676,7 +872,7 @@ export function useWorkbenchCommands({
         id: "sketch.addRect",
         title: "草图：添加矩形",
         category: "草图",
-        ribbonPath: "草图 › 2D 图元",
+        ribbonPath: "草图绘制 › 绘制图形",
         icon: "boxPrimitive",
         when: (ctx) => Boolean(ctx.sketchActive),
         execute: () => onSketchQuickAdd("rect"),
@@ -685,7 +881,7 @@ export function useWorkbenchCommands({
         id: "sketch.addCircle",
         title: "草图：添加圆",
         category: "草图",
-        ribbonPath: "草图 › 2D 图元",
+        ribbonPath: "草图绘制 › 绘制图形",
         icon: "measureCircle",
         when: (ctx) => Boolean(ctx.sketchActive),
         execute: () => onSketchQuickAdd("circle"),
@@ -694,7 +890,7 @@ export function useWorkbenchCommands({
         id: "sketch.addLine",
         title: "草图：添加直线",
         category: "草图",
-        ribbonPath: "草图 › 2D 图元",
+        ribbonPath: "草图绘制 › 绘制图形",
         icon: "wireframe",
         when: (ctx) => Boolean(ctx.sketchActive),
         execute: () => onSketchQuickAdd("line"),
@@ -703,7 +899,7 @@ export function useWorkbenchCommands({
         id: "sketch.addArc",
         title: "草图：添加圆弧",
         category: "草图",
-        ribbonPath: "草图 › 2D 图元",
+        ribbonPath: "草图绘制 › 绘制图形",
         icon: "fillet",
         when: (ctx) => Boolean(ctx.sketchActive),
         execute: () => onSketchQuickAdd("arc"),
@@ -712,7 +908,7 @@ export function useWorkbenchCommands({
         id: "sketch.constrainHorizontal",
         title: "草图：水平 / 竖直约束",
         category: "草图",
-        ribbonPath: "草图 › 几何与尺寸约束",
+        ribbonPath: "草图绘制 › 添加约束",
         icon: "flip",
         when: (ctx) => Boolean(ctx.sketchActive),
         execute: () => onSketchQuickAdd("constrain_hv"),
@@ -721,7 +917,7 @@ export function useWorkbenchCommands({
         id: "sketch.constrainDimension",
         title: "草图：添加尺寸约束",
         category: "草图",
-        ribbonPath: "草图 › 几何与尺寸约束",
+        ribbonPath: "草图绘制 › 添加约束",
         icon: "measureFace",
         when: (ctx) => Boolean(ctx.sketchActive),
         execute: () => onSketchQuickAdd("constrain_dim"),
@@ -731,7 +927,8 @@ export function useWorkbenchCommands({
         title: "确认并提交当前特征仪表板",
         category: "建模",
         icon: "check",
-        when: (ctx) => Boolean(ctx.activeDashboardKind),
+        when: (ctx) => Boolean(ctx.activeDashboardKind) && !dashboardValidationError,
+        disabledReason: () => dashboardValidationError ?? "没有正在编辑的特征",
         execute: onConfirmFeatureDashboard,
       },
       {
@@ -746,9 +943,10 @@ export function useWorkbenchCommands({
       // 装配 / 分析 / 标注
       {
         id: "assembly.addMate",
-        title: "添加 6-DOF 装配配合 (Mate)",
+        title: "添加装配配合",
+        description: "定义两个零件之间的对齐、贴合或同轴关系。",
         category: "装配",
-        ribbonPath: "装配 › 6-DOF 装配约束",
+        ribbonPath: "装配 › 零件装配",
         keywords: ["mate", "assembly", "coincident", "concentric", "配合"],
         icon: "mate",
         isActive: (ctx) => ctx.activeDashboardKind === "mate",
@@ -756,20 +954,34 @@ export function useWorkbenchCommands({
       },
       {
         id: "annotate.tagTopology",
-        title: "语义拓扑打标 (Tag Topology / PMI)",
+        title: "标记关键面 / 边",
+        description: "为配合面或关键孔壁添加名称标记，方便后续检查与识别。",
         category: "标注",
-        ribbonPath: "标注与工程图 › 三维语义与 PMI",
-        keywords: ["tag", "pmi", "semantic", "annotation", "打标", "标注"],
+        ribbonPath: "出图 › 标注与 3D 交付",
+        keywords: ["tag", "pmi", "semantic", "annotation", "打标", "标注", "标记"],
         icon: "tag",
         isActive: (ctx) => ctx.activeDashboardKind === "tag_topology",
         execute: () => onOpenFeatureDashboard("tag_topology"),
       },
       {
-        id: "analysis.addAssertion",
-        title: "添加设计断言门禁 (Assert Gate)",
+        id: "analysis.verify",
+        title: "运行模型质量检查",
+        description: "检查尺寸单位、模型是否闭合以及加工可行性。",
         category: "分析",
-        ribbonPath: "分析与验证 › L0–L4 三值门禁",
-        keywords: ["assert", "gate", "dfm", "wall", "断言", "门禁"],
+        ribbonPath: "检查 › 质量检查",
+        keywords: ["verify", "验证", "门禁", "检查"],
+        icon: "shieldCheck",
+        when: (ctx) => !ctx.hasPreview,
+        disabledReason: () => "请先确认或放弃当前的 AI 预览修改",
+        execute: onQuickVerify,
+      },
+      {
+        id: "analysis.addAssertion",
+        title: "添加设计检查规则",
+        description: "设置最小壁厚或体积范围等自动检查条件。",
+        category: "分析",
+        ribbonPath: "检查 › 质量检查",
+        keywords: ["assert", "gate", "dfm", "wall", "断言", "门禁", "规则"],
         icon: "assertGate",
         isActive: (ctx) => ctx.activeDashboardKind === "design_assertion",
         execute: () => onOpenFeatureDashboard("design_assertion"),
@@ -780,7 +992,7 @@ export function useWorkbenchCommands({
         id: "inspect.measureCircle",
         title: "测量圆心距",
         category: "分析",
-        ribbonPath: "分析与验证 › 几何测量",
+        ribbonPath: "检查 › 尺寸测量",
         keywords: ["measure", "circle", "center", "距离"],
         icon: "measureCircle",
         shortcut: "M",
@@ -795,7 +1007,7 @@ export function useWorkbenchCommands({
         id: "inspect.measureFace",
         title: "测量面间距",
         category: "分析",
-        ribbonPath: "分析与验证 › 几何测量",
+        ribbonPath: "检查 › 尺寸测量",
         keywords: ["measure", "face", "plane", "距离"],
         icon: "measureFace",
         shortcut: "Shift+M",
@@ -810,7 +1022,7 @@ export function useWorkbenchCommands({
         id: "inspect.clearMeasurement",
         title: "清除当前测量",
         category: "分析",
-        ribbonPath: "分析与验证 › 几何测量",
+        ribbonPath: "检查 › 尺寸测量",
         keywords: ["clear", "ruler"],
         icon: "trash",
         when: (ctx) => ctx.hasMeasurement,
@@ -823,44 +1035,44 @@ export function useWorkbenchCommands({
       // 导航键位预设
       {
         id: "nav.preset.nxCreo",
-        title: "鼠标导航：NX / Creo 工业标准",
-        description: "中键旋转 · Shift/右键+中键平移 · 左键点选/框选 · 中键确认",
-        category: "工具",
-        ribbonPath: "工具与代码 › 导航键位方案",
+        title: "鼠标习惯：NX / Creo 标准",
+        description: "中键旋转 · Shift+中键平移 · 左键点选/框选",
+        category: "设置",
+        ribbonPath: "文件 › 设置 › 鼠标与操控",
         keywords: ["nx", "creo", "mouse", "navigation", "导航"],
         icon: "mouse",
         isActive: (ctx) => ctx.navigationPreset === "nx-creo",
         execute: () => {
           setNavigationPreset("nx-creo");
-          notify({ level: "info", title: "已切换至 NX / Creo 工业鼠标导航", detail: "中键旋转 · Shift+中键平移 · 左键框选", source: "操控" });
+          notify({ level: "info", title: "已切换为 NX / Creo 鼠标习惯", detail: "中键旋转 · Shift+中键平移 · 左键点选/框选", source: "操控" });
         },
       },
       {
         id: "nav.preset.solidworks",
-        title: "鼠标导航：SolidWorks 习惯",
+        title: "鼠标习惯：SolidWorks",
         description: "中键旋转 · Ctrl+中键平移 · 左键点选/框选",
-        category: "工具",
-        ribbonPath: "工具与代码 › 导航键位方案",
+        category: "设置",
+        ribbonPath: "文件 › 设置 › 鼠标与操控",
         keywords: ["solidworks", "sw", "mouse", "navigation"],
         icon: "mouse",
         isActive: (ctx) => ctx.navigationPreset === "solidworks",
         execute: () => {
           setNavigationPreset("solidworks");
-          notify({ level: "info", title: "已切换至 SolidWorks 鼠标导航", detail: "中键旋转 · Ctrl+中键平移 · 左键框选", source: "操控" });
+          notify({ level: "info", title: "已切换为 SolidWorks 鼠标习惯", detail: "中键旋转 · Ctrl+中键平移 · 左键点选/框选", source: "操控" });
         },
       },
       {
         id: "nav.preset.web",
-        title: "鼠标导航：Web / 触控板兼容",
-        description: "左键旋转 · 中键/Shift 平移 · Alt+左键框选",
-        category: "工具",
-        ribbonPath: "工具与代码 › 导航键位方案",
+        title: "鼠标习惯：触控板 / 简易鼠标",
+        description: "左键拖动旋转 · Shift+左键或中键平移 · Alt+左键框选",
+        category: "设置",
+        ribbonPath: "文件 › 设置 › 鼠标与操控",
         keywords: ["web", "trackpad", "touchpad", "触控板"],
         icon: "mouse",
         isActive: (ctx) => ctx.navigationPreset === "web-trackpad",
         execute: () => {
           setNavigationPreset("web-trackpad");
-          notify({ level: "info", title: "已切换至 Web / 触控板导航", detail: "左键旋转 · 中键/Shift 平移 · Alt+左键框选", source: "操控" });
+          notify({ level: "info", title: "已切换为触控板 / 简易鼠标模式", detail: "左键拖动旋转 · 中键/Shift 平移 · Alt+左键框选", source: "操控" });
         },
       },
 
@@ -869,7 +1081,7 @@ export function useWorkbenchCommands({
         id: "view.mode3d",
         title: "三维模型视图",
         category: "视图",
-        ribbonPath: "视图 › 视图模式",
+        ribbonPath: "视图 › 画面与显示",
         keywords: ["3d", "viewport"],
         icon: "view3d",
         shortcut: "V",
@@ -881,7 +1093,7 @@ export function useWorkbenchCommands({
         id: "view.modeDrawing",
         title: "2D 工程图视图",
         category: "视图",
-        ribbonPath: "标注与工程图 › 2D 关联工程图",
+        ribbonPath: "出图 › 2D 工程图",
         keywords: ["2d", "drawing", "svg"],
         icon: "drawing2d",
         shortcut: "Shift+V",
@@ -893,7 +1105,7 @@ export function useWorkbenchCommands({
         id: "view.preset.iso",
         title: "等轴测视角",
         category: "视图",
-        ribbonPath: "视图 › 标准相机视角",
+        ribbonPath: "视图 › 视角控制",
         keywords: ["iso", "isometric"],
         icon: "viewIso",
         shortcut: "1",
@@ -907,7 +1119,7 @@ export function useWorkbenchCommands({
         id: "view.preset.top",
         title: "俯视视角",
         category: "视图",
-        ribbonPath: "视图 › 标准相机视角",
+        ribbonPath: "视图 › 视角控制",
         keywords: ["top"],
         icon: "viewTop",
         shortcut: "2",
@@ -921,7 +1133,7 @@ export function useWorkbenchCommands({
         id: "view.preset.front",
         title: "主视视角",
         category: "视图",
-        ribbonPath: "视图 › 标准相机视角",
+        ribbonPath: "视图 › 视角控制",
         keywords: ["front"],
         icon: "viewFront",
         shortcut: "3",
@@ -935,7 +1147,7 @@ export function useWorkbenchCommands({
         id: "view.preset.right",
         title: "右视视角",
         category: "视图",
-        ribbonPath: "视图 › 标准相机视角",
+        ribbonPath: "视图 › 视角控制",
         keywords: ["right"],
         icon: "viewRight",
         shortcut: "4",
@@ -949,7 +1161,7 @@ export function useWorkbenchCommands({
         id: "view.preset.left",
         title: "左视视角",
         category: "视图",
-        ribbonPath: "视图 › 标准相机视角",
+        ribbonPath: "视图 › 视角控制",
         keywords: ["left"],
         icon: "viewRight",
         shortcut: "5",
@@ -963,7 +1175,7 @@ export function useWorkbenchCommands({
         id: "view.preset.back",
         title: "后视视角",
         category: "视图",
-        ribbonPath: "视图 › 标准相机视角",
+        ribbonPath: "视图 › 视角控制",
         keywords: ["back"],
         icon: "viewFront",
         shortcut: "6",
@@ -977,7 +1189,7 @@ export function useWorkbenchCommands({
         id: "view.preset.bottom",
         title: "仰视视角",
         category: "视图",
-        ribbonPath: "视图 › 标准相机视角",
+        ribbonPath: "视图 › 视角控制",
         keywords: ["bottom"],
         icon: "viewTop",
         shortcut: "7",
@@ -1005,7 +1217,7 @@ export function useWorkbenchCommands({
         id: "view.zoomIn",
         title: "放大视角",
         category: "视图",
-        ribbonPath: "视图 › 标准相机视角",
+        ribbonPath: "视图 › 视角控制",
         keywords: ["zoom", "in", "放大"],
         icon: "zoomIn",
         shortcut: "=",
@@ -1019,7 +1231,7 @@ export function useWorkbenchCommands({
         id: "view.zoomOut",
         title: "缩小视角",
         category: "视图",
-        ribbonPath: "视图 › 标准相机视角",
+        ribbonPath: "视图 › 视角控制",
         keywords: ["zoom", "out", "缩小"],
         icon: "zoomOut",
         shortcut: "-",
@@ -1033,7 +1245,7 @@ export function useWorkbenchCommands({
         id: "view.rotateLeft",
         title: "视角左转 90°",
         category: "视图",
-        ribbonPath: "视图 › 标准相机视角",
+        ribbonPath: "视图 › 视角控制",
         keywords: ["rotate", "left", "turn", "左转"],
         icon: "rotateLeft",
         shortcut: "[",
@@ -1047,7 +1259,7 @@ export function useWorkbenchCommands({
         id: "view.rotateRight",
         title: "视角右转 90°",
         category: "视图",
-        ribbonPath: "视图 › 标准相机视角",
+        ribbonPath: "视图 › 视角控制",
         keywords: ["rotate", "right", "turn", "右转"],
         icon: "rotateRight",
         shortcut: "]",
@@ -1061,7 +1273,7 @@ export function useWorkbenchCommands({
         id: "view.fit",
         title: "适应窗口 (Zoom to Fit)",
         category: "视图",
-        ribbonPath: "视图 › 标准相机视角",
+        ribbonPath: "视图 › 视角控制",
         keywords: ["fit", "zoom", "center", "适配", "居中"],
         icon: "fitView",
         shortcut: "Home",
@@ -1075,7 +1287,7 @@ export function useWorkbenchCommands({
         id: "view.normalTo",
         title: "正视于选中面 (Normal To)",
         category: "视图",
-        ribbonPath: "视图 › 标准相机视角",
+        ribbonPath: "视图 › 视角控制",
         keywords: ["normal", "align", "f8", "正视"],
         icon: "normalTo",
         shortcut: "F8",
@@ -1100,7 +1312,7 @@ export function useWorkbenchCommands({
         id: "display.style.shadedEdges",
         title: "显示模式：带边线上色",
         category: "视图",
-        ribbonPath: "视图 › 显示样式",
+        ribbonPath: "视图 › 画面与显示",
         keywords: ["shaded", "edges", "style", "带边"],
         icon: "cube",
         isActive: (ctx) => ctx.visualStyle === "shaded-edges",
@@ -1110,7 +1322,7 @@ export function useWorkbenchCommands({
         id: "display.style.shaded",
         title: "显示模式：无边线上色",
         category: "视图",
-        ribbonPath: "视图 › 显示样式",
+        ribbonPath: "视图 › 画面与显示",
         keywords: ["shaded", "smooth", "纯着色"],
         icon: "shaded",
         isActive: (ctx) => ctx.visualStyle === "shaded",
@@ -1120,7 +1332,7 @@ export function useWorkbenchCommands({
         id: "display.style.translucent",
         title: "显示模式：半透明透视",
         category: "视图",
-        ribbonPath: "视图 › 显示样式",
+        ribbonPath: "视图 › 画面与显示",
         keywords: ["translucent", "xray", "ghosted", "半透明"],
         icon: "translucent",
         isActive: (ctx) => ctx.visualStyle === "translucent",
@@ -1130,7 +1342,7 @@ export function useWorkbenchCommands({
         id: "display.style.wireframe",
         title: "显示模式：纯线框",
         category: "视图",
-        ribbonPath: "视图 › 显示样式",
+        ribbonPath: "视图 › 画面与显示",
         keywords: ["wireframe", "lines", "线框"],
         icon: "wireframe",
         isActive: (ctx) => ctx.visualStyle === "wireframe",
@@ -1140,7 +1352,7 @@ export function useWorkbenchCommands({
         id: "display.style.hlr",
         title: "显示模式：隐藏线消除 (HLR)",
         category: "视图",
-        ribbonPath: "视图 › 显示样式",
+        ribbonPath: "视图 › 画面与显示",
         keywords: ["hlr", "technical", "线稿", "隐藏线"],
         icon: "drawing2d",
         isActive: (ctx) => ctx.visualStyle === "hlr",
@@ -1150,7 +1362,7 @@ export function useWorkbenchCommands({
         id: "display.toggleProjection",
         title: "切换正交 / 透视投影",
         category: "视图",
-        ribbonPath: "视图 › 标准相机视角",
+        ribbonPath: "视图 › 视角控制",
         keywords: ["projection", "ortho", "perspective", "投影", "正交", "透视"],
         icon: "perspective",
         shortcut: "P",
@@ -1186,7 +1398,7 @@ export function useWorkbenchCommands({
         id: "display.hideSelected",
         title: "隐藏选中对象",
         category: "视图",
-        ribbonPath: "视图 › 显示辅助",
+        ribbonPath: "视图 › 画面与显示",
         keywords: ["hide", "visibility", "隐藏"],
         icon: "eyeOff",
         shortcut: "Ctrl+B",
@@ -1214,7 +1426,7 @@ export function useWorkbenchCommands({
         id: "display.toggleTranslucent",
         title: "切换选中对象半透明",
         category: "视图",
-        ribbonPath: "装配 › 装配审查",
+        ribbonPath: "装配 › 装配查看",
         keywords: ["translucent", "transparent", "opacity", "半透明"],
         icon: "translucent",
         shortcut: "T",
@@ -1240,7 +1452,7 @@ export function useWorkbenchCommands({
         id: "display.isolate",
         title: "孤立选中对象",
         category: "视图",
-        ribbonPath: "装配 › 装配审查",
+        ribbonPath: "装配 › 装配查看",
         keywords: ["isolate", "solo", "孤立"],
         icon: "isolate",
         shortcut: "I",
@@ -1268,7 +1480,7 @@ export function useWorkbenchCommands({
         id: "display.showAll",
         title: "显示全部对象",
         category: "视图",
-        ribbonPath: "视图 › 显示辅助",
+        ribbonPath: "装配 › 装配查看",
         keywords: ["show", "unhide", "all", "显示全部"],
         icon: "eye",
         shortcut: "Ctrl+Shift+B",
@@ -1287,7 +1499,7 @@ export function useWorkbenchCommands({
         id: "view.toggleKeepInBox",
         title: "显示 / 隐藏 Keep-In 包络盒",
         category: "视图",
-        ribbonPath: "分析与验证 › 剖切与质量属性",
+        ribbonPath: "检查 › 剖切与属性",
         keywords: ["bbox", "box", "envelope", "包络"],
         icon: "boundingBox",
         shortcut: "B",
@@ -1318,7 +1530,7 @@ export function useWorkbenchCommands({
         id: "view.toggleSectionCut",
         title: "开启 / 关闭实时剖切",
         category: "视图",
-        ribbonPath: "分析与验证 › 剖切与质量属性",
+        ribbonPath: "检查 › 剖切与属性",
         keywords: ["section", "cut", "clip", "剖面"],
         icon: "sectionCut",
         shortcut: "X",
@@ -1348,7 +1560,7 @@ export function useWorkbenchCommands({
         id: "view.toggleExplode",
         title: "切换装配爆炸视图",
         category: "装配",
-        ribbonPath: "装配 › 装配审查",
+        ribbonPath: "装配 › 装配查看",
         keywords: ["explode", "assembly", "爆炸"],
         icon: "explode",
         shortcut: "Shift+E",
@@ -1365,11 +1577,11 @@ export function useWorkbenchCommands({
       // AI 协作
       {
         id: "ai.inlinePrompt",
-        title: "视口内联 AI Point-and-Prompt",
-        description: "在 3D 视口就地唤起 AI 修改框并自动挂载选中 TopoRef。",
+        title: "画面内 AI 快捷修改",
+        description: "在画面上直接向 AI 描述要修改的位置和要求。",
         category: "AI",
-        ribbonPath: "AI 协作 › AI 生成与编辑",
-        keywords: ["ai", "point", "prompt", "inline", "内联"],
+        ribbonPath: "AI 助手 › AI 建模",
+        keywords: ["ai", "point", "prompt", "inline", "内联", "快捷"],
         icon: "sparkles",
         shortcut: "Alt+A",
         scope: "global",
@@ -1377,9 +1589,9 @@ export function useWorkbenchCommands({
       },
       {
         id: "ai.openGenerate",
-        title: "AI 0→1 新建零件",
+        title: "AI 新建零件",
         category: "AI",
-        ribbonPath: "AI 协作 › AI 生成与编辑",
+        ribbonPath: "AI 助手 › AI 建模",
         keywords: ["ai", "generate", "新建"],
         icon: "sparkles",
         shortcut: "Ctrl+Shift+A",
@@ -1391,9 +1603,9 @@ export function useWorkbenchCommands({
       },
       {
         id: "ai.openEdit",
-        title: "AI 1→N 增量修改当前模型",
+        title: "AI 修改当前模型",
         category: "AI",
-        ribbonPath: "AI 协作 › AI 生成与编辑",
+        ribbonPath: "AI 助手 › AI 建模",
         keywords: ["ai", "edit", "修改"],
         icon: "sparkles",
         shortcut: "Ctrl+Shift+M",
@@ -1405,9 +1617,9 @@ export function useWorkbenchCommands({
       },
       {
         id: "ai.editSelected",
-        title: "让 AI 修改选中特征",
+        title: "让 AI 修改选中处",
         category: "AI",
-        ribbonPath: "AI 协作 › 任务控制",
+        ribbonPath: "AI 助手 › 任务操作",
         keywords: ["ai", "selected", "face", "edge"],
         icon: "sparkles",
         when: (ctx) => ctx.hasSelection,
@@ -1418,9 +1630,9 @@ export function useWorkbenchCommands({
       },
       {
         id: "ai.cancel",
-        title: "中止当前 AI 任务",
+        title: "停止 AI 生成",
         category: "AI",
-        ribbonPath: "AI 协作 › 任务控制",
+        ribbonPath: "AI 助手 › 任务操作",
         icon: "close",
         when: (ctx) => ctx.aiGenerating,
         execute: handleCancelAi,
@@ -1441,7 +1653,7 @@ export function useWorkbenchCommands({
         id: "panel.openSource",
         title: "打开 KCL 源码视图",
         category: "窗口",
-        ribbonPath: "工具与代码 › 代码与双向投影",
+        ribbonPath: "代码与工具 › 源码与参数",
         icon: "code",
         shortcut: "Ctrl+2",
         scope: "global",
@@ -1451,7 +1663,7 @@ export function useWorkbenchCommands({
         id: "panel.openChecks",
         title: "打开 L0-L4 验证与契约",
         category: "窗口",
-        ribbonPath: "分析与验证 › L0–L4 三值门禁",
+        ribbonPath: "检查 › 质量检查",
         icon: "shieldCheck",
         shortcut: "Ctrl+3",
         scope: "global",
@@ -1461,7 +1673,7 @@ export function useWorkbenchCommands({
         id: "panel.openProperties",
         title: "打开属性检查器与参数表",
         category: "窗口",
-        ribbonPath: "右侧工具轨 › 属性检查",
+        ribbonPath: "检查 › 剖切与属性",
         icon: "properties",
         shortcut: "Ctrl+4",
         scope: "global",
@@ -1471,45 +1683,85 @@ export function useWorkbenchCommands({
         id: "panel.openAssembly",
         title: "打开装配导航器与 BOM",
         category: "装配",
-        ribbonPath: "装配 › 组件管理",
+        ribbonPath: "装配 › 零件装配",
         icon: "assembly",
+        when: (ctx) => Boolean(hasAssemblyView ?? ctx.isAssembly),
+        disabledReason: () => "当前为单零件模型，载入装配体后可查看装配树",
         execute: () => openLeftDock("assembly"),
       },
       {
         id: "panel.openExport",
-        title: "打开工程导出面板",
+        title: "导出交付件…",
         category: "文件",
-        ribbonPath: "右侧工具轨 › 工程导出",
+        ribbonPath: "文件 › 导出文件",
         icon: "export",
-        execute: () => openRightDock("export"),
+        execute: () => onOpenExportModal?.(),
       },
       {
         id: "layout.toggleLeft",
         title: "切换左侧资源导航栏",
         category: "窗口",
-        ribbonPath: "视图 › 工作区与角色",
+        ribbonPath: "视图 › 工作区",
         icon: "sidebarLeft",
         shortcut: "Ctrl+[",
         scope: "global",
         isActive: (ctx) => ctx.leftOpen,
-        execute: () => setLayoutPrefs((prev) => ({ ...prev, leftOpen: !prev.leftOpen })),
+        execute: () =>
+          setLayoutPrefs((prev) => {
+            const nextLeftOpen = !prev.leftOpen;
+            return {
+              ...prev,
+              leftOpen: nextLeftOpen,
+              ...(prev.inspectorDockSide === "left" && nextLeftOpen ? { rightOpen: false } : {}),
+            };
+          }),
       },
       {
         id: "layout.toggleRight",
-        title: "切换右侧 AI/属性抽屉",
+        title: "切换 AI / 属性检查器抽屉",
         category: "窗口",
-        ribbonPath: "视图 › 工作区与角色",
+        ribbonPath: "视图 › 工作区",
         icon: "sidebarRight",
         shortcut: "Ctrl+J",
         scope: "global",
         isActive: (ctx) => ctx.rightOpen,
-        execute: () => setLayoutPrefs((prev) => ({ ...prev, rightOpen: !prev.rightOpen })),
+        execute: () =>
+          setLayoutPrefs((prev) => {
+            const nextRightOpen = !prev.rightOpen;
+            return {
+              ...prev,
+              rightOpen: nextRightOpen,
+              ...(prev.inspectorDockSide === "left" && nextRightOpen ? { leftOpen: false } : {}),
+            };
+          }),
+      },
+      {
+        id: "layout.inspectorLeft",
+        title: layoutPrefs.inspectorDockSide === "left" ? "恢复 AI / 属性至右侧" : "将 AI / 属性调至左侧",
+        category: "窗口",
+        ribbonPath: "文件 › 设置 › 界面与布局",
+        keywords: ["dock", "left", "right", "ai", "properties", "左侧", "右侧", "停靠"],
+        icon: layoutPrefs.inspectorDockSide === "left" ? "sidebarRight" : "sidebarLeft",
+        scope: "global",
+        isActive: (ctx) => ctx.inspectorDockSide === "left",
+        execute: () => setLayoutPrefs((prev) => toggleInspectorLeftSide(prev)),
+      },
+      {
+        id: "layout.swapDocks",
+        title: "左右互换侧边面板",
+        category: "窗口",
+        ribbonPath: "文件 › 设置 › 界面与布局",
+        keywords: ["swap", "dock", "left", "right", "互换", "对调"],
+        icon: "flip",
+        scope: "global",
+        isActive: (ctx) => ctx.inspectorDockSide === "swap",
+        execute: () => setLayoutPrefs((prev) => toggleSwapDocks(prev)),
       },
       {
         id: "layout.preset.standard",
         title: "工作角色：机械设计 (NX/Creo)",
         category: "窗口",
-        ribbonPath: "视图 › 工作区与角色",
+        ribbonPath: "视图 › 工作区",
         icon: "layout",
         execute: () => applyLayoutPreset("standard"),
       },
@@ -1517,7 +1769,7 @@ export function useWorkbenchCommands({
         id: "layout.preset.code",
         title: "工作角色：代码协同 (KCL)",
         category: "窗口",
-        ribbonPath: "视图 › 工作区与角色",
+        ribbonPath: "视图 › 工作区",
         icon: "code",
         execute: () => applyLayoutPreset("code"),
       },
@@ -1525,7 +1777,7 @@ export function useWorkbenchCommands({
         id: "layout.preset.ai",
         title: "工作角色：AI 创作 (Copilot)",
         category: "窗口",
-        ribbonPath: "视图 › 工作区与角色",
+        ribbonPath: "视图 › 工作区",
         icon: "sparkles",
         execute: () => applyLayoutPreset("ai"),
       },
@@ -1533,7 +1785,7 @@ export function useWorkbenchCommands({
         id: "layout.toggleZen",
         title: "纯净视口模式 (Zen)",
         category: "窗口",
-        ribbonPath: "视图 › 工作区与角色",
+        ribbonPath: "视图 › 工作区",
         icon: "maximize",
         shortcut: "Ctrl+\\",
         scope: "global",
@@ -1544,8 +1796,8 @@ export function useWorkbenchCommands({
       {
         id: "theme.toggle",
         title: layoutPrefs.theme === "dark" ? "切换到浅色蓝图主题" : "切换到深色工业主题",
-        category: "窗口",
-        ribbonPath: "视图 › 工作区与角色",
+        category: "设置",
+        ribbonPath: "文件 › 设置 › 外观与字体",
         keywords: ["theme", "dark", "light", "主题"],
         icon: layoutPrefs.theme === "dark" ? "sun" : "moon",
         shortcut: "Ctrl+Shift+T",
@@ -1554,22 +1806,127 @@ export function useWorkbenchCommands({
           setLayoutPrefs((prev) => ({ ...prev, theme: prev.theme === "dark" ? "light" : "dark" })),
       },
       {
+        id: "prefs.openSettings",
+        title: "打开设置中心",
+        description: "打开外观、鼠标习惯、面板布局、AI 与高级设置。",
+        category: "设置",
+        ribbonPath: "文件 › 设置",
+        keywords: ["settings", "preferences", "config", "设置", "偏好", "配置"],
+        icon: "settings",
+        shortcut: "Ctrl+,",
+        scope: "global",
+        execute: () => (onOpenSettings ? onOpenSettings("appearance") : onOpenFileBackstage()),
+      },
+      {
+        id: "prefs.openAppearance",
+        title: "外观与字体设置",
+        description: "修改界面主题、字体、代码字体与全局文字显示大小。",
+        category: "设置",
+        ribbonPath: "文件 › 设置",
+        keywords: ["font", "size", "scale", "appearance", "theme", "字体", "字号", "外观", "主题"],
+        icon: "typeFont",
+        scope: "global",
+        execute: () =>
+          onOpenSettings
+            ? onOpenSettings("appearance")
+            : onOpenAppearance
+              ? onOpenAppearance()
+              : onOpenFileBackstage(),
+      },
+      {
+        id: "prefs.openNavigation",
+        title: "鼠标与操控习惯设置",
+        description: "配置 3D 鼠标键位映射与默认几何连选意图。",
+        category: "设置",
+        ribbonPath: "文件 › 设置",
+        keywords: ["mouse", "navigation", "preset", "nx", "solidworks", "鼠标", "操控", "导航", "连选"],
+        icon: "mouse",
+        scope: "global",
+        execute: () => (onOpenSettings ? onOpenSettings("navigation") : onOpenFileBackstage()),
+      },
+      {
+        id: "prefs.openWorkspace",
+        title: "界面与面板布局设置",
+        description: "调整工作区角色预设、左右停靠位置与工具栏展开状态。",
+        category: "设置",
+        ribbonPath: "文件 › 设置",
+        keywords: ["layout", "dock", "workspace", "ribbon", "布局", "停靠", "工作区"],
+        icon: "layout",
+        scope: "global",
+        execute: () => (onOpenSettings ? onOpenSettings("workspace") : onOpenFileBackstage()),
+      },
+      {
+        id: "prefs.openAiSettings",
+        title: "AI 模型与密钥配置",
+        description: "配置大模型厂商、API Key、视觉审查与参考样本。",
+        category: "设置",
+        ribbonPath: "文件 › 设置",
+        keywords: ["ai", "model", "llm", "api", "key", "密钥", "模型", "配置", "设置"],
+        icon: "sparkles",
+        scope: "global",
+        execute: () => (onOpenAiSettings ? onOpenAiSettings() : openRightDock("ai")),
+      },
+      {
+        id: "prefs.openAdvanced",
+        title: "高级与实验功能设置",
+        description: "管理本机工具实时连接、SubD/TPMS 实验轨道与偏好重置。",
+        category: "设置",
+        ribbonPath: "文件 › 设置",
+        keywords: ["advanced", "experimental", "subd", "tpms", "live", "attach", "高级", "实验", "连接"],
+        icon: "settings",
+        scope: "global",
+        execute: () => (onOpenSettings ? onOpenSettings("advanced") : onOpenFileBackstage()),
+      },
+      {
+        id: "prefs.openAbout",
+        title: "软件更新与关于",
+        description: "查看当前运行环境、软件版本并检查桌面端自动更新。",
+        category: "设置",
+        ribbonPath: "文件 › 设置",
+        keywords: ["about", "update", "version", "更新", "版本", "关于"],
+        icon: "info",
+        scope: "global",
+        execute: () => (onOpenSettings ? onOpenSettings("about") : onOpenFileBackstage()),
+      },
+      {
+        id: "prefs.openPrivacy",
+        title: "隐私与诊断设置",
+        description: "控制使用习惯统计、崩溃报告、离线/内网运行模式与诊断包导出。",
+        category: "设置",
+        ribbonPath: "文件 › 设置",
+        keywords: ["privacy", "telemetry", "diagnostics", "logs", "airgapped", "隐私", "诊断", "遥测", "日志"],
+        icon: "shieldCheck",
+        scope: "global",
+        execute: () => (onOpenSettings ? onOpenSettings("privacy") : onOpenFileBackstage()),
+      },
+      {
         id: "command.openPalette",
-        title: "打开 Command Finder 命令查找器",
+        title: "搜索命令与模型特征",
         category: "工具",
-        ribbonPath: "标题栏 › Command Finder",
-        keywords: ["palette", "finder", "search", "命令"],
+        ribbonPath: "标题栏 › 搜索",
+        keywords: ["palette", "finder", "search", "命令", "搜索"],
         icon: "command",
         shortcut: "Ctrl+K",
         scope: "global",
         execute: () => setPaletteOpen(true),
       },
       {
-        id: "help.shortcuts",
-        title: "快捷键与命令行速查",
+        id: "help.quickstart",
+        title: "新手快速上手向导…",
+        description: "3 步配置鼠标习惯、内置 AI 副驾或外部 AI (MCP) 实时协同。",
         category: "帮助",
-        ribbonPath: "工具与代码 › 命令与帮助",
-        keywords: ["help", "shortcut", "hotkey", "帮助"],
+        ribbonPath: "文件 › 设置",
+        keywords: ["quickstart", "guide", "beginner", "tutorial", "新手", "向导", "上手", "教程"],
+        icon: "sparkles",
+        scope: "global",
+        execute: () => onOpenQuickStart?.(),
+      },
+      {
+        id: "help.shortcuts",
+        title: "快捷键与命令行指南",
+        category: "帮助",
+        ribbonPath: "文件 › 设置",
+        keywords: ["help", "shortcut", "hotkey", "帮助", "快捷键"],
         icon: "keyboard",
         shortcut: "?",
         scope: "viewport",
@@ -1613,6 +1970,7 @@ export function useWorkbenchCommands({
     [
       activeDashboard,
       applyLayoutPreset,
+      backendKind,
       displayState.isolatedIds,
       experimentalEnabled,
       handleApplyQuickFeature,
@@ -1631,7 +1989,10 @@ export function useWorkbenchCommands({
       handleToggleEntityTranslucent,
       handleToggleProjection,
       handleUndo,
+      hasAssemblyView,
+      documentKind,
       isAssembly,
+      layoutPrefs.inspectorDockSide,
       layoutPrefs.leftOpen,
       layoutPrefs.rightOpen,
       layoutPrefs.theme,
@@ -1639,10 +2000,22 @@ export function useWorkbenchCommands({
       notify,
       onCancelFeatureDashboard,
       onConfirmFeatureDashboard,
+      dashboardValidationError,
+      graphIr,
       onOpenFeatureDashboard,
       onOpenFileBackstage,
+      onOpenAppearance,
+      onOpenSettings,
+      onOpenAiSettings,
+      onOpenQuickStart,
       onOpenInlineAi,
+      onOpenProfileImport,
+      onOpenAssetImport,
+      onOpenExportModal,
+      onNewPart,
+      onNewAssembly,
       onRegenerateModel,
+      onQuickVerify,
       onSketchQuickAdd,
       openLeftDock,
       openRightDock,
@@ -1664,6 +2037,20 @@ export function useWorkbenchCommands({
     ],
   );
 
+  const activeShortcutOverrides = useMemo(
+    () => resolveShortcutOverrides(defaultCommands, shortcutOverrides),
+    [defaultCommands, shortcutOverrides],
+  );
+  const commands = useMemo(() => defaultCommands.map((cmd) => (
+    Object.hasOwn(activeShortcutOverrides, cmd.id)
+      ? { ...cmd, shortcut: activeShortcutOverrides[cmd.id] || undefined }
+      : cmd
+  )), [activeShortcutOverrides, defaultCommands]);
+  const radialMenuSlots = useMemo(
+    () => resolveRadialMenuSlots(radialMenuOverrides, defaultCommands),
+    [radialMenuOverrides, defaultCommands],
+  );
+
   const commandMap = useMemo(() => {
     const map = new Map<string, CommandDefinition>();
     for (const cmd of commands) map.set(cmd.id, cmd);
@@ -1671,10 +2058,12 @@ export function useWorkbenchCommands({
   }, [commands]);
 
   const executeCommand = useCallback(
-    (commandId: string, args?: unknown) => {
+    (commandId: string, args?: unknown, source: CommandSource = "ui") => {
       const cmd = commandMap.get(commandId);
       if (!cmd) return;
-      if (!isCommandEnabled(cmd, commandContext)) {
+      const enabled = isCommandEnabled(cmd, commandContext);
+      onCommandExecuted?.({ commandId, source, enabled });
+      if (!enabled) {
         const reason = cmd.disabledReason?.(commandContext);
         if (reason) {
           notify({ level: "warning", title: `${cmd.title}暂不可用`, detail: reason, source: "命令" });
@@ -1683,44 +2072,20 @@ export function useWorkbenchCommands({
       }
       void cmd.execute(args);
     },
-    [commandContext, commandMap, notify],
+    [commandContext, commandMap, notify, onCommandExecuted],
   );
 
   // Global keyboard shortcut dispatcher (scope-aware + secondary industrial aliases)
   useEffect(() => {
     const handleKeyDown = (event: KeyboardEvent) => {
-      if (event.key === "F1") {
-        event.preventDefault();
-        setPaletteOpen(true);
-        return;
-      }
+      if (event.defaultPrevented || event.isComposing || event.getModifierState("AltGraph")) return;
       const inEditable = isEditableElement(event.target);
 
-      // Secondary industrial CAD aliases: Ctrl+Shift+Z (Redo), Ctrl+F / 0 (Fit), N (Normal To), Y/Shift+Y (Hide/Show), Alt+L (Left Dock)
-      if (!inEditable) {
-        if ((event.ctrlKey || event.metaKey) && event.shiftKey && event.key.toLowerCase() === "z") {
+      for (const [id, shortcut, allowEditable] of DEFAULT_SHORTCUT_ALIASES) {
+        if ((inEditable && !allowEditable) || Object.hasOwn(activeShortcutOverrides, id)) continue;
+        if (matchesKeyboardEvent(shortcut, event)) {
           event.preventDefault();
-          executeCommand("edit.redo");
-          return;
-        }
-        if (((event.ctrlKey || event.metaKey) && !event.shiftKey && event.key.toLowerCase() === "f") || (!event.ctrlKey && !event.metaKey && !event.altKey && event.key === "0")) {
-          event.preventDefault();
-          executeCommand("view.fit");
-          return;
-        }
-        if (!event.ctrlKey && !event.metaKey && !event.altKey && event.key.toLowerCase() === "n") {
-          event.preventDefault();
-          executeCommand("view.normalTo");
-          return;
-        }
-        if (!event.ctrlKey && !event.metaKey && !event.altKey && event.key.toLowerCase() === "y") {
-          event.preventDefault();
-          executeCommand(event.shiftKey ? "display.showAll" : "display.hideSelected");
-          return;
-        }
-        if (!event.ctrlKey && !event.metaKey && event.altKey && event.key.toLowerCase() === "l") {
-          event.preventDefault();
-          executeCommand("layout.toggleLeft");
+          executeCommand(id, undefined, "shortcut");
           return;
         }
       }
@@ -1729,16 +2094,17 @@ export function useWorkbenchCommands({
         if (!cmd.shortcut) continue;
         if (inEditable && cmd.scope !== "global") continue;
         if (inEditable && (cmd.id === "edit.undo" || cmd.id === "edit.redo")) continue;
+        if (inEditable && Object.hasOwn(activeShortcutOverrides, cmd.id) && !event.ctrlKey && !event.metaKey) continue;
         if (matchesKeyboardEvent(cmd.shortcut, event)) {
           event.preventDefault();
-          executeCommand(cmd.id);
+          executeCommand(cmd.id, undefined, "shortcut");
           return;
         }
       }
     };
     window.addEventListener("keydown", handleKeyDown);
     return () => window.removeEventListener("keydown", handleKeyDown);
-  }, [commands, executeCommand]);
+  }, [activeShortcutOverrides, commands, executeCommand]);
 
   const handleSubmitCommandLine = useCallback(
     (raw: string) => {
@@ -1754,60 +2120,65 @@ export function useWorkbenchCommands({
         openRightDock("ai");
         void handleAiGenerate(parsed.prompt, selectedMaterial.id, "CNC_3AXIS_MILLING", {
           mode: parsed.mode,
-          llm: { provider: "auto" },
+          llm: buildActiveLlmConfig(),
         });
         return;
       }
-      executeCommand(parsed.commandId, parsed.args);
+      executeCommand(parsed.commandId, parsed.args, "cmdline");
     },
-    [executeCommand, handleAiGenerate, notify, openRightDock, selectedMaterial.id, setAiGenMode],
+    [buildActiveLlmConfig, executeCommand, handleAiGenerate, notify, openRightDock, selectedMaterial.id, setAiGenMode],
   );
 
   const contextMenuItems: readonly ContextMenuItem[] = useMemo(() => {
+    const commandItem = (id: string, item: Omit<ContextMenuItem, "shortcut" | "onSelect">): ContextMenuItem => ({
+      ...item,
+      shortcut: commandMap.get(id)?.shortcut,
+      onSelect: () => executeCommand(id, undefined, "context_menu"),
+    });
     if (selectedTarget?.kind === "face") {
       return [
-        { id: "ctx-sketch", label: "在此面新建草图", icon: "sketch", shortcut: "S", onSelect: () => executeCommand("model.sketch") },
-        { id: "ctx-hole", label: "在此面添加孔 / 标准孔…", icon: "throughHole", shortcut: "H", onSelect: () => executeCommand("model.throughHole") },
-        { id: "ctx-shell", label: "以此面为开口抽壳…", icon: "shell", shortcut: "L", onSelect: () => executeCommand("model.shell") },
-        { id: "ctx-direct", label: "同步偏移 / 移动此面…", icon: "directEdit", shortcut: "D", onSelect: () => executeCommand("model.directEdit") },
-        { id: "ctx-normal", label: "正视于此面 (Normal To)", icon: "normalTo", shortcut: "F8", separatorBefore: true, onSelect: () => executeCommand("view.normalTo") },
-        { id: "ctx-hide", label: "隐藏选中对象", icon: "eyeOff", shortcut: "Y", onSelect: () => executeCommand("display.hideSelected") },
-        { id: "ctx-trans", label: "切换半透明", icon: "translucent", shortcut: "T", onSelect: () => executeCommand("display.toggleTranslucent") },
-        { id: "ctx-isolate", label: "孤立选中对象", icon: "isolate", shortcut: "I", onSelect: () => executeCommand("display.isolate") },
-        { id: "ctx-tag", label: "添加语义拓扑标签…", icon: "tag", separatorBefore: true, onSelect: () => executeCommand("annotate.tagTopology") },
-        { id: "ctx-mface", label: "测量面间距", icon: "measureFace", shortcut: "Shift+M", onSelect: () => executeCommand("inspect.measureFace") },
-        { id: "ctx-src", label: "定位 KCL 源码行", icon: "code", shortcut: "F12", onSelect: () => executeCommand("source.focusSelection") },
-        { id: "ctx-ai", label: "AI 内联修改此面…", icon: "sparkles", shortcut: "Alt+A", onSelect: () => executeCommand("ai.inlinePrompt") },
-        { id: "ctx-clear", label: "清除选择", icon: "close", shortcut: "Esc", separatorBefore: true, onSelect: () => executeCommand("selection.clear") },
+        commandItem("model.sketch", { id: "ctx-sketch", label: "在此面新建草图", icon: "sketch" }),
+        commandItem("model.throughHole", { id: "ctx-hole", label: "在此面添加孔 / 标准孔…", icon: "throughHole" }),
+        commandItem("model.shell", { id: "ctx-shell", label: "以此面为开口抽壳…", icon: "shell" }),
+        commandItem("model.directEdit", { id: "ctx-direct", label: "同步偏移 / 移动此面…", icon: "directEdit" }),
+        commandItem("view.normalTo", { id: "ctx-normal", label: "正视于此面 (Normal To)", icon: "normalTo", separatorBefore: true }),
+        commandItem("display.hideSelected", { id: "ctx-hide", label: "隐藏选中对象", icon: "eyeOff" }),
+        commandItem("display.toggleTranslucent", { id: "ctx-trans", label: "切换半透明", icon: "translucent" }),
+        commandItem("display.isolate", { id: "ctx-isolate", label: "孤立选中对象", icon: "isolate" }),
+        commandItem("annotate.tagTopology", { id: "ctx-tag", label: "添加语义拓扑标签…", icon: "tag", separatorBefore: true }),
+        commandItem("inspect.measureFace", { id: "ctx-mface", label: "测量面间距", icon: "measureFace" }),
+        commandItem("source.focusSelection", { id: "ctx-src", label: "定位 KCL 源码行", icon: "code" }),
+        commandItem("ai.inlinePrompt", { id: "ctx-ai", label: "AI 内联修改此面…", icon: "sparkles" }),
+        commandItem("selection.clear", { id: "ctx-clear", label: "清除选择", icon: "close", separatorBefore: true }),
       ];
     }
     if (selectedTarget?.kind === "edge") {
       return [
-        { id: "ctx-fillet", label: "边缘圆角…", icon: "fillet", shortcut: "F", onSelect: () => executeCommand("model.filletEdges") },
-        { id: "ctx-chamfer", label: "边缘倒角…", icon: "chamfer", shortcut: "C", onSelect: () => executeCommand("model.chamferEdges") },
-        { id: "ctx-isolate", label: "孤立选中对象", icon: "isolate", shortcut: "I", separatorBefore: true, onSelect: () => executeCommand("display.isolate") },
-        { id: "ctx-mcircle", label: "测量圆心距", icon: "measureCircle", shortcut: "M", separatorBefore: true, onSelect: () => executeCommand("inspect.measureCircle") },
-        { id: "ctx-src", label: "定位 KCL 源码行", icon: "code", shortcut: "F12", onSelect: () => executeCommand("source.focusSelection") },
-        { id: "ctx-ai", label: "AI 内联修改此边…", icon: "sparkles", shortcut: "Alt+A", onSelect: () => executeCommand("ai.inlinePrompt") },
-        { id: "ctx-clear", label: "清除选择", icon: "close", shortcut: "Esc", separatorBefore: true, onSelect: () => executeCommand("selection.clear") },
+        commandItem("model.filletEdges", { id: "ctx-fillet", label: "边缘圆角…", icon: "fillet" }),
+        commandItem("model.chamferEdges", { id: "ctx-chamfer", label: "边缘倒角…", icon: "chamfer" }),
+        commandItem("display.isolate", { id: "ctx-isolate", label: "孤立选中对象", icon: "isolate", separatorBefore: true }),
+        commandItem("inspect.measureCircle", { id: "ctx-mcircle", label: "测量圆心距", icon: "measureCircle", separatorBefore: true }),
+        commandItem("source.focusSelection", { id: "ctx-src", label: "定位 KCL 源码行", icon: "code" }),
+        commandItem("ai.inlinePrompt", { id: "ctx-ai", label: "AI 内联修改此边…", icon: "sparkles" }),
+        commandItem("selection.clear", { id: "ctx-clear", label: "清除选择", icon: "close", separatorBefore: true }),
       ];
     }
     return [
-      { id: "ctx-fit", label: "适应窗口 (Zoom to Fit)", icon: "fitView", shortcut: "Home", onSelect: () => executeCommand("view.fit") },
-      { id: "ctx-proj", label: displayState.projection === "orthographic" ? "切换为透视投影" : "切换为正交投影", icon: "perspective", shortcut: "P", onSelect: () => executeCommand("display.toggleProjection") },
+      commandItem("view.fit", { id: "ctx-fit", label: "适应窗口 (Zoom to Fit)", icon: "fitView" }),
+      commandItem("display.toggleProjection", { id: "ctx-proj", label: displayState.projection === "orthographic" ? "切换为透视投影" : "切换为正交投影", icon: "perspective" }),
       ...(hasActiveDisplayOverrides(displayState)
-        ? [{ id: "ctx-showall", label: "显示全部对象", icon: "eye" as const, shortcut: "Shift+Y", onSelect: () => executeCommand("display.showAll") }]
+        ? [commandItem("display.showAll", { id: "ctx-showall", label: "显示全部对象", icon: "eye" })]
         : []),
-      { id: "ctx-iso", label: "等轴测视角", icon: "viewIso", shortcut: "1", separatorBefore: true, onSelect: () => executeCommand("view.preset.iso") },
-      { id: "ctx-top", label: "俯视视角", icon: "viewTop", shortcut: "2", onSelect: () => executeCommand("view.preset.top") },
-      { id: "ctx-front", label: "主视视角", icon: "viewFront", shortcut: "3", onSelect: () => executeCommand("view.preset.front") },
-      { id: "ctx-right", label: "右视视角", icon: "viewRight", shortcut: "4", onSelect: () => executeCommand("view.preset.right") },
-      { id: "ctx-sketch", label: "新建 2D 草图", icon: "sketch", shortcut: "S", separatorBefore: true, onSelect: () => executeCommand("model.sketch") },
-      { id: "ctx-sec", label: "切换实时剖切", icon: "sectionCut", shortcut: "X", onSelect: () => executeCommand("view.toggleSectionCut") },
-      { id: "ctx-ai", label: "视口内联 AI 指令…", icon: "sparkles", shortcut: "Alt+A", separatorBefore: true, onSelect: () => executeCommand("ai.inlinePrompt") },
-      { id: "ctx-palette", label: "打开 Command Finder…", icon: "command", shortcut: "Ctrl+K", onSelect: () => executeCommand("command.openPalette") },
+      commandItem("view.preset.iso", { id: "ctx-iso", label: "等轴测视角", icon: "viewIso", separatorBefore: true }),
+      commandItem("view.preset.top", { id: "ctx-top", label: "俯视视角", icon: "viewTop" }),
+      commandItem("view.preset.front", { id: "ctx-front", label: "主视视角", icon: "viewFront" }),
+      commandItem("view.preset.right", { id: "ctx-right", label: "右视视角", icon: "viewRight" }),
+      commandItem("model.sketch", { id: "ctx-sketch", label: "新建 2D 草图", icon: "sketch", separatorBefore: true }),
+      commandItem("view.toggleSectionCut", { id: "ctx-sec", label: "切换实时剖切", icon: "sectionCut" }),
+      commandItem("ai.inlinePrompt", { id: "ctx-ai", label: "让 AI 修改模型…", icon: "sparkles", separatorBefore: true }),
+      commandItem("command.openPalette", { id: "ctx-palette", label: "搜索命令或特征…", icon: "command" }),
     ];
-  }, [displayState, executeCommand, selectedTarget]);
+  }, [commandMap, displayState, executeCommand, selectedTarget]);
 
   const handleViewportContextMenu = useCallback((event: ReactMouseEvent<HTMLCanvasElement>) => {
     setContextMenuPos({ x: event.clientX, y: event.clientY });
@@ -1815,7 +2186,9 @@ export function useWorkbenchCommands({
 
   return {
     commandContext,
+    defaultCommands,
     commands,
+    radialMenuSlots,
     commandMap,
     executeCommand,
     handleSubmitCommandLine,
@@ -1830,5 +2203,6 @@ export function useWorkbenchCommands({
     contextMenuPos,
     setContextMenuPos,
     aiExternalPrompt,
+    setAiExternalPrompt,
   };
 }

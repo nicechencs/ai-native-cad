@@ -21,8 +21,25 @@ export interface StudioTraceLogEntry {
 
 export interface StudioServerOptions {
   readonly workspaceRoot?: string;
+  readonly telemetryDir?: string;
+  readonly logDir?: string;
+  readonly env?: Readonly<Record<string, string | undefined>>;
+  readonly telemetryCliRunner?: (
+    cliBin: string,
+    args: readonly string[],
+    options?: {
+      readonly env?: Record<string, string | undefined>;
+      readonly maxBuffer?: number;
+      readonly timeout?: number;
+      readonly signal?: AbortSignal;
+    },
+  ) => Promise<{ readonly stdout?: string; readonly stderr?: string }>;
   readonly sessions?: readonly unknown[];
-  readonly projectCliRunner?: (args: readonly string[], json: boolean) => Promise<unknown>;
+  readonly projectCliRunner?: (
+    args: readonly string[],
+    json: boolean,
+    options?: { readonly signal?: AbortSignal },
+  ) => Promise<unknown>;
   readonly mcpToolRunner?: (options: {
     readonly workspaceRoot: string;
     readonly projectPath: string;
@@ -82,6 +99,11 @@ export function enrichEditHandles(
   source: string,
   handles: readonly EditHandle[],
 ): EditHandle[];
+export function enrichCm2eEnvelopeHandles(
+  envelopeBuf: Buffer,
+  source: string,
+  traceId?: string | null,
+): Buffer;
 export function resolveSubprocessLlmEnv(
   baseEnv: Readonly<Record<string, string | undefined>>,
   provider: string,
@@ -104,6 +126,7 @@ export function buildAgentCliArgs(options: {
   readonly previewBranch?: string;
   readonly contextAsset?: string;
   readonly existingKclPath?: string;
+  readonly imagePaths?: readonly string[];
   readonly llm?: AgentLlmOptions;
   readonly includeDrawings?: boolean;
   readonly progressStderr?: boolean;

@@ -1,4 +1,13 @@
+import {
+  lookupEdgeRecord,
+  lookupFaceRecord,
+  restoreWorldPositionMm,
+  type DecodedCompactScene,
+  type ResolvedEdgeRecord,
+  type ResolvedFaceRecord,
+} from "../sync/cms2Decoder.ts";
 import type { FaceMesh, SceneMeshPayload, TopoEdge, Vec3 } from "../types/scene.ts";
+import type { Cms2PickResult } from "./cms2WebgpuRenderer.ts";
 import { normalizePolyline } from "./studioHelpers.ts";
 
 export type MeasurementMode = "circle" | "face";
@@ -13,6 +22,8 @@ export interface CirclePick extends MeasuredPoint {
 export interface PlanePick extends MeasuredPoint {
   readonly face: FaceMesh;
   readonly normal: Vec3;
+  readonly instanceIndex?: number;
+  readonly faceSlotId?: number;
 }
 
 export interface DistanceMeasurement {
@@ -161,7 +172,10 @@ function coversCircle(loop: readonly Vec3[], circle: NonNullable<ReturnType<type
   return Math.abs(Math.abs(sweep) - 2 * Math.PI) < 1e-5;
 }
 
-export function collectCircles(scene: SceneMeshPayload): readonly CirclePick[] {
+export function collectCircles(
+  scene: SceneMeshPayload,
+  compactScene?: DecodedCompactScene | null,
+): readonly CirclePick[] {
   const tolerance = 1e-6 / MM_PER_UNIT[scene.units];
   const circles: CirclePick[] = [];
   const append = (
@@ -175,6 +189,28 @@ export function collectCircles(scene: SceneMeshPayload): readonly CirclePick[] {
     const points = recovered ? [...polyline, polyline[0]] : polyline;
     circles.push({ point: circle.point, radius: circle.radius, polyline: points, componentId });
   };
+  if (compactScene && (hasLazySceneMeshGetter(scene, "edges") || hasLazySceneMeshGetter(scene, "faces"))) {
+    for (let instanceIndex = 0; instanceIndex < compactScene.instances.length; instanceIndex += 1) {
+      const instance = compactScene.instances[instanceIndex];
+      const proto = compactScene.prototypes[instance.prototype_index];
+      if (!proto) continue;
+      for (let edgeSlotId = 0; edgeSlotId < proto.edge_table.length; edgeSlotId += 1) {
+        const edgeMeta = proto.edge_table[edgeSlotId];
+        if (edgeMeta.curve_type !== "circle" && edgeMeta.curve_type !== "arc") continue;
+        const resolved = lookupEdgeRecord(compactScene, instanceIndex, edgeSlotId);
+        if (!resolved) continue;
+        const edge = buildWorldEdgeFromCms2(resolved);
+        const polyline = normalizePolyline(edge.polyline);
+        const points = edge.curve_type === "circle" && polyline.length >= 3 &&
+          length(sub(polyline[0], polyline.at(-1)!)) > tolerance ? [...polyline, polyline[0]] : polyline;
+        append(points, edge.component_id, false);
+      }
+    }
+    return circles;
+  }
+  if (hasLazySceneMeshGetter(scene, "edges") || hasLazySceneMeshGetter(scene, "faces")) {
+    return circles;
+  }
   for (const edge of scene.edges) {
     if (edge.curve_type !== "circle" && edge.curve_type !== "arc") continue;
     const polyline = normalizePolyline(edge.polyline);
@@ -218,6 +254,211 @@ export function makePlanePick(face: FaceMesh, point: Vec3, units: SceneMeshPaylo
     face, normal, componentId: face.component_id,
     point: sub(point, scale(normal, dot(sub(point, origin), normal))),
   };
+}
+
+function rotateVectorDeg(rotationDeg: Vec3, v: readonly [number, number, number]): [number, number, number] {
+  const degToRad = Math.PI / 180;
+  const rx = rotationDeg[0] * degToRad;
+  const ry = rotationDeg[1] * degToRad;
+  const rz = rotationDeg[2] * degToRad;
+  const sx = Math.sin(rx), cx = Math.cos(rx);
+  const sy = Math.sin(ry), cy = Math.cos(ry);
+  const sz = Math.sin(rz), cz = Math.cos(rz);
+  return [
+    (cz * cy) * v[0] + (cz * sy * sx - sz * cx) * v[1] + (cz * sy * cx + sz * sx) * v[2],
+    (sz * cy) * v[0] + (sz * sy * sx + cz * cx) * v[1] + (sz * sy * cx - cz * sx) * v[2],
+    (-sy) * v[0] + (cy * sx) * v[1] + (cy * cx) * v[2],
+  ];
+}
+
+/**
+ * Materializes a single analytic world-space `FaceMesh` from a `ResolvedFaceRecord`
+ * using full `f64` rigid-body restoration without expanding the entire scene.
+ */
+export function buildAnalyticFaceMeshFromCms2(resolved: ResolvedFaceRecord): FaceMesh {
+  const { prototype, instance, face } = resolved;
+  const vertices = new Float64Array(face.vertex_count * 3);
+  const normals = new Float64Array(face.vertex_count * 3);
+  for (let v = 0; v < face.vertex_count; v += 1) {
+    const src = (face.vertex_begin + v) * 8;
+    const dst = v * 3;
+    const [wx, wy, wz] = restoreWorldPositionMm(prototype, instance, [
+      prototype.vertexData[src],
+      prototype.vertexData[src + 1],
+      prototype.vertexData[src + 2],
+    ]);
+    vertices[dst] = wx;
+    vertices[dst + 1] = wy;
+    vertices[dst + 2] = wz;
+
+    const [nx, ny, nz] = rotateVectorDeg(instance.rotation_deg, [
+      prototype.vertexData[src + 4],
+      prototype.vertexData[src + 5],
+      prototype.vertexData[src + 6],
+    ]);
+    const nLen = Math.hypot(nx, ny, nz) || 1;
+    normals[dst] = nx / nLen;
+    normals[dst + 1] = ny / nLen;
+    normals[dst + 2] = nz / nLen;
+  }
+
+  const indices = new Uint32Array(face.index_count);
+  for (let k = 0; k < face.index_count; k += 1) {
+    const absIdx = prototype.indices[face.index_begin + k];
+    indices[k] = absIdx >= face.vertex_begin ? absIdx - face.vertex_begin : 0;
+  }
+
+  const componentId = instance.component_id ?? undefined;
+  return {
+    face_id: face.face_id,
+    surface_type: face.surface_type,
+    vertices,
+    normals,
+    indices,
+    provenance_tags: face.provenance_tags,
+    exact_interface: face.exact_interface,
+    ...(componentId !== undefined ? { component_id: componentId } : {}),
+    part_name: prototype.part_name,
+    ast_span: face.ast_span,
+  };
+}
+
+/**
+ * Materializes a single world-space `TopoEdge` (with `Float64Array` polyline)
+ * from a `ResolvedEdgeRecord` using full `f64` rigid-body restoration.
+ */
+export function buildWorldEdgeFromCms2(resolved: ResolvedEdgeRecord): TopoEdge {
+  const { prototype, instance, edge } = resolved;
+  const segCount = edge.segment_count;
+  const polyline = new Float64Array(segCount > 0 ? (segCount + 1) * 3 : 0);
+  if (segCount > 0) {
+    const firstSrc = edge.segment_begin * 8;
+    const [ax, ay, az] = restoreWorldPositionMm(prototype, instance, [
+      prototype.edgeData[firstSrc],
+      prototype.edgeData[firstSrc + 1],
+      prototype.edgeData[firstSrc + 2],
+    ]);
+    polyline[0] = ax;
+    polyline[1] = ay;
+    polyline[2] = az;
+
+    for (let s = 0; s < segCount; s += 1) {
+      const src = (edge.segment_begin + s) * 8;
+      const [bx, by, bz] = restoreWorldPositionMm(prototype, instance, [
+        prototype.edgeData[src + 4],
+        prototype.edgeData[src + 5],
+        prototype.edgeData[src + 6],
+      ]);
+      const dst = (s + 1) * 3;
+      polyline[dst] = bx;
+      polyline[dst + 1] = by;
+      polyline[dst + 2] = bz;
+    }
+  }
+  const componentId = instance.component_id ?? undefined;
+  return {
+    edge_id: edge.edge_id,
+    curve_type: edge.curve_type,
+    polyline,
+    provenance_tags: edge.provenance_tags,
+    ...(componentId !== undefined ? { component_id: componentId } : {}),
+    ast_span: edge.ast_span,
+  };
+}
+
+/** Returns true when a lazy CMS2 `SceneMeshPayload` still holds an unexpanded getter for `prop`. */
+export function hasLazySceneMeshGetter(
+  sceneMesh: SceneMeshPayload | null | undefined,
+  prop: "faces" | "edges",
+): boolean {
+  return Boolean(sceneMesh && typeof Object.getOwnPropertyDescriptor(sceneMesh, prop)?.get === "function");
+}
+
+/**
+ * Maps a GPU `Cms2PickResult` face hit via `lookupFaceRecord` + instance rigid transform
+ * directly into an exact `f64` analytic `PlanePick` without CPU triangle projection.
+ */
+export function makePlanePickFromCms2Hit(
+  scene: DecodedCompactScene,
+  hit: Cms2PickResult,
+  sceneMesh?: SceneMeshPayload,
+): PlanePick | null {
+  if (hit.kind !== "face" || hit.faceSlotId == null) return null;
+  const resolved = lookupFaceRecord(scene, hit.instanceIndex, hit.faceSlotId);
+  if (!resolved || resolved.face.surface_type !== "plane") return null;
+
+  const origin = resolved.planeOriginWorldMm;
+  const rawNormal = resolved.planeNormalWorld;
+  const nLen = length(rawNormal);
+  if (!Number.isFinite(nLen) || nLen < 1e-6) return null;
+  const normal = scale(rawNormal, 1 / nLen);
+
+  const componentId = resolved.instance.component_id ?? undefined;
+  const matchedFace =
+    sceneMesh && !hasLazySceneMeshGetter(sceneMesh, "faces")
+      ? sceneMesh.faces.find(
+          (item) =>
+            item.face_id === resolved.face.face_id &&
+            (componentId === undefined || item.component_id === componentId),
+        )
+      : undefined;
+  const face = matchedFace ?? buildAnalyticFaceMeshFromCms2(resolved);
+
+  if (!resolved.face.is_exact_analytic && face.vertices.length >= 9) {
+    const tolerance = 1e-4;
+    for (const index of new Set(face.indices)) {
+      if (!(Math.abs(dot(sub(vertex(face, index), origin), normal)) <= tolerance)) return null;
+    }
+  }
+
+  const clickPoint: Vec3 = hit.worldPointMm.every(Number.isFinite) ? hit.worldPointMm : origin;
+  return {
+    face,
+    normal,
+    componentId,
+    point: sub(clickPoint, scale(normal, dot(sub(clickPoint, origin), normal))),
+    instanceIndex: resolved.instanceIndex,
+    faceSlotId: resolved.faceSlotId,
+  };
+}
+
+/**
+ * Maps a GPU `Cms2PickResult` edge hit via `lookupEdgeRecord` + instance rigid transform
+ * into a world-space `TopoEdge` and optional `CirclePick` when the edge is circular/arc.
+ */
+export function makeCirclePickFromCms2Hit(
+  scene: DecodedCompactScene,
+  hit: Cms2PickResult,
+  units: SceneMeshPayload["units"] = "mm",
+): CirclePick | null {
+  if (hit.kind !== "edge" || hit.edgeSlotId == null) return null;
+  const resolved = lookupEdgeRecord(scene, hit.instanceIndex, hit.edgeSlotId);
+  if (!resolved) return null;
+  const { edge } = resolved;
+  if (edge.curve_type !== "circle" && edge.curve_type !== "arc") return null;
+
+  const worldEdge = buildWorldEdgeFromCms2(resolved);
+  const tolerance = 1e-6 / MM_PER_UNIT[units];
+  const polyline = normalizePolyline(worldEdge.polyline);
+  const points = edge.curve_type === "circle" && polyline.length >= 3 &&
+    length(sub(polyline[0], polyline.at(-1)!)) > tolerance ? [...polyline, polyline[0]] : polyline;
+  const circle = fitCircle(points, tolerance);
+  if (!circle) return null;
+  return {
+    point: circle.point,
+    radius: circle.radius,
+    polyline: points,
+    componentId: worldEdge.component_id,
+  };
+}
+
+/** Returns true when two `PlanePick`s refer to the exact same face instance. */
+export function isSamePlanePick(a: PlanePick | null | undefined, b: PlanePick | null | undefined): boolean {
+  if (!a || !b) return false;
+  if (a.instanceIndex !== undefined && b.instanceIndex !== undefined) {
+    return a.instanceIndex === b.instanceIndex && a.faceSlotId === b.faceSlotId;
+  }
+  return a.face === b.face;
 }
 
 export function measurePlanes(a: PlanePick, b: PlanePick, units: SceneMeshPayload["units"]): DistanceMeasurement | null {

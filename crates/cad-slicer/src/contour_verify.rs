@@ -8,7 +8,7 @@
 //! - strictly free of self-intersections and cross-contour intersections,
 //!   accelerated via 2D uniform-grid spatial binning.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 use crate::{ContourLoop, SliceLayer, SliceStack};
 
@@ -282,79 +282,148 @@ fn check_segment_intersections(
     let cell_size = (avg_span * 2.0).max(1e-6);
 
     let mut bins: HashMap<(i64, i64), Vec<usize>> = HashMap::new();
+    let mut overflow_segments = Vec::new();
+    let mut last_tested_with = vec![usize::MAX; segments.len()];
+    let grid_point = |[x, y]: [f64; 2]| {
+        [
+            (x - global_min_x) / cell_size,
+            (y - global_min_y) / cell_size,
+        ]
+    };
     for (idx, seg) in segments.iter().enumerate() {
-        let x0 = ((seg.min_x - global_min_x) / cell_size).floor() as i64;
-        let x1 = ((seg.max_x - global_min_x) / cell_size).floor() as i64;
-        let y0 = ((seg.min_y - global_min_y) / cell_size).floor() as i64;
-        let y1 = ((seg.max_y - global_min_y) / cell_size).floor() as i64;
-        // Guard against an unusually long edge spanning too many bins.
-        let dx = (x1 - x0).clamp(0, 64);
-        let dy = (y1 - y0).clamp(0, 64);
-        for gx in x0..=(x0 + dx) {
-            for gy in y0..=(y0 + dy) {
-                bins.entry((gx, gy)).or_default().push(idx);
+        let mut check_pair = |other| {
+            check_segment_pair(layer_index, segments[other], *seg, eps, violations);
+        };
+        let rasterized = visit_segment_cells(grid_point(seg.a), grid_point(seg.b), |cell| {
+            let bucket = bins.entry(cell).or_default();
+            // Overlapping neighbor rings can visit the same cell more than once.
+            if bucket.last() == Some(&idx) {
+                return;
             }
+            for &other in bucket.iter() {
+                if last_tested_with[other] != idx {
+                    last_tested_with[other] = idx;
+                    check_pair(other);
+                }
+            }
+            bucket.push(idx);
+        });
+        if rasterized {
+            for &other in &overflow_segments {
+                check_pair(other);
+            }
+        } else {
+            // Later segments will check this edge through the overflow list.
+            for other in 0..idx {
+                check_pair(other);
+            }
+            overflow_segments.push(idx);
+        }
+    }
+}
+
+fn visit_segment_cells(p: [f64; 2], q: [f64; 2], mut visit: impl FnMut((i64, i64))) -> bool {
+    const MAX_CELL_STEPS: u64 = 65_536;
+    // Retain sub-cell precision and room for neighbor indices. Non-finite grid
+    // coordinates also use the pairwise fallback.
+    const MAX_GRID_COORD: f64 = (1_u64 << 48) as f64;
+    if p.into_iter()
+        .chain(q)
+        .any(|coord| !(0.0..MAX_GRID_COORD).contains(&coord))
+    {
+        return false;
+    }
+
+    let [mut x, mut y] = p.map(|coord| coord.floor() as i64);
+    let [end_x, end_y] = q.map(|coord| coord.floor() as i64);
+    if x.abs_diff(end_x) + y.abs_diff(end_y) > MAX_CELL_STEPS {
+        return false;
+    }
+
+    // The cell size is at least 32 * eps, so one ring covers the tolerance.
+    let mut visit_with_neighbors = |x, y| {
+        for gx in (x - 1)..=(x + 1) {
+            for gy in (y - 1)..=(y + 1) {
+                visit((gx, gy));
+            }
+        }
+    };
+    let step_x = (end_x - x).signum();
+    let step_y = (end_y - y).signum();
+    let next_crossing = |axis: usize, cell: i64, end, step: i64| {
+        if cell == end {
+            return f64::INFINITY;
+        }
+        let boundary = (cell + step.max(0)) as f64;
+        (boundary - p[axis]) / (q[axis] - p[axis])
+    };
+
+    loop {
+        visit_with_neighbors(x, y);
+        if x == end_x && y == end_y {
+            break;
+        }
+        let tx = next_crossing(0, x, end_x, step_x);
+        let ty = next_crossing(1, y, end_y, step_y);
+        if tx == ty {
+            // At a corner the supercover includes both side cells.
+            visit_with_neighbors(x + step_x, y);
+            visit_with_neighbors(x, y + step_y);
+        }
+        if tx <= ty {
+            x += step_x;
+        }
+        if ty <= tx {
+            y += step_y;
+        }
+    }
+    true
+}
+
+fn check_segment_pair(
+    layer_index: usize,
+    sa: SegEntry,
+    sb: SegEntry,
+    eps: f64,
+    violations: &mut Vec<ContourViolation>,
+) {
+    if sa.max_x + eps < sb.min_x
+        || sb.max_x + eps < sa.min_x
+        || sa.max_y + eps < sb.min_y
+        || sb.max_y + eps < sa.min_y
+    {
+        return;
+    }
+
+    let same_contour = sa.contour_index == sb.contour_index;
+    if same_contour {
+        let n = sa.contour_len;
+        if (sa.seg_index + 1) % n == sb.seg_index || (sb.seg_index + 1) % n == sa.seg_index {
+            return;
         }
     }
 
-    let mut tested_pairs: HashSet<(usize, usize)> = HashSet::new();
-    for bucket in bins.values() {
-        if bucket.len() < 2 {
-            continue;
-        }
-        for bi in 0..bucket.len() {
-            for bj in (bi + 1)..bucket.len() {
-                let i = bucket[bi].min(bucket[bj]);
-                let j = bucket[bi].max(bucket[bj]);
-                if !tested_pairs.insert((i, j)) {
-                    continue;
-                }
-                let sa = segments[i];
-                let sb = segments[j];
-
-                // Fast AABB reject.
-                if sa.max_x + eps < sb.min_x
-                    || sb.max_x + eps < sa.min_x
-                    || sa.max_y + eps < sb.min_y
-                    || sb.max_y + eps < sa.min_y
-                {
-                    continue;
-                }
-
-                // Skip adjacent edges within the same closed contour.
-                if sa.contour_index == sb.contour_index {
-                    let n = sa.contour_len;
-                    if (sa.seg_index + 1) % n == sb.seg_index
-                        || (sb.seg_index + 1) % n == sa.seg_index
-                    {
-                        continue;
-                    }
-                }
-
-                if segments_intersect(sa.a, sa.b, sb.a, sb.b, eps) {
-                    let (kind, other) = if sa.contour_index == sb.contour_index {
-                        (ContourViolationKind::SelfIntersection, None)
-                    } else {
-                        (
-                            ContourViolationKind::CrossContourIntersection,
-                            Some(sb.contour_index),
-                        )
-                    };
-                    violations.push(ContourViolation {
-                        layer_index,
-                        contour_index: sa.contour_index,
-                        other_contour_index: other,
-                        segment_a: sa.seg_index,
-                        segment_b: Some(sb.seg_index),
-                        kind,
-                        detail: format!(
-                            "segment ({}, {}) intersects segment ({}, {})",
-                            sa.contour_index, sa.seg_index, sb.contour_index, sb.seg_index
-                        ),
-                    });
-                }
-            }
-        }
+    if segments_intersect(sa.a, sa.b, sb.a, sb.b, eps) {
+        let (kind, other) = if same_contour {
+            (ContourViolationKind::SelfIntersection, None)
+        } else {
+            (
+                ContourViolationKind::CrossContourIntersection,
+                Some(sb.contour_index),
+            )
+        };
+        violations.push(ContourViolation {
+            layer_index,
+            contour_index: sa.contour_index,
+            other_contour_index: other,
+            segment_a: sa.seg_index,
+            segment_b: Some(sb.seg_index),
+            kind,
+            detail: format!(
+                "segment ({}, {}) intersects segment ({}, {})",
+                sa.contour_index, sa.seg_index, sb.contour_index, sb.seg_index
+            ),
+        });
     }
 }
 

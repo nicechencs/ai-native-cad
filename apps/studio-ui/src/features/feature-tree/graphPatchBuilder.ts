@@ -19,6 +19,7 @@ import type {
   PressureUnit,
   Quantity,
 } from "../../types/graphIr.ts";
+import { LENGTH_UNITS } from "../../types/schemaConstants.ts";
 
 export interface RollbackHighlightSummary {
   readonly failedNodeIds: string[];
@@ -26,7 +27,44 @@ export interface RollbackHighlightSummary {
   readonly suppressedNodeIds: string[];
 }
 
-const LENGTH_UNITS = new Set<LengthUnit>(["mm", "m", "in", "um", "cm"]);
+export interface FeatureRollbackState {
+  readonly beforeNodeId: string;
+  /** Features suppressed by the bar, not by the user. */
+  readonly suppressedNodeIds: readonly string[];
+}
+
+/** Move the rollback bar to a gap in the full history; null is the end of history. */
+export function buildFeatureRollbackPatch(
+  ordered: readonly IrNode[],
+  current: FeatureRollbackState | null,
+  beforeNodeId: string | null,
+): { readonly patch: GraphPatch; readonly featureRollback: FeatureRollbackState | null } {
+  const boundary = beforeNodeId === null ? ordered.length : ordered.findIndex((node) => node.id === beforeNodeId);
+  if (boundary < 0) throw new TypeError(`Cannot move rollback before missing node "${beforeNodeId}"`);
+  const owned = new Set(current?.suppressedNodeIds);
+  const suppressedNodeIds: string[] = [];
+  const suppress: PatchOp[] = [];
+  const restore: PatchOp[] = [];
+  ordered.forEach((node, index) => {
+    const isSuppressed = node.state.status === "suppressed";
+    if (index >= boundary) {
+      if (owned.has(node.id) || !isSuppressed) suppressedNodeIds.push(node.id);
+      if (!isSuppressed) suppress.push({ op: "set_node_state", value: { id: node.id, state: { status: "suppressed" } } });
+    } else if (owned.has(node.id) && isSuppressed) {
+      restore.push({ op: "set_node_state", value: { id: node.id, state: { status: "stale" } } });
+    }
+  });
+  return {
+    patch: {
+      patch_id: `feature-rollback:${beforeNodeId ?? "end"}`,
+      description: beforeNodeId === null ? "结束特征回退" : "移动 Insert Here 回退标记",
+      ops: [...suppress.reverse(), ...restore],
+    },
+    featureRollback: beforeNodeId === null ? null : { beforeNodeId, suppressedNodeIds },
+  };
+}
+
+const VALID_LENGTH_UNITS = new Set<LengthUnit>(LENGTH_UNITS);
 const ANGLE_UNITS = new Set<AngleUnit>(["deg", "rad"]);
 const FORCE_UNITS = new Set<ForceUnit>(["N", "kN"]);
 const PRESSURE_UNITS = new Set<PressureUnit>(["MPa", "Pa"]);
@@ -480,7 +518,7 @@ function readQuantity(payload: unknown, paramName: string): Quantity {
     case "density":
       return { dimension: "density", value: numeric };
     case "length":
-      return { dimension: "length", value: numeric, unit: readUnit(payload.unit, LENGTH_UNITS, paramName) };
+      return { dimension: "length", value: numeric, unit: readUnit(payload.unit, VALID_LENGTH_UNITS, paramName) };
     case "angle":
       return { dimension: "angle", value: numeric, unit: readUnit(payload.unit, ANGLE_UNITS, paramName) };
     case "force":

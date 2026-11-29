@@ -4,6 +4,7 @@
 //! data.  A kernel adapter is responsible for producing a fingerprint from its
 //! native entity representation.
 
+use cad_math::tolerance::{TOPO_CENTROID_TOLERANCE_MM, TOPO_NORMAL_ANGLE_TOLERANCE_DEG};
 use serde::{Deserialize, Serialize};
 
 /// The topological dimension of the entity described by a fingerprint.
@@ -82,12 +83,12 @@ pub struct MatchTolerances {
 impl Default for MatchTolerances {
     fn default() -> Self {
         Self {
-            centroid_tolerance_mm: 1.0e-3,
+            centroid_tolerance_mm: TOPO_CENTROID_TOLERANCE_MM,
             relative_centroid_tolerance: 0.10,
             area_relative_tolerance: 0.01,
             radius_tolerance_mm: 1.0e-3,
             curvature_tolerance: 1.0e-6,
-            normal_angle_tolerance_deg: 1.0,
+            normal_angle_tolerance_deg: TOPO_NORMAL_ANGLE_TOLERANCE_DEG,
             min_score: 0.70,
             ambiguity_margin: 0.05,
             query_epsilon: 1.0e-9,

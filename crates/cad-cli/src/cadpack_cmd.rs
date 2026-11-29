@@ -2,26 +2,34 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::{self, File, OpenOptions};
+use std::io::ErrorKind;
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail, ensure};
 use cad_cadpack::{
-    AssemblyTreeNode, CadpackReader, CadpackWriter, ChunkKind, HlodLevel, PrototypeHlodChunk,
-    VirtualAssemblyIndex, build_roi_interface_digest,
+    AssemblyTreeNode, BINARY_INSTANCE_RECORD_BYTES, CadpackReader, CadpackStreamWriter, ChunkKind,
+    HlodLevel, PrototypeHlodChunk, VirtualAssemblyIndex, build_roi_interface_digest,
+    build_roi_interface_digest_sorted, decode_binary_instance_records,
 };
+use cad_container::AicadProject;
 use cad_evaluator::{GraphEvalReport, GraphEvaluator};
 use cad_gpu_compute::{
-    DfmConfig, DfmViolationKind, TriRef, check_assembly_interference, evaluate_raybeam_dfm,
+    DfmConfig, DfmViolationKind, GpuComputeBackend, TriRef, evaluate_raybeam_dfm,
 };
 use cad_ir::{CanonicalGraph, IrNode, IrType, IrValue, NodeId, NodeKind, NodeState};
-use cad_kernel_occt::{BRepFace, GeometryKernel, Mat4};
-use serde::Deserialize;
+use cad_kernel_occt::{BRepFace, GeometryKernel, Mat4, SolidShape};
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use crate::project::{CommandOutput, ProjectFormat, input_vec3};
 
 type Point = [f64; 3];
+
+const MAX_CADPACK_INSTANCES: usize = 1_000_000;
+const MAX_DFM_INSTANCES: usize = 4_096;
+const VIRTUAL_TREE_PAGE_LIMIT: usize = 16_384;
 
 pub(super) fn parse_vec3(value: &str) -> Result<Point, String> {
     let coordinates = value
@@ -40,98 +48,251 @@ pub(super) fn export(
     out: &Path,
     kernel: &dyn GeometryKernel,
 ) -> Result<CommandOutput> {
-    let (bodies, _cache_hits) = evaluate_bodies(path, kernel)?;
+    let (scene, _cache_hits) = evaluate_scene(path, kernel)?;
     ensure!(
         out.canonicalize().ok().as_ref() != Some(&path.canonicalize()?),
         "cadpack output must differ from the input project"
     );
 
-    let mut writer = CadpackWriter::new();
-    let mut nodes = Vec::with_capacity(bodies.len());
-    let mut bounds = Bounds::empty();
-    for (index, body) in bodies.iter().enumerate() {
-        let id = u32::try_from(index).context("too many cadpack instances")?;
-        let body_bounds = body.mesh.bounds();
-        bounds.include(body_bounds.min);
-        bounds.include(body_bounds.max);
-        nodes.push(body.tree_node(id, body_bounds));
-        for (level, kind, divisions) in [
-            (HlodLevel::Hlod0Fine, ChunkKind::Hlod0, None),
-            (HlodLevel::Hlod1Medium, ChunkKind::Hlod1, Some(16)),
-            (HlodLevel::Hlod2Coarse, ChunkKind::Hlod2, Some(4)),
-        ] {
-            let mesh = body.mesh.hlod(id, level, body_bounds, divisions)?;
-            add_chunk(&mut writer, kind, mesh.encode()?)?;
+    let prototype_count = scene.prototypes.len();
+    let instance_count = scene.instances.len();
+    let (chunk_count, digest_size) = write_pack(out, |file| {
+        let mut stream = CadpackStreamWriter::start(file)?;
+        let mut chunk_count = 0_usize;
+        let mut prototype_chunks = BTreeMap::new();
+        for (proto_idx, body) in scene.prototypes.into_iter().enumerate() {
+            let proto_id = u32::try_from(proto_idx).context("too many cadpack prototypes")?;
+            let body_bounds = body.mesh.bounds();
+            let mut hlods = [0_u32; 3];
+            for (slot, (level, kind, divisions)) in [
+                (HlodLevel::Hlod0Fine, ChunkKind::Hlod0, None),
+                (HlodLevel::Hlod1Medium, ChunkKind::Hlod1, Some(16)),
+                (HlodLevel::Hlod2Coarse, ChunkKind::Hlod2, Some(4)),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let chunk_id = u32::try_from(chunk_count).context("too many cadpack chunks")?;
+                let mesh = body.mesh.hlod(proto_id, level, body_bounds, divisions)?;
+                stream.write_chunk(chunk_id, kind, &mesh.encode()?)?;
+                chunk_count += 1;
+                hlods[slot] = chunk_id;
+            }
+            prototype_chunks.insert(
+                proto_id.to_string(),
+                PrototypeHlodChunkIds {
+                    hlod0: hlods[0],
+                    hlod1: hlods[1],
+                    hlod2: hlods[2],
+                },
+            );
         }
-    }
-    let index = VirtualAssemblyIndex::new(nodes);
-    let digest = build_roi_interface_digest(&index, bounds.min, bounds.max);
-    let digest_bytes = digest.to_json_bytes()?;
-    let digest_size = digest_bytes.len();
-    add_chunk(
-        &mut writer,
-        ChunkKind::VirtualTree,
-        serde_json::to_vec(&index.page_slice(0, index.len()))?,
-    )?;
-    add_chunk(&mut writer, ChunkKind::InterfaceDigest, digest_bytes)?;
-    write_pack(&writer, out)
-        .with_context(|| format!("cannot write cadpack `{}`", out.display()))?;
+
+        let mut nodes = Vec::with_capacity(instance_count);
+        let mut poses = Vec::with_capacity(instance_count);
+        let mut bounds = Bounds::empty();
+        for (index, instance) in scene.instances.into_iter().enumerate() {
+            let instance_id = u32::try_from(index).context("too many cadpack instances")?;
+            bounds.include(instance.bounds.min);
+            bounds.include(instance.bounds.max);
+            nodes.push(AssemblyTreeNode {
+                instance_id,
+                parent_id: None,
+                prototype_id: instance.prototype_id,
+                name: instance.name,
+                part_number: instance.part_number,
+                bbox_min_mm: instance.bounds.min,
+                bbox_max_mm: instance.bounds.max,
+                frozen_lightweight: true,
+            });
+            poses.push((instance.origin_mm, instance.rotation_deg));
+        }
+
+        let index = VirtualAssemblyIndex::new(nodes);
+        let digest = build_roi_interface_digest_sorted(&index, bounds.min, bounds.max, None);
+        let digest_bytes = digest.to_json_bytes()?;
+
+        let all_nodes = index.page_slice(0, index.len()).nodes;
+        let total = all_nodes.len();
+        let mut offset = 0_usize;
+        while offset < total || offset == 0 {
+            let end = (offset + VIRTUAL_TREE_PAGE_LIMIT).min(total);
+            let page_nodes = all_nodes[offset..end]
+                .iter()
+                .zip(&poses[offset..end])
+                .map(|(node, (origin_mm, rotation_deg))| VirtualTreeExportNode {
+                    node,
+                    origin_mm: *origin_mm,
+                    rotation_deg: *rotation_deg,
+                })
+                .collect();
+            let page = VirtualTreeExportPage {
+                schema_version: "1.1",
+                offset,
+                total,
+                prototype_chunks: (offset == 0).then_some(&prototype_chunks),
+                nodes: page_nodes,
+            };
+            let chunk_id = u32::try_from(chunk_count).context("too many cadpack chunks")?;
+            stream.write_chunk(chunk_id, ChunkKind::VirtualTree, &serde_json::to_vec(&page)?)?;
+            chunk_count += 1;
+            offset = end;
+            if total == 0 {
+                break;
+            }
+        }
+
+        let digest_chunk_id = u32::try_from(chunk_count).context("too many cadpack chunks")?;
+        stream.write_chunk(digest_chunk_id, ChunkKind::InterfaceDigest, &digest_bytes)?;
+        chunk_count += 1;
+
+        let finished_file = stream.finish()?;
+        finished_file.sync_all()?;
+        drop(finished_file);
+        Ok((chunk_count, digest_bytes.len()))
+    })
+    .with_context(|| format!("cannot write cadpack `{}`", out.display()))?;
 
     Ok(CommandOutput::report(
         format!(
-            "Wrote cadpack with {} instances to {}",
-            index.len(),
+            "Wrote cadpack with {instance_count} instances ({prototype_count} prototypes) to {}",
             out.display()
         ),
         json!({
             "status": "ok",
             "out": out,
-            "instance_count": index.len(),
-            "prototype_count": bodies.len(),
-            "chunk_count": writer.chunk_count(),
+            "instance_count": instance_count,
+            "prototype_count": prototype_count,
+            "chunk_count": chunk_count,
             "digest_bytes": digest_size,
         }),
     ))
 }
 
-fn add_chunk(writer: &mut CadpackWriter, kind: ChunkKind, data: Vec<u8>) -> Result<()> {
-    let id = u32::try_from(writer.chunk_count()).context("too many cadpack chunks")?;
-    writer.add_chunk(id, kind, data)?;
-    Ok(())
-}
-
-fn write_pack(writer: &CadpackWriter, out: &Path) -> Result<()> {
+fn write_pack<T>(out: &Path, write: impl FnOnce(File) -> Result<T>) -> Result<T> {
+    if let Some(parent) = out.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)?;
+    }
     let nonce = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
     let temporary = out.with_file_name(format!(".cadpack-{}-{nonce}.tmp", std::process::id()));
     let file = OpenOptions::new()
         .write(true)
         .create_new(true)
         .open(&temporary)?;
-    let result = writer
-        .write_to(file)
-        .map_err(anyhow::Error::from)
-        .and_then(|()| Ok(fs::rename(&temporary, out)?));
+    let result = write(file).and_then(|output| {
+        replace_pack_file(&temporary, out)?;
+        Ok(output)
+    });
     if result.is_err() {
         let _ = fs::remove_file(&temporary);
     }
     result
 }
 
+fn replace_pack_file(tmp_path: &Path, target: &Path) -> std::io::Result<()> {
+    match fs::rename(tmp_path, target) {
+        Ok(()) => Ok(()),
+        #[cfg(windows)]
+        Err(err) if err.kind() == ErrorKind::AlreadyExists && target.is_file() => {
+            static NEXT_BACKUP: AtomicU64 = AtomicU64::new(0);
+            let parent = target
+                .parent()
+                .filter(|dir| !dir.as_os_str().is_empty())
+                .unwrap_or_else(|| Path::new("."));
+            let stem = target
+                .file_name()
+                .and_then(|name| name.to_str())
+                .filter(|name| !name.is_empty())
+                .unwrap_or("cadpack");
+            let seq = NEXT_BACKUP.fetch_add(1, Ordering::Relaxed);
+            let backup = parent.join(format!(".{stem}.bak.{}.{seq}", std::process::id()));
+            fs::rename(target, &backup)?;
+            match fs::rename(tmp_path, target) {
+                Ok(()) => {
+                    let _ = fs::remove_file(&backup);
+                    Ok(())
+                }
+                Err(rename_err) => {
+                    let _ = fs::rename(&backup, target);
+                    Err(rename_err)
+                }
+            }
+        }
+        Err(err) => Err(err),
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+struct PrototypeHlodChunkIds {
+    hlod0: u32,
+    hlod1: u32,
+    hlod2: u32,
+}
+
+#[derive(Serialize)]
+struct VirtualTreeExportNode<'a> {
+    #[serde(flatten)]
+    node: &'a AssemblyTreeNode,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    origin_mm: Option<Point>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    rotation_deg: Option<Point>,
+}
+
+#[derive(Serialize)]
+struct VirtualTreeExportPage<'a> {
+    schema_version: &'static str,
+    offset: usize,
+    total: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    prototype_chunks: Option<&'a BTreeMap<String, PrototypeHlodChunkIds>>,
+    nodes: Vec<VirtualTreeExportNode<'a>>,
+}
+
+#[derive(Serialize)]
+struct TreePageOutput<'a> {
+    offset: usize,
+    total: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    prototype_chunks: Option<&'a BTreeMap<String, PrototypeHlodChunkIds>>,
+    nodes: Vec<VirtualTreeExportNode<'a>>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+struct VirtualTreeNodePayload {
+    #[serde(flatten)]
+    node: AssemblyTreeNode,
+    #[serde(default)]
+    origin_mm: Option<Point>,
+    #[serde(default)]
+    rotation_deg: Option<Point>,
+}
+
 #[derive(Deserialize)]
 struct VirtualTreePage {
     offset: usize,
     total: usize,
-    nodes: Vec<AssemblyTreeNode>,
+    #[serde(default)]
+    prototype_chunks: Option<BTreeMap<String, PrototypeHlodChunkIds>>,
+    nodes: Vec<VirtualTreeNodePayload>,
 }
 
 #[derive(Deserialize)]
 #[serde(untagged)]
 enum VirtualTreeChunk {
     Page(VirtualTreePage),
-    Nodes(Vec<AssemblyTreeNode>),
+    Nodes(Vec<VirtualTreeNodePayload>),
 }
 
-fn read_tree(path: &Path) -> Result<VirtualAssemblyIndex> {
+struct ReadTreeData {
+    index: VirtualAssemblyIndex,
+    prototype_chunks: BTreeMap<String, PrototypeHlodChunkIds>,
+    poses: Vec<(Option<Point>, Option<Point>)>,
+}
+
+fn read_tree_data(path: &Path) -> Result<ReadTreeData> {
     let file =
         File::open(path).with_context(|| format!("cannot open cadpack `{}`", path.display()))?;
     let mut reader = CadpackReader::new(file)
@@ -142,40 +303,76 @@ fn read_tree(path: &Path) -> Result<VirtualAssemblyIndex> {
         .filter(|entry| entry.kind == ChunkKind::VirtualTree)
         .map(|entry| entry.chunk_id)
         .collect();
+    ensure!(
+        !chunk_ids.is_empty(),
+        "cadpack has no virtual assembly tree"
+    );
     let mut pages = Vec::with_capacity(chunk_ids.len());
+    let mut node_count = 0;
     for chunk_id in chunk_ids {
         let bytes = reader.read_chunk_bytes(chunk_id)?;
-        let chunk: VirtualTreeChunk = serde_json::from_slice(&bytes)
-            .with_context(|| format!("cannot decode virtual assembly tree chunk {chunk_id}"))?;
-        pages.push(match chunk {
-            VirtualTreeChunk::Page(page) => page,
-            VirtualTreeChunk::Nodes(nodes) => VirtualTreePage {
-                offset: 0,
-                total: nodes.len(),
-                nodes,
-            },
-        });
+        let (offset, total, page_chunks, page_nodes) = match serde_json::from_slice(&bytes) {
+            Ok(VirtualTreeChunk::Page(page)) => {
+                (page.offset, Some(page.total), page.prototype_chunks, page.nodes)
+            }
+            Ok(VirtualTreeChunk::Nodes(nodes)) => (0, Some(nodes.len()), None, nodes),
+            // The binary format has no header or page metadata. Its records are
+            // contiguous in directory order, and a valid JSON chunk takes precedence.
+            Err(_) if bytes.len().is_multiple_of(BINARY_INSTANCE_RECORD_BYTES) => {
+                let nodes = decode_binary_instance_records(&bytes)
+                    .map_err(|error| {
+                        anyhow::anyhow!("cannot decode virtual assembly tree chunk {chunk_id}: {error}")
+                    })?
+                    .into_iter()
+                    .map(|node| VirtualTreeNodePayload {
+                        node,
+                        origin_mm: None,
+                        rotation_deg: None,
+                    })
+                    .collect::<Vec<_>>();
+                (node_count, None, None, nodes)
+            }
+            Err(error) => {
+                return Err(error).with_context(|| {
+                    format!("cannot decode virtual assembly tree chunk {chunk_id}")
+                });
+            }
+        };
+        node_count += page_nodes.len();
+        pages.push((offset, total, page_chunks, page_nodes));
     }
-    pages.sort_by_key(|page| page.offset);
+    pages.sort_by_key(|(offset, _, _, _)| *offset);
     let total = pages
-        .first()
-        .context("cadpack has no virtual assembly tree")?
-        .total;
-    let mut nodes = Vec::new();
-    for page in pages {
+        .iter()
+        .find_map(|(_, total, _, _)| *total)
+        .unwrap_or(node_count);
+    let mut nodes = Vec::with_capacity(total);
+    let mut poses = Vec::with_capacity(total);
+    let mut prototype_chunks = BTreeMap::new();
+    for (offset, page_total, page_chunks, page_nodes) in pages {
         ensure!(
-            page.offset == nodes.len()
-                && page.total == total
-                && page.nodes.len() <= total.saturating_sub(page.offset),
+            offset == nodes.len()
+                && page_total.is_none_or(|page_total| page_total == total)
+                && page_nodes.len() <= total.saturating_sub(offset),
             "cadpack virtual assembly tree pages are inconsistent"
         );
-        nodes.extend(page.nodes);
+        if let Some(chunks) = page_chunks {
+            prototype_chunks.extend(chunks);
+        }
+        for payload in page_nodes {
+            nodes.push(payload.node);
+            poses.push((payload.origin_mm, payload.rotation_deg));
+        }
     }
     ensure!(
         nodes.len() == total,
         "cadpack virtual assembly tree is incomplete"
     );
-    Ok(VirtualAssemblyIndex::new(nodes))
+    Ok(ReadTreeData {
+        index: VirtualAssemblyIndex::new(nodes),
+        prototype_chunks,
+        poses,
+    })
 }
 
 pub(super) fn tree(
@@ -184,9 +381,11 @@ pub(super) fn tree(
     limit: usize,
     query: Option<&str>,
 ) -> Result<CommandOutput> {
-    let index = read_tree(path)?;
+    let data = read_tree_data(path)?;
     if let Some(query) = query {
-        let instance_ids = index.search_by_name(query, offset.saturating_add(limit));
+        let instance_ids = data
+            .index
+            .search_by_name(query, offset.saturating_add(limit));
         let instance_ids = &instance_ids[offset.min(instance_ids.len())..];
         return Ok(CommandOutput::report(
             format!(
@@ -197,7 +396,7 @@ pub(super) fn tree(
         ));
     }
 
-    let page = index.page_slice(offset, limit);
+    let page = data.index.page_slice(offset, limit);
     let mut lines = vec![format!(
         "{} of {} instances from offset {}",
         page.nodes.len(),
@@ -210,9 +409,26 @@ pub(super) fn tree(
             node.instance_id, node.name, node.part_number
         )
     }));
+    let end = page.offset + page.nodes.len();
+    let export_nodes = page
+        .nodes
+        .iter()
+        .zip(&data.poses[page.offset..end])
+        .map(|(node, (origin_mm, rotation_deg))| VirtualTreeExportNode {
+            node,
+            origin_mm: *origin_mm,
+            rotation_deg: *rotation_deg,
+        })
+        .collect();
+    let output = TreePageOutput {
+        offset: page.offset,
+        total: page.total,
+        prototype_chunks: (!data.prototype_chunks.is_empty()).then_some(&data.prototype_chunks),
+        nodes: export_nodes,
+    };
     Ok(CommandOutput::report(
         lines.join("\n"),
-        serde_json::to_value(page)?,
+        serde_json::to_value(output)?,
     ))
 }
 
@@ -221,8 +437,8 @@ pub(super) fn digest(path: &Path, min: Point, max: Point) -> Result<CommandOutpu
         min.into_iter().zip(max).all(|(min, max)| min <= max),
         "--min must be less than or equal to --max on every axis"
     );
-    let index = read_tree(path)?;
-    let digest = build_roi_interface_digest(&index, min, max);
+    let data = read_tree_data(path)?;
+    let digest = build_roi_interface_digest(&data.index, min, max);
     let text = format!(
         "ROI intersects {} instances ({} summarized)",
         digest.total_matches,
@@ -264,22 +480,24 @@ pub(super) fn dfm_check(
         face_instances.extend((0..body.mesh.face_count).map(|slot| (instance_id, slot)));
     }
 
-    let interference = check_assembly_interference(&triangles, 0.0);
+    let gpu = GpuComputeBackend::shared_auto();
+    let interference = gpu.check_interference(&triangles, 0.0);
     let direction_scale = pull_dir.into_iter().map(f64::abs).fold(0.0, f64::max);
-    let dfm = evaluate_raybeam_dfm(
-        &triangles,
-        &DfmConfig {
-            min_wall_thickness_mm: min_wall_mm,
-            min_draft_angle_deg: min_draft_deg,
-            pull_dir: if direction_scale > 0.0 {
-                pull_dir.map(|coordinate| coordinate / direction_scale)
-            } else {
-                pull_dir
-            },
-            tool_axes: Vec::new(),
-            samples_per_face: 16,
+    let dfm_config = DfmConfig {
+        min_wall_thickness_mm: min_wall_mm,
+        min_draft_angle_deg: min_draft_deg,
+        pull_dir: if direction_scale > 0.0 {
+            pull_dir.map(|coordinate| coordinate / direction_scale)
+        } else {
+            pull_dir
         },
-    );
+        tool_axes: Vec::new(),
+        samples_per_face: 16,
+    };
+    let (dfm, dfm_backend) = match gpu.analyze_dfm_raybeams(&triangles, &dfm_config) {
+        Ok(report) => (report, gpu.backend_name()),
+        Err(_) => (evaluate_raybeam_dfm(&triangles, &dfm_config), "cpu-lbvh"),
+    };
     let pairs: Vec<_> = interference
         .pairs
         .iter()
@@ -312,6 +530,8 @@ pub(super) fn dfm_check(
                 "instance_id": instance_id,
                 "face_slot_id": face_slot_id,
                 "min_thickness_mm": face.min_thickness_mm,
+                "rolling_sphere_min_thickness_mm": face.rolling_sphere_min_thickness_mm,
+                "undercut_count": face.undercut_count,
                 "draft_angle_deg": face.draft_angle_deg,
                 "accessible": face.accessible,
                 "violations": violations,
@@ -330,6 +550,7 @@ pub(super) fn dfm_check(
         json!({
             "status": "ok",
             "passed": interference.is_clear() && dfm.is_clear(),
+            "backend": dfm_backend,
             "instance_count": bodies.len(),
             "triangle_count": triangles.len(),
             "kept_node_cache_hits": kept_node_cache_hits,
@@ -343,7 +564,32 @@ pub(super) fn dfm_check(
     ))
 }
 
-fn evaluate_bodies(path: &Path, kernel: &dyn GeometryKernel) -> Result<(Vec<Body>, usize)> {
+struct CadpackInstance {
+    prototype_id: u32,
+    name: String,
+    part_number: String,
+    bounds: Bounds,
+    origin_mm: Option<Point>,
+    rotation_deg: Option<Point>,
+}
+
+struct CadpackScene {
+    prototypes: Vec<Body>,
+    instances: Vec<CadpackInstance>,
+}
+
+struct EvaluatedProjectReport {
+    project: AicadProject,
+    instances: Vec<(NodeId, NodeId)>,
+    outputs: Vec<NodeId>,
+    report: GraphEvalReport,
+    cache_hits: usize,
+}
+
+fn evaluate_project_report(
+    path: &Path,
+    kernel: &dyn GeometryKernel,
+) -> Result<EvaluatedProjectReport> {
     let mut project = ProjectFormat::detect(path)?.load(path)?;
     let graph = &mut project.graph;
     let instances: Vec<_> = graph
@@ -388,24 +634,278 @@ fn evaluate_bodies(path: &Path, kernel: &dyn GeometryKernel) -> Result<(Vec<Body
             .evaluate_graph_with_blobs(graph, &project.blobs, kernel)
             .context("cannot evaluate project meshes")?
     };
+    let cache_hits = evaluator.merkle_cache().cache_hits();
+    Ok(EvaluatedProjectReport {
+        project,
+        instances,
+        outputs,
+        report,
+        cache_hits,
+    })
+}
 
-    let mut bodies = Vec::new();
-    for id in outputs {
+fn evaluate_scene(path: &Path, kernel: &dyn GeometryKernel) -> Result<(CadpackScene, usize)> {
+    let eval = evaluate_project_report(path, kernel)?;
+    let graph = &eval.project.graph;
+    let report = &eval.report;
+    let (terminal_solid_vec, terminal_pattern_vec) = report.terminal_solid_and_pattern_ids(graph);
+    let terminal_solids: BTreeSet<NodeId> = terminal_solid_vec.into_iter().collect();
+    let terminal_patterns: BTreeSet<NodeId> = terminal_pattern_vec.into_iter().collect();
+
+    let mut scene = CadpackScene {
+        prototypes: Vec::new(),
+        instances: Vec::new(),
+    };
+    let push_single = |scene: &mut CadpackScene, body: Body| -> Result<()> {
+        let proto_id = u32::try_from(scene.prototypes.len()).context("too many cadpack prototypes")?;
+        ensure!(
+            scene.instances.len() < MAX_CADPACK_INSTANCES,
+            "CADPack export instance count exceeds cap of {MAX_CADPACK_INSTANCES}"
+        );
+        let bounds = body.mesh.bounds();
+        let name = body.name.clone();
+        let part_number = body.part_number.clone();
+        scene.prototypes.push(body);
+        scene.instances.push(CadpackInstance {
+            prototype_id: proto_id,
+            name,
+            part_number,
+            bounds,
+            origin_mm: None,
+            rotation_deg: None,
+        });
+        Ok(())
+    };
+
+    for id in eval.outputs {
         let node = &graph.nodes[&id.0];
         if node.state == NodeState::Suppressed {
             continue;
         }
-        if is_mesh_type(node.output_type) {
-            bodies.extend(mesh_bodies(node, &report)?);
+        if let Some(pat) = report.output_instanced_patterns.get(&id) {
+            require_valid(&id, report)?;
+            if !terminal_patterns.contains(&id) {
+                continue;
+            }
+            let count = usize::try_from(pat.total_instances).ok();
+            let within_cap = count.is_some_and(|c| {
+                c <= MAX_CADPACK_INSTANCES
+                    && scene
+                        .instances
+                        .len()
+                        .checked_add(c)
+                        .is_some_and(|total| total <= MAX_CADPACK_INSTANCES)
+            });
+            ensure!(
+                within_cap,
+                "instanced pattern `{id}` has {} instances (exceeds CADPack export cap of {MAX_CADPACK_INSTANCES})",
+                pat.total_instances
+            );
+            let pat_label = if pat.part_name.trim().is_empty() {
+                node.name.as_str()
+            } else {
+                pat.part_name.as_str()
+            };
+            let proto_bodies = solid_bodies(pat_label, &id.0, &pat.prototype)?;
+            for proto_body in proto_bodies {
+                let proto_id =
+                    u32::try_from(scene.prototypes.len()).context("too many cadpack prototypes")?;
+                let local_bounds = proto_body.mesh.bounds();
+                let proto_name = proto_body.name.clone();
+                let proto_pn = proto_body.part_number.clone();
+                scene.prototypes.push(proto_body);
+                ensure!(
+                    scene
+                        .instances
+                        .len()
+                        .checked_add(pat.total_instances as usize)
+                        .is_some_and(|total| total <= MAX_CADPACK_INSTANCES),
+                    "CADPack export instance count exceeds cap of {MAX_CADPACK_INSTANCES}"
+                );
+                let corners = local_bounds.corners();
+                for idx in 0..pat.total_instances {
+                    let (origin_mm, rotation_deg, mat) = pat.rule.pose_at(idx);
+                    ensure!(
+                        finite_point(origin_mm) && finite_point(rotation_deg),
+                        "instanced pattern `{id}` instance {idx} has non-finite pose"
+                    );
+                    let mut world_bounds = Bounds::empty();
+                    for corner in corners {
+                        let transformed = mat.transform_point(corner);
+                        ensure!(
+                            finite_point(transformed),
+                            "instanced pattern `{id}` instance {idx} has non-finite transformed bounds"
+                        );
+                        world_bounds.include(transformed);
+                    }
+                    scene.instances.push(CadpackInstance {
+                        prototype_id: proto_id,
+                        name: format!("{proto_name}#{idx}"),
+                        part_number: proto_pn.clone(),
+                        bounds: world_bounds,
+                        origin_mm: Some(origin_mm),
+                        rotation_deg: Some(rotation_deg),
+                    });
+                }
+            }
+        } else if is_mesh_type(node.output_type)
+            && (report.output_implicit_meshes.contains_key(&id)
+                || report.output_subd_meshes.contains_key(&id))
+        {
+            for body in mesh_bodies(node, report)? {
+                push_single(&mut scene, body)?;
+            }
+        } else if is_mesh_type(node.output_type) && report.output_solids.contains_key(&id) {
+            require_valid(&id, report)?;
+            if !terminal_solids.contains(&id) {
+                continue;
+            }
+            for body in mesh_bodies(node, report)? {
+                push_single(&mut scene, body)?;
+            }
         } else if node.kind == NodeKind::AssemblyMate {
-            require_valid(&id, &report)?;
+            require_valid(&id, report)?;
+        } else if is_mesh_type(node.output_type) {
+            let _ = mesh_bodies(node, report)?;
         }
     }
-    for (id, geometry) in instances {
-        require_valid(&id, &report)?;
+
+    for (id, geometry) in eval.instances {
+        require_valid(&id, report)?;
         let component = &graph.nodes[&id.0];
-        let transform = component_transform(graph, component, &report)?;
-        for mut body in mesh_bodies(&graph.nodes[&geometry.0], &report)? {
+        let transform = component_transform(graph, component, report)?;
+        for mut body in mesh_bodies(&graph.nodes[&geometry.0], report)? {
+            if body.mesh.vertices.iter_mut().any(|vertex| {
+                vertex.position = transform.transform_point(vertex.position);
+                vertex.normal = transform.transform_dir(vertex.normal);
+                !finite_point(vertex.position)
+            }) {
+                bail!("component `{id}` has non-finite transformed mesh coordinates");
+            }
+            body.name = if body.name == graph.nodes[&geometry.0].name {
+                component.name.clone()
+            } else {
+                format!("{}/{}", component.name, body.name)
+            };
+            push_single(&mut scene, body)?;
+        }
+    }
+
+    for (id, solid) in &report.component_solids {
+        let Some(component) = graph.nodes.get(&id.0) else {
+            continue;
+        };
+        // Local geometry instances are already emitted above, including each
+        // sub-body of imported meshes. Only external B-Reps need this path.
+        if component.state == NodeState::Suppressed
+            || matches!(component.inputs.get("geometry"), Some(IrValue::NodeRef { .. }))
+        {
+            continue;
+        }
+        let mut body = Body::new(&component.name, &id.0);
+        for face in &solid.faces {
+            if !face.indices.is_empty() {
+                body.mesh.append_brep_face(face).with_context(|| {
+                    format!("cannot read mesh for external component `{id}` face `{}`", face.face_id)
+                })?;
+            }
+        }
+        if !body.mesh.triangles.is_empty() {
+            push_single(&mut scene, body)?;
+        }
+    }
+
+    ensure!(
+        !scene.instances.is_empty() && !scene.prototypes.is_empty(),
+        "project graph has no evaluated mesh bodies"
+    );
+    Ok((scene, eval.cache_hits))
+}
+
+fn evaluate_bodies(path: &Path, kernel: &dyn GeometryKernel) -> Result<(Vec<Body>, usize)> {
+    let eval = evaluate_project_report(path, kernel)?;
+    let graph = &eval.project.graph;
+    let report = &eval.report;
+    let (terminal_solid_vec, terminal_pattern_vec) = report.terminal_solid_and_pattern_ids(graph);
+    let terminal_solids: BTreeSet<NodeId> = terminal_solid_vec.into_iter().collect();
+    let terminal_patterns: BTreeSet<NodeId> = terminal_pattern_vec.into_iter().collect();
+
+    let mut bodies = Vec::new();
+    for id in eval.outputs {
+        let node = &graph.nodes[&id.0];
+        if node.state == NodeState::Suppressed {
+            continue;
+        }
+        if let Some(pat) = report.output_instanced_patterns.get(&id) {
+            require_valid(&id, report)?;
+            if !terminal_patterns.contains(&id) {
+                continue;
+            }
+            let count = usize::try_from(pat.total_instances).ok();
+            let within_cap = count.is_some_and(|c| {
+                c <= MAX_DFM_INSTANCES
+                    && bodies
+                        .len()
+                        .checked_add(c)
+                        .is_some_and(|total| total <= MAX_DFM_INSTANCES)
+            });
+            ensure!(
+                within_cap,
+                "instanced pattern `{id}` has {} instances (exceeds DFM check cap of {MAX_DFM_INSTANCES})",
+                pat.total_instances
+            );
+            let pat_label = if pat.part_name.trim().is_empty() {
+                node.name.as_str()
+            } else {
+                pat.part_name.as_str()
+            };
+            let proto_bodies = solid_bodies(pat_label, &id.0, &pat.prototype)?;
+            for proto_body in proto_bodies {
+                ensure!(
+                    bodies
+                        .len()
+                        .checked_add(pat.total_instances as usize)
+                        .is_some_and(|total| total <= MAX_DFM_INSTANCES),
+                    "DFM check instance count exceeds cap of {MAX_DFM_INSTANCES}"
+                );
+                for idx in 0..pat.total_instances {
+                    let mat = pat.rule.mat4_at(idx);
+                    let mut instance_body = proto_body.clone();
+                    instance_body.name = format!("{}#{idx}", proto_body.name);
+                    if instance_body.mesh.vertices.iter_mut().any(|vertex| {
+                        vertex.position = mat.transform_point(vertex.position);
+                        vertex.normal = mat.transform_dir(vertex.normal);
+                        !finite_point(vertex.position) || !finite_point(vertex.normal)
+                    }) {
+                        bail!(
+                            "instanced pattern `{id}` instance {idx} has non-finite transformed mesh coordinates"
+                        );
+                    }
+                    bodies.push(instance_body);
+                }
+            }
+        } else if is_mesh_type(node.output_type)
+            && (report.output_implicit_meshes.contains_key(&id)
+                || report.output_subd_meshes.contains_key(&id))
+        {
+            bodies.extend(mesh_bodies(node, report)?);
+        } else if is_mesh_type(node.output_type) && report.output_solids.contains_key(&id) {
+            require_valid(&id, report)?;
+            if !terminal_solids.contains(&id) {
+                continue;
+            }
+            bodies.extend(mesh_bodies(node, report)?);
+        } else if node.kind == NodeKind::AssemblyMate {
+            require_valid(&id, report)?;
+        } else if is_mesh_type(node.output_type) {
+            let _ = mesh_bodies(node, report)?;
+        }
+    }
+    for (id, geometry) in eval.instances {
+        require_valid(&id, report)?;
+        let component = &graph.nodes[&id.0];
+        let transform = component_transform(graph, component, report)?;
+        for mut body in mesh_bodies(&graph.nodes[&geometry.0], report)? {
             if body.mesh.vertices.iter_mut().any(|vertex| {
                 vertex.position = transform.transform_point(vertex.position);
                 vertex.normal = transform.transform_dir(vertex.normal);
@@ -425,7 +925,11 @@ fn evaluate_bodies(path: &Path, kernel: &dyn GeometryKernel) -> Result<(Vec<Body
         let Some(component) = graph.nodes.get(&id.0) else {
             continue;
         };
-        if component.state == NodeState::Suppressed {
+        // Local geometry instances are already emitted above, including each
+        // sub-body of imported meshes. Only external B-Reps need this path.
+        if component.state == NodeState::Suppressed
+            || matches!(component.inputs.get("geometry"), Some(IrValue::NodeRef { .. }))
+        {
             continue;
         }
         let mut body = Body::new(&component.name, &id.0);
@@ -444,7 +948,7 @@ fn evaluate_bodies(path: &Path, kernel: &dyn GeometryKernel) -> Result<(Vec<Body
         !bodies.is_empty(),
         "project graph has no evaluated mesh bodies"
     );
-    Ok((bodies, evaluator.merkle_cache().cache_hits()))
+    Ok((bodies, eval.cache_hits))
 }
 
 fn storage_is_sqlite(path: &Path) -> bool {
@@ -494,11 +998,47 @@ fn component_transform(
     Ok(Mat4::translate(x, y, z).mul_mat(Mat4::rotate_euler_deg(rx, ry, rz)))
 }
 
+fn solid_bodies(label: &str, part_number: &str, solid: &SolidShape) -> Result<Vec<Body>> {
+    let mut bodies = BTreeMap::new();
+    let parts: BTreeMap<_, _> = solid
+        .components
+        .iter()
+        .map(|part| (part.component_id.as_str(), part.part_name.as_str()))
+        .collect();
+    for face in &solid.faces {
+        if face.indices.is_empty() {
+            continue;
+        }
+        let body = bodies
+            .entry(face.component_id.as_deref())
+            .or_insert_with(|| match face.component_id.as_deref() {
+                None => Body::new(label, part_number),
+                Some(comp_id) => Body::new(comp_id, parts.get(comp_id).copied().unwrap_or(comp_id)),
+            });
+        body.mesh.append_brep_face(face).with_context(|| {
+            format!("cannot read mesh for node `{part_number}` face `{}`", face.face_id)
+        })?;
+    }
+    ensure!(
+        !bodies.is_empty() && bodies.values().all(|body| !body.mesh.triangles.is_empty()),
+        "node `{part_number}` has no evaluated mesh triangles"
+    );
+    Ok(bodies.into_values().collect())
+}
+
 fn mesh_bodies(node: &IrNode, report: &GraphEvalReport) -> Result<Vec<Body>> {
     let id = &node.id;
     require_valid(id, report)?;
-    let mut bodies = BTreeMap::new();
+    let mut bodies = Vec::new();
     if let Some(output) = report.output_implicit_meshes.get(id) {
+        if !output.materialized || (output.mesh.vertices.is_empty() && output.total_cells > 0) {
+            bail!(
+                "implicit TPMS output `{id}` ({} cells) is in lazy field mode and cannot be \
+                 exported as a dense cadpack mesh; use `cad-cli project slice` for direct zero-mesh slicing \
+                 or set an explicit small resolution",
+                output.total_cells
+            );
+        }
         let mesh = &output.mesh;
         let (triangles, remainder) = mesh.indices.as_chunks::<3>();
         ensure!(
@@ -508,40 +1048,23 @@ fn mesh_bodies(node: &IrNode, report: &GraphEvalReport) -> Result<Vec<Body>> {
         let mut body = Body::new(&node.name, &id.0);
         body.mesh
             .append_face(&mesh.vertices, &mesh.normals, triangles)?;
-        bodies.insert(None, body);
+        bodies.push(body);
     } else if let Some(mesh) = report.output_subd_meshes.get(id) {
         let mut body = Body::new(&node.name, &id.0);
         body.mesh
             .append_face(&mesh.vertices, &mesh.normals, &mesh.triangles)?;
-        bodies.insert(None, body);
+        bodies.push(body);
     } else if let Some(solid) = report.output_solids.get(id) {
-        let parts: BTreeMap<_, _> = solid
-            .components
-            .iter()
-            .map(|part| (part.component_id.as_str(), part.part_name.as_str()))
-            .collect();
-        for face in &solid.faces {
-            if face.indices.is_empty() {
-                continue;
-            }
-            let body = bodies
-                .entry(face.component_id.as_deref())
-                .or_insert_with(|| match face.component_id.as_deref() {
-                    None => Body::new(&node.name, &id.0),
-                    Some(id) => Body::new(id, parts.get(id).copied().unwrap_or(id)),
-                });
-            body.mesh.append_brep_face(face).with_context(|| {
-                format!("cannot read mesh for node `{id}` face `{}`", face.face_id)
-            })?;
-        }
+        return solid_bodies(&node.name, &id.0, solid);
     }
     ensure!(
-        !bodies.is_empty() && bodies.values().all(|body| !body.mesh.triangles.is_empty()),
+        !bodies.is_empty() && bodies.iter().all(|body| !body.mesh.triangles.is_empty()),
         "node `{id}` has no evaluated mesh triangles"
     );
-    Ok(bodies.into_values().collect())
+    Ok(bodies)
 }
 
+#[derive(Clone)]
 struct Body {
     name: String,
     part_number: String,
@@ -554,19 +1077,6 @@ impl Body {
             name: name.to_owned(),
             part_number: part_number.to_owned(),
             mesh: Mesh::default(),
-        }
-    }
-
-    fn tree_node(&self, id: u32, bounds: Bounds) -> AssemblyTreeNode {
-        AssemblyTreeNode {
-            instance_id: id,
-            parent_id: None,
-            prototype_id: id,
-            name: self.name.clone(),
-            part_number: self.part_number.clone(),
-            bbox_min_mm: bounds.min,
-            bbox_max_mm: bounds.max,
-            frozen_lightweight: true,
         }
     }
 }
@@ -591,6 +1101,19 @@ impl Bounds {
             self.max[axis] = self.max[axis].max(coordinate);
         }
     }
+
+    fn corners(self) -> [Point; 8] {
+        [
+            [self.min[0], self.min[1], self.min[2]],
+            [self.max[0], self.min[1], self.min[2]],
+            [self.min[0], self.max[1], self.min[2]],
+            [self.max[0], self.max[1], self.min[2]],
+            [self.min[0], self.min[1], self.max[2]],
+            [self.max[0], self.min[1], self.max[2]],
+            [self.min[0], self.max[1], self.max[2]],
+            [self.max[0], self.max[1], self.max[2]],
+        ]
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -600,7 +1123,7 @@ struct Vertex {
     face_slot: u32,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Mesh {
     vertices: Vec<Vertex>,
     triangles: Vec<[u32; 3]>,

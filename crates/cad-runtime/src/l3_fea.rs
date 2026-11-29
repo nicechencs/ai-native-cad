@@ -1,5 +1,5 @@
 //! L3 structural FEA verification gate backed by `cad-gpu-compute`'s matrix-free
-//! 3D H8 voxel linear-elastic static solver (H2-E07).
+//! 3D H8 voxel linear-elastic static solver.
 //!
 //! Bridges evaluated `SceneMeshPayload` / `TriRef` geometry and `DesignContract`
 //! structural boundary conditions into `solve_mesh_voxel_fea_auto`, upgrading
@@ -12,8 +12,8 @@ use std::collections::BTreeMap;
 
 use cad_api::DesignContract;
 use cad_gpu_compute::{
-    FeaGateVerdict, FeaMaterial, FeaRegion, FixedConstraint, ForceLoad, TriRef, VoxelFeaConfig,
-    VoxelFeaReport, solve_mesh_voxel_fea_auto,
+    FeaGateVerdict, FeaMaterial, FeaRegion, FixedConstraint, ForceLoad, TriRef,
+    VoxelDisplacementField, VoxelFeaConfig, VoxelFeaReport, solve_mesh_voxel_fea_auto,
 };
 use cad_ir::{TriVerdict, VerificationCheck, VerificationLayer};
 use cad_scene_mesh::SceneMeshPayload;
@@ -76,6 +76,9 @@ pub struct StructuralFeaContract {
     /// Maximum PCG iterations.
     #[serde(default = "default_solver_max_iters")]
     pub max_iters: usize,
+    /// Include a summary of the converged voxel displacement field in verification evidence.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub include_displacement_field: bool,
 }
 
 impl Default for StructuralFeaContract {
@@ -90,6 +93,7 @@ impl Default for StructuralFeaContract {
             max_voxels_per_axis: DEFAULT_MAX_VOXELS_PER_AXIS,
             tolerance: DEFAULT_SOLVER_TOLERANCE,
             max_iters: DEFAULT_SOLVER_MAX_ITERS,
+            include_displacement_field: false,
         }
     }
 }
@@ -211,6 +215,8 @@ pub struct L3FeaEvaluation {
     pub check: VerificationCheck,
     pub summary: FeaGateSummaryPayload,
     pub voxel_von_mises_mpa: Vec<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub displacement_field: Option<VoxelDisplacementField>,
 }
 
 /// Resolves an isotropic linear-elastic material from either an explicit
@@ -393,7 +399,8 @@ pub fn evaluate_l3_fea_triangles(
     )
     .with_min_safety_factor(contract.min_safety_factor)
     .with_tolerance(contract.tolerance)
-    .with_max_iters(contract.max_iters);
+    .with_max_iters(contract.max_iters)
+    .with_displacement_field(contract.include_displacement_field);
 
     let report = solve_mesh_voxel_fea_auto(triangles, max_voxels, &config);
     build_evaluation_from_report(contract, &material_label, material, report)
@@ -657,6 +664,15 @@ fn build_evaluation_from_report(
     .with_evidence("max_displacement_mm", report.max_displacement_mm)
     .with_evidence("max_von_mises_mpa", report.max_von_mises_mpa);
 
+    if let Some(field) = &report.displacement_field {
+        check = check.with_evidence(
+            "displacement_field",
+            json!({
+                "max_displacement_mm": field.max_displacement_mm,
+                "deformed_bbox_mm": field.deformed_bbox_mm,
+            }),
+        );
+    }
     if let Some(sf) = finite_sf {
         check = check.with_evidence("safety_factor", sf);
     }
@@ -674,6 +690,7 @@ fn build_evaluation_from_report(
         check,
         summary,
         voxel_von_mises_mpa: report.voxel_von_mises_mpa,
+        displacement_field: report.displacement_field,
     }
 }
 
@@ -734,6 +751,7 @@ fn build_unknown_evaluation(
         check,
         summary,
         voxel_von_mises_mpa: Vec::new(),
+        displacement_field: None,
     }
 }
 

@@ -30,6 +30,11 @@
       "description": "Placed component instances when kind == 'assembly'; omitted for a single part. Bounding boxes are in world coordinates.",
       "items": { "$ref": "#/$defs/component_meta" }
     },
+    "topo_node_ids": {
+      "type": "object",
+      "description": "Maps viewport face or edge IDs to their unambiguous source feature node IDs. Entries can be absent when the source feature cannot be determined.",
+      "additionalProperties": { "type": "string", "minLength": 1 }
+    },
     "hole_offsets": {
       "type": "array",
       "description": "Verified native through-hole handles on the current part return value. Source positions are zero-based UTF-8 byte offsets.",
@@ -171,6 +176,10 @@
           "component_id": { "type": "string" }
         }
       }
+    },
+    "datum_overlay": {
+      "$ref": "#/$defs/datum_overlay_3d",
+      "description": "Optional 3D datum frames, planes, points, and 3D curves for viewport overlay rendering."
     }
   },
   "$defs": {
@@ -216,6 +225,81 @@
         "end_col": { "type": "integer", "minimum": 0 },
         "byte_start": { "type": "integer", "minimum": 0 },
         "byte_end": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "datum_frame_overlay": {
+      "type": "object",
+      "required": ["node_id", "name", "origin_mm", "x_axis", "y_axis", "z_axis"],
+      "additionalProperties": false,
+      "properties": {
+        "node_id": { "type": "string", "minLength": 1 },
+        "name": { "type": "string" },
+        "origin_mm": { "$ref": "#/$defs/vec3" },
+        "x_axis": { "$ref": "#/$defs/vec3" },
+        "y_axis": { "$ref": "#/$defs/vec3" },
+        "z_axis": { "$ref": "#/$defs/vec3" }
+      }
+    },
+    "datum_plane_overlay": {
+      "type": "object",
+      "required": ["node_id", "name", "origin_mm", "x_axis", "y_axis", "normal", "half_extent_mm"],
+      "additionalProperties": false,
+      "properties": {
+        "node_id": { "type": "string", "minLength": 1 },
+        "name": { "type": "string" },
+        "origin_mm": { "$ref": "#/$defs/vec3" },
+        "x_axis": { "$ref": "#/$defs/vec3" },
+        "y_axis": { "$ref": "#/$defs/vec3" },
+        "normal": { "$ref": "#/$defs/vec3" },
+        "half_extent_mm": { "type": "number", "exclusiveMinimum": 0 }
+      }
+    },
+    "datum_point_overlay": {
+      "type": "object",
+      "required": ["node_id", "name", "position_mm"],
+      "additionalProperties": false,
+      "properties": {
+        "node_id": { "type": "string", "minLength": 1 },
+        "name": { "type": "string" },
+        "position_mm": { "$ref": "#/$defs/vec3" }
+      }
+    },
+    "curve_3d_overlay": {
+      "type": "object",
+      "required": ["node_id", "name", "closed", "points_mm", "start_tangent", "arc_length_mm"],
+      "additionalProperties": false,
+      "properties": {
+        "node_id": { "type": "string", "minLength": 1 },
+        "name": { "type": "string" },
+        "closed": { "type": "boolean" },
+        "points_mm": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/vec3" }
+        },
+        "start_tangent": { "$ref": "#/$defs/vec3" },
+        "arc_length_mm": { "type": "number", "minimum": 0 }
+      }
+    },
+    "datum_overlay_3d": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "frames": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/datum_frame_overlay" }
+        },
+        "planes": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/datum_plane_overlay" }
+        },
+        "points": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/datum_point_overlay" }
+        },
+        "curves": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/curve_3d_overlay" }
+        }
       }
     }
   }

@@ -7,13 +7,66 @@ use std::path::{Path, PathBuf};
 
 use sha2::{Digest, Sha256};
 
-/// Maximum raw file size accepted by the filesystem resolver (128 MiB). This is not a bound on
-/// decoded mesh size or native parser memory; those limits belong to the importers.
+/// Maximum raw file size accepted by the in-memory filesystem resolver (128 MiB). This is not a
+/// bound on decoded mesh size or native parser memory; those limits belong to the importers.
 pub const MAX_ASSET_BYTES: u64 = 128 * 1024 * 1024;
+
+/// Maximum raw file size accepted for streaming, sandbox-verified exact B-Rep files (STEP, IGES,
+/// BREP) imported directly by the native OCCT kernel without buffering the file in RAM (2 GiB).
+pub const MAX_EXACT_ASSET_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+
+/// Sandbox-verified on-disk asset file with a streaming SHA-256 digest and a live read handle
+/// (holding a read-only share lock on Windows while the native importer reads the file).
+#[derive(Debug)]
+pub struct VerifiedAssetFile {
+    path: PathBuf,
+    sha256: String,
+    size_bytes: u64,
+    _guard: File,
+}
+
+impl VerifiedAssetFile {
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub fn sha256(&self) -> &str {
+        &self.sha256
+    }
+
+    pub fn size_bytes(&self) -> u64 {
+        self.size_bytes
+    }
+
+    /// Read at most `max_len` bytes from the beginning of the verified file (for format sniffing
+    /// and header diagnostics on unsupported formats such as Parasolid `.x_t`).
+    pub fn read_head(&self, max_len: usize) -> io::Result<Vec<u8>> {
+        let mut reader = self._guard.try_clone()?;
+        use std::io::Seek;
+        reader.seek(io::SeekFrom::Start(0))?;
+        let mut buf = Vec::with_capacity(max_len.min(4096));
+        reader.take(max_len as u64).read_to_end(&mut buf)?;
+        Ok(buf)
+    }
+}
 
 /// Host-supplied source of owned, workspace-relative asset bytes.
 pub trait AssetResolver {
     fn resolve(&self, path: &str) -> Result<Vec<u8>, AssetResolveError>;
+
+    /// Optionally resolve a sandbox-verified on-disk file without loading the full payload into
+    /// memory. Returns `Ok(None)` for in-memory or non-filesystem resolvers.
+    fn resolve_verified_file(
+        &self,
+        _path: &str,
+        _max_bytes: u64,
+    ) -> Result<Option<VerifiedAssetFile>, AssetResolveError> {
+        Ok(None)
+    }
+
+    fn as_sync_resolver(&self) -> Option<&(dyn AssetResolver + Sync)> {
+        None
+    }
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -46,6 +99,10 @@ pub struct NoopAssetResolver;
 impl AssetResolver for NoopAssetResolver {
     fn resolve(&self, _path: &str) -> Result<Vec<u8>, AssetResolveError> {
         Err(AssetResolveError::NoWorkspace)
+    }
+
+    fn as_sync_resolver(&self) -> Option<&(dyn AssetResolver + Sync)> {
+        Some(self)
     }
 }
 
@@ -208,7 +265,37 @@ impl FsAssetResolver {
 }
 
 impl AssetResolver for FsAssetResolver {
+    fn as_sync_resolver(&self) -> Option<&(dyn AssetResolver + Sync)> {
+        Some(self)
+    }
+
     fn resolve(&self, path: &str) -> Result<Vec<u8>, AssetResolveError> {
+        let (_canonical, mut file) = self.open_verified_regular_file(path, MAX_ASSET_BYTES)?;
+        read_bounded(&mut file, MAX_ASSET_BYTES)
+    }
+
+    fn resolve_verified_file(
+        &self,
+        path: &str,
+        max_bytes: u64,
+    ) -> Result<Option<VerifiedAssetFile>, AssetResolveError> {
+        let (canonical, mut file) = self.open_verified_regular_file(path, max_bytes)?;
+        let (sha256, size_bytes) = hash_bounded(&mut file, max_bytes)?;
+        Ok(Some(VerifiedAssetFile {
+            path: canonical,
+            sha256,
+            size_bytes,
+            _guard: file,
+        }))
+    }
+}
+
+impl FsAssetResolver {
+    fn open_verified_regular_file(
+        &self,
+        path: &str,
+        max_bytes: u64,
+    ) -> Result<(PathBuf, File), AssetResolveError> {
         let relative = portable_relative_path(path)?;
         let canonical = fs::canonicalize(self.root.join(relative))?;
         if canonical == self.root || !canonical.starts_with(&self.root) {
@@ -219,17 +306,15 @@ impl AssetResolver for FsAssetResolver {
         if !fs::metadata(&canonical)?.is_file() {
             return Err(not_a_file());
         }
-        let mut file = self.open_checked(&canonical)?;
+        let file = self.open_checked(&canonical)?;
         let meta = file.metadata()?;
         if !meta.is_file() {
             return Err(not_a_file());
         }
-        if meta.len() > MAX_ASSET_BYTES {
-            return Err(AssetResolveError::TooLarge {
-                limit: MAX_ASSET_BYTES,
-            });
+        if meta.len() > max_bytes {
+            return Err(AssetResolveError::TooLarge { limit: max_bytes });
         }
-        read_bounded(&mut file, MAX_ASSET_BYTES)
+        Ok((canonical, file))
     }
 }
 
@@ -302,6 +387,29 @@ fn read_bounded(reader: &mut impl Read, limit: u64) -> Result<Vec<u8>, AssetReso
         }
     }
     Ok(bytes)
+}
+
+fn hash_bounded(reader: &mut impl Read, limit: u64) -> Result<(String, u64), AssetResolveError> {
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0u8; 256 * 1024];
+    let mut total: u64 = 0;
+    while total < limit {
+        let remaining = (limit - total).min(buf.len() as u64) as usize;
+        let n = reader.read(&mut buf[..remaining])?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+        total += n as u64;
+    }
+    if total == limit {
+        match reader.read_exact(&mut [0]) {
+            Ok(()) => return Err(AssetResolveError::TooLarge { limit }),
+            Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Ok((format!("{:x}", hasher.finalize()), total))
 }
 
 /// Stable lowercase SHA-256 hex digest of the exact asset buffer passed to the importer.

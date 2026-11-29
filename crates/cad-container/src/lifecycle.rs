@@ -5,6 +5,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
     path::{Component, Path, PathBuf},
+    time::Instant,
 };
 
 use cad_ir::{GraphPatch, PatchOp};
@@ -48,6 +49,34 @@ struct PendingBundle {
 /// Recursively resolve, validate, hash-lock, and inline all `graph.external_refs` into a standalone
 /// single-file SQLite `.aicad` bundle (`bundled_refs` table) for zero-broken-link offline delivery.
 pub fn pack_and_go(
+    src_path: &Path,
+    workspace_root: &Path,
+    out_sqlite_path: &Path,
+) -> Result<PackAndGoReport, ContainerError> {
+    let started = Instant::now();
+    let res = pack_and_go_inner(src_path, workspace_root, out_sqlite_path);
+    let duration_ms = started.elapsed().as_millis() as u64;
+    match &res {
+        Ok(report) => cad_observe::tracing::info!(
+            component = "cad-container.lifecycle",
+            operation = "pack_and_go",
+            path = %out_sqlite_path.display(),
+            duration_ms,
+            "pack_and_go bundled {} external references",
+            report.bundled_count
+        ),
+        Err(err) => crate::log_container_error(
+            "cad-container.lifecycle",
+            "pack_and_go",
+            src_path,
+            duration_ms,
+            err,
+        ),
+    }
+    res
+}
+
+fn pack_and_go_inner(
     src_path: &Path,
     workspace_root: &Path,
     out_sqlite_path: &Path,
@@ -305,6 +334,33 @@ pub fn vacuum_container(
     sqlite_path: &Path,
     keep_recent_oplog: Option<usize>,
 ) -> Result<VacuumReport, ContainerError> {
+    let started = Instant::now();
+    let res = vacuum_container_inner(sqlite_path, keep_recent_oplog);
+    let duration_ms = started.elapsed().as_millis() as u64;
+    match &res {
+        Ok(report) => cad_observe::tracing::info!(
+            component = "cad-container.lifecycle",
+            operation = "vacuum_container",
+            path = %sqlite_path.display(),
+            duration_ms,
+            "vacuum reclaimed {} bytes",
+            report.reclaimed_bytes
+        ),
+        Err(err) => crate::log_container_error(
+            "cad-container.lifecycle",
+            "vacuum_container",
+            sqlite_path,
+            duration_ms,
+            err,
+        ),
+    }
+    res
+}
+
+fn vacuum_container_inner(
+    sqlite_path: &Path,
+    keep_recent_oplog: Option<usize>,
+) -> Result<VacuumReport, ContainerError> {
     let kind = detect_storage_kind(sqlite_path)?;
     if kind != StorageKind::SqliteContainer {
         return Err(ContainerError::UnsupportedFormat(
@@ -343,6 +399,12 @@ pub fn vacuum_container(
 
             for branch in branch_names {
                 let deleted = if keep == 0 {
+                    if crate::sqlite::redo_stack_table_exists(&tx)? {
+                        tx.execute(
+                            "DELETE FROM redo_stack WHERE branch_name = ?1",
+                            params![branch],
+                        )?;
+                    }
                     tx.execute("DELETE FROM oplog WHERE branch_name = ?1", params![branch])?
                 } else {
                     tx.execute(
@@ -441,6 +503,15 @@ fn collect_live_blob_hashes(conn: &Connection) -> Result<BTreeSet<String>, Conta
             if let Some(inv_json) = inverse_patch_json.as_deref() {
                 extract_patch_blob_hashes(inv_json, &mut live);
             }
+        }
+    }
+
+    if crate::sqlite::redo_stack_table_exists(conn)? {
+        let mut stmt = conn.prepare("SELECT patch_json FROM redo_stack")?;
+        let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+        for row in rows {
+            let patch_json = row?;
+            extract_patch_blob_hashes(&patch_json, &mut live);
         }
     }
 

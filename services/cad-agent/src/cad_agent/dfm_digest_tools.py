@@ -21,12 +21,13 @@ import json
 import math
 import subprocess
 import tempfile
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 from .compiler_bridge import discover_cad_cli
+from .daemon_client import CadDaemonClient, CadDaemonError, DaemonMethodUnsupported
 
 
 # Matches ``cad_cadpack::digest::MAX_DIGEST_JSON_BYTES``.
@@ -132,6 +133,83 @@ class DfmCheckReport:
 
 
 @dataclass(frozen=True, slots=True)
+class DfmRepairHint:
+    """Structured L3 GPU DFM / Keep-Out / interference repair hint."""
+
+    code: str
+    kind: str = ""
+    recommended_direction: str = ""
+    delta_hint: float | None = None
+    min_measured_wall_mm: float | None = None
+    measured_value: float | None = None
+    required_value: float | None = None
+    unit: str = "mm"
+    face_id: str | None = None
+    face_slot_id: int | None = None
+    instance_id: int | None = None
+    zone_id: str | None = None
+    message: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "code": self.code,
+            "kind": self.kind,
+            "recommended_direction": self.recommended_direction,
+            "unit": self.unit,
+            "message": self.message,
+        }
+        if self.delta_hint is not None:
+            payload["delta_hint"] = self.delta_hint
+        if self.min_measured_wall_mm is not None:
+            payload["min_measured_wall_mm"] = self.min_measured_wall_mm
+        if self.measured_value is not None:
+            payload["measured_value"] = self.measured_value
+        if self.required_value is not None:
+            payload["required_value"] = self.required_value
+        if self.face_id is not None:
+            payload["face_id"] = self.face_id
+        if self.face_slot_id is not None:
+            payload["face_slot_id"] = self.face_slot_id
+        if self.instance_id is not None:
+            payload["instance_id"] = self.instance_id
+        if self.zone_id is not None:
+            payload["zone_id"] = self.zone_id
+        return payload
+
+
+@dataclass(frozen=True, slots=True)
+class FeaRepairHint:
+    """Structured L3 voxel FEA repair hint."""
+
+    code: str
+    recommended_direction: str = ""
+    summary: str = ""
+    measured_value: float | None = None
+    required_value: float | None = None
+    peak_stress_point_mm: _Vec3 | None = None
+    safety_factor: float | None = None
+    max_von_mises_mpa: float | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "code": self.code,
+            "recommended_direction": self.recommended_direction,
+            "summary": self.summary,
+        }
+        if self.measured_value is not None:
+            payload["measured_value"] = self.measured_value
+        if self.required_value is not None:
+            payload["required_value"] = self.required_value
+        if self.peak_stress_point_mm is not None:
+            payload["peak_stress_point_mm"] = [float(v) for v in self.peak_stress_point_mm]
+        if self.safety_factor is not None:
+            payload["safety_factor"] = self.safety_factor
+        if self.max_von_mises_mpa is not None:
+            payload["max_von_mises_mpa"] = self.max_von_mises_mpa
+        return payload
+
+
+@dataclass(frozen=True, slots=True)
 class DfmRepairFeedback:
     """Repair-agent prompt plus the DFM report and optional ROI digest."""
 
@@ -196,6 +274,7 @@ def fetch_cadpack_roi_digest(
     roi_max_mm: Sequence[float],
     *,
     cad_cli_bin: Path | None = None,
+    daemon_client: CadDaemonClient | None = None,
 ) -> RoiDigestResult:
     """Return the compact ROI digest for ``cadpack_path``.
 
@@ -209,18 +288,26 @@ def fetch_cadpack_roi_digest(
     if not cadpack_path.is_file():
         raise DfmDigestError(f"cadpack does not exist: {cadpack_path}")
 
-    _completed, payload = _invoke(
-        _resolve_cli(cad_cli_bin),
-        [
-            "cadpack-digest",
-            str(cadpack_path),
-            "--min",
-            _format_vec3(roi_min),
-            "--max",
-            _format_vec3(roi_max),
-        ],
-        require_status_ok=False,
-    )
+    payload: dict[str, Any] | None = None
+    if daemon_client is not None:
+        try:
+            payload = daemon_client.cadpack_digest(cadpack_path, roi_min, roi_max)
+        except (DaemonMethodUnsupported, CadDaemonError):
+            payload = None
+
+    if payload is None:
+        _completed, payload = _invoke(
+            _resolve_cli(cad_cli_bin),
+            [
+                "cadpack-digest",
+                str(cadpack_path),
+                "--min",
+                _format_vec3(roi_min),
+                "--max",
+                _format_vec3(roi_max),
+            ],
+            require_status_ok=False,
+        )
     if payload.get("status") == "error":
         raise DfmDigestError(f"cad-cli project cadpack-digest failed: {_message(payload)}")
     return _digest_from_payload(payload, roi_min, roi_max)
@@ -233,6 +320,7 @@ def run_project_dfm_check(
     min_draft_deg: float = 1.0,
     pull_dir: Sequence[float] = (0.0, 0.0, 1.0),
     cad_cli_bin: Path | None = None,
+    daemon_client: CadDaemonClient | None = None,
 ) -> DfmCheckReport:
     """Run ``project dfm-check`` and map the JSON report."""
     wall_mm = _require_finite(min_wall_mm, "min_wall_mm")
@@ -244,19 +332,32 @@ def run_project_dfm_check(
     if not project_path.exists():
         raise DfmDigestError(f"project path does not exist: {project_path}")
 
-    _completed, payload = _invoke(
-        _resolve_cli(cad_cli_bin),
-        [
-            "dfm-check",
-            str(project_path),
-            "--min-wall-mm",
-            _format_cli_number(wall_mm),
-            "--min-draft-deg",
-            _format_cli_number(draft_deg),
-            "--pull-dir",
-            _format_vec3(direction),
-        ],
-    )
+    payload: dict[str, Any] | None = None
+    if daemon_client is not None:
+        try:
+            payload = daemon_client.dfm_check(
+                project_path,
+                min_wall_mm=wall_mm,
+                min_draft_deg=draft_deg,
+                pull_dir=direction,
+            )
+        except (DaemonMethodUnsupported, CadDaemonError):
+            payload = None
+
+    if payload is None:
+        _completed, payload = _invoke(
+            _resolve_cli(cad_cli_bin),
+            [
+                "dfm-check",
+                str(project_path),
+                "--min-wall-mm",
+                _format_cli_number(wall_mm),
+                "--min-draft-deg",
+                _format_cli_number(draft_deg),
+                "--pull-dir",
+                _format_vec3(direction),
+            ],
+        )
     return _report_from_payload(payload)
 
 
@@ -316,6 +417,10 @@ def build_dfm_repair_feedback(
         lines.append("Keep geometry edits inside this ROI.")
 
     if needs_repair:
+        l3_hints = extract_l3_repair_hints(dfm_report)
+        if l3_hints["prompt_summary"]:
+            lines.append("Structured L3 repair hints:")
+            lines.append(l3_hints["prompt_summary"])
         lines.append(
             "Separate penetrating instances, thicken every thin_wall face to the wall gate, "
             "and add draft so draft_angle faces clear the pull direction. "
@@ -746,14 +851,249 @@ def _same_path(left: Path, right: Path) -> bool:
     return left.resolve() == right.resolve()
 
 
+def _opt_finite(value: Any) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    num = float(value)
+    return num if math.isfinite(num) else None
+
+
+def _opt_int(value: Any) -> int | None:
+    if isinstance(value, bool) or not isinstance(value, int):
+        return None
+    return value
+
+
+def _opt_vec3(value: Any) -> _Vec3 | None:
+    if isinstance(value, (str, bytes)) or not isinstance(value, Sequence) or len(value) != 3:
+        return None
+    coords = [_opt_finite(v) for v in value]
+    if any(c is None for c in coords):
+        return None
+    return (float(coords[0]), float(coords[1]), float(coords[2]))
+
+
+def extract_l3_repair_hints(source: Any) -> dict[str, Any]:
+    """Extract structured ``DfmRepairHint`` and ``FeaRepairHint`` guidance.
+
+    Accepts a ``VerificationReport``, a ``verify`` JSON payload, a ``DfmCheckReport``,
+    or a sequence of diagnostic mappings.
+    """
+    dfm_hints: list[DfmRepairHint] = []
+    fea_hints: list[FeaRepairHint] = []
+    min_measured_wall: float | None = None
+    peak_stress_point: _Vec3 | None = None
+
+    def _consume_dfm_hint(raw: Mapping[str, Any], *, fallback_min_wall: float | None = None) -> None:
+        nonlocal min_measured_wall
+        code = str(raw.get("code") or "DFM_REPAIR")
+        kind = str(raw.get("kind") or "")
+        measured = _opt_finite(raw.get("measured_value"))
+        min_wall = _opt_finite(raw.get("min_measured_wall_mm")) or fallback_min_wall
+        if min_wall is None and ("wall" in kind.lower() or "wall" in code.lower()):
+            min_wall = measured
+        if min_wall is not None:
+            min_measured_wall = min_wall if min_measured_wall is None else min(min_measured_wall, min_wall)
+        dfm_hints.append(
+            DfmRepairHint(
+                code=code,
+                kind=kind,
+                recommended_direction=str(raw.get("recommended_direction") or ""),
+                delta_hint=_opt_finite(raw.get("delta_hint")),
+                min_measured_wall_mm=min_wall,
+                measured_value=measured,
+                required_value=_opt_finite(raw.get("required_value")),
+                unit=str(raw.get("unit") or "mm"),
+                face_id=str(raw["face_id"]) if isinstance(raw.get("face_id"), str) else None,
+                face_slot_id=_opt_int(raw.get("face_slot_id")),
+                instance_id=_opt_int(raw.get("instance_id")),
+                zone_id=str(raw["zone_id"]) if isinstance(raw.get("zone_id"), str) else None,
+                message=str(raw.get("message") or ""),
+            )
+        )
+
+    def _consume_fea_hint(
+        raw: Mapping[str, Any],
+        *,
+        fallback_peak: _Vec3 | None = None,
+        safety_factor: float | None = None,
+        max_vm: float | None = None,
+    ) -> None:
+        nonlocal peak_stress_point
+        pt = _opt_vec3(raw.get("peak_stress_point_mm")) or fallback_peak
+        if pt is not None and peak_stress_point is None:
+            peak_stress_point = pt
+        fea_hints.append(
+            FeaRepairHint(
+                code=str(raw.get("code") or "FEA_REPAIR"),
+                recommended_direction=str(raw.get("recommended_direction") or ""),
+                summary=str(raw.get("summary") or raw.get("message") or ""),
+                measured_value=_opt_finite(raw.get("measured_value")),
+                required_value=_opt_finite(raw.get("required_value")),
+                peak_stress_point_mm=pt,
+                safety_factor=safety_factor,
+                max_von_mises_mpa=max_vm,
+            )
+        )
+
+    def _consume_check(code: str, evidence: Mapping[str, Any], message: str = "") -> None:
+        nonlocal min_measured_wall, peak_stress_point
+        ev_wall = _opt_finite(evidence.get("min_measured_wall_mm"))
+        if ev_wall is not None:
+            min_measured_wall = ev_wall if min_measured_wall is None else min(min_measured_wall, ev_wall)
+        ev_peak = _opt_vec3(evidence.get("peak_stress_point_mm"))
+        if ev_peak is not None and peak_stress_point is None:
+            peak_stress_point = ev_peak
+        is_fea = code.upper().startswith("L3_FEA") or code.upper().startswith("FEA_") or "max_von_mises_mpa" in evidence or ev_peak is not None
+        raw_list = evidence.get("repair_hints")
+        if isinstance(raw_list, list):
+            for entry in raw_list:
+                if not isinstance(entry, Mapping):
+                    continue
+                if is_fea or "peak_stress_point_mm" in entry or str(entry.get("code", "")).upper().startswith("FEA"):
+                    _consume_fea_hint(
+                        entry,
+                        fallback_peak=ev_peak,
+                        safety_factor=_opt_finite(evidence.get("safety_factor")),
+                        max_vm=_opt_finite(evidence.get("max_von_mises_mpa")),
+                    )
+                else:
+                    _consume_dfm_hint(entry, fallback_min_wall=ev_wall)
+        # Also consume pre-normalized lists if present.
+        for entry in evidence.get("dfm_repair_hints") or []:
+            if isinstance(entry, Mapping):
+                _consume_dfm_hint(entry, fallback_min_wall=ev_wall)
+        for entry in evidence.get("fea_repair_hints") or []:
+            if isinstance(entry, Mapping):
+                _consume_fea_hint(entry, fallback_peak=ev_peak)
+        if not raw_list and (ev_wall is not None or evidence.get("recommended_direction") or evidence.get("delta_hint") is not None):
+            if is_fea:
+                _consume_fea_hint(
+                    {
+                        "code": code,
+                        "recommended_direction": evidence.get("recommended_direction", ""),
+                        "summary": message,
+                        "measured_value": evidence.get("safety_factor") or evidence.get("max_von_mises_mpa"),
+                        "required_value": evidence.get("required_safety_factor") or evidence.get("allowable_von_mises_mpa"),
+                        "peak_stress_point_mm": ev_peak,
+                    },
+                    fallback_peak=ev_peak,
+                    safety_factor=_opt_finite(evidence.get("safety_factor")),
+                    max_vm=_opt_finite(evidence.get("max_von_mises_mpa")),
+                )
+            else:
+                _consume_dfm_hint(
+                    {
+                        "code": code,
+                        "recommended_direction": evidence.get("recommended_direction", ""),
+                        "delta_hint": evidence.get("delta_hint"),
+                        "min_measured_wall_mm": ev_wall,
+                        "measured_value": ev_wall,
+                        "required_value": evidence.get("min_wall_mm"),
+                        "message": message,
+                    },
+                    fallback_min_wall=ev_wall,
+                )
+
+    if isinstance(source, DfmCheckReport):
+        if source.min_thickness_mm is not None:
+            min_measured_wall = source.min_thickness_mm
+        raw = source.raw_json
+        for hint_list in (
+            raw.get("repair_hints"),
+            raw.get("dfm", {}).get("repair_hints") if isinstance(raw.get("dfm"), Mapping) else None,
+            raw.get("interference", {}).get("repair_hints") if isinstance(raw.get("interference"), Mapping) else None,
+        ):
+            if isinstance(hint_list, list):
+                for item in hint_list:
+                    if isinstance(item, Mapping):
+                        _consume_dfm_hint(item, fallback_min_wall=source.min_thickness_mm)
+    elif hasattr(source, "checks"):
+        for chk in getattr(source, "checks", ()) or ():
+            ev = getattr(chk, "evidence", None)
+            if isinstance(ev, Mapping):
+                _consume_check(str(getattr(chk, "code", "")), ev, str(getattr(chk, "message", "")))
+    elif isinstance(source, Mapping):
+        report_obj = source.get("report") if isinstance(source.get("report"), Mapping) else source
+        checks = report_obj.get("checks") if isinstance(report_obj, Mapping) else None
+        if isinstance(checks, list):
+            for chk in checks:
+                if isinstance(chk, Mapping) and isinstance(chk.get("evidence"), Mapping):
+                    _consume_check(
+                        str(chk.get("code") or ""),
+                        chk["evidence"],
+                        str(chk.get("message") or ""),
+                    )
+        if isinstance(report_obj, Mapping) and isinstance(report_obj.get("repair_hints"), list):
+            _consume_check(str(report_obj.get("code") or "L3_REPAIR"), report_obj)
+    elif isinstance(source, Sequence) and not isinstance(source, (str, bytes)):
+        for diag in source:
+            if not isinstance(diag, Mapping):
+                continue
+            code = str(diag.get("code") or "")
+            hints = diag.get("recovery_hints")
+            if isinstance(hints, Mapping):
+                _consume_check(code, hints, str(diag.get("message") or ""))
+            else:
+                _consume_check(code, diag, str(diag.get("message") or ""))
+
+    directions: list[str] = []
+    deltas: list[float] = []
+    lines: list[str] = []
+    for hint in dfm_hints:
+        if hint.recommended_direction and hint.recommended_direction not in directions:
+            directions.append(hint.recommended_direction)
+        if hint.delta_hint is not None:
+            deltas.append(hint.delta_hint)
+        parts = [f"DFM[{hint.code}]"]
+        if hint.recommended_direction:
+            parts.append(f"direction={hint.recommended_direction}")
+        if hint.delta_hint is not None:
+            parts.append(f"delta_hint={_fmt_num(hint.delta_hint)} {hint.unit}")
+        if hint.min_measured_wall_mm is not None:
+            parts.append(f"min_measured_wall_mm={_fmt_num(hint.min_measured_wall_mm)}")
+        if hint.zone_id:
+            parts.append(f"zone={hint.zone_id}")
+        if hint.message:
+            parts.append(hint.message)
+        lines.append("- " + "; ".join(parts))
+
+    for hint in fea_hints:
+        if hint.recommended_direction and hint.recommended_direction not in directions:
+            directions.append(hint.recommended_direction)
+        parts = [f"FEA[{hint.code}]"]
+        if hint.recommended_direction:
+            parts.append(f"direction={hint.recommended_direction}")
+        if hint.peak_stress_point_mm is not None:
+            parts.append(f"peak_stress_point_mm={_fmt_vec(hint.peak_stress_point_mm)}")
+        if hint.measured_value is not None and hint.required_value is not None:
+            parts.append(f"measured={_fmt_num(hint.measured_value)} vs required={_fmt_num(hint.required_value)}")
+        if hint.summary:
+            parts.append(hint.summary)
+        lines.append("- " + "; ".join(parts))
+
+    return {
+        "dfm_hints": dfm_hints,
+        "fea_hints": fea_hints,
+        "min_measured_wall_mm": min_measured_wall,
+        "peak_stress_point_mm": peak_stress_point,
+        "recommended_directions": directions,
+        "delta_hints": deltas,
+        "prompt_summary": "\n".join(lines),
+    }
+
+
 __all__ = [
     "CadpackExportResult",
     "DfmCheckReport",
     "DfmDigestError",
     "DfmRepairFeedback",
+    "DfmRepairHint",
+    "FeaRepairHint",
     "RoiDigestResult",
     "build_dfm_repair_feedback",
     "export_project_cadpack",
+    "extract_l3_repair_hints",
     "fetch_cadpack_roi_digest",
     "run_dfm_gate_and_digest",
     "run_project_dfm_check",

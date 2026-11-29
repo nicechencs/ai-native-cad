@@ -1,4 +1,4 @@
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
@@ -199,6 +199,189 @@ pub struct GeomdShutdownResponse {
     pub shutting_down: bool,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GeomdAdapterDescriptor {
+    pub adapter_id: String,
+    pub display_name: String,
+    pub tier: u8,
+    pub tier_name: String,
+    pub extensions: Vec<String>,
+    pub supports_import: bool,
+    pub supports_export: bool,
+    pub supports_stage1_bom: bool,
+    pub is_exact_brep: bool,
+    pub available: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GeomdListAdaptersResponse {
+    pub adapters: Vec<GeomdAdapterDescriptor>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GeomdReleasedResponse {
+    pub released: bool,
+}
+
+/// Batch tessellation returns counts for each shape.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GeomdMeshSummary {
+    pub handle: u64,
+    pub vertex_count: u32,
+    pub triangle_count: u32,
+    pub face_count: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GeomdTessellateBatchResponse {
+    pub meshes: Vec<GeomdMeshSummary>,
+    pub total_triangles: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GeomdProbeResponse {
+    pub adapter_id: String,
+    pub format_id: String,
+    pub unit_detected: String,
+    pub estimated_instances: u64,
+    pub supports_stage1_bom_stream: bool,
+    pub is_exact_brep: bool,
+    pub schema: Option<String>,
+    pub facet_count: Option<u64>,
+    pub entity_count: Option<u64>,
+    pub iges_unit_flag: Option<u32>,
+    pub iges_entity_types: Option<Vec<u32>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GeomdHandleResponse {
+    pub handle: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GeomdExportStepResponse {
+    pub exported: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct GeomdMassProperties {
+    pub volume_mm3: f64,
+    pub surface_area_mm2: f64,
+    pub centroid_mm: [f64; 3],
+    /// Centroid-relative inertia at unit density in mm^5, ordered Ixx, Iyy, Izz, Ixy, Ixz, Iyz.
+    pub inertia_tensor_unit_density: [f64; 6],
+    pub bbox_min: [f64; 3],
+    pub bbox_max: [f64; 3],
+    pub watertight: bool,
+    pub face_count: u32,
+    pub edge_count: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GeomdSerializedBrep {
+    pub brep_hex: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GeomdHydratorStats {
+    pub hits: u64,
+    pub misses: u64,
+    pub evictions: u64,
+    pub resident_bytes: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct GeomdAssemblyStage1Response {
+    pub session_id: u64,
+    pub instance_count: u32,
+    pub format_id: String,
+    pub unit_detected: String,
+    pub prototype_count: u32,
+    pub elapsed_ms: f64,
+    pub bbox_min: [f64; 3],
+    pub bbox_max: [f64; 3],
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct GeomdAssemblyStage2Response {
+    pub session_id: u64,
+    pub tessellated_count: u32,
+    pub total_triangles: u32,
+    pub elapsed_ms: f64,
+}
+
+#[derive(Serialize)]
+struct RpcRequest<P> {
+    id: u64,
+    method: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    trace_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    params: Option<P>,
+}
+
+fn active_trace_id() -> Option<String> {
+    cad_observe::current_trace_id()
+        .map(str::to_owned)
+        .or_else(cad_observe::env::trace_id)
+}
+
+#[derive(Serialize)]
+struct ListAdaptersRequest {
+    tier: u8,
+}
+
+#[derive(Serialize)]
+struct CreateCylinderRequest {
+    diameter: f64,
+    height: f64,
+    ox: f64,
+    oy: f64,
+    oz: f64,
+}
+
+#[derive(Serialize)]
+struct ShapeRequest {
+    handle: u64,
+}
+
+#[derive(Serialize)]
+struct TessellateBatchRequest<'a> {
+    handles: &'a [u64],
+    #[serde(flatten)]
+    tessellation: &'a GeomdTessellationParams,
+}
+
+#[derive(Serialize)]
+struct FileRequest<'a> {
+    file_path: &'a Path,
+}
+
+#[derive(Serialize)]
+struct ExportStepRequest<'a> {
+    handle: u64,
+    file_path: &'a Path,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    product_name: Option<&'a str>,
+}
+
+#[derive(Serialize)]
+struct DeserializeBrepRequest<'a> {
+    brep_hex: &'a str,
+}
+
+#[derive(Serialize)]
+struct SessionRequest {
+    session_id: u64,
+}
+
+#[derive(Serialize)]
+struct AssemblyStage2Request<'a> {
+    session_id: u64,
+    #[serde(flatten)]
+    tessellation: &'a GeomdTessellationParams,
+}
+
 #[derive(Debug, Deserialize)]
 struct RpcErrorPayload {
     code: i32,
@@ -382,7 +565,26 @@ pub struct GeomdClient {
 impl GeomdClient {
     /// Spawn a new `cad-geomd --stdio` child process with the provided configuration.
     pub fn spawn(config: GeomdClientConfig) -> Result<Self, GeomdError> {
+        Self::spawn_with_runtime_paths(config, &[])
+    }
+
+    /// Spawn a daemon with native dependency directories prepended to its own `PATH`.
+    pub fn spawn_with_runtime_paths(
+        config: GeomdClientConfig,
+        runtime_dirs: &[PathBuf],
+    ) -> Result<Self, GeomdError> {
         let mut cmd = Command::new(&config.binary_path);
+        if !runtime_dirs.is_empty() {
+            let inherited_path = std::env::var_os("PATH").unwrap_or_default();
+            let path = std::env::join_paths(
+                runtime_dirs.iter().cloned().chain(std::env::split_paths(&inherited_path)),
+            )
+            .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err))?;
+            cmd.env("PATH", path);
+        }
+        if let Some(trace_id) = active_trace_id() {
+            cmd.env(cad_observe::env::TRACE_ID, trace_id);
+        }
         cmd.arg("--stdio");
         if let Some(workers) = config.workers {
             cmd.arg("--workers").arg(workers.to_string());
@@ -394,9 +596,20 @@ impl GeomdClient {
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
 
-        let mut child = cmd.spawn().map_err(|source| GeomdError::SpawnFailed {
-            binary: config.binary_path.clone(),
-            source,
+        let mut child = cmd.spawn().map_err(|source| {
+            tracing::error!(
+                component = "cad-kernel-occt.geomd",
+                operation = "spawn",
+                code = cad_observe::codes::R011_IPC_FAILED,
+                error_type = "SpawnFailed",
+                path = %config.binary_path.display(),
+                "{}",
+                cad_observe::sanitize_message(&source.to_string())
+            );
+            GeomdError::SpawnFailed {
+                binary: config.binary_path.clone(),
+                source,
+            }
         })?;
 
         let stdin = child.stdin.take().ok_or_else(|| {
@@ -451,13 +664,11 @@ impl GeomdClient {
     }
 
     pub fn ping(&mut self) -> Result<GeomdPingResponse, GeomdError> {
-        let val = self.call_raw("ping", None)?;
-        serde_json::from_value(val).map_err(|e| GeomdError::InvalidResponse(e.to_string()))
+        self.call("ping", None::<()>)
     }
 
     pub fn capabilities(&mut self) -> Result<GeomdCapabilities, GeomdError> {
-        let val = self.call_raw("capabilities", None)?;
-        serde_json::from_value(val).map_err(|e| GeomdError::InvalidResponse(e.to_string()))
+        self.call("capabilities", None::<()>)
     }
 
     pub fn create_box(
@@ -510,8 +721,129 @@ impl GeomdClient {
         serde_json::from_value(val).map_err(|e| GeomdError::InvalidResponse(e.to_string()))
     }
 
+    /// List all adapters, or filter by protocol tier (0, 1, or 2).
+    pub fn list_adapters(
+        &mut self,
+        tier: Option<u8>,
+    ) -> Result<GeomdListAdaptersResponse, GeomdError> {
+        self.call(
+            "list_adapters",
+            tier.map(|tier| ListAdaptersRequest { tier }),
+        )
+    }
+
+    pub fn create_cylinder(
+        &mut self,
+        diameter: f64,
+        height: f64,
+        [ox, oy, oz]: [f64; 3],
+    ) -> Result<GeomdShapeResponse, GeomdError> {
+        self.call(
+            "create_cylinder",
+            Some(CreateCylinderRequest {
+                diameter,
+                height,
+                ox,
+                oy,
+                oz,
+            }),
+        )
+    }
+
+    pub fn release_shape(&mut self, handle: u64) -> Result<GeomdReleasedResponse, GeomdError> {
+        self.call("release_shape", Some(ShapeRequest { handle }))
+    }
+
+    pub fn tessellate_batch(
+        &mut self,
+        handles: &[u64],
+        tessellation: &GeomdTessellationParams,
+    ) -> Result<GeomdTessellateBatchResponse, GeomdError> {
+        self.call(
+            "tessellate_batch",
+            Some(TessellateBatchRequest {
+                handles,
+                tessellation,
+            }),
+        )
+    }
+
+    pub fn probe_file(&mut self, file_path: &Path) -> Result<GeomdProbeResponse, GeomdError> {
+        self.call("probe_file", Some(FileRequest { file_path }))
+    }
+
+    pub fn import_step(&mut self, file_path: &Path) -> Result<GeomdHandleResponse, GeomdError> {
+        self.call("import_step", Some(FileRequest { file_path }))
+    }
+
+    pub fn export_step(
+        &mut self,
+        handle: u64,
+        file_path: &Path,
+        product_name: Option<&str>,
+    ) -> Result<GeomdExportStepResponse, GeomdError> {
+        self.call(
+            "export_step",
+            Some(ExportStepRequest {
+                handle,
+                file_path,
+                product_name,
+            }),
+        )
+    }
+
+    pub fn mass_properties(&mut self, handle: u64) -> Result<GeomdMassProperties, GeomdError> {
+        self.call("mass_properties", Some(ShapeRequest { handle }))
+    }
+
+    pub fn serialize_brep(&mut self, handle: u64) -> Result<GeomdSerializedBrep, GeomdError> {
+        self.call("serialize_brep", Some(ShapeRequest { handle }))
+    }
+
+    /// Restore native geometry from the same kernel's hex-encoded payload.
+    pub fn deserialize_brep(&mut self, brep_hex: &str) -> Result<GeomdHandleResponse, GeomdError> {
+        self.call(
+            "deserialize_brep",
+            Some(DeserializeBrepRequest { brep_hex }),
+        )
+    }
+
+    pub fn hydrator_stats(&mut self) -> Result<GeomdHydratorStats, GeomdError> {
+        self.call("hydrator_stats", None::<()>)
+    }
+
+    pub fn release_session(
+        &mut self,
+        session_id: u64,
+    ) -> Result<GeomdReleasedResponse, GeomdError> {
+        self.call("release_session", Some(SessionRequest { session_id }))
+    }
+
+    /// Read the assembly structure and open a session for stage 2.
+    pub fn import_assembly_stage1(
+        &mut self,
+        file_path: &Path,
+    ) -> Result<GeomdAssemblyStage1Response, GeomdError> {
+        self.call("import_assembly_stage1", Some(FileRequest { file_path }))
+    }
+
+    /// Tessellate the prototypes in a session opened by stage 1.
+    pub fn import_assembly_stage2(
+        &mut self,
+        session_id: u64,
+        tessellation: &GeomdTessellationParams,
+    ) -> Result<GeomdAssemblyStage2Response, GeomdError> {
+        self.call(
+            "import_assembly_stage2",
+            Some(AssemblyStage2Request {
+                session_id,
+                tessellation,
+            }),
+        )
+    }
+
     pub fn shutdown(&mut self) -> Result<GeomdShutdownResponse, GeomdError> {
-        let val = self.call_raw("shutdown", None)?;
+        let val = self.call_raw("shutdown", None::<()>)?;
         let resp: GeomdShutdownResponse =
             serde_json::from_value(val).map_err(|e| GeomdError::InvalidResponse(e.to_string()))?;
         self.stdin.take();
@@ -534,20 +866,55 @@ impl GeomdClient {
         }
     }
 
-    fn call_raw(&mut self, method: &str, params: Option<Value>) -> Result<Value, GeomdError> {
+    fn call<R: DeserializeOwned>(
+        &mut self,
+        method: &'static str,
+        params: Option<impl Serialize>,
+    ) -> Result<R, GeomdError> {
+        let value = self.call_raw(method, params)?;
+        serde_json::from_value(value)
+            .map_err(|err| GeomdError::InvalidResponse(format!("{method}: {err}")))
+    }
+
+    fn call_raw(
+        &mut self,
+        method: &'static str,
+        params: Option<impl Serialize>,
+    ) -> Result<Value, GeomdError> {
         if self.closed {
+            tracing::warn!(
+                component = "cad-kernel-occt.geomd",
+                operation = method,
+                code = cad_observe::codes::R011_IPC_FAILED,
+                error_type = "Closed",
+                "cad-geomd client session is already closed"
+            );
             return Err(GeomdError::Closed);
         }
 
+        let started = Instant::now();
         let id = self.next_id;
         self.next_id = self.next_id.wrapping_add(1);
 
-        let request = match params {
-            Some(p) => json!({ "id": id, "method": method, "params": p }),
-            None => json!({ "id": id, "method": method }),
+        let request = RpcRequest {
+            id,
+            method,
+            trace_id: active_trace_id(),
+            params,
         };
-        let payload = serde_json::to_vec(&request)
-            .map_err(|e| GeomdError::Serialization(e.to_string()))?;
+        let payload = serde_json::to_vec(&request).map_err(|e| {
+            let duration_ms = started.elapsed().as_millis() as u64;
+            tracing::error!(
+                component = "cad-kernel-occt.geomd",
+                operation = method,
+                code = cad_observe::codes::R011_IPC_FAILED,
+                error_type = "Serialization",
+                duration_ms,
+                "{}",
+                cad_observe::sanitize_message(&e.to_string())
+            );
+            GeomdError::Serialization(e.to_string())
+        })?;
 
         let write_res = match self.stdin.as_mut() {
             Some(stdin) => write_frame(stdin, &payload),
@@ -555,42 +922,131 @@ impl GeomdClient {
         };
         if let Err(err) = write_res {
             let exit_code = self.collect_exit_code_short();
+            let duration_ms = started.elapsed().as_millis() as u64;
+            let detail = err.to_string();
+            let safe_detail = cad_observe::sanitize_message(&detail);
+            if let Some(code) = exit_code {
+                tracing::error!(
+                    component = "cad-kernel-occt.geomd",
+                    operation = method,
+                    code = cad_observe::codes::R011_IPC_FAILED,
+                    error_type = "ProcessCrashed",
+                    exit_code = code,
+                    duration_ms,
+                    "{safe_detail}"
+                );
+            } else {
+                tracing::error!(
+                    component = "cad-kernel-occt.geomd",
+                    operation = method,
+                    code = cad_observe::codes::R011_IPC_FAILED,
+                    error_type = "ProcessCrashed",
+                    duration_ms,
+                    "{safe_detail}"
+                );
+            }
             self.closed = true;
             return Err(GeomdError::ProcessCrashed {
                 method: method.to_owned(),
                 exit_code,
-                detail: err.to_string(),
+                detail,
             });
         }
 
         match self.rx.recv_timeout(self.request_timeout) {
             Ok(ReaderEvent::Frame(resp_bytes)) => {
-                let envelope: RpcResponseEnvelope = serde_json::from_slice(&resp_bytes)
-                    .map_err(|e| GeomdError::Serialization(e.to_string()))?;
+                let duration_ms = started.elapsed().as_millis() as u64;
+                let envelope: RpcResponseEnvelope =
+                    serde_json::from_slice(&resp_bytes).map_err(|e| {
+                        tracing::error!(
+                            component = "cad-kernel-occt.geomd",
+                            operation = method,
+                            code = cad_observe::codes::R011_IPC_FAILED,
+                            error_type = "Serialization",
+                            duration_ms,
+                            "{}",
+                            cad_observe::sanitize_message(&e.to_string())
+                        );
+                        GeomdError::Serialization(e.to_string())
+                    })?;
                 if envelope.id != json!(id) {
-                    return Err(GeomdError::InvalidResponse(format!(
-                        "mismatched response id: expected {id}, got {}",
-                        envelope.id
-                    )));
+                    let msg = format!("mismatched response id: expected {id}, got {}", envelope.id);
+                    tracing::warn!(
+                        component = "cad-kernel-occt.geomd",
+                        operation = method,
+                        code = cad_observe::codes::R011_IPC_FAILED,
+                        error_type = "InvalidResponse",
+                        duration_ms,
+                        "{}",
+                        cad_observe::sanitize_message(&msg)
+                    );
+                    return Err(GeomdError::InvalidResponse(msg));
                 }
                 if envelope.ok {
                     envelope.result.ok_or_else(|| {
-                        GeomdError::InvalidResponse("missing 'result' in ok response".into())
+                        let msg = "missing 'result' in ok response";
+                        tracing::warn!(
+                            component = "cad-kernel-occt.geomd",
+                            operation = method,
+                            code = cad_observe::codes::R011_IPC_FAILED,
+                            error_type = "InvalidResponse",
+                            duration_ms,
+                            "{msg}"
+                        );
+                        GeomdError::InvalidResponse(msg.into())
                     })
                 } else if let Some(err) = envelope.error {
+                    tracing::error!(
+                        component = "cad-kernel-occt.geomd",
+                        operation = method,
+                        code = cad_observe::codes::R012_KERNEL_NATIVE,
+                        native_status = err.code,
+                        error_type = %err.name,
+                        duration_ms,
+                        "{}",
+                        cad_observe::sanitize_message(&err.message)
+                    );
                     Err(GeomdError::Remote {
                         code: err.code,
                         name: err.name,
                         message: err.message,
                     })
                 } else {
-                    Err(GeomdError::InvalidResponse(
-                        "error response missing 'error' payload".into(),
-                    ))
+                    let msg = "error response missing 'error' payload";
+                    tracing::warn!(
+                        component = "cad-kernel-occt.geomd",
+                        operation = method,
+                        code = cad_observe::codes::R011_IPC_FAILED,
+                        error_type = "InvalidResponse",
+                        duration_ms,
+                        "{msg}"
+                    );
+                    Err(GeomdError::InvalidResponse(msg.into()))
                 }
             }
             Ok(ReaderEvent::Eof) | Err(RecvTimeoutError::Disconnected) => {
                 let exit_code = self.collect_exit_code_short();
+                let duration_ms = started.elapsed().as_millis() as u64;
+                if let Some(code) = exit_code {
+                    tracing::error!(
+                        component = "cad-kernel-occt.geomd",
+                        operation = method,
+                        code = cad_observe::codes::R011_IPC_FAILED,
+                        error_type = "ProcessCrashed",
+                        exit_code = code,
+                        duration_ms,
+                        "stdout closed before response frame arrived"
+                    );
+                } else {
+                    tracing::error!(
+                        component = "cad-kernel-occt.geomd",
+                        operation = method,
+                        code = cad_observe::codes::R011_IPC_FAILED,
+                        error_type = "ProcessCrashed",
+                        duration_ms,
+                        "stdout closed before response frame arrived"
+                    );
+                }
                 self.closed = true;
                 Err(GeomdError::ProcessCrashed {
                     method: method.to_owned(),
@@ -600,18 +1056,47 @@ impl GeomdClient {
             }
             Ok(ReaderEvent::Error(err)) => {
                 let exit_code = self.try_exit_code();
-                if exit_code.is_some() {
+                let duration_ms = started.elapsed().as_millis() as u64;
+                let safe_detail = cad_observe::sanitize_message(&err.to_string());
+                if let Some(code) = exit_code {
+                    tracing::error!(
+                        component = "cad-kernel-occt.geomd",
+                        operation = method,
+                        code = cad_observe::codes::R011_IPC_FAILED,
+                        error_type = "ProcessCrashed",
+                        exit_code = code,
+                        duration_ms,
+                        "{safe_detail}"
+                    );
                     self.closed = true;
                     Err(GeomdError::ProcessCrashed {
                         method: method.to_owned(),
-                        exit_code,
+                        exit_code: Some(code),
                         detail: err.to_string(),
                     })
                 } else {
+                    tracing::error!(
+                        component = "cad-kernel-occt.geomd",
+                        operation = method,
+                        code = cad_observe::codes::R011_IPC_FAILED,
+                        error_type = "ProtocolOrIo",
+                        duration_ms,
+                        "{safe_detail}"
+                    );
                     Err(err)
                 }
             }
             Err(RecvTimeoutError::Timeout) => {
+                let duration_ms = started.elapsed().as_millis() as u64;
+                tracing::error!(
+                    component = "cad-kernel-occt.geomd",
+                    operation = method,
+                    code = cad_observe::codes::R011_IPC_FAILED,
+                    error_type = "Timeout",
+                    duration_ms,
+                    "RPC timed out after {}ms; daemon process terminated",
+                    self.request_timeout.as_millis()
+                );
                 self.kill();
                 Err(GeomdError::Timeout {
                     method: method.to_owned(),

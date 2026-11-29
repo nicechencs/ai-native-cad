@@ -7,7 +7,7 @@
 # 1. Desktop Live-Attach. The desktop app publishes .aicad-runtime.json.
 #    Args: ["mcp", "--workspace", "."]
 # 2. Headless terminal or CI. No desktop session.
-#    Args: ["mcp", "--workspace", ".", "--project", "part.aicad"]
+#    Args: ["mcp", "--headless", "--workspace", ".", "--project", "part.aicad"]
 #
 # HTTP for a remote Codex host is in grok-http-setup.md.
 # Do not put a bearer token in this file.
@@ -21,4 +21,4 @@ args = ["mcp", "--workspace", "."]
 # Comment out Mode 1 and uncomment this block.
 # [mcp_servers.aicad]
 # command = "cad-cli"
-# args = ["mcp", "--workspace", ".", "--project", "part.aicad"]
+# args = ["mcp", "--headless", "--workspace", ".", "--project", "part.aicad"]

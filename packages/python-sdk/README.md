@@ -1,6 +1,6 @@
 # `aicad` — Official Python Generative SDK for AI-Native CAD
 
-`aicad` is the official Python 3.12+ SDK for building canonical AI-Native CAD graphs, reading/writing `.aicad` project containers (single-graph directory, Git-friendly sharded directory, ZIP archive, and SQLite), and driving headless `cad-cli` sessions with optimistic revision concurrency, preview branches, undo/redo, verification, and manufacturing artifact export.
+`aicad` is the official Python 3.12+ SDK for building canonical AI-Native CAD graphs, inspecting `.aicad` project containers (single-graph directory, Git-friendly sharded directory, ZIP archive, and SQLite), directly writing single-graph and sharded `.aicad` directories (`save_aicad_directory` / `save_aicad_sharded_directory`), and driving headless `cad-cli` sessions (including SQLite container mutations) with optimistic revision concurrency, preview branches, undo/redo, verification, and manufacturing artifact export.
 
 ## Installation
 
@@ -92,7 +92,64 @@ with RuntimeSession("work/plate.aicad", workspace=workspace, timeout=120.0) as s
     session.commit_preview()
     report = session.verify()
     export = session.export_artifacts("step", "out/plate.step")
-    print(report["report"]["overall_status"], export["path"])
+    print(report["report"]["overall_status"], export["resolved_path"])
+```
+
+By default, `RuntimeSession(..., use_daemon=True)` reuses a persistent `cad-cli daemon` JSON-RPC process pool per workspace (automatically falling back to one-shot `cad-cli` invocations on unsupported methods or when `AICAD_NO_DAEMON=1` is set; call `close_daemon_pool()` on shutdown if explicit cleanup is needed outside a `with` block).
+
+### 3. Standard Aluminum Extrusion Profiles, Sheet Metal, `.xlsx` Catalogs & 2D Raster/DXF/SVG Import
+
+```python
+from aicad import (
+    EngineeringDocument,
+    apply_profile_adjustments_to_project,
+    batch_adjust_aicad_projects,
+    build_profile_adjustment_commands,
+    cross_section_image_to_svg,
+    detect_cross_section_roi,
+    estimate_profile_linear_mass_kg_per_m,
+    extract_xlsx_profile_catalog,
+    extrusion_profile_commands,
+    list_extrusion_profiles,
+    load_dxf_sketch_commands,
+    load_image_profile_commands,
+    load_svg_sketch_commands,
+    lookup_extrusion_profile,
+    parametric_extrusion_profile_commands,
+    profile_end_tap_hole_commands,
+    profile_miter_cut_commands,
+    profile_wrench_access_hole_commands,
+    vectorize_cross_section_image,
+    verify_profile_fidelity,
+)
+
+# `extrusion_profile_commands` defaults to `parametric=False` (literal sketch values);
+# pass `parametric=True` or use `parametric_extrusion_profile_commands` to bind
+# `extrude_length`, fixed-center `bore_diameter` constraints, and custom dimensions:
+cmds_2020 = extrusion_profile_commands("FL-4040R", length_mm=300.0)
+cmds_param = parametric_extrusion_profile_commands("4040", length_mm=500.0, wall_thickness_mm=3.2)
+mass_kg_m = estimate_profile_linear_mass_kg_per_m("FL-4040R")
+cmds_tap = profile_end_tap_hole_commands("2020", "body_id", length_mm=300.0, thread_size="M5")
+cmds_dxf = load_dxf_sketch_commands("section.dxf", extrude_mm=120.0)
+cmds_svg = load_svg_sketch_commands("section.svg", extrude_mm=120.0)  # supports <path d="M/L/H/V/Z">
+
+# Native sheet-metal & assembly placeholder builders on SemanticModelBuilder (also exposed via EngineeringDocument):
+# - create_sheet_metal_base_flange(...)
+# - add_sheet_metal_flange(..., bend_position="material_inside" | "bend_outside" | "material_outside", profile_2d=...)
+# - add_sheet_metal_curl(...)
+# - insert_component(..., placeholder_envelope=True, placeholder_note="...")
+
+# Extract cross-section images from an .xlsx workbook (OOXML drawings + WPS DISPIMG),
+# auto-crop composite sheets, fit arcs/circles, and verify silhouette IoU + linear mass:
+rows = extract_xlsx_profile_catalog("profiles_catalog.xlsx", output_image_dir="out/images")
+roi = detect_cross_section_roi(rows[0].image_bytes)
+vec = vectorize_cross_section_image(rows[0].image_bytes, width_mm=80.0, height_mm=40.0, crop_box=roi)
+report = verify_profile_fidelity(vec, reference_image=rows[0].image_bytes, expected_linear_mass_kg_per_m=mass_kg_m)
+cmds_img = vec.to_commands(extrude_mm=150.0, parametric=True)
+
+# Batch-adjust existing .aicad projects (both parametric & static sections): e.g. +1000 mm length & -1.5 mm all-hole diameters:
+apply_profile_adjustments_to_project("work/profile.aicad", length_delta_mm=1000.0, hole_diameter_delta_mm=-1.5)
+batch_adjust_aicad_projects(["work/row_001.aicad", "work/row_002.aicad"], length_delta_mm=1000.0, hole_diameter_delta_mm=-1.5)
 ```
 
 Structured CLI failures raise `CliError` with `.code`, `.payload`, `.recovery_hints`, `.returncode`, `.stdout`, and `.stderr`.

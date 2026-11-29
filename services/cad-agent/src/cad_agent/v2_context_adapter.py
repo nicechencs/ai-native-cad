@@ -10,6 +10,8 @@ non-authoritative kernels stay `UNKNOWN`.
 from __future__ import annotations
 
 import json
+import math
+import os
 import re
 import subprocess
 import unicodedata
@@ -35,6 +37,8 @@ from .contracts import (
     TriVerdict,
     VerificationCheck,
 )
+from .daemon_client import CadDaemonClient, CadDaemonError, DaemonMethodUnsupported
+from .runtime_client import DEFAULT_DAEMON_POOL
 
 SubprocessRunner = Callable[..., subprocess.CompletedProcess[str]]
 
@@ -58,6 +62,8 @@ _CARDINAL_AXES: tuple[tuple[str, tuple[float, float, float]], ...] = (
     ("-Z", (0.0, 0.0, -1.0)),
 )
 _MAX_LABEL_CHARS = 240
+_MAX_COMPONENT_LABEL_CHARS = 32
+MAX_PLANNER_ROI_DIGEST_BYTES = 4 * 1024
 _PLANE_ALIGNMENT = 0.9
 _ENVELOPE_ZONE_ID = "external_reference_envelope"
 _TRUSTED_SUMMARY = "Mate the part to the inspected reference geometry."
@@ -94,13 +100,17 @@ class ContextAssetRecord:
     contract: DesignContract
     planner_alignment_hints: list[dict[str, Any]]
     untrusted_asset_labels: list[UntrustedAssetLabel] = field(repr=False)
+    roi_digest_summary: dict[str, Any] | None = None
 
     def planner_view(self) -> dict[str, Any]:
         """Contract and hints safe to show a planner. Labels are omitted."""
-        return {
+        view: dict[str, Any] = {
             "contract": self.contract.to_dict(),
             "planner_alignment_hints": deepcopy(self.planner_alignment_hints),
         }
+        if self.roi_digest_summary is not None:
+            view["roi_digest_summary"] = deepcopy(self.roi_digest_summary)
+        return view
 
     def to_dict(self) -> dict[str, Any]:
         payload = {
@@ -162,12 +172,211 @@ def sanitize_untrusted_label(value: str) -> str:
     return text
 
 
+def sanitize_roi_digest_summary(
+    digest_payload: Mapping[str, Any],
+    *,
+    context_record: ContextAssetRecord | None = None,
+    max_bytes: int = MAX_PLANNER_ROI_DIGEST_BYTES,
+) -> dict[str, Any]:
+    """Produce a bounded (<= 4 KB) sanitized ROI interface digest for LLM planners."""
+    if not isinstance(digest_payload, Mapping):
+        raise V2ContextAdapterError("cadpack ROI digest payload must be a mapping")
+    if isinstance(max_bytes, bool) or not isinstance(max_bytes, int) or max_bytes <= 0:
+        raise ValueError("max_bytes must be a positive integer")
+
+    def _safe_vec3(val: Any) -> list[float] | None:
+        if isinstance(val, Sequence) and not isinstance(val, (str, bytes)) and len(val) == 3:
+            nums: list[float] = []
+            for item in val:
+                if isinstance(item, bool) or not isinstance(item, (int, float)) or not math.isfinite(float(item)):
+                    return None
+                nums.append(round(float(item), 4))
+            return nums
+        return None
+
+    components: list[dict[str, Any]] = []
+    raw_components = digest_payload.get("components")
+    if isinstance(raw_components, list):
+        for comp in raw_components:
+            if not isinstance(comp, Mapping):
+                continue
+            entry: dict[str, Any] = {}
+            if isinstance(comp.get("instance_id"), int) and not isinstance(comp.get("instance_id"), bool):
+                entry["instance_id"] = comp["instance_id"]
+            if isinstance(comp.get("prototype_id"), int) and not isinstance(comp.get("prototype_id"), bool):
+                entry["prototype_id"] = comp["prototype_id"]
+            raw_label = comp.get("name") or comp.get("label") or comp.get("part_number")
+            if isinstance(raw_label, str):
+                cleaned = sanitize_untrusted_label(raw_label)[:_MAX_COMPONENT_LABEL_CHARS]
+                if cleaned:
+                    entry["label"] = cleaned
+            bmin = _safe_vec3(comp.get("bbox_min_mm"))
+            bmax = _safe_vec3(comp.get("bbox_max_mm"))
+            if bmin is None and isinstance(comp.get("bbox_mm"), Mapping):
+                bmin = _safe_vec3(comp["bbox_mm"].get("min"))
+                bmax = _safe_vec3(comp["bbox_mm"].get("max"))
+            if bmin is not None and bmax is not None:
+                entry["bbox_min_mm"] = bmin
+                entry["bbox_max_mm"] = bmax
+            if isinstance(comp.get("frozen_lightweight"), bool):
+                entry["frozen_lightweight"] = comp["frozen_lightweight"]
+            if entry:
+                components.append(entry)
+
+    mating_planes: list[dict[str, Any]] = []
+    raw_planes = digest_payload.get("mating_planes")
+    if isinstance(raw_planes, list):
+        for plane in raw_planes:
+            if isinstance(plane, Mapping):
+                mating_planes.append(
+                    {
+                        "interface_id": sanitize_untrusted_label(str(plane.get("interface_id") or "")),
+                        "normal": _safe_vec3(plane.get("normal")) or plane.get("normal"),
+                        "origin_mm": _safe_vec3(plane.get("origin_mm")),
+                        "area_mm2": plane.get("area_mm2"),
+                    }
+                )
+
+    bolt_hole_patterns: list[dict[str, Any]] = []
+    raw_patterns = digest_payload.get("bolt_hole_patterns") or digest_payload.get("hole_groups")
+    if isinstance(raw_patterns, list):
+        for grp in raw_patterns:
+            if not isinstance(grp, Mapping):
+                continue
+            item: dict[str, Any] = {}
+            if isinstance(grp.get("interface_id"), str):
+                item["interface_id"] = sanitize_untrusted_label(grp["interface_id"])
+            if isinstance(grp.get("pattern"), str) and grp["pattern"] in _SAFE_HOLE_PATTERNS:
+                item["pattern"] = grp["pattern"]
+            for num_key in ("count", "diameter_mm", "depth_mm", "pitch_circle_diameter_mm"):
+                val = grp.get(num_key)
+                if isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(float(val)):
+                    item[num_key] = val
+            axis = _safe_vec3(grp.get("axis"))
+            if axis is not None:
+                item["axis"] = axis
+            centers = grp.get("centers_mm")
+            if isinstance(centers, list):
+                safe_centers = [pt for pt in (_safe_vec3(c) for c in centers) if pt is not None]
+                if safe_centers:
+                    item["centers_mm"] = safe_centers
+            if item:
+                bolt_hole_patterns.append(item)
+
+    keep_out_zones: list[dict[str, Any]] = []
+    raw_zones = digest_payload.get("keep_out_zones")
+    if isinstance(raw_zones, list):
+        for zone in raw_zones:
+            if not isinstance(zone, Mapping):
+                continue
+            z_entry: dict[str, Any] = {
+                "zone_id": sanitize_untrusted_label(str(zone.get("zone_id") or "")),
+                "kind": sanitize_untrusted_label(str(zone.get("kind") or "box")),
+            }
+            if _safe_vec3(zone.get("origin_mm")) is not None:
+                z_entry["origin_mm"] = _safe_vec3(zone.get("origin_mm"))
+            if _safe_vec3(zone.get("size_mm")) is not None:
+                z_entry["size_mm"] = _safe_vec3(zone.get("size_mm"))
+            if isinstance(zone.get("bbox_mm"), Mapping):
+                bmin = _safe_vec3(zone["bbox_mm"].get("min"))
+                bmax = _safe_vec3(zone["bbox_mm"].get("max"))
+                if bmin is not None and bmax is not None:
+                    z_entry["bbox_mm"] = {"min": bmin, "max": bmax}
+            keep_out_zones.append(z_entry)
+
+    if context_record is not None:
+        if not mating_planes:
+            for hint in context_record.planner_alignment_hints:
+                if "datum_plane" in hint and isinstance(hint.get("interface"), Mapping):
+                    iface = hint["interface"]
+                    dp = hint["datum_plane"]
+                    mating_planes.append(
+                        {
+                            "interface_id": iface.get("interface_id"),
+                            "normal": iface.get("normal") or _safe_vec3(dp.get("normal")),
+                            "origin_mm": _safe_vec3(dp.get("origin_mm")),
+                            "area_mm2": dp.get("area_mm2"),
+                        }
+                    )
+        if not bolt_hole_patterns:
+            for hint in context_record.planner_alignment_hints:
+                if "hole_group" in hint and isinstance(hint.get("interface"), Mapping):
+                    iface = hint["interface"]
+                    hg = hint["hole_group"]
+                    pat_entry: dict[str, Any] = {
+                        "interface_id": iface.get("interface_id"),
+                        "kind": iface.get("kind"),
+                        "count": hg.get("count"),
+                        "diameter_mm": hg.get("diameter_mm"),
+                    }
+                    if hg.get("pitch_circle_diameter_mm") is not None:
+                        pat_entry["pitch_circle_diameter_mm"] = hg["pitch_circle_diameter_mm"]
+                    if hg.get("pattern") is not None:
+                        pat_entry["pattern"] = hg["pattern"]
+                    if isinstance(hg.get("projected_centers_mm"), list):
+                        pat_entry["centers_mm"] = [
+                            pt for pt in (_safe_vec3(c) for c in hg["projected_centers_mm"]) if pt is not None
+                        ]
+                    if hint.get("mounting_face_id") is not None:
+                        pat_entry["mounting_face_id"] = hint["mounting_face_id"]
+                    bolt_hole_patterns.append(pat_entry)
+        if not keep_out_zones:
+            for zone in context_record.contract.keep_out_zones:
+                z_dict: dict[str, Any] = {"zone_id": zone.zone_id, "kind": zone.kind}
+                if zone.origin_mm is not None:
+                    z_dict["origin_mm"] = [round(float(v), 4) for v in zone.origin_mm]
+                if zone.size_mm is not None:
+                    z_dict["size_mm"] = [round(float(v), 4) for v in zone.size_mm]
+                if zone.bbox_mm is not None:
+                    z_dict["bbox_mm"] = {
+                        "min": [round(float(v), 4) for v in zone.bbox_mm.min],
+                        "max": [round(float(v), 4) for v in zone.bbox_mm.max],
+                    }
+                keep_out_zones.append(z_dict)
+
+    summary: dict[str, Any] = {
+        "schema_version": str(digest_payload.get("schema_version") or "1.0"),
+        "roi_min_mm": _safe_vec3(digest_payload.get("roi_min_mm")) or [],
+        "roi_max_mm": _safe_vec3(digest_payload.get("roi_max_mm")) or [],
+        "total_matches": int(digest_payload.get("total_matches") or len(components)),
+        "truncated": bool(digest_payload.get("truncated", False)),
+        "components": components,
+        "mating_planes": mating_planes,
+        "bolt_hole_patterns": bolt_hole_patterns,
+        "keep_out_zones": keep_out_zones,
+    }
+
+    def _encoded_size(obj: Mapping[str, Any]) -> int:
+        return len(json.dumps(obj, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+
+    if _encoded_size(summary) <= max_bytes:
+        return summary
+
+    summary["truncated"] = True
+    # Progressively shed detail to stay strictly <= max_bytes.
+    for pat in summary["bolt_hole_patterns"]:
+        if isinstance(pat, dict) and "centers_mm" in pat and len(pat["centers_mm"]) > 4:
+            pat["centers_mm"] = pat["centers_mm"][:4]
+    if _encoded_size(summary) <= max_bytes:
+        return summary
+
+    for list_key in ("components", "bolt_hole_patterns", "mating_planes", "keep_out_zones"):
+        items = summary[list_key]
+        while items and _encoded_size(summary) > max_bytes:
+            items.pop()
+        if _encoded_size(summary) <= max_bytes:
+            return summary
+
+    return summary
+
+
 def adapt_inspect_payload(
     payload: Mapping[str, Any],
     *,
     relative_path: str,
     part_name: str = "ContextMate",
     base_contract: DesignContract | None = None,
+    cadpack_digest: Mapping[str, Any] | None = None,
 ) -> ContextAssetRecord:
     """Turn one successful inspect JSON object into a mating contract.
 
@@ -196,7 +405,7 @@ def adapt_inspect_payload(
         base_contract=base_contract,
         hole_patterns=_safe_hole_patterns(payload),
     )
-    return ContextAssetRecord(
+    record = ContextAssetRecord(
         summary=summary,
         format=asset_format,
         watertight=watertight,
@@ -205,6 +414,12 @@ def adapt_inspect_payload(
         contract=contract,
         planner_alignment_hints=hints,
     )
+    if cadpack_digest is not None:
+        record.roi_digest_summary = sanitize_roi_digest_summary(
+            cadpack_digest,
+            context_record=record,
+        )
+    return record
 
 
 class V2ContextAdapter:
@@ -218,6 +433,7 @@ class V2ContextAdapter:
         repo_root: str | Path | None = None,
         runner: SubprocessRunner | None = None,
         timeout_sec: float = 30.0,
+        daemon_client: CadDaemonClient | None = None,
     ) -> None:
         root = Path(workspace_root).resolve()
         if not root.is_dir():
@@ -225,8 +441,10 @@ class V2ContextAdapter:
         self.workspace_root = root
         self.repo_root = Path(repo_root).resolve() if repo_root is not None else find_workspace_root()
         self._explicit_bin = cli_bin
+        self._explicit_runner = runner
         self._runner = runner or subprocess.run
         self.timeout_sec = timeout_sec
+        self._daemon_client = daemon_client
 
     def resolve_binary(self) -> Path:
         """Locate `cad-cli` via the explicit path, `CAD_CLI_BIN`, then `target/{release,debug}`."""
@@ -237,6 +455,72 @@ class V2ContextAdapter:
             )
         return resolved
 
+    def extract_cadpack_roi_digest(
+        self,
+        cadpack_path: str | Path,
+        roi_min_mm: Sequence[float],
+        roi_max_mm: Sequence[float],
+        *,
+        context_record: ContextAssetRecord | None = None,
+        max_bytes: int = MAX_PLANNER_ROI_DIGEST_BYTES,
+    ) -> dict[str, Any]:
+        """Extract a bounded <= 4 KB ROI interface digest from ``cadpack_path``."""
+        if (
+            isinstance(roi_min_mm, (str, bytes))
+            or isinstance(roi_max_mm, (str, bytes))
+            or len(roi_min_mm) != 3
+            or len(roi_max_mm) != 3
+        ):
+            raise V2ContextAdapterError("roi_min_mm and roi_max_mm must contain 3 coordinates")
+        mins = [float(v) for v in roi_min_mm]
+        maxs = [float(v) for v in roi_max_mm]
+        if any(not math.isfinite(v) for v in (*mins, *maxs)) or any(lo > hi for lo, hi in zip(mins, maxs, strict=True)):
+            raise V2ContextAdapterError("ROI bounds must be finite and ordered min <= max")
+
+        resolved_path, relative_path = _resolve_context_asset(self.workspace_root, cadpack_path)
+        payload: dict[str, Any] | None = None
+
+        daemon = self._daemon_client
+        if (
+            daemon is None
+            and self._explicit_runner is None
+            and os.environ.get("AICAD_NO_DAEMON") != "1"
+            and os.environ.get("CAD_AGENT_DISABLE_DAEMON") != "1"
+        ):
+            cli_path = discover_cad_cli(self._explicit_bin, self.repo_root)
+            if cli_path is not None and cli_path.is_file():
+                daemon = DEFAULT_DAEMON_POOL.get_or_create(cli_path, self.workspace_root)
+
+        if daemon is not None:
+            try:
+                payload = daemon.cadpack_digest(resolved_path, mins, maxs)
+            except (DaemonMethodUnsupported, CadDaemonError):
+                payload = None
+
+        if payload is None:
+            cmd = [
+                str(self.resolve_binary()),
+                "project",
+                "cadpack-digest",
+                relative_path,
+                "--min",
+                ",".join(format(v, ".16g") for v in mins),
+                "--max",
+                ",".join(format(v, ".16g") for v in maxs),
+                "--json",
+            ]
+            payload, proc = self._run_json(cmd, require_status_field=False)
+            if proc.returncode != 0 or payload.get("status") == "error":
+                raise V2ContextAdapterError(
+                    f"cad-cli project cadpack-digest failed (exit={proc.returncode}, codes={_diagnostic_codes(payload)})"
+                )
+
+        return sanitize_roi_digest_summary(
+            payload,
+            context_record=context_record,
+            max_bytes=max_bytes,
+        )
+
     def inspect_context_asset(
         self,
         asset_path: str | Path,
@@ -244,6 +528,9 @@ class V2ContextAdapter:
         source_unit: str | None = None,
         part_name: str = "ContextMate",
         base_contract: DesignContract | None = None,
+        cadpack_path: str | Path | None = None,
+        roi_min_mm: Sequence[float] | None = None,
+        roi_max_mm: Sequence[float] | None = None,
     ) -> ContextAssetRecord:
         """Inspect `asset_path` under the trusted root and adapt the JSON."""
         if source_unit is not None and source_unit not in EXTERNAL_LENGTH_UNITS:
@@ -265,12 +552,22 @@ class V2ContextAdapter:
             raise V2ContextAdapterError(
                 f"cad-cli inspect failed (exit={proc.returncode}, codes={_diagnostic_codes(payload)})"
             )
-        return adapt_inspect_payload(
+        record = adapt_inspect_payload(
             payload,
             relative_path=relative_path,
             part_name=part_name,
             base_contract=base_contract,
         )
+        if cadpack_path is not None:
+            lo = roi_min_mm if roi_min_mm is not None else record.summary.bbox_mm.min
+            hi = roi_max_mm if roi_max_mm is not None else record.summary.bbox_mm.max
+            record.roi_digest_summary = self.extract_cadpack_roi_digest(
+                cadpack_path,
+                lo,
+                hi,
+                context_record=record,
+            )
+        return record
 
     def check_exact_interference(
         self,
@@ -346,7 +643,12 @@ class V2ContextAdapter:
             codes=[item.code for item in result.error_diagnostics],
         )
 
-    def _run_json(self, cmd: Sequence[str]) -> tuple[dict[str, Any], subprocess.CompletedProcess[str]]:
+    def _run_json(
+        self,
+        cmd: Sequence[str],
+        *,
+        require_status_field: bool = True,
+    ) -> tuple[dict[str, Any], subprocess.CompletedProcess[str]]:
         try:
             proc = self._runner(
                 list(cmd),
@@ -377,7 +679,7 @@ class V2ContextAdapter:
             raise V2ContextAdapterError(
                 f"cad-cli returned non-JSON stdout (exit={proc.returncode})"
             ) from exc
-        if not isinstance(payload, dict) or "status" not in payload:
+        if not isinstance(payload, dict) or (require_status_field and "status" not in payload):
             raise V2ContextAdapterError("Unexpected cad-cli JSON shape")
         return payload, proc
 

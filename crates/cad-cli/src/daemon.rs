@@ -5,18 +5,26 @@ use std::fs;
 use std::io::{self, BufRead, ErrorKind, Write};
 use std::path::{Component, Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::Arc;
 use std::time::SystemTime;
 
 use cad_cadpack::{VirtualAssemblyIndex, build_roi_interface_digest};
 use cad_container::{CacheStatus, ContainerError, KernelFingerprint};
-use cad_evaluator::{FsAssetResolver, GraphEvaluator, evaluate_source_with_kernel};
+use cad_evaluator::{
+    FsAssetResolver, GraphEvaluator, MerkleEvalCache, evaluate_source_with_kernel,
+};
 use cad_ir::NodeState;
 use cad_kernel_occt::GeometryKernel;
 use clap::Args;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 
-use crate::project::{CommandOutput, ProjectFormat};
+use crate::project::{BranchAction, CliBranchPurpose, CommandOutput, ProjectFormat};
+use crate::runtime_host::{
+    DaemonSessionError, daemon_api_apply, daemon_batch_verify_branches, daemon_branch_session_op,
+    daemon_call_mcp_tool, daemon_compile_cms2, daemon_query_explain, daemon_query_summary,
+    daemon_verify_project,
+};
 use crate::{build_cli_json, cadpack_cmd, file_parent};
 
 const CADPACK_CACHE_ENTRIES: usize = 8;
@@ -77,6 +85,19 @@ struct CheckParams {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct CompileParams {
+    source: Option<String>,
+    graph: Option<cad_ir::CanonicalGraph>,
+    #[serde(default)]
+    cms2_version: Option<u32>,
+    #[serde(default)]
+    preview_only: bool,
+    workspace_root: Option<String>,
+    asset_root: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct ProjectParams {
     project_path: String,
 }
@@ -107,6 +128,76 @@ struct DigestParams {
     roi_max_mm: [f64; 3],
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ApiApplyParams {
+    project_path: String,
+    commands: Value,
+    #[serde(default)]
+    expected_revision: Option<u64>,
+    #[serde(default)]
+    branch: Option<String>,
+    #[serde(default)]
+    actor: Option<Value>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct QuerySliceParams {
+    project_path: String,
+    #[serde(default)]
+    granularity: Option<String>,
+    #[serde(default)]
+    focus_nodes: Option<Vec<String>>,
+    #[serde(default)]
+    upstream_depth: Option<usize>,
+    #[serde(default)]
+    downstream_depth: Option<usize>,
+    #[serde(default)]
+    ensure_valid_closure: Option<bool>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct QueryExplainParams {
+    project_path: String,
+    target: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct VerifyProjectParams {
+    project_path: String,
+    #[serde(default)]
+    profile: Option<String>,
+    #[serde(default)]
+    branch: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BranchOpParams {
+    project_path: String,
+    action: String,
+    #[serde(default, alias = "branch")]
+    branch_name: Option<String>,
+    #[serde(default, alias = "from")]
+    from_branch: Option<String>,
+    #[serde(default)]
+    purpose: Option<String>,
+    #[serde(default)]
+    to_seq: Option<i64>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BatchVerifyBranchesParams {
+    project_path: String,
+    branches: Vec<String>,
+    #[serde(default)]
+    profile: Option<String>,
+}
+
 struct Workspace {
     absolute: PathBuf,
     canonical: PathBuf,
@@ -127,9 +218,11 @@ impl Workspace {
 
     fn resolve(&self, raw_path: &str, allow_missing: bool) -> RpcResult<PathBuf> {
         let outside = || RpcError::invalid_params("path leaves the workspace root");
-        if raw_path.split(['/', '\\']).any(|part| part == "..") {
+        if raw_path.chars().any(char::is_control)
+            || raw_path.split(['/', '\\']).any(|part| part == "..")
+        {
             return Err(RpcError::invalid_params(
-                "parent path components are forbidden",
+                "invalid or parent path components are forbidden",
             ));
         }
 
@@ -143,7 +236,7 @@ impl Workspace {
         };
         if relative.components().any(|component| match component {
             Component::CurDir => false,
-            Component::Normal(part) => part.to_string_lossy().contains(':'),
+            Component::Normal(part) => is_forbidden_windows_component(&part.to_string_lossy()),
             _ => true,
         }) {
             return Err(RpcError::invalid_params("invalid workspace path component"));
@@ -165,7 +258,14 @@ impl Workspace {
                         Err(error) if error.kind() != ErrorKind::NotFound => {
                             return Err(RpcError::internal(error));
                         }
-                        Err(_) if allow_missing => return Ok(candidate.join(components.as_path())),
+                        Err(_) if allow_missing => {
+                            let rest = components.as_path();
+                            return Ok(if rest.as_os_str().is_empty() {
+                                candidate
+                            } else {
+                                candidate.join(rest)
+                            });
+                        }
                         Err(_) => return Err(RpcError::internal(error)),
                     }
                 }
@@ -201,15 +301,19 @@ struct CachedCadpack {
     index: VirtualAssemblyIndex,
 }
 
-struct DaemonState<'a> {
-    kernel: &'a dyn GeometryKernel,
+struct DaemonState {
+    kernel: Arc<dyn GeometryKernel + Send + Sync>,
     workspace: Option<Workspace>,
     requests_handled: u64,
     cadpacks: VecDeque<CachedCadpack>,
+    merkle_cache: Arc<MerkleEvalCache>,
 }
 
-impl<'a> DaemonState<'a> {
-    fn new(args: DaemonArgs, kernel: &'a dyn GeometryKernel) -> anyhow::Result<Self> {
+impl DaemonState {
+    fn new(
+        args: DaemonArgs,
+        kernel: Arc<dyn GeometryKernel + Send + Sync>,
+    ) -> anyhow::Result<Self> {
         let workspace = args
             .workspace_root
             .as_deref()
@@ -220,6 +324,10 @@ impl<'a> DaemonState<'a> {
             workspace,
             requests_handled: 0,
             cadpacks: VecDeque::new(),
+            merkle_cache: Arc::new(MerkleEvalCache::with_limits(
+                cad_evaluator::merkle_cache::DEFAULT_MAX_CACHE_ENTRIES,
+                Some(128 * 1024 * 1024),
+            )),
         })
     }
 
@@ -250,6 +358,13 @@ impl<'a> DaemonState<'a> {
             Ok(value) if value.is_object() => serde_json::from_value::<Request>(value).ok(),
             Ok(_) => None,
             Err(_) => {
+                tracing::warn!(
+                    component = "cad-cli.daemon",
+                    operation = "rpc_parse",
+                    code = cad_observe::codes::R011_IPC_FAILED,
+                    error_type = "JsonRpcParseError",
+                    "failed to parse JSON-RPC request line"
+                );
                 return (
                     error_response(Value::Null, RpcError::new(-32700, "Parse error")),
                     false,
@@ -267,6 +382,13 @@ impl<'a> DaemonState<'a> {
                 request
             }
             _ => {
+                tracing::warn!(
+                    component = "cad-cli.daemon",
+                    operation = "rpc_validate",
+                    code = cad_observe::codes::R011_IPC_FAILED,
+                    error_type = "JsonRpcInvalidRequest",
+                    "invalid JSON-RPC 2.0 request envelope"
+                );
                 return (
                     error_response(Value::Null, RpcError::new(-32600, "Invalid Request")),
                     false,
@@ -321,10 +443,19 @@ impl<'a> DaemonState<'a> {
                 }))
             }
             "check_kcl" => self.check_kcl(decode_params(params)?),
+            "compile_cms2" => self.compile_cms2(decode_params(params)?, false),
+            "compile_graph_cms2" => self.compile_cms2(decode_params(params)?, true),
             "eval_project" => self.eval_project(decode_params(params)?),
             "dfm_check" => self.dfm_check(decode_params(params)?),
             "cadpack_tree" => self.cadpack_tree(decode_params(params)?),
             "cadpack_digest" => self.cadpack_digest(decode_params(params)?),
+            "session_status" => self.session_status(decode_params(params)?),
+            "api_apply" => self.api_apply(decode_params(params)?),
+            "query_summary" | "query_slice" => self.query_slice(decode_params(params)?),
+            "query_explain" => self.query_explain(decode_params(params)?),
+            "verify_project" => self.verify_project(decode_params(params)?),
+            "branch_op" => self.branch_op(decode_params(params)?),
+            "batch_verify_branches" => self.batch_verify_branches(decode_params(params)?),
             "shutdown" => {
                 decode_params::<EmptyParams>(params)?;
                 Ok(json!({ "status": "bye" }))
@@ -345,7 +476,7 @@ impl<'a> DaemonState<'a> {
                 &local_resolver
             }
         };
-        let eval = evaluate_source_with_kernel(&params.source, resolver, self.kernel);
+        let eval = evaluate_source_with_kernel(&params.source, resolver, self.kernel.as_ref());
         if self.workspace.is_some()
             && let Some(diagnostic) = eval
                 .diagnostics
@@ -362,17 +493,72 @@ impl<'a> DaemonState<'a> {
         }))
     }
 
-    fn eval_project(&self, params: ProjectParams) -> RpcResult<Value> {
+    fn compile_cms2(&mut self, params: CompileParams, from_graph: bool) -> RpcResult<Value> {
+        if !matches!(params.cms2_version, None | Some(1 | 2)) {
+            return Err(RpcError::invalid_params("cms2_version must be 1 or 2"));
+        }
+        let (source, graph) = match (params.source, params.graph, from_graph) {
+            (Some(source), None, false) if !source.trim().is_empty() => (source, None),
+            (None, Some(graph), true) => {
+                let source = cad_kcl_bridge::emit_kcl(&graph).map_err(|err| {
+                    RpcError::invalid_params(format!("cannot emit KCL from graph: {err}"))
+                })?;
+                (source, Some(graph))
+            }
+            _ => {
+                return Err(RpcError::invalid_params(if from_graph {
+                    "compile_graph_cms2 requires graph"
+                } else {
+                    "compile_cms2 requires nonempty source"
+                }));
+            }
+        };
+        let workspace = match params.workspace_root.as_deref() {
+            Some(root) => self.path(root, false)?,
+            None => match &self.workspace {
+                Some(workspace) => workspace.canonical.clone(),
+                None => std::env::current_dir().map_err(RpcError::internal)?,
+            },
+        };
+        let workspace = Workspace::new(&workspace).map_err(RpcError::internal)?;
+        let asset_resolver = match params.asset_root.as_deref() {
+            Some(root) => {
+                let root = workspace.resolve(root, false)?;
+                FsAssetResolver::new(root).map_err(RpcError::internal)?
+            }
+            None => workspace.asset_resolver,
+        };
+        daemon_compile_cms2(
+            &source,
+            graph.as_ref(),
+            params.preview_only,
+            params.cms2_version,
+            &workspace.canonical,
+            &asset_resolver,
+            self.kernel.as_ref(),
+            Arc::make_mut(&mut self.merkle_cache),
+        )
+        .map_err(|error| {
+            if error.code == "E502_UNSAFE_ASSET_PATH" {
+                RpcError::invalid_params(error.message)
+            } else {
+                RpcError::internal(error.message)
+            }
+        })
+    }
+
+    fn eval_project(&mut self, params: ProjectParams) -> RpcResult<Value> {
         let path = self.path(&params.project_path, false)?;
         let project = ProjectFormat::detect(&path)
             .and_then(|format| format.load(&path))
             .map_err(|error| self.project_error(error))?;
         let graph = &project.graph;
-        let mut evaluator = GraphEvaluator::new(self.kernel);
+        let cache = std::mem::take(Arc::make_mut(&mut self.merkle_cache));
+        let mut evaluator = GraphEvaluator::with_merkle_cache(self.kernel.as_ref(), cache);
         let ws_root = self.workspace.as_ref().map(|ws| ws.canonical.as_path());
-        let report = evaluator
-            .evaluate_project_at_path(&path, ws_root)
-            .map_err(|error| self.project_error(anyhow::Error::new(error)))?;
+        let eval_res = evaluator.evaluate_project_at_path(&path, ws_root);
+        *Arc::make_mut(&mut self.merkle_cache) = std::mem::take(evaluator.merkle_cache_mut());
+        let report = eval_res.map_err(|error| self.project_error(anyhow::Error::new(error)))?;
         if let Some((id, reason)) =
             report
                 .node_reports
@@ -394,11 +580,24 @@ impl<'a> DaemonState<'a> {
             CacheStatus::GraphModified => "graph_modified",
             CacheStatus::Missing => "missing",
         };
+        let instanced_pattern_count = report.output_instanced_patterns.len();
+        let total_instances: u64 = report
+            .output_instanced_patterns
+            .values()
+            .map(|p| p.total_instances)
+            .sum();
         Ok(json!({
             "project_name": project.manifest.project_name,
             "node_count": graph.nodes.len(),
-            "mesh_count": report.output_solids.len() + report.output_implicit_meshes.len() + report.output_subd_meshes.len(),
+            "mesh_count": report.output_solids.len()
+                + report.output_implicit_meshes.len()
+                + report.output_subd_meshes.len()
+                + instanced_pattern_count,
+            "instanced_pattern_count": instanced_pattern_count,
+            "total_instances": total_instances,
             "cache_status": cache_status,
+            "cache_hits": report.cache_hits,
+            "cache_misses": report.cache_misses,
         }))
     }
 
@@ -412,10 +611,199 @@ impl<'a> DaemonState<'a> {
             params.min_wall_mm,
             params.min_draft_deg,
             params.pull_dir,
-            self.kernel,
+            self.kernel.as_ref(),
         )
         .map_err(|error| self.project_error(error))?;
         report_json(output)
+    }
+
+    fn session_status(&mut self, params: ProjectParams) -> RpcResult<Value> {
+        let (ws_root, abs_path) = self.resolve_session_paths(&params.project_path)?;
+        daemon_call_mcp_tool(
+            &ws_root,
+            &abs_path,
+            Arc::clone(&self.kernel),
+            Arc::make_mut(&mut self.merkle_cache),
+            "cad_session_context",
+            json!({}),
+        )
+        .map_err(rpc_daemon_session_error)
+    }
+
+    fn api_apply(&mut self, params: ApiApplyParams) -> RpcResult<Value> {
+        let (ws_root, abs_path) = self.resolve_session_paths(&params.project_path)?;
+        daemon_api_apply(
+            &ws_root,
+            &abs_path,
+            Arc::clone(&self.kernel),
+            Arc::make_mut(&mut self.merkle_cache),
+            params.commands,
+            params.expected_revision,
+            params.branch.as_deref(),
+            params.actor,
+        )
+        .map_err(rpc_daemon_session_error)
+    }
+
+    fn query_slice(&mut self, params: QuerySliceParams) -> RpcResult<Value> {
+        let granularity = params.granularity.as_deref();
+        let has_focus = params
+            .focus_nodes
+            .as_ref()
+            .is_some_and(|nodes| !nodes.is_empty());
+        if has_focus || granularity == Some("slice") {
+            let focus = params.focus_nodes.unwrap_or_default();
+            if focus.is_empty() {
+                return Err(RpcError::invalid_params(
+                    "slice requires non-empty focus_nodes",
+                ));
+            }
+            let path = self.path(&params.project_path, false)?;
+            let output = crate::project::slice_context_project(
+                &path,
+                &focus,
+                params.upstream_depth.unwrap_or(1),
+                params.downstream_depth.unwrap_or(1),
+                params.ensure_valid_closure.unwrap_or(true),
+                None,
+                None,
+            )
+            .map_err(|err| self.project_error(err))?;
+            return report_json(output);
+        }
+        if let Some(other) = granularity
+            && other != "summary"
+        {
+            return Err(RpcError::invalid_params(
+                "granularity must be summary or slice",
+            ));
+        }
+        let (ws_root, abs_path) = self.resolve_session_paths(&params.project_path)?;
+        daemon_query_summary(
+            &ws_root,
+            &abs_path,
+            Arc::clone(&self.kernel),
+            Arc::make_mut(&mut self.merkle_cache),
+        )
+        .map_err(rpc_daemon_session_error)
+    }
+
+    fn query_explain(&mut self, params: QueryExplainParams) -> RpcResult<Value> {
+        let (ws_root, abs_path) = self.resolve_session_paths(&params.project_path)?;
+        daemon_query_explain(
+            &ws_root,
+            &abs_path,
+            Arc::clone(&self.kernel),
+            Arc::make_mut(&mut self.merkle_cache),
+            &params.target,
+        )
+        .map_err(rpc_daemon_session_error)
+    }
+
+    fn verify_project(&mut self, params: VerifyProjectParams) -> RpcResult<Value> {
+        let (ws_root, abs_path) = self.resolve_session_paths(&params.project_path)?;
+        daemon_verify_project(
+            &ws_root,
+            &abs_path,
+            Arc::clone(&self.kernel),
+            Arc::make_mut(&mut self.merkle_cache),
+            params.profile.as_deref(),
+            params.branch.as_deref(),
+        )
+        .map_err(rpc_daemon_session_error)
+    }
+
+    fn branch_op(&mut self, params: BranchOpParams) -> RpcResult<Value> {
+        let action = params.action.trim();
+        let require_branch = |name: Option<String>| -> RpcResult<String> {
+            name.map(|value| value.trim().to_owned())
+                .filter(|value| !value.is_empty())
+                .ok_or_else(|| RpcError::invalid_params("branch_name is required"))
+        };
+        match action {
+            "list" | "create" | "checkout" | "rollback" => {
+                let path = self.path(&params.project_path, false)?;
+                let cli_action = match action {
+                    "list" => BranchAction::List,
+                    "create" => {
+                        let branch_name = require_branch(params.branch_name)?;
+                        let purpose = match params.purpose.as_deref() {
+                            None => None,
+                            Some("user") => Some(CliBranchPurpose::User),
+                            Some("ai_candidate" | "ai-candidate") => {
+                                Some(CliBranchPurpose::AiCandidate)
+                            }
+                            Some(other) => {
+                                return Err(RpcError::invalid_params(format!(
+                                    "unsupported branch purpose `{other}`; expected user or ai_candidate"
+                                )));
+                            }
+                        };
+                        BranchAction::Create {
+                            branch_name,
+                            from: params.from_branch,
+                            purpose,
+                        }
+                    }
+                    "checkout" => BranchAction::Checkout {
+                        branch_name: require_branch(params.branch_name)?,
+                    },
+                    "rollback" => BranchAction::Rollback {
+                        to_seq: params
+                            .to_seq
+                            .ok_or_else(|| RpcError::invalid_params("to_seq is required"))?,
+                        branch: params.branch_name,
+                    },
+                    _ => unreachable!(),
+                };
+                let output = crate::project::branch_project(&path, cli_action)
+                    .map_err(|err| self.project_error(err))?;
+                report_json(output)
+            }
+            "diff" | "commit_preview" | "discard_preview" => {
+                let branch_name = require_branch(params.branch_name)?;
+                let (ws_root, abs_path) = self.resolve_session_paths(&params.project_path)?;
+                daemon_branch_session_op(
+                    &ws_root,
+                    &abs_path,
+                    Arc::clone(&self.kernel),
+                    Arc::make_mut(&mut self.merkle_cache),
+                    action,
+                    &branch_name,
+                )
+                .map_err(rpc_daemon_session_error)
+            }
+            other => Err(RpcError::invalid_params(format!(
+                "unsupported branch action `{other}`; expected list, create, checkout, rollback, diff, commit_preview, or discard_preview"
+            ))),
+        }
+    }
+
+    fn batch_verify_branches(&mut self, params: BatchVerifyBranchesParams) -> RpcResult<Value> {
+        let (ws_root, abs_path) = self.resolve_session_paths(&params.project_path)?;
+        daemon_batch_verify_branches(
+            &ws_root,
+            &abs_path,
+            Arc::clone(&self.kernel),
+            Arc::make_mut(&mut self.merkle_cache),
+            &params.branches,
+            params.profile.as_deref(),
+        )
+        .map_err(rpc_daemon_session_error)
+    }
+
+    fn resolve_session_paths(&self, raw_path: &str) -> RpcResult<(PathBuf, PathBuf)> {
+        let resolved = self.path(raw_path, true)?;
+        let abs_path = if resolved.is_absolute() {
+            resolved
+        } else {
+            std::path::absolute(&resolved).map_err(RpcError::internal)?
+        };
+        let ws_root = match &self.workspace {
+            Some(ws) => ws.canonical.clone(),
+            None => file_parent(&abs_path).to_owned(),
+        };
+        Ok((ws_root, abs_path))
     }
 
     fn cadpack_tree(&mut self, params: TreeParams) -> RpcResult<Value> {
@@ -486,6 +874,50 @@ impl<'a> DaemonState<'a> {
     }
 }
 
+fn rpc_daemon_session_error(err: DaemonSessionError) -> RpcError {
+    if err.invalid_params {
+        RpcError::invalid_params(err.message)
+    } else {
+        RpcError::new(-32000, err.message)
+    }
+}
+
+fn is_forbidden_windows_component(text: &str) -> bool {
+    if text.is_empty() || text.chars().any(char::is_control) || text.contains(':') {
+        return true;
+    }
+    let trimmed = text.trim_end_matches(|ch: char| ch == '.' || ch == ' ');
+    if trimmed.is_empty() {
+        return true;
+    }
+    let stem = trimmed.split('.').next().unwrap_or("");
+    matches!(
+        stem.to_ascii_lowercase().as_str(),
+        "con"
+            | "prn"
+            | "aux"
+            | "nul"
+            | "com1"
+            | "com2"
+            | "com3"
+            | "com4"
+            | "com5"
+            | "com6"
+            | "com7"
+            | "com8"
+            | "com9"
+            | "lpt1"
+            | "lpt2"
+            | "lpt3"
+            | "lpt4"
+            | "lpt5"
+            | "lpt6"
+            | "lpt7"
+            | "lpt8"
+            | "lpt9"
+    )
+}
+
 fn decode_params<T: DeserializeOwned>(params: Option<Value>) -> RpcResult<T> {
     let params = params.unwrap_or_else(|| json!({}));
     if !params.is_object() {
@@ -506,7 +938,7 @@ fn error_response(id: Value, error: RpcError) -> Value {
 }
 
 fn serve(
-    state: &mut DaemonState<'_>,
+    state: &mut DaemonState,
     mut input: impl BufRead,
     mut output: impl Write,
 ) -> io::Result<()> {
@@ -524,7 +956,7 @@ fn serve(
     Ok(())
 }
 
-pub(super) fn run(args: DaemonArgs, kernel: &dyn GeometryKernel) -> ExitCode {
+pub(super) fn run(args: DaemonArgs, kernel: Arc<dyn GeometryKernel + Send + Sync>) -> ExitCode {
     let result = DaemonState::new(args, kernel).and_then(|mut state| {
         serve(&mut state, io::stdin().lock(), io::stdout().lock())?;
         Ok(())

@@ -1,6 +1,6 @@
 /**
  * View model for the five-layer validation panel.
- * PASS is green, FAIL is red, and UNKNOWN is amber. A missing check stays UNKNOWN.
+ * PASS is green, FAIL is red, and UNKNOWN is understated neutral gray. A missing check stays UNKNOWN.
  */
 import {
   VERIFICATION_LAYERS,
@@ -61,7 +61,7 @@ export function verdictClassName(verdict: TriVerdict): string {
     case "FAIL":
       return "status-pill is-error";
     case "UNKNOWN":
-      return "status-pill is-warn";
+      return "status-pill is-unknown";
   }
 }
 
@@ -98,7 +98,7 @@ function jumpTargetOf(check: VerificationCheck): ValidationJumpTarget {
     code: check.code,
     message: check.message,
     layer: check.layer,
-    nodeId: readString(check.evidence, ["node_id", "nodeId"]),
+    nodeId: readString(check.evidence, ["node_id", "nodeId", "target"]),
     topoRef: readTopoRef(check.evidence),
   };
 }

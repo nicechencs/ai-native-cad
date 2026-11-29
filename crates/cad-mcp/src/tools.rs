@@ -3,10 +3,14 @@
 use std::path::Path;
 
 use cad_api::{
-    ContextSliceRequest, ExplainTarget, NodeId, NodeRecoveryHint, inspect_document_summary,
-    slice_document_context,
+    CanonicalGraph, ContextSliceRequest, ExplainTarget, InspectSummaryOptions, NodeId,
+    NodeRecoveryHint, inspect_document_summary_paged, read_design_contract, slice_document_context,
 };
-use cad_runtime::{Actor, BranchTarget, DocumentSession, RuntimeMode, VerificationProfile};
+use cad_runtime::{
+    Actor, BranchTarget, CoordFrame3D, DocumentSession, ParetoBranchInput, RuntimeError,
+    RuntimeMode, VerificationProfile, query_clear_mounting_regions, query_mating_interfaces,
+    rank_pareto_branches, render_availability_diagnostic,
+};
 use cad_topo::{
     CandidateEntity, EvolutionRecord, GeometricFingerprint, MatchTolerances, MeasurementKind,
     MeasurementOptions, TopoEntityId, TopoError, TopoRef, TopoSnapshot, TopologyQueryFilter,
@@ -16,13 +20,13 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::error::GatewayError;
-use crate::protocol::{estimate_tokens, tool_result};
+use crate::protocol::{estimate_tokens, tool_result, tool_result_with_images};
 use crate::sanitize::sanitize_untrusted_label;
 use crate::verify::parse_profile;
 
 pub use crate::protocol::estimate_tokens as estimate_token_budget;
 
-const TOOL_NAMES: [&str; 8] = [
+pub const TOOL_NAMES: [&str; 8] = [
     "cad_session_context",
     "cad_inspect_and_slice",
     "cad_query_geometry",
@@ -42,46 +46,76 @@ pub fn tool_definitions() -> Value {
         ),
         tool(
             "cad_inspect_and_slice",
-            "Read a document summary or a focus slice. Schemas: aicad://schema/semantic-commands.",
-            object(json!({
-                "granularity": {"type": "string", "enum": ["summary", "slice"]},
-                "focus_nodes": {"type": "array", "items": {"type": "string"}},
-                "focus_topo_refs": {"type": "array", "items": {"type": "string"}},
-                "upstream_depth": {"type": "integer"},
-                "downstream_depth": {"type": "integer"}
-            }), &[]),
+            "Read a paged summary, focus slice, or spatial ROI. Schemas: aicad://schema/semantic-commands.",
+            object(
+                json!({
+                    "granularity": {"type": "string", "enum": ["summary", "slice", "roi"]},
+                    "focus_nodes": {"type": "array", "items": {"type": "string"}},
+                    "focus_topo_refs": {"type": "array", "items": {"type": "string"}},
+                    "upstream_depth": {"type": "integer"},
+                    "downstream_depth": {"type": "integer"},
+                    "offset": {"type": "integer", "minimum": 0, "default": 0},
+                    "limit": {"type": "integer", "minimum": 1, "maximum": 256, "default": 64},
+                    "include_merkle": {"type": "boolean", "default": false},
+                    "include_execution_order": {"type": "boolean", "default": false},
+                    "roi": {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "properties": {
+                            "cadpack_path": {"type": "string"},
+                            "min_mm": {"type": "array", "items": {"type": "number"}},
+                            "max_mm": {"type": "array", "items": {"type": "number"}}
+                        },
+                        "required": ["min_mm", "max_mm"]
+                    }
+                }),
+                &[]
+            ),
         ),
         tool(
             "cad_query_geometry",
-            "Read topology, measure, or explain. Measure kind volume or bounding_box needs no left/right and reads the finished solid. Distance kinds are CentroidDistance, ParallelPlaneDistance, Coaxiality, and AngleDeg; left and right must be {\"Lineage\": <topo_ref from a topology hit>} or {\"Query\": {\"entity_kind\":\"Face\",\"filters\":[{\"Surface\":\"Plane\"}],\"tie_breakers\":[],\"require_unique\":true}}. Query filters are single-key objects, not a flat map. Omitting snapshot uses the live session.",
-            object(json!({
-                "query": {"type": "string", "enum": ["topology", "measure", "explain"]},
-                "filter": {"type": "object", "description": "Topology filter. Optional fields include entity_kind, surface_class, creator_node_id, normal_target, normal_angle_tol_deg, and limit."},
-                "snapshot": {"type": "array", "items": {"type": "object"}},
-                "left": {"type": "object", "description": "Required for distance kinds. {\"Lineage\": topo_ref} or {\"Query\": query}. Not used by volume or bounding_box."},
-                "right": {"type": "object", "description": "Required for distance kinds, same shape as left."},
-                "kind": {"type": "string", "enum": ["volume", "bounding_box", "CentroidDistance", "ParallelPlaneDistance", "Coaxiality", "AngleDeg"], "description": "volume and bounding_box do not take left/right. There is no kind named node_id."},
-                "tolerances": {"type": "object"},
-                "options": {"type": "object"},
-                "target": {"type": "object", "description": "explain only. {\"target\":\"node\",\"node_id\":\"plate\"} or {\"target\":\"parameter\",\"name\":\"width\"}."}
-            }), &["query"]),
+            "Query topology, measurements, datums, mounting regions, or mating interfaces.",
+            object(
+                json!({
+                    "query": {"type": "string", "enum": ["topology", "measure", "explain", "datum", "mounting_regions", "mating_interfaces"]},
+                    "normal": {"type": "array", "items": {"type": "number"}, "minItems": 3, "maxItems": 3, "default": [0, 0, 1]},
+                    "min_wall_mm": {"type": "number", "minimum": 0, "default": 1},
+                    "hole_diameter_mm": {"type": "number", "minimum": 0, "default": 3},
+                    "limit": {"type": "integer", "minimum": 0, "maximum": 128, "default": 16},
+                    "from_frame": {"type": "string", "description": "datum source frame node ID; default world."},
+                    "to_frame": {"type": "string", "description": "datum destination frame node ID; default world."},
+                    "point_mm": {"type": "array", "items": {"type": "number"}, "minItems": 3, "maxItems": 3, "description": "datum point in from_frame coordinates, converted to to_frame."},
+                    "curve_id": {"type": "string", "description": "Optional Curve3D node ID to sample at parameter."},
+                    "parameter": {"type": "number", "description": "Curve parameter in [0, 1]; default 0."},
+                    "filter": {"type": "object", "description": "Topology filter. Optional fields include entity_kind, surface_class, creator_node_id, normal_target, normal_angle_tol_deg, and limit."},
+                    "snapshot": {"type": "array", "items": {"type": "object"}, "description": "Defaults to the live topology snapshot."},
+                    "left": {"type": "object", "description": "For distance kinds: {\"Lineage\": topo_ref} or {\"Query\": {\"entity_kind\":\"Face\",\"filters\":[{\"Surface\":\"Plane\"}],\"tie_breakers\":[],\"require_unique\":true}}. Use single-key filter objects."},
+                    "right": {"type": "object", "description": "Required for distance kinds, same shape as left."},
+                    "kind": {"type": "string", "enum": ["volume", "bounding_box", "CentroidDistance", "ParallelPlaneDistance", "Coaxiality", "AngleDeg"], "description": "volume and bounding_box read the finished solid without left/right."},
+                    "tolerances": {"type": "object"},
+                    "options": {"type": "object"},
+                    "target": {"type": "object", "description": "explain only. {\"target\":\"node\",\"node_id\":\"plate\"} or {\"target\":\"parameter\",\"name\":\"width\"}."}
+                }),
+                &["query"]
+            ),
         ),
         tool(
             "cad_apply_commands",
-            "Atomic Vec<SemanticCommand>. Read aicad://schema/semantic-commands first. To change a literal width, depth, height, diameter, or origin on an existing box or hole, use set_feature_input; do not delete and recreate the node. If that input is bound to a parameter, use upsert_parameter instead. Returns ChangeSummary and revision.",
+            "Atomic Vec<SemanticCommand>. Read aicad://schema/semantic-commands first. To change a literal width, depth, height, radius, distance, diameter, or origin on an existing box, cylinder, extrude, or hole, use set_feature_input; do not delete and recreate the node. If that input is bound to a parameter, use upsert_parameter instead. Returns ChangeSummary and revision.",
             object(json!({
                 "expected_revision": {"type": "integer"},
                 "actor": {
                     "type": "object",
-                    "description": "Caller identity. kind=agent is invalid. External agents must send {\"kind\":\"external_agent\",\"client\":\"grok\",\"session_id\":\"<the real session id>\"}. Do not send human_ui unless this call comes from the CAD UI.",
+                    "description": "Caller identity. kind=agent is invalid. External agents must send {\"kind\":\"external_agent\",\"client\":\"<client>\",\"session_id\":\"<id>\"} (e.g. client=\"claude-code\", session_id=\"s1\"). Do not send human_ui unless this call comes from the CAD UI.",
                     "properties": {
                         "kind": {"type": "string", "enum": ["human_ui", "builtin_agent", "external_agent", "python_sdk", "kcl_view"]},
                         "client": {"type": "string", "description": "Required when kind is external_agent."},
-                        "session_id": {"type": "string", "description": "Required when kind is external_agent. Use the caller's real session id."}
+                        "session_id": {"type": "string", "description": "Required when kind is external_agent. Any stable non-empty caller-chosen string id (e.g. \"s1\") used to name the preview branch."}
                     },
                     "required": ["kind"]
                 },
                 "branch_policy": {"type": "string", "description": "preview (default), active, main, commit_if_pass, or named:<branch>"},
+                "approval_token": {"type": "string"},
                 "commands": {"type": "array", "items": {"type": "object"}, "description": "See aicad://schema/feature/<kind>. set_feature_input args are {node_id, input, length_mm?} or {node_id, input, vector_mm?}."}
             }), &["expected_revision", "actor", "commands"]),
         ),
@@ -92,24 +126,32 @@ pub fn tool_definitions() -> Value {
                 "action": {"type": "string", "enum": ["emit", "sync"]},
                 "expected_revision": {"type": "integer"},
                 "actor": {"type": "object"},
-                "kcl": {"type": "string"}
+                "kcl": {"type": "string"},
+                "approval_token": {"type": "string"}
             }), &["action"]),
         ),
         tool(
             "cad_verify_and_render",
-            "L0-L4 tri-state report. profile is fast or release. Render pixels stay UNKNOWN.",
-            object(json!({
-                "profile": {"type": "string", "enum": ["fast", "release"]},
-                "render": {"type": "boolean"},
-                "views": {"type": "array", "items": {"type": "string", "enum": ["iso", "front", "top", "right"]}}
-            }), &[]),
+            "L0-L4 tri-state report. profile is fast or release. Verify branches concurrently and optionally rank Pareto fronts. Render pixels stay UNKNOWN.",
+            object(
+                json!({
+                    "profile": {"type": "string", "enum": ["fast", "release"]},
+                    "render": {"type": "boolean"},
+                    "views": {"type": "array", "items": {"type": "string", "enum": ["iso", "front", "top", "right"]}},
+                    "branches": {"type": "array", "items": {"type": "string"}},
+                    "pareto": {"type": "boolean"}
+                }),
+                &[]
+            ),
         ),
         tool(
             "cad_branch_control",
             "list, diff, request_review, commit_preview, discard_preview, undo, or redo.",
             object(json!({
                 "action": {"type": "string"},
-                "branch": {"type": "string"}
+                "branch": {"type": "string"},
+                "expected_revision": {"type": "integer"},
+                "approval_token": {"type": "string"}
             }), &["action"]),
         ),
         tool(
@@ -159,6 +201,14 @@ pub fn token_budget_of_tools_list() -> usize {
 #[serde(deny_unknown_fields)]
 struct SessionContextArgs {}
 
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct InspectRoiArgs {
+    cadpack_path: Option<String>,
+    min_mm: [f64; 3],
+    max_mm: [f64; 3],
+}
+
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct InspectAndSliceArgs {
@@ -172,6 +222,12 @@ struct InspectAndSliceArgs {
     upstream_depth: Option<usize>,
     #[serde(default)]
     downstream_depth: Option<usize>,
+    offset: Option<usize>,
+    limit: Option<usize>,
+    include_merkle: Option<bool>,
+    include_execution_order: Option<bool>,
+    #[serde(default)]
+    roi: Option<InspectRoiArgs>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -194,6 +250,20 @@ struct QueryGeometryArgs {
     options: Option<MeasurementOptions>,
     #[serde(default)]
     target: Option<ExplainTarget>,
+    #[serde(default)]
+    from_frame: Option<String>,
+    #[serde(default)]
+    to_frame: Option<String>,
+    #[serde(default)]
+    point_mm: Option<[f64; 3]>,
+    #[serde(default)]
+    curve_id: Option<String>,
+    #[serde(default)]
+    parameter: Option<f64>,
+    normal: Option<[f64; 3]>,
+    min_wall_mm: Option<f64>,
+    hole_diameter_mm: Option<f64>,
+    limit: Option<usize>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -204,6 +274,8 @@ struct ApplyCommandsArgs {
     #[serde(default)]
     branch_policy: Option<String>,
     commands: Value,
+    #[serde(default)]
+    approval_token: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -216,6 +288,8 @@ struct SyncKclViewArgs {
     actor: Option<Actor>,
     #[serde(default)]
     kcl: Option<String>,
+    #[serde(default)]
+    approval_token: Option<String>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -227,6 +301,10 @@ struct VerifyAndRenderArgs {
     render: Option<bool>,
     #[serde(default)]
     views: Option<Vec<String>>,
+    #[serde(default)]
+    branches: Option<Vec<String>>,
+    #[serde(default)]
+    pareto: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -235,6 +313,10 @@ struct BranchControlArgs {
     action: String,
     #[serde(default)]
     branch: Option<String>,
+    #[serde(default)]
+    expected_revision: Option<u64>,
+    #[serde(default)]
+    approval_token: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -258,22 +340,33 @@ fn attach_recovery_hints(body: &mut Value, hints: &[NodeRecoveryHint]) {
     }
 }
 
-pub fn call_tool(
+struct TransportContext<'a> {
+    is_http: bool,
+    approval_token: Option<&'a str>,
+}
+
+pub fn call_tool_with_context(
     session: &mut DocumentSession,
     name: &str,
     arguments: &Value,
+    is_http: bool,
+    http_approval_token: Option<&str>,
 ) -> Result<Value, GatewayError> {
     if !TOOL_NAMES.contains(&name) {
         return Err(GatewayError::invalid(format!("unknown tool `{name}`")));
     }
+    let ctx = TransportContext {
+        is_http,
+        approval_token: http_approval_token,
+    };
     let payload = match name {
         "cad_session_context" => session_context(session, arguments)?,
         "cad_inspect_and_slice" => inspect(session, arguments)?,
         "cad_query_geometry" => query(session, arguments)?,
-        "cad_apply_commands" => apply(session, arguments)?,
-        "cad_sync_kcl_view" => sync_kcl(session, arguments)?,
-        "cad_verify_and_render" => verify(session, arguments)?,
-        "cad_branch_control" => branch(session, arguments)?,
+        "cad_apply_commands" => apply(session, arguments, ctx)?,
+        "cad_sync_kcl_view" => sync_kcl(session, arguments, ctx)?,
+        "cad_verify_and_render" => return verify(session, arguments),
+        "cad_branch_control" => branch(session, arguments, ctx)?,
         "cad_export_artifacts" => export(session, arguments)?,
         _ => return Err(GatewayError::invalid(format!("unknown tool `{name}`"))),
     };
@@ -284,40 +377,93 @@ pub fn tool_error_result(err: &GatewayError) -> Value {
     tool_result(err.to_payload(), true)
 }
 
+fn display_clean_path(path: &Path) -> String {
+    let raw = path.display().to_string();
+    if let Some(unc) = raw.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{unc}")
+    } else if let Some(stripped) = raw.strip_prefix(r"\\?\") {
+        stripped.to_owned()
+    } else {
+        raw
+    }
+}
+
 fn session_context(session: &DocumentSession, args: &Value) -> Result<Value, GatewayError> {
     let _parsed: SessionContextArgs = parse_args(args)?;
-    let summary = inspect_document_summary(session.graph());
     let context = session.context();
     Ok(json!({
         "mode": context.mode,
-        "project_path": session.path().display().to_string(),
+        "project_path": display_clean_path(session.path()),
         "project_name": context.project_name,
         "revision": context.revision,
         "active_branch": context.active_branch,
         "actor": context.actor,
         "viewport": context.viewport,
-        "design_contract": summary.design_contract,
+        "design_contract": read_design_contract(session.graph()),
     }))
 }
 
 fn inspect(session: &DocumentSession, args: &Value) -> Result<Value, GatewayError> {
     let parsed: InspectAndSliceArgs = parse_args(args)?;
-    let granularity = parsed.granularity.as_deref().unwrap_or("summary");
-    let summary = inspect_document_summary(session.graph());
-    let labels = untrusted_labels(&summary);
-    if granularity == "summary" {
-        let report = session.verify(VerificationProfile::Fast);
+    let granularity = parsed
+        .granularity
+        .as_deref()
+        .unwrap_or(if parsed.roi.is_some() {
+            "roi"
+        } else {
+            "summary"
+        });
+    if !matches!(granularity, "summary" | "slice" | "roi") {
+        return Err(GatewayError::invalid(
+            "granularity must be summary, slice, or roi",
+        ));
+    }
+    let roi_digest = parsed
+        .roi
+        .map(|roi| match roi.cadpack_path {
+            Some(path) => {
+                session.inspect_cadpack_roi_digest(Path::new(&path), roi.min_mm, roi.max_mm)
+            }
+            None => session.inspect_live_roi_digest(roi.min_mm, roi.max_mm),
+        })
+        .transpose()?;
+    if granularity == "roi" {
+        let Some(digest) = roi_digest else {
+            return Err(GatewayError::invalid("granularity roi requires roi"));
+        };
         return Ok(json!({
-            "granularity": "summary",
-            "summary": summary,
-            "verification_overview": report.layers,
-            "untrusted_asset_labels": labels,
+            "granularity": "roi",
+            "roi_digest": digest,
+            "untrusted_asset_labels": untrusted_labels(session.graph(), 0, usize::MAX),
         }));
     }
-    if granularity != "slice" {
-        return Err(GatewayError::invalid(
-            "granularity must be summary or slice",
-        ));
+    if granularity == "summary" {
+        let limit = parsed
+            .limit
+            .unwrap_or(InspectSummaryOptions::default().limit);
+        if !(1..=256).contains(&limit) {
+            return Err(GatewayError::invalid("limit must be between 1 and 256"));
+        }
+        let options = InspectSummaryOptions {
+            offset: parsed.offset.unwrap_or(0),
+            limit,
+            include_merkle: parsed.include_merkle.unwrap_or(false),
+            include_execution_order: parsed.include_execution_order.unwrap_or(false),
+        };
+        let summary = inspect_document_summary_paged(session.graph(), &options);
+        let mut body = json!({
+            "granularity": "summary",
+            "total_nodes": summary.total_nodes,
+            "truncated": summary.truncated,
+            "next_offset": summary.next_offset,
+            "summary": summary,
+            "verification_overview": session.verify(VerificationProfile::Fast).layers,
+            "untrusted_asset_labels": untrusted_labels(session.graph(), options.offset, options.limit),
+        });
+        if let Some(digest) = roi_digest {
+            body["roi_digest"] = json!(digest);
+        }
+        return Ok(body);
     }
     let mut focus = parsed.focus_nodes.unwrap_or_default();
     for topo_ref in parsed.focus_topo_refs.unwrap_or_default() {
@@ -339,17 +485,26 @@ fn inspect(session: &DocumentSession, args: &Value) -> Result<Value, GatewayErro
         ensure_valid_closure: true,
     };
     let sliced = slice_document_context(session.graph(), &request)?;
-    let sliced_summary = inspect_document_summary(&sliced.graph);
-    Ok(json!({
+    let sliced_summary =
+        inspect_document_summary_paged(&sliced.graph, &InspectSummaryOptions::default());
+    let (projection, projection_status) = match session.emit_kcl_for_graph(&sliced.graph) {
+        Ok(kcl) => (Some(kcl), "OK"),
+        Err(_) => (None, "UNKNOWN"),
+    };
+    let mut body = json!({
         "granularity": "slice",
         "kept_nodes": sliced.kept_nodes,
         "kept_parameters": sliced.kept_parameters,
         "graph": sliced.graph,
         "summary": sliced_summary,
-        "kcl_projection": null,
-        "kcl_projection_status": "UNKNOWN",
-        "untrusted_asset_labels": labels,
-    }))
+        "kcl_projection": projection,
+        "kcl_projection_status": projection_status,
+        "untrusted_asset_labels": untrusted_labels(session.graph(), 0, usize::MAX),
+    });
+    if let Some(digest) = roi_digest {
+        body["roi_digest"] = json!(digest);
+    }
+    Ok(body)
 }
 
 fn query(session: &DocumentSession, args: &Value) -> Result<Value, GatewayError> {
@@ -404,20 +559,215 @@ fn query(session: &DocumentSession, args: &Value) -> Result<Value, GatewayError>
                 Err(err) => Err(measure_failure(err, &snapshot)),
             }
         }
+        "datum" => query_datum(session, parsed),
+        "mounting_regions" => query_mounting_regions(session, parsed),
+        "mating_interfaces" => {
+            let result: Vec<_> = session.terminal_solids().into_iter().map(|(node_id, solid)| {
+                json!({ "node_id": node_id, "interfaces": query_mating_interfaces(solid) })
+            }).collect();
+            Ok(json!({ "query": "mating_interfaces", "result": result }))
+        }
         _ => Err(GatewayError::invalid(
-            "query must be topology, measure, or explain",
+            "query must be topology, measure, explain, datum, mounting_regions, or mating_interfaces",
         )),
     }
 }
 
-fn apply(session: &mut DocumentSession, args: &Value) -> Result<Value, GatewayError> {
+fn query_mounting_regions(
+    session: &DocumentSession,
+    args: QueryGeometryArgs,
+) -> Result<Value, GatewayError> {
+    let normal = args.normal.unwrap_or([0.0, 0.0, 1.0]);
+    let min_wall_mm = args.min_wall_mm.unwrap_or(1.0);
+    let hole_diameter_mm = args.hole_diameter_mm.unwrap_or(3.0);
+    let limit = args.limit.unwrap_or(16);
+    if normal == [0.0; 3] || normal.iter().any(|v| !v.is_finite()) {
+        return Err(GatewayError::invalid(
+            "normal must be a finite nonzero vector",
+        ));
+    }
+    if min_wall_mm < 0.0
+        || hole_diameter_mm < 0.0
+        || !(min_wall_mm + hole_diameter_mm * 0.5).is_finite()
+    {
+        return Err(GatewayError::invalid(
+            "min_wall_mm and hole_diameter_mm must be finite nonnegative lengths",
+        ));
+    }
+    if limit > 128 {
+        return Err(GatewayError::invalid("limit must be at most 128"));
+    }
+    let mut regions = Vec::new();
+    for (node_id, solid) in session.terminal_solids() {
+        regions.extend(
+            query_clear_mounting_regions(solid, normal, min_wall_mm, hole_diameter_mm, limit)
+                .into_iter()
+                .map(|region| (node_id, region)),
+        );
+    }
+    regions.sort_by(|(a_node, a), (b_node, b)| {
+        b.clearance_mm
+            .total_cmp(&a.clearance_mm)
+            .then_with(|| a_node.cmp(b_node))
+    });
+    let result: Vec<_> = regions
+        .into_iter()
+        .take(limit)
+        .map(|(node_id, region)| {
+            let mut entry = json!(region);
+            entry["node_id"] = json!(node_id);
+            entry
+        })
+        .collect();
+    Ok(json!({ "query": "mounting_regions", "result": result }))
+}
+
+fn frame_to_json(frame: &CoordFrame3D) -> Value {
+    json!({
+        "origin_mm": frame.origin,
+        "x_axis": frame.x_axis,
+        "y_axis": frame.y_axis,
+        "z_axis": frame.z_axis,
+        "rotation_deg": frame.to_euler_zyx_deg(),
+        "matrix_4x4": frame.to_world_matrix().m,
+    })
+}
+
+fn query_datum(session: &DocumentSession, args: QueryGeometryArgs) -> Result<Value, GatewayError> {
+    let frames = session.datum_frames();
+    let planes = session.datum_planes();
+    let curves = session.curves_3d();
+    let mut result = json!({});
+    if args.from_frame.is_some() || args.to_frame.is_some() || args.point_mm.is_some() {
+        let from_id = args.from_frame.as_deref().unwrap_or("world");
+        let to_id = args.to_frame.as_deref().unwrap_or("world");
+        let frame = |id: &str, field: &str| match id {
+            "world" => Ok(CoordFrame3D::world()),
+            _ => frames.get(&NodeId::from(id)).copied().ok_or_else(|| {
+                GatewayError::invalid(format!("unknown datum frame `{id}` for {field}"))
+            }),
+        };
+        let from = frame(from_id, "from_frame")?;
+        let to = frame(to_id, "to_frame")?;
+        // Express the source frame in destination coordinates, not a solid placement.
+        let relative = from.relative_to(&to);
+        let matrix = relative.to_world_matrix();
+        if !matrix.m.iter().flatten().all(|component| component.is_finite()) {
+            return Err(GatewayError::invalid(
+                "relative datum transform is not finite",
+            ));
+        }
+        let mut transform = json!({
+            "from_frame": from_id,
+            "to_frame": to_id,
+            "matrix_4x4": matrix.m,
+            "translation_mm": relative.origin,
+            "rotation_deg": relative.to_euler_zyx_deg(),
+        });
+        if let Some(point) = args.point_mm {
+            let converted = matrix.transform_point(point);
+            if !converted.into_iter().all(f64::is_finite) {
+                return Err(GatewayError::invalid("transformed datum point is not finite"));
+            }
+            transform["transformed_point_mm"] = json!(converted);
+        }
+        result["relative_transform"] = transform;
+    }
+    if let Some(cid) = args.curve_id.as_deref() {
+        let curve = curves
+            .get(&NodeId::from(cid))
+            .ok_or_else(|| GatewayError::invalid(format!("unknown curve_3d `{cid}`")))?;
+        let t = args.parameter.unwrap_or(0.0);
+        if !t.is_finite() || !(0.0..=1.0).contains(&t) {
+            return Err(GatewayError::invalid(
+                "curve parameter must be finite and within [0.0, 1.0]",
+            ));
+        }
+        let point = curve.point_at(t);
+        let tangent = curve
+            .tangent_at(t)
+            .map_err(|err| GatewayError::invalid(err.to_string()))?;
+        let frame = curve
+            .frame_at(t, None)
+            .map_err(|err| GatewayError::invalid(err.to_string()))?;
+        result["curve_sample"] = json!({
+            "curve_id": cid,
+            "parameter": t,
+            "point_mm": point,
+            "tangent": tangent,
+            "origin_mm": frame.origin,
+            "x_axis": frame.x_axis,
+            "y_axis": frame.y_axis,
+            "z_axis": frame.z_axis,
+        });
+    }
+    let datum_frames: serde_json::Map<String, Value> = frames
+        .iter()
+        .map(|(id, frame)| (id.to_string(), frame_to_json(frame)))
+        .collect();
+    let datum_planes: serde_json::Map<String, Value> = planes
+        .iter()
+        .map(|(id, plane)| (id.to_string(), frame_to_json(plane)))
+        .collect();
+    let curves_3d: serde_json::Map<String, Value> = curves
+        .iter()
+        .map(|(id, curve)| {
+            (
+                id.to_string(),
+                json!({
+                    "closed": curve.is_closed(),
+                    "arc_length_mm": curve.arc_length_mm(),
+                    "start_point_mm": curve.start_point(),
+                    "end_point_mm": curve.end_point(),
+                    "start_tangent": curve.start_tangent(),
+                    "end_tangent": curve.end_tangent(),
+                    "sample_count": curve.sampled_points().len(),
+                }),
+            )
+        })
+        .collect();
+    result["datum_points"] = json!(session.datum_points());
+    result["datum_frames"] = Value::Object(datum_frames);
+    result["datum_planes"] = Value::Object(datum_planes);
+    result["curves_3d"] = Value::Object(curves_3d);
+    Ok(json!({ "query": "datum", "result": result }))
+}
+
+fn enforce_external_actor(
+    session: &DocumentSession,
+    is_http: bool,
+    actor: Actor,
+) -> Result<Actor, GatewayError> {
+    if session.mode() == RuntimeMode::LiveAttached || is_http {
+        match &actor {
+            Actor::ExternalAgent { client, session_id }
+                if !client.trim().is_empty() && !session_id.trim().is_empty() =>
+            {
+                Ok(actor)
+            }
+            _ => Err(GatewayError::unauthorized(
+                "untrusted MCP/HTTP callers must use a non-empty external_agent actor",
+            )),
+        }
+    } else {
+        Ok(actor)
+    }
+}
+
+fn apply(
+    session: &mut DocumentSession,
+    args: &Value,
+    ctx: TransportContext<'_>,
+) -> Result<Value, GatewayError> {
     let parsed: ApplyCommandsArgs = parse_args(args)?;
     let expected = parsed.expected_revision;
     let actor: Actor = serde_json::from_value(parsed.actor).map_err(|err| {
         GatewayError::invalid(format!(
-            "{err}. actor.kind must be human_ui, builtin_agent, external_agent, python_sdk, or kcl_view. kind=agent is invalid. external_agent requires client and session_id, for example {{\"kind\":\"external_agent\",\"client\":\"grok\",\"session_id\":\"<real session id>\"}}."
+            "{err}. actor.kind must be human_ui, builtin_agent, external_agent, python_sdk, or kcl_view. kind=agent is invalid. external_agent requires client and a non-empty caller-chosen session_id, for example {{\"kind\":\"external_agent\",\"client\":\"claude-code\",\"session_id\":\"s1\"}}."
         ))
     })?;
+    let actor = enforce_external_actor(session, ctx.is_http, actor)?;
+    let effective_token = parsed.approval_token.as_deref().or(ctx.approval_token);
     let commands: Vec<cad_api::SemanticCommand> = serde_json::from_value(parsed.commands)
         .map_err(|err| GatewayError::new("E400_INVALID_COMMAND", err.to_string()))?;
     if commands.is_empty() {
@@ -428,33 +778,44 @@ fn apply(session: &mut DocumentSession, args: &Value) -> Result<Value, GatewayEr
     }
     let policy = parsed.branch_policy.as_deref().unwrap_or("preview");
     match policy {
-        "active" => exec(session, expected, actor, BranchTarget::Active, commands),
-        "main" => {
-            reject_live_main(session)?;
-            exec(session, expected, actor, BranchTarget::Main, commands)
-        }
+        "active" => exec_with_approval(
+            session,
+            expected,
+            actor,
+            BranchTarget::Active,
+            commands,
+            effective_token,
+        ),
+        "main" => exec_with_approval(
+            session,
+            expected,
+            actor,
+            BranchTarget::Main,
+            commands,
+            effective_token,
+        ),
         "commit_if_pass" => commit_if_pass(session, expected, actor, commands),
         name if name.starts_with("named:") => {
             let branch = name.trim_start_matches("named:").trim();
             if branch.is_empty() {
                 return Err(GatewayError::invalid("named branch is empty"));
             }
-            exec(
-                session,
-                expected,
-                actor,
-                BranchTarget::Named(branch.to_owned()),
-                commands,
-            )
+            let target = if branch == "main" {
+                BranchTarget::Main
+            } else {
+                BranchTarget::Named(branch.to_owned())
+            };
+            exec_with_approval(session, expected, actor, target, commands, effective_token)
         }
         "preview" => {
             let branch = preview_branch(&actor);
             ensure_preview(session, &branch, expected)?;
-            let outcome = session.exec_semantic_cmds(
+            let outcome = session.exec_semantic_cmds_with_approval(
                 Some(expected),
                 actor,
                 BranchTarget::Named(branch.clone()),
                 commands,
+                effective_token,
             )?;
             let mut body = json!({
                 "revision": outcome.revision,
@@ -509,14 +870,21 @@ fn commit_if_pass(
     Ok(body)
 }
 
-fn exec(
+fn exec_with_approval(
     session: &mut DocumentSession,
     expected: u64,
     actor: Actor,
     target: BranchTarget,
     commands: Vec<cad_api::SemanticCommand>,
+    approval_token: Option<&str>,
 ) -> Result<Value, GatewayError> {
-    let outcome = session.exec_semantic_cmds(Some(expected), actor, target, commands)?;
+    let outcome = session.exec_semantic_cmds_with_approval(
+        Some(expected),
+        actor,
+        target,
+        commands,
+        approval_token,
+    )?;
     let mut body = json!({
         "revision": outcome.revision,
         "branch": outcome.branch,
@@ -530,7 +898,11 @@ fn exec(
     Ok(body)
 }
 
-fn sync_kcl(session: &mut DocumentSession, args: &Value) -> Result<Value, GatewayError> {
+fn sync_kcl(
+    session: &mut DocumentSession,
+    args: &Value,
+    ctx: TransportContext<'_>,
+) -> Result<Value, GatewayError> {
     let parsed: SyncKclViewArgs = parse_args(args)?;
     match parsed.action.as_str() {
         "emit" => {
@@ -544,11 +916,18 @@ fn sync_kcl(session: &mut DocumentSession, args: &Value) -> Result<Value, Gatewa
             let actor = parsed
                 .actor
                 .ok_or_else(|| GatewayError::invalid("actor is required"))?;
+            let actor = enforce_external_actor(session, ctx.is_http, actor)?;
             let kcl = parsed
                 .kcl
                 .as_deref()
                 .ok_or_else(|| GatewayError::invalid("sync requires kcl"))?;
-            let outcome = session.sync_kcl_view(Some(expected), actor, kcl)?;
+            let effective_token = parsed.approval_token.as_deref().or(ctx.approval_token);
+            let outcome = session.sync_kcl_view_with_approval(
+                Some(expected),
+                actor,
+                kcl,
+                effective_token,
+            )?;
             let mut body = json!({
                 "action": "sync",
                 "revision": outcome.revision,
@@ -563,55 +942,100 @@ fn sync_kcl(session: &mut DocumentSession, args: &Value) -> Result<Value, Gatewa
     }
 }
 
-fn verify(session: &DocumentSession, args: &Value) -> Result<Value, GatewayError> {
+fn verify(session: &mut DocumentSession, args: &Value) -> Result<Value, GatewayError> {
     let parsed: VerifyAndRenderArgs = parse_args(args)?;
     let profile = parse_profile(parsed.profile.as_deref())?;
-    let report = session.verify(profile);
-    let render = parsed.render.unwrap_or(false);
-    let views = if render {
-        let requested = parsed.views.unwrap_or_default();
-        let views = if requested.is_empty() {
-            vec!["iso".into(), "front".into(), "top".into(), "right".into()]
-        } else {
-            requested
-        };
-        for view in &views {
-            if !matches!(view.as_str(), "iso" | "front" | "top" | "right") {
+    let requested = parsed.render.unwrap_or(false);
+    let mut views = Vec::new();
+    if requested {
+        for view in parsed.views.iter().flatten().map(String::as_str) {
+            if !matches!(view, "iso" | "front" | "top" | "right") {
                 return Err(GatewayError::invalid(
                     "views must be iso, front, top, or right",
                 ));
             }
+            if !views.contains(&view) {
+                views.push(view);
+            }
         }
-        json!({
-            "requested": true,
-            "status": "UNKNOWN",
-            "views": views,
-            "images": [],
-            "note": "The gateway does not rasterize. Pixels are not a PASS verdict.",
-        })
+        if views.is_empty() {
+            views.extend(["iso", "front", "top", "right"]);
+        }
+    }
+    let mut payload = if let Some(branches) = parsed.branches {
+        if branches.is_empty() {
+            return Err(GatewayError::invalid("branches must not be empty"));
+        }
+        let outcomes = session.verify_branches_concurrent(&branches, profile)?;
+        let mut payload = json!({ "profile": profile.as_str(), "branches": outcomes });
+        if parsed.pareto {
+            let entries: Vec<_> = outcomes.iter().map(ParetoBranchInput::from).collect();
+            payload["pareto_frontier"] = json!(rank_pareto_branches(&entries));
+        }
+        payload
     } else {
         json!({
-            "requested": false,
-            "status": "UNKNOWN",
-            "views": [],
-            "images": [],
+            "profile": profile.as_str(),
+            "report": session.verify(profile),
+            "solids": session.solids(),
         })
     };
-    Ok(json!({
-        "profile": profile.as_str(),
-        "report": report,
-        "solids": session.solids(),
-        "render": views,
-    }))
+    let mut images = Vec::new();
+    let mut metadata = Vec::new();
+    let mut render = json!({ "requested": requested, "status": "UNKNOWN", "views": views });
+    if requested {
+        const WIDTH: u32 = 512;
+        const HEIGHT: u32 = 384;
+        render["note"] = json!("Advisory visual inspection only; pixels are not a PASS verdict.");
+        render["branch"] = json!(session.active_branch());
+        match session.render_views(&views, WIDTH, HEIGHT, true) {
+            Ok(rendered) => {
+                for view in rendered {
+                    let mut entry = json!({
+                        "view": view.view,
+                        "width": WIDTH,
+                        "height": HEIGHT,
+                        "content_index": images.len() + 1,
+                    });
+                    images.push(view.png);
+                    if let Some(semantic) = view.semantic {
+                        entry["semantic_legend"] = json!(semantic.entries);
+                        entry["semantic_mask_content_index"] = json!(images.len() + 1);
+                        images.push(semantic.mask_png);
+                    }
+                    metadata.push(entry);
+                }
+            }
+            Err(err) => {
+                let reason = render_availability_diagnostic(&err).unwrap_or(match &err {
+                    RuntimeError::ValidationFailed(_) => "The active branch has no renderable solid.",
+                    _ => "The offscreen renderer could not complete.",
+                });
+                render["diagnostic"] = json!(format!("No PNGs rendered ({}): {reason}", err.code()));
+            }
+        }
+    }
+    render["images"] = json!(metadata);
+    payload["render"] = render;
+    Ok(tool_result_with_images(payload, images, false))
 }
 
-fn branch(session: &mut DocumentSession, args: &Value) -> Result<Value, GatewayError> {
+fn branch(
+    session: &mut DocumentSession,
+    args: &Value,
+    ctx: TransportContext<'_>,
+) -> Result<Value, GatewayError> {
     let parsed: BranchControlArgs = parse_args(args)?;
     let require_branch_name = |branch: Option<String>| -> Result<String, GatewayError> {
         branch
             .filter(|value| !value.is_empty())
             .ok_or_else(|| GatewayError::invalid("branch is required"))
     };
+    let external_actor = Actor::ExternalAgent {
+        client: "mcp".to_owned(),
+        session_id: "branch_control".to_owned(),
+    };
+    let effective_token = parsed.approval_token.as_deref().or(ctx.approval_token);
     match parsed.action.as_str() {
         "list" => Ok(json!({ "action": "list", "branches": session.list_branches()? })),
         "diff" => {
@@ -634,7 +1058,12 @@ fn branch(session: &mut DocumentSession, args: &Value) -> Result<Value, GatewayE
         }
         "commit_preview" => {
             let name = require_branch_name(parsed.branch)?;
-            let outcome = session.commit_preview(&name)?;
+            let outcome = session.commit_preview_with_approval(
+                &name,
+                external_actor,
+                parsed.expected_revision,
+                effective_token,
+            )?;
             let mut body = json!({
                 "action": "commit_preview",
                 "revision": outcome.revision,
@@ -647,15 +1076,28 @@ fn branch(session: &mut DocumentSession, args: &Value) -> Result<Value, GatewayE
         }
         "discard_preview" => {
             let name = require_branch_name(parsed.branch)?;
-            session.discard_preview(&name)?;
+            session.discard_preview_with_approval(
+                &name,
+                external_actor,
+                parsed.expected_revision,
+                effective_token,
+            )?;
             Ok(json!({ "action": "discard_preview", "branch": name, "revision": session.revision() }))
         }
         "undo" => {
-            let outcome = session.undo()?;
+            let outcome = session.undo_with_approval(
+                external_actor,
+                parsed.expected_revision,
+                effective_token,
+            )?;
             Ok(json!({ "action": "undo", "outcome": outcome }))
         }
         "redo" => {
-            let outcome = session.redo()?;
+            let outcome = session.redo_with_approval(
+                external_actor,
+                parsed.expected_revision,
+                effective_token,
+            )?;
             Ok(json!({ "action": "redo", "outcome": outcome }))
         }
         _ => Err(GatewayError::invalid(
@@ -700,14 +1142,7 @@ fn ensure_preview(
     if branch_revision(session, branch)?.is_some() {
         return Ok(());
     }
-    let main = branch_revision(session, "main")?.unwrap_or(session.revision());
-    if expected != main {
-        return Err(GatewayError::new(
-            "E409_REVISION_CONFLICT",
-            format!("E409_REVISION_CONFLICT: expected revision {expected}, actual {main}"),
-        ));
-    }
-    match session.branch_preview(branch) {
+    match session.branch_preview_at(branch, Some(expected)) {
         Ok(_) => Ok(()),
         Err(err) if err.code() == "E_BRANCH_EXISTS" => Ok(()),
         Err(err) => Err(err.into()),
@@ -721,27 +1156,9 @@ fn preview_branch(actor: &Actor) -> String {
     };
     format!(
         "agent/{}/{}",
-        branch_component(client),
-        branch_component(session_id)
+        cad_runtime::sanitize_branch_component(client),
+        cad_runtime::sanitize_branch_component(session_id)
     )
-}
-
-fn branch_component(raw: &str) -> String {
-    let cleaned = sanitize_untrusted_label(raw);
-    let mut out = String::new();
-    for ch in cleaned.chars() {
-        if ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' || ch == '.' {
-            out.push(ch);
-        } else {
-            out.push('_');
-        }
-    }
-    let trimmed = out.trim_matches('_').to_owned();
-    if trimmed.is_empty() {
-        "mcp".to_owned()
-    } else {
-        trimmed
-    }
 }
 
 fn branch_revision(session: &DocumentSession, name: &str) -> Result<Option<u64>, GatewayError> {
@@ -752,16 +1169,6 @@ fn branch_revision(session: &DocumentSession, name: &str) -> Result<Option<u64>,
     Ok(branches.into_iter().find(|info| info.branch_name == name).map(|info| {
         u64::try_from(info.head_seq).unwrap_or(0)
     }))
-}
-
-fn reject_live_main(session: &DocumentSession) -> Result<(), GatewayError> {
-    if session.mode() == RuntimeMode::LiveAttached {
-        Err(GatewayError::invalid(
-            "a live_attached session does not write main from this gateway",
-        ))
-    } else {
-        Ok(())
-    }
 }
 
 fn measure_failure(
@@ -837,12 +1244,20 @@ struct WireCandidate {
     provenance_tags: Vec<String>,
 }
 
-fn untrusted_labels(summary: &cad_api::DocumentSummary) -> Vec<String> {
-    summary
-        .feature_outline
-        .iter()
-        .filter(|entry| entry.feature == "import_step")
-        .map(|entry| sanitize_untrusted_label(&entry.name))
+fn untrusted_labels(graph: &CanonicalGraph, offset: usize, limit: usize) -> Vec<String> {
+    graph
+        .nodes
+        .values()
+        .skip(offset)
+        .take(limit)
+        .filter(|node| {
+            node.kind == cad_ir::NodeKind::ImportAsset
+                && matches!(
+                    node.try_feature_spec(),
+                    Ok(cad_api::FeatureSpec::ImportStep { .. })
+                )
+        })
+        .map(|node| sanitize_untrusted_label(&node.name))
         .collect()
 }
 

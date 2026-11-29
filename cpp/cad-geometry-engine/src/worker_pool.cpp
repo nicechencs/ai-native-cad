@@ -114,7 +114,12 @@ Status WorkerPool::parallel_for(
             if (idx >= count) {
                 break;
             }
-            Status s = fn(idx);
+            Status s;
+            try {
+                s = fn(idx);
+            } catch (...) {
+                s = Status::Error(ErrorCode::InternalError, "parallel geometry task failed");
+            }
             if (!s.ok()) {
                 std::lock_guard<std::mutex> lock(state->error_mutex);
                 const std::size_t prev_idx = state->first_error_index.load(std::memory_order_relaxed);
@@ -134,14 +139,20 @@ Status WorkerPool::parallel_for(
     if (helper_tasks > 0u) {
         {
             std::lock_guard<std::mutex> lock(queue_mutex_);
-            for (uint32_t i = 0; i < helper_tasks; ++i) {
-                tasks_.emplace_back(run_shard);
+            uint32_t queued = 0;
+            try {
+                for (; queued < helper_tasks; ++queued) {
+                    tasks_.emplace_back(run_shard);
+                }
+            } catch (...) {
+                // The calling thread can process the entire batch if the queue cannot grow.
+                state->remaining_participants.store(queued + 1u, std::memory_order_release);
             }
         }
         queue_cv_.notify_all();
     }
 
-    // Calling thread executes work directly so nested calls never deadlock.
+    // The calling thread shares the work with the queued runners.
     run_shard();
 
     {
@@ -217,6 +228,7 @@ Status WorkerPool::ingest_assembly_stage1(
         MassProperties props{};
         s = kernel.compute_mass_properties(h, props);
         if (!s.ok()) {
+            (void)kernel.release_shape(h);
             return s;
         }
 
@@ -288,17 +300,24 @@ Status WorkerPool::ingest_assembly_stage2(
     const IBRepKernel& kernel,
     const TessellationParams& params,
     Stage2AssemblyResult& out_result,
-    const CancellationToken* cancel) {
+    const CancellationToken* cancel,
+    const PrototypeTessellator& tessellate_prototype) {
     const auto t0 = std::chrono::steady_clock::now();
     out_result = Stage2AssemblyResult{};
+    out_result.prototype_meshes.resize(graph.prototypes.size());
 
-    std::vector<ShapeHandle> handles;
-    handles.reserve(graph.prototypes.size());
-    for (const auto& proto : graph.prototypes) {
-        handles.push_back(proto.shape_handle);
-    }
-
-    const Status s = tessellate_batch(kernel, handles, params, out_result.prototype_meshes, cancel);
+    const Status s = parallel_for(graph.prototypes.size(), [&](std::size_t i) {
+        const auto& prototype = graph.prototypes[i];
+        auto& mesh = out_result.prototype_meshes[i];
+        if (!prototype.mesh.indices.empty()) {
+            mesh = prototype.mesh;
+            return Status::Ok();
+        }
+        if (tessellate_prototype) {
+            return tessellate_prototype(i, mesh);
+        }
+        return kernel.tessellate(prototype.shape_handle, params, mesh);
+    }, cancel);
     if (!s.ok()) {
         return s;
     }

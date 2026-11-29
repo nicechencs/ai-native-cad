@@ -33,6 +33,7 @@ pub struct QuadGridSurfaceSpec {
     pub nu: usize,
     pub nv: usize,
     pub xyz_grid: Vec<[f64; 3]>,
+    /// Extrusion thickness for a single fitted grid. Sewing requires zero.
     pub thickness_mm: f64,
 }
 
@@ -137,6 +138,25 @@ fn validate_grid(spec: &QuadGridSurfaceSpec) -> Result<(), KernelError> {
     Ok(())
 }
 
+#[cfg(feature = "occt-ffi")]
+pub(crate) fn validate_sewing(
+    patches: &[QuadGridSurfaceSpec],
+    sewing_tol_mm: f64,
+) -> Result<(), KernelError> {
+    if patches.is_empty() || !sewing_tol_mm.is_finite() || sewing_tol_mm <= 0.0 {
+        return Err(invalid(
+            "sewing requires patches and a finite positive tolerance",
+        ));
+    }
+    for patch in patches {
+        validate_grid(patch)?;
+        if patch.thickness_mm != 0.0 {
+            return Err(invalid("sewn patches must have zero thickness"));
+        }
+    }
+    Ok(())
+}
+
 /// Build a B-spline loft from closed polygonal sections.
 pub fn make_bspline_loft(spec: &BsplineLoftSpec, span: Span) -> Result<SolidShape, KernelError> {
     validate_loft(spec)?;
@@ -165,6 +185,37 @@ pub fn draft_solid_faces(
     #[cfg(not(feature = "occt-ffi"))]
     {
         let _ = (shape, span);
+        Err(KernelError::BackendUnavailable)
+    }
+}
+
+/// Draft only the selected planar faces (zero-based indices) of a native solid.
+pub fn draft_solid_selected_faces(
+    shape: &SolidShape,
+    spec: &DraftFacesSpec,
+    face_indices: &[usize],
+    span: Span,
+) -> Result<SolidShape, KernelError> {
+    validate_draft(spec)?;
+    if face_indices.is_empty() {
+        return Err(invalid("face_indices must contain at least one face index"));
+    }
+    i32::try_from(face_indices.len())
+        .map_err(|_| invalid("face_indices length exceeds the native ABI limit"))?;
+    let mut seen = std::collections::BTreeSet::new();
+    for &idx in face_indices {
+        i32::try_from(idx).map_err(|_| invalid("face index exceeds the native ABI limit"))?;
+        if !seen.insert(idx) {
+            return Err(invalid("face_indices must not contain duplicate indices"));
+        }
+    }
+    #[cfg(feature = "occt-ffi")]
+    {
+        crate::occt_ffi::draft_solid_selected_faces(shape, spec, face_indices, span)
+    }
+    #[cfg(not(feature = "occt-ffi"))]
+    {
+        let _ = (shape, face_indices, span);
         Err(KernelError::BackendUnavailable)
     }
 }

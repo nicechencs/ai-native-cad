@@ -1,0 +1,1252 @@
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::fs;
+use std::path::{Component, Path, PathBuf};
+use std::process::ExitCode;
+
+use anyhow::{Context, Result, bail};
+use cad_container::{AicadProject, ContainerManifest, PmiAnnotation, PmiKind};
+use cad_evaluator::graph_eval::component_world_to_local;
+use cad_evaluator::{
+    EvaluationOutput, GraphEvaluator, graph_report_to_evaluation_output, select_terminal_solid_ids,
+    snapshot_topology_from_solid,
+};
+use cad_ir::{
+    BlobHandle, BlobKind, DrawingSheet, DrawingSheetExt, DrawingViewKind, DrawingViewSpec,
+    GdtCharacteristic, KernelFingerprint, MaterialModifier, PmiAnnotation3D, PmiDimKind,
+    PmiDocument, PmiPayload, RoughnessProcess, RoughnessSpec, TechnicalNotesBlock, ToleranceSpec,
+};
+use cad_kernel_occt::xcaf::{XcafPmiItem, try_export_solid_step_xcaf};
+use cad_kernel_occt::{GeometryKernel, KernelError, KernelOperationError};
+use cad_render::drawing_sheet::{
+    DimDrawKind, ExplicitDimensionSpec, GbtDrawingDocument, GbtStandardTitleBlock,
+    GeneralRoughnessCorner, render_drawing_bundle_with_kernel,
+};
+use cad_topo::{EntityKind, TopoRef, TopoSnapshot};
+use clap::{Args, Subcommand, ValueEnum};
+use serde::Serialize;
+use serde_json::json;
+
+use super::project::{ProjectFormat, emit_error};
+use super::{SourceArgs, file_parent, inspect_graph_eval_readiness, read_source};
+
+const DRAWING_PREFIX: &str = "drawing:gbt:";
+const PMI_HANDLE: &str = "pmi:document";
+
+#[derive(Args)]
+pub(super) struct DrawingArgs {
+    #[command(subcommand)]
+    command: DrawingCommand,
+}
+
+#[derive(Subcommand)]
+enum DrawingCommand {
+    /// Export a GB/T drawing, STEP AP242 PMI, or a project containing both documents.
+    Render(RenderArgs),
+    /// Generate a first-angle drawing draft from the model bounds.
+    AutoDraft(AutoDraftArgs),
+}
+
+#[derive(Args)]
+#[command(group(clap::ArgGroup::new("outputs").required(true).multiple(true).args([
+    "out_svg", "out_dxf", "out_pdf", "out_step_pmi", "out_aicad",
+])))]
+struct RenderArgs {
+    /// KCL source or AICAD project (SQLite or directory).
+    model: PathBuf,
+    /// Drawing JSON; omit to use the drawing stored in the project.
+    #[arg(long, value_name = "FILE")]
+    drawing: Option<PathBuf>,
+    /// PMI document JSON; omit to reuse the project's PMI document if present.
+    #[arg(long, value_name = "FILE")]
+    pmi: Option<PathBuf>,
+    #[arg(long, value_name = "DIR")]
+    workspace_root: Option<PathBuf>,
+    #[arg(long, value_name = "FILE")]
+    out_svg: Option<PathBuf>,
+    #[arg(long, value_name = "FILE")]
+    out_dxf: Option<PathBuf>,
+    #[arg(long, value_name = "FILE")]
+    out_pdf: Option<PathBuf>,
+    #[arg(long, value_name = "FILE")]
+    out_step_pmi: Option<PathBuf>,
+    #[arg(long, value_name = "PATH")]
+    out_aicad: Option<PathBuf>,
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+#[value(rename_all = "UPPER")]
+enum Paper {
+    A4,
+    A3,
+    A2,
+    A1,
+    A0,
+}
+
+impl Paper {
+    fn dimensions(self) -> (&'static str, f64, f64) {
+        match self {
+            Self::A4 => ("A4", 297.0, 210.0),
+            Self::A3 => ("A3", 420.0, 297.0),
+            Self::A2 => ("A2", 594.0, 420.0),
+            Self::A1 => ("A1", 841.0, 594.0),
+            Self::A0 => ("A0", 1189.0, 841.0),
+        }
+    }
+}
+
+#[derive(Args)]
+struct AutoDraftArgs {
+    /// KCL source or AICAD project (SQLite or directory).
+    model: PathBuf,
+    #[arg(long, value_enum, default_value = "A3", ignore_case = true)]
+    paper: Paper,
+    /// Paper millimetres per model millimetre. Defaults to the largest fitting standard scale.
+    #[arg(long)]
+    scale: Option<f64>,
+    #[arg(long)]
+    title: Option<String>,
+    #[arg(long)]
+    drawing_number: Option<String>,
+    #[arg(long)]
+    material: Option<String>,
+    #[arg(long, value_name = "FILE")]
+    pmi: Option<PathBuf>,
+    #[arg(long, value_name = "FILE")]
+    out: PathBuf,
+    #[arg(long)]
+    json: bool,
+}
+
+pub(super) fn run_drawing(args: DrawingArgs, kernel: &dyn GeometryKernel) -> ExitCode {
+    let result = match args.command {
+        DrawingCommand::Render(args) => {
+            return match render(&args, kernel) {
+                Ok(report) => report.emit(args.json),
+                Err(e) => emit_error(e, args.json),
+            };
+        }
+        DrawingCommand::AutoDraft(args) => {
+            let result = auto_draft(&args, kernel);
+            (result, args.json)
+        }
+    };
+    match result {
+        (Ok(report), true) => println!("{report:#}"),
+        (Ok(report), false) => println!("Wrote drawing draft to {}", report["out"]),
+        (Err(e), json) => return emit_error(e, json),
+    }
+    ExitCode::SUCCESS
+}
+
+struct Model {
+    project: AicadProject,
+    eval: EvaluationOutput,
+    snapshot: TopoSnapshot,
+}
+
+fn evaluate_model(
+    path: &Path,
+    workspace_root: Option<&Path>,
+    kernel: &dyn GeometryKernel,
+) -> Result<Model> {
+    let is_kcl = !path.is_dir()
+        && path
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("kcl"));
+    let (project, eval, snapshot) = if is_kcl {
+        let source = SourceArgs {
+            file: path.to_owned(),
+            workspace_root: workspace_root.map(Path::to_owned),
+        };
+        let (text, resolver) = read_source(&source).map_err(anyhow::Error::msg)?;
+        let readiness = inspect_graph_eval_readiness(&text);
+        if let Some(error) = readiness.bridge_error {
+            bail!("cannot lower {}: {error}", path.display());
+        }
+        if !readiness.fallback_reasons.is_empty() {
+            bail!(
+                "cannot evaluate {}: {}",
+                path.display(),
+                readiness.fallback_reasons.join("; ")
+            );
+        }
+        let graph = readiness
+            .graph
+            .context("source did not produce a canonical graph")?;
+        let mut evaluator = GraphEvaluator::with_resolver(kernel, &resolver);
+        evaluator.set_external_ref_roots(None, workspace_root.map(Path::to_owned));
+        let report = evaluator.evaluate(&graph)?;
+        let manifest = ContainerManifest::new(
+            &graph.graph_id,
+            KernelFingerprint::new(kernel.backend_name(), env!("CARGO_PKG_VERSION")),
+        );
+        let mut project = AicadProject::new(manifest, graph);
+        project.kcl_view = Some(text);
+        let (eval, snapshot) = drawing_geometry(&project.graph, report, &evaluator, kernel)?;
+        (project, eval, snapshot)
+    } else {
+        let project = ProjectFormat::detect(path)?.load(path)?;
+        let (eval, snapshot) =
+            evaluate_project_geometry(path, workspace_root, &project.graph, kernel)?;
+        (project, eval, snapshot)
+    };
+    Ok(Model {
+        project,
+        eval,
+        snapshot,
+    })
+}
+
+pub(super) fn evaluate_project_geometry(
+    path: &Path,
+    workspace_root: Option<&Path>,
+    graph: &cad_ir::CanonicalGraph,
+    kernel: &dyn GeometryKernel,
+) -> Result<(EvaluationOutput, TopoSnapshot)> {
+    let root = workspace_root.unwrap_or_else(|| file_parent(path));
+    let resolver = cad_evaluator::FsAssetResolver::new(root.to_owned())
+        .with_context(|| format!("invalid workspace root `{}`", root.display()))?;
+    let mut evaluator = GraphEvaluator::with_resolver(kernel, &resolver);
+    let report = evaluator.evaluate_project_at_path(path, workspace_root)?;
+    drawing_geometry(graph, report, &evaluator, kernel)
+}
+
+fn drawing_geometry(
+    graph: &cad_ir::CanonicalGraph,
+    report: cad_evaluator::GraphEvalReport,
+    evaluator: &GraphEvaluator<'_>,
+    kernel: &dyn GeometryKernel,
+) -> Result<(EvaluationOutput, TopoSnapshot)> {
+    let solid_ids = select_terminal_solid_ids(graph, &report.output_solids);
+    let cached = solid_ids.first().and_then(|id| {
+        evaluator
+            .cache()
+            .get(id)
+            .and_then(|node| node.topo_snapshot.clone())
+    });
+    let eval = graph_report_to_evaluation_output(graph, report, kernel, 0.0);
+    if !eval.status_ok {
+        let messages = eval
+            .diagnostics
+            .iter()
+            .map(|d| d.message.as_str())
+            .collect::<Vec<_>>();
+        bail!("model evaluation failed: {}", messages.join("; "));
+    }
+    if eval.solid.faces.is_empty() || !eval.check_report.bbox_mm.is_valid() {
+        bail!("model has no solid geometry for drawing or STEP export");
+    }
+    let primary_id = solid_ids
+        .first()
+        .or_else(|| graph.outputs.first())
+        .context("model has no primary output")?;
+    let snapshot = if solid_ids.len() == 1 && !eval.is_assembly {
+        cached
+    } else {
+        None
+    }
+    .unwrap_or_else(|| snapshot_topology_from_solid(primary_id, &eval.solid));
+    Ok((eval, snapshot))
+}
+
+pub(super) fn legacy_sheet(base: DrawingSheet) -> DrawingSheetExt {
+    DrawingSheetExt {
+        base,
+        extended_views: Vec::new(),
+        tables: Vec::new(),
+        charts: Vec::new(),
+        title_block: None,
+        technical_notes: None,
+        overlays: Vec::new(),
+    }
+}
+
+fn read_drawing(path: &Path) -> Result<GbtDrawingDocument> {
+    let bytes =
+        fs::read(path).with_context(|| format!("cannot read drawing `{}`", path.display()))?;
+    serde_json::from_slice::<GbtDrawingDocument>(&bytes)
+        .or_else(|primary| {
+            serde_json::from_slice::<DrawingSheetExt>(&bytes)
+                .map(GbtDrawingDocument::from)
+                .or_else(|_| {
+                    serde_json::from_slice::<DrawingSheet>(&bytes)
+                        .map(legacy_sheet)
+                        .map(GbtDrawingDocument::from)
+                })
+                .map_err(|_| primary)
+        })
+        .with_context(|| format!("invalid drawing JSON `{}`", path.display()))
+}
+
+fn blob_bytes<'a>(project: &'a AicadProject, key: &str) -> Option<&'a [u8]> {
+    let entry = project.graph.blobs.get(key)?;
+    project.blobs.get(&entry.relative_path).map(Vec::as_slice)
+}
+
+pub(super) fn load_gbt_document(
+    project: &AicadProject,
+    sheet_id: &str,
+) -> Option<GbtDrawingDocument> {
+    serde_json::from_slice(blob_bytes(project, &format!("{DRAWING_PREFIX}{sheet_id}"))?).ok()
+}
+
+fn select_drawing(project: &AicadProject, path: Option<&Path>) -> Result<GbtDrawingDocument> {
+    if let Some(path) = path {
+        return read_drawing(path);
+    }
+    let mut stored = project
+        .graph
+        .blobs
+        .keys()
+        .filter_map(|key| key.strip_prefix(DRAWING_PREFIX));
+    if let Some(sheet_id) = stored.next() {
+        if stored.next().is_some() {
+            bail!(
+                "project has multiple GB/T drawings; select one with --drawing or project render-drawing"
+            );
+        }
+        return load_gbt_document(project, sheet_id)
+            .with_context(|| format!("invalid stored GB/T drawing `{sheet_id}`"));
+    }
+    if project.drawings.len() == 1
+        && let Some(sheet) = project.drawings.values().next()
+    {
+        return Ok(legacy_sheet(sheet.clone()).into());
+    }
+    bail!("provide --drawing FILE or a project containing a single drawing")
+}
+
+pub(super) fn read_pmi(path: &Path) -> Result<PmiDocument, String> {
+    let bytes = fs::read(path)
+        .map_err(|e| format!("cannot read PMI document `{}`: {e}", path.display()))?;
+    serde_json::from_slice(&bytes)
+        .map_err(|e| format!("invalid PMI JSON `{}`: {e}", path.display()))
+}
+
+// Later sources override matching IDs (e.g. a sidecar can revise a model annotation).
+pub(super) fn merge_annotations(
+    base: &mut Vec<PmiAnnotation3D>,
+    incoming: impl IntoIterator<Item = PmiAnnotation3D>,
+) {
+    let mut index: HashMap<String, usize> = base
+        .iter()
+        .enumerate()
+        .map(|(i, annotation)| (annotation.id.clone(), i))
+        .collect();
+    for ann in incoming {
+        if let Some(&position) = index.get(&ann.id) {
+            base[position] = ann;
+        } else {
+            index.insert(ann.id.clone(), base.len());
+            base.push(ann);
+        }
+    }
+}
+
+fn collect_pmi(model: &Model, path: Option<&Path>) -> Result<Option<PmiDocument>> {
+    let mut document = if let Some(path) = path {
+        Some(read_pmi(path).map_err(anyhow::Error::msg)?)
+    } else {
+        blob_bytes(&model.project, PMI_HANDLE)
+            .map(serde_json::from_slice)
+            .transpose()
+            .context("invalid stored PMI document")?
+    };
+    let model_pmi = &model.eval.scene_mesh.pmi_annotations;
+    if !model_pmi.is_empty() {
+        document.get_or_insert_with(|| PmiDocument {
+            schema_version: 1,
+            part_name: model.eval.part_name.clone(),
+            material: None,
+            general_tolerance: None,
+            annotations: Vec::new(),
+        });
+    }
+    if let Some(doc) = &mut document {
+        let external = std::mem::take(&mut doc.annotations);
+        merge_annotations(
+            &mut doc.annotations,
+            model_pmi.iter().cloned().chain(external),
+        );
+    }
+    Ok(document)
+}
+
+fn make_parent(path: &Path) -> Result<(), String> {
+    fs::create_dir_all(file_parent(path)).map_err(|e| {
+        format!(
+            "cannot create output directory for `{}`: {e}",
+            path.display()
+        )
+    })
+}
+
+pub(super) fn write_output(path: &Path, contents: impl AsRef<[u8]>) -> Result<(), String> {
+    make_parent(path)?;
+    fs::write(path, contents).map_err(|e| format!("cannot write `{}`: {e}", path.display()))
+}
+
+// Resolve aliases through existing ancestors even when the output does not exist yet.
+fn normalized_output_path(path: &Path) -> std::io::Result<PathBuf> {
+    let mut normalized = PathBuf::new();
+    for component in std::path::absolute(path)?.components() {
+        match component {
+            Component::ParentDir => {
+                normalized.pop();
+            }
+            Component::CurDir => {}
+            other => {
+                normalized.push(other);
+                if matches!(other, Component::Normal(_))
+                    && let Ok(canonical) = fs::canonicalize(&normalized)
+                {
+                    normalized = canonical;
+                }
+            }
+        }
+    }
+    Ok(normalized)
+}
+
+pub(super) fn reject_colliding_outputs<'a>(
+    outputs: impl IntoIterator<Item = (&'static str, Option<&'a Path>)>,
+) -> Result<()> {
+    let mut destinations = HashMap::new();
+    for (flag, path) in outputs {
+        let Some(path) = path else { continue };
+        let normalized = normalized_output_path(path)
+            .with_context(|| format!("cannot resolve output path `{}`", path.display()))?;
+        #[cfg(windows)]
+        let normalized = normalized.to_string_lossy().to_lowercase();
+        if let Some(previous) = destinations.insert(normalized, flag) {
+            bail!(
+                "colliding output paths for {previous} and {flag}: `{}`",
+                path.display()
+            );
+        }
+    }
+    Ok(())
+}
+
+#[derive(Default, Serialize)]
+pub(super) struct DrawingDiagnostics {
+    pub(super) unknown_view_ids: BTreeSet<String>,
+    pub(super) emitted_explicit_dimensions: usize,
+    pub(super) skipped_explicit_dimensions: usize,
+}
+
+impl DrawingDiagnostics {
+    pub(super) fn from_document(doc: &GbtDrawingDocument, rendered: bool) -> Self {
+        let views: HashSet<_> = doc
+            .sheet
+            .base
+            .views
+            .iter()
+            .map(|view| view.view_id.as_str())
+            .chain(
+                doc.sheet
+                    .extended_views
+                    .iter()
+                    .map(|view| view.view_id.as_str()),
+            )
+            .collect();
+        let dimension_views = doc
+            .explicit_dimensions
+            .iter()
+            .map(|dim| dim.view_id.as_ref());
+        let unknown_view_ids = dimension_views
+            .clone()
+            .chain(
+                doc.sheet
+                    .overlays
+                    .iter()
+                    .map(|overlay| overlay.view_id.as_ref()),
+            )
+            .chain(
+                doc.section_markers
+                    .iter()
+                    .map(|marker| marker.view_id.as_ref()),
+            )
+            .flatten()
+            .filter(|id| !views.contains(id.as_str()))
+            .cloned()
+            .collect();
+        // The renderer skips a view-relative dimension when its view has no origin.
+        let skipped = dimension_views
+            .flatten()
+            .filter(|id| !views.contains(id.as_str()))
+            .count();
+        Self {
+            unknown_view_ids,
+            emitted_explicit_dimensions: if rendered {
+                doc.explicit_dimensions.len() - skipped
+            } else {
+                0
+            },
+            skipped_explicit_dimensions: if rendered { skipped } else { 0 },
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct RenderReport<'a> {
+    status: &'static str,
+    sheet_id: Option<String>,
+    out_svg: Option<&'a Path>,
+    out_dxf: Option<&'a Path>,
+    out_pdf: Option<&'a Path>,
+    out_step_pmi: Option<&'a Path>,
+    out_aicad: Option<&'a Path>,
+    resolved_dimensions: usize,
+    dangling_dimensions: usize,
+    #[serde(flatten)]
+    drawing_diagnostics: DrawingDiagnostics,
+    pmi_count: usize,
+    xcaf_pmi_count: usize,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    errors: Vec<String>,
+}
+
+impl RenderReport<'_> {
+    fn emit(&self, json: bool) -> ExitCode {
+        if json {
+            println!("{:#}", json!(self));
+        } else {
+            for path in [
+                self.out_svg,
+                self.out_dxf,
+                self.out_pdf,
+                self.out_step_pmi,
+                self.out_aicad,
+            ]
+            .into_iter()
+            .flatten()
+            {
+                println!("Wrote {}", path.display());
+            }
+        }
+        for error in &self.errors {
+            eprintln!("error: {error}");
+        }
+        if self.errors.is_empty() {
+            ExitCode::SUCCESS
+        } else {
+            ExitCode::from(2)
+        }
+    }
+}
+
+fn render<'a>(args: &'a RenderArgs, kernel: &dyn GeometryKernel) -> Result<RenderReport<'a>> {
+    reject_colliding_outputs([
+        ("--out-svg", args.out_svg.as_deref()),
+        ("--out-dxf", args.out_dxf.as_deref()),
+        ("--out-pdf", args.out_pdf.as_deref()),
+        ("--out-step-pmi", args.out_step_pmi.as_deref()),
+        ("--out-aicad", args.out_aicad.as_deref()),
+    ])?;
+    let mut model = evaluate_model(&args.model, args.workspace_root.as_deref(), kernel)?;
+    let vectors = args.out_svg.is_some() || args.out_dxf.is_some() || args.out_pdf.is_some();
+    let mut errors = Vec::new();
+    let drawing = if vectors || args.out_aicad.is_some() || args.drawing.is_some() {
+        match select_drawing(&model.project, args.drawing.as_deref()) {
+            Ok(doc) => Some(doc),
+            Err(error) => {
+                errors.push(format!("{error:#}"));
+                None
+            }
+        }
+    } else {
+        None
+    };
+    let pmi = collect_pmi(&model, args.pmi.as_deref());
+    let (pmi, pmi_valid) = match pmi {
+        Ok(doc) => (doc, true),
+        Err(error) => {
+            errors.push(format!("{error:#}"));
+            (None, false)
+        }
+    };
+    let mut report = RenderReport {
+        status: "ok",
+        sheet_id: None,
+        out_svg: None,
+        out_dxf: None,
+        out_pdf: None,
+        out_step_pmi: None,
+        out_aicad: None,
+        resolved_dimensions: 0,
+        dangling_dimensions: 0,
+        drawing_diagnostics: DrawingDiagnostics::default(),
+        pmi_count: pmi.as_ref().map_or(0, |doc| doc.annotations.len()),
+        xcaf_pmi_count: 0,
+        errors,
+    };
+    if let Some(doc) = &drawing {
+        report.sheet_id = Some(doc.sheet.base.sheet_id.clone());
+        let mut rendered = false;
+        if vectors {
+            match render_drawing_bundle_with_kernel(
+                doc,
+                &model.eval.solid,
+                Some(&model.snapshot),
+                kernel,
+            ) {
+                Ok(bundle) => {
+                    rendered = true;
+                    report.resolved_dimensions = bundle.resolved_dimensions.len();
+                    report.dangling_dimensions = bundle.dangling_dimensions.len();
+                    for (requested, written, bytes) in [
+                        (
+                            args.out_svg.as_deref(),
+                            &mut report.out_svg,
+                            bundle.svg.as_bytes(),
+                        ),
+                        (
+                            args.out_dxf.as_deref(),
+                            &mut report.out_dxf,
+                            bundle.dxf.as_bytes(),
+                        ),
+                        (
+                            args.out_pdf.as_deref(),
+                            &mut report.out_pdf,
+                            bundle.pdf.as_slice(),
+                        ),
+                    ] {
+                        if let Some(path) = requested {
+                            match write_output(path, bytes) {
+                                Ok(()) => *written = Some(path),
+                                Err(error) => report.errors.push(error),
+                            }
+                        }
+                    }
+                }
+                Err(error) => report
+                    .errors
+                    .push(format!("cannot render drawing: {error}")),
+            }
+        }
+        report.drawing_diagnostics = DrawingDiagnostics::from_document(doc, rendered);
+        report.resolved_dimensions += report.drawing_diagnostics.emitted_explicit_dimensions;
+        if pmi_valid && let Some(path) = args.out_aicad.as_deref() {
+            match save_project(&mut model, doc, pmi.as_ref(), path) {
+                Ok(()) => report.out_aicad = Some(path),
+                Err(error) => report.errors.push(format!("{error:#}")),
+            }
+        }
+    }
+    if pmi_valid && let Some(path) = args.out_step_pmi.as_deref() {
+        let result = xcaf_items(&model, pmi.as_ref()).and_then(|items| {
+            export_step(path, &model, pmi.as_ref(), &items)?;
+            Ok(items.len())
+        });
+        match result {
+            Ok(count) => {
+                report.out_step_pmi = Some(path);
+                report.xcaf_pmi_count = count;
+            }
+            Err(error) => report.errors.push(format!("{error:#}")),
+        }
+    }
+    if !report.errors.is_empty() {
+        report.status = "error";
+    }
+    Ok(report)
+}
+
+fn save_project(
+    model: &mut Model,
+    doc: &GbtDrawingDocument,
+    pmi: Option<&PmiDocument>,
+    path: &Path,
+) -> Result<()> {
+    let sheet = &doc.sheet.base;
+    model
+        .project
+        .drawings
+        .insert(sheet.sheet_id.clone(), sheet.clone());
+    model.project.put_blob(
+        BlobHandle::from(format!("{DRAWING_PREFIX}{}", sheet.sheet_id)),
+        BlobKind::Import,
+        serde_json::to_vec(doc)?,
+    )?;
+    if let Some(pmi) = pmi {
+        model.project.put_blob(
+            BlobHandle::from(PMI_HANDLE),
+            BlobKind::Import,
+            serde_json::to_vec(pmi)?,
+        )?;
+        let fallback = model
+            .snapshot
+            .candidates
+            .iter()
+            .find(|candidate| candidate.fingerprint.entity_kind == EntityKind::Face)
+            .or_else(|| model.snapshot.candidates.first())
+            .map(|candidate| TopoRef::Lineage(candidate.to_lineage_ref()));
+        let ids: HashSet<_> = pmi.annotations.iter().map(|ann| ann.id.as_str()).collect();
+        model
+            .project
+            .engineering
+            .pmi
+            .retain(|ann| !ids.contains(ann.id.as_str()));
+        model.project.engineering.pmi.extend(
+            pmi.annotations
+                .iter()
+                .filter_map(|ann| compatible_pmi(ann, fallback.as_ref())),
+        );
+    }
+    make_parent(path).map_err(anyhow::Error::msg)?;
+    let format = if !path.is_dir()
+        && path
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("aicad"))
+    {
+        ProjectFormat::Sqlite
+    } else {
+        ProjectFormat::Directory
+    };
+    format.save(&model.project, path)
+}
+
+fn compatible_pmi(ann: &PmiAnnotation3D, fallback: Option<&TopoRef>) -> Option<PmiAnnotation> {
+    let target = ann.anchor.topo_ref.as_ref().or(fallback)?.clone();
+    let (kind, value_mm, datum_refs) = match &ann.payload {
+        PmiPayload::Datum { flatness_mm, .. } => (PmiKind::Datum, *flatness_mm, Vec::new()),
+        PmiPayload::Dimension {
+            dim_kind, nominal, ..
+        } => (
+            if *dim_kind == PmiDimKind::Thread {
+                PmiKind::ThreadCallout
+            } else {
+                PmiKind::ToleranceBand
+            },
+            Some(*nominal),
+            Vec::new(),
+        ),
+        PmiPayload::Gdt {
+            characteristic,
+            tolerance_mm,
+            datums,
+            ..
+        } => (
+            match characteristic {
+                GdtCharacteristic::Flatness => PmiKind::Flatness,
+                GdtCharacteristic::Perpendicularity => PmiKind::Perpendicularity,
+                GdtCharacteristic::Position => PmiKind::Position,
+                _ => PmiKind::ToleranceBand,
+            },
+            Some(*tolerance_mm),
+            datums.iter().map(|datum| datum.label.clone()).collect(),
+        ),
+        PmiPayload::Roughness(spec) => (
+            PmiKind::SurfaceFinish,
+            spec.value_um.map(|value| value / 1000.0),
+            Vec::new(),
+        ),
+        // The legacy schema has no honest representation for these kinds.
+        PmiPayload::Note { .. } | PmiPayload::Weld(_) | PmiPayload::Balloon { .. } => return None,
+    };
+    Some(PmiAnnotation {
+        id: ann.id.clone(),
+        kind,
+        label: payload_text(&ann.payload),
+        value_mm,
+        datum_refs,
+        target,
+    })
+}
+
+fn export_step(
+    path: &Path,
+    model: &Model,
+    pmi: Option<&PmiDocument>,
+    items: &[XcafPmiItem],
+) -> Result<()> {
+    make_parent(path).map_err(anyhow::Error::msg)?;
+    let part = pmi
+        .map(|doc| doc.part_name.as_str())
+        .filter(|name| !name.trim().is_empty())
+        .unwrap_or(&model.eval.part_name);
+    match try_export_solid_step_xcaf(path, &model.eval.solid, part, items) {
+        Err(KernelOperationError::Kernel(KernelError::BackendUnavailable)) => {
+            bail!(
+                "STEP AP242 PMI export is unavailable; build cad-cli with --features occt-ffi and install the OCCT runtime"
+            )
+        }
+        result => {
+            result.with_context(|| format!("cannot export STEP AP242 PMI to `{}`", path.display()))
+        }
+    }
+}
+
+fn xcaf_items(model: &Model, pmi: Option<&PmiDocument>) -> Result<Vec<XcafPmiItem>> {
+    let Some(doc) = pmi else {
+        return Ok(Vec::new());
+    };
+    let components = &model.eval.solid.components;
+    let part_indices: HashMap<_, _> = components
+        .iter()
+        .enumerate()
+        .map(|(index, part)| (part.component_id.as_str(), index))
+        .collect();
+    let mut pending = Vec::new();
+    let mut labels = HashSet::new();
+    for ann in &doc.annotations {
+        let part_index = match ann.anchor.component_id.as_deref() {
+            Some(id) if !components.is_empty() => {
+                Some(*part_indices.get(id).with_context(|| {
+                    format!(
+                        "PMI `{}` references unknown assembly component `{id}`",
+                        ann.id
+                    )
+                })?)
+            }
+            _ => None,
+        };
+        let anchor = ann.anchor.point_mm;
+        let anchor_mm = components
+            .get(part_index.unwrap_or(0))
+            .map_or(anchor, |component| {
+                component_world_to_local(component).transform_point(anchor)
+            });
+        let item = XcafPmiItem {
+            name: if ann.id.is_empty() {
+                "PMI".into()
+            } else {
+                ann.id.clone()
+            },
+            part_index,
+            anchor_mm: Some(anchor_mm),
+            ..Default::default()
+        };
+        if let PmiPayload::Datum { label, .. } = &ann.payload {
+            if label.trim().is_empty() || !labels.insert((part_index.unwrap_or(0), label.as_str()))
+            {
+                continue;
+            }
+        }
+        pending.push((ann, item));
+    }
+    let mut items = Vec::with_capacity(pending.len());
+    for (ann, mut item) in pending {
+        let text = payload_text(&ann.payload);
+        let mut kind = "note";
+        item.value_text = text.clone();
+        match &ann.payload {
+            PmiPayload::Datum { label, .. } => {
+                kind = "datum";
+                item.value_text = label.clone();
+            }
+            // Legacy fit and thread callouts carry text, not a measured zero length.
+            PmiPayload::Dimension {
+                dim_kind,
+                nominal,
+                tolerance,
+                display_text,
+                ..
+            } if nominal.is_finite()
+                && *nominal >= 0.0
+                && !(*nominal == 0.0
+                    && display_text.is_some()
+                    && (*dim_kind == PmiDimKind::Thread
+                        || matches!(tolerance, ToleranceSpec::IsoFit { .. }))) =>
+            {
+                kind = "dimension";
+                item.value_text = if *nominal == 0.0 {
+                    "0".into()
+                } else {
+                    nominal.to_string()
+                };
+                (item.upper_tol, item.lower_tol) = tolerance_offsets(tolerance);
+                item.display_text = Some(text);
+            }
+            PmiPayload::Gdt {
+                characteristic,
+                tolerance_mm,
+                datums,
+                diameter_zone,
+                ..
+            } => {
+                let (gdt_kind, requires_datum) = xcaf_gdt(*characteristic);
+                let part = item.part_index.unwrap_or(0);
+                let mut used = HashSet::new();
+                let references_valid = datums.iter().all(|datum| {
+                    let label = datum.label.as_str();
+                    if labels.contains(&(part, label)) {
+                        used.insert(label)
+                    } else {
+                        label
+                            .split("--")
+                            .all(|token| labels.contains(&(part, token)) && used.insert(token))
+                    }
+                });
+                if tolerance_mm.is_finite()
+                    && *tolerance_mm > 0.0
+                    && (!requires_datum || !datums.is_empty())
+                    && references_valid
+                {
+                    kind = gdt_kind;
+                    item.diameter_zone = *diameter_zone;
+                    item.value_text = tolerance_mm.to_string();
+                    item.datum_refs = datums.iter().map(|datum| datum.label.clone()).collect();
+                    item.display_text = Some(text);
+                }
+            }
+            PmiPayload::Roughness(_) => kind = "roughness",
+            _ => {}
+        }
+        item.kind = kind.into();
+        items.push(item);
+    }
+    Ok(items)
+}
+
+fn xcaf_gdt(characteristic: GdtCharacteristic) -> (&'static str, bool) {
+    use GdtCharacteristic::*;
+    match characteristic {
+        Flatness => ("flatness", false),
+        Perpendicularity => ("perpendicularity", true),
+        Parallelism => ("parallelism", true),
+        Cylindricity => ("cylindricity", false),
+        Circularity => ("circularity", false),
+        Straightness => ("straightness", false),
+        Position => ("position", false),
+        Concentricity => ("concentricity", true),
+        Angularity => ("angularity", true),
+        CircularRunout => ("circular_runout", true),
+        TotalRunout => ("total_runout", true),
+        ProfileOfSurface => ("profile_surface", false),
+        ProfileOfLine => ("profile_line", false),
+        Symmetry => ("symmetry", true),
+    }
+}
+
+fn tolerance_offsets(tolerance: &ToleranceSpec) -> (Option<f64>, Option<f64>) {
+    let (upper, lower) = match tolerance {
+        ToleranceSpec::Symmetric { plus_minus_mm } => {
+            (Some(plus_minus_mm.abs()), Some(-plus_minus_mm.abs()))
+        }
+        ToleranceSpec::Limits { upper_mm, lower_mm } => (Some(*upper_mm), Some(*lower_mm)),
+        ToleranceSpec::IsoFit {
+            upper_mm, lower_mm, ..
+        } => (*upper_mm, *lower_mm),
+        _ => (None, None),
+    };
+    (
+        upper.filter(|value| value.is_finite()),
+        lower.filter(|value| value.is_finite()),
+    )
+}
+
+fn modifier_text(modifier: Option<MaterialModifier>) -> &'static str {
+    match modifier {
+        Some(MaterialModifier::Rfs) => " RFS",
+        Some(MaterialModifier::Mmc) => " MMC",
+        Some(MaterialModifier::Lmc) => " LMC",
+        None => "",
+    }
+}
+
+fn payload_text(payload: &PmiPayload) -> String {
+    match payload {
+        PmiPayload::Dimension {
+            dim_kind,
+            nominal,
+            unit,
+            prefix,
+            suffix,
+            tolerance,
+            display_text,
+        } => {
+            let tolerance = match tolerance {
+                ToleranceSpec::Symmetric { plus_minus_mm } => format!(" ±{plus_minus_mm}"),
+                ToleranceSpec::Limits { upper_mm, lower_mm } => {
+                    format!(" {upper_mm:+}/{lower_mm:+}")
+                }
+                ToleranceSpec::IsoFit { code, .. } => format!(" {code}"),
+                ToleranceSpec::Reference => " REF".into(),
+                ToleranceSpec::None => String::new(),
+            };
+            let caption = format!(
+                "{dim_kind:?}: {}{nominal}{} {unit}{tolerance}",
+                prefix.as_deref().unwrap_or_default(),
+                suffix.as_deref().unwrap_or_default()
+            );
+            match display_text.as_deref().filter(|text| !text.is_empty()) {
+                Some(text) => format!("{text} ({caption})"),
+                None => caption,
+            }
+        }
+        PmiPayload::Datum { label, .. } => label.clone(),
+        PmiPayload::Gdt {
+            characteristic,
+            tolerance_mm,
+            diameter_zone,
+            modifier,
+            datums,
+        } => {
+            let mut text = format!(
+                "{} {}{tolerance_mm} mm{}",
+                characteristic.code(),
+                if *diameter_zone { "⌀" } else { "" },
+                modifier_text(*modifier)
+            );
+            for datum in datums {
+                text.push_str(" | ");
+                text.push_str(&datum.label);
+                text.push_str(modifier_text(datum.modifier));
+            }
+            text
+        }
+        PmiPayload::Roughness(spec) => {
+            let mut text = spec.parameter.clone();
+            if let Some(value) = spec.value_um {
+                text.push_str(&format!(" {value}"));
+            }
+            if let Some(note) = &spec.extra_note {
+                text.push_str(&format!(" {note}"));
+            }
+            if text.trim().is_empty() {
+                "Surface finish".into()
+            } else {
+                text
+            }
+        }
+        PmiPayload::Weld(spec) => {
+            let mut text = format!("{:?} weld", spec.weld_type);
+            for (label, value, unit) in [
+                ("leg", spec.leg_size_mm, "mm"),
+                ("pitch", spec.pitch_mm, "mm"),
+                ("angle", spec.angle_deg, "deg"),
+                ("root gap", spec.root_gap_mm, "mm"),
+            ] {
+                if let Some(value) = value {
+                    text.push_str(&format!(", {label} {value} {unit}"));
+                }
+            }
+            for label in [
+                if spec.both_sides {
+                    "both sides"
+                } else if spec.arrow_side {
+                    "arrow side"
+                } else {
+                    "other side"
+                },
+                if spec.all_around { "all around" } else { "" },
+                if spec.field_weld { "field weld" } else { "" },
+                spec.tail_note.as_deref().unwrap_or_default(),
+            ] {
+                if !label.is_empty() {
+                    text.push_str(&format!(", {label}"));
+                }
+            }
+            text
+        }
+        PmiPayload::Balloon {
+            item_number,
+            part_name,
+        } => format!(
+            "Item {item_number} {}",
+            part_name.as_deref().unwrap_or_default()
+        )
+        .trim_end()
+        .into(),
+        PmiPayload::Note { text } => {
+            if text.is_empty() {
+                "Note".into()
+            } else {
+                text.clone()
+            }
+        }
+    }
+}
+
+fn auto_draft(args: &AutoDraftArgs, kernel: &dyn GeometryKernel) -> Result<serde_json::Value> {
+    let model = evaluate_model(&args.model, None, kernel)?;
+    let pmi = collect_pmi(&model, args.pmi.as_deref())?;
+    let title = args
+        .title
+        .clone()
+        .unwrap_or_else(|| model.eval.part_name.clone());
+    let (paper, width, height) = args.paper.dimensions();
+    let [length, depth, tall] = model.eval.check_report.bbox_mm.size();
+    let notes = pmi.as_ref().map_or_else(Vec::new, |doc| {
+        doc.general_tolerance
+            .iter()
+            .map(|text| format!("General tolerance: {text}"))
+            .chain(doc.annotations.iter().map(|ann| payload_text(&ann.payload)))
+            .collect()
+    });
+    // Reserve the title area and note rows before fitting the four projection cells.
+    let note_lines: usize = notes.iter().map(|text| text.lines().count().max(1)).sum();
+    let mut standard_title = GbtStandardTitleBlock::default();
+    let bottom = standard_title.height_mm
+        + 20.0
+        + if notes.is_empty() {
+            0.0
+        } else {
+            8.0 + 5.0 * note_lines as f64
+        };
+    let top = height - 28.0;
+    let left = 35.0;
+    let right = width - 15.0;
+    let center_x = (left + right) / 2.0;
+    let center_y = (bottom + top) / 2.0;
+    let cell_width = (right - left) / 2.0 - 24.0;
+    let cell_height = (top - bottom) / 2.0 - 20.0;
+    // The isometric spans are the conservative projection of the model bounding box.
+    let iso_width = (length + depth) / 2.0_f64.sqrt();
+    let iso_height = (length + depth + 2.0 * tall) / 6.0_f64.sqrt();
+    let max_scale = (cell_width / length.max(depth).max(iso_width))
+        .min(cell_height / tall.max(depth).max(iso_height));
+    if cell_height <= 0.0 || !max_scale.is_finite() || max_scale <= 0.0 {
+        bail!("model bounds and notes do not fit on {paper}; use a larger paper size");
+    }
+    let (scale, scale_label) = draft_scale(args.scale, max_scale, paper)?;
+    // In first-angle projection the right view is left of front, the top view below it.
+    let x1 = (left + center_x) / 2.0;
+    let x2 = (center_x + right) / 2.0;
+    let y1 = (bottom + center_y) / 2.0;
+    let y2 = (center_y + top) / 2.0;
+    let sheet = DrawingSheet {
+        sheet_id: "sheet-1".into(),
+        title: title.clone(),
+        paper_size: paper.into(),
+        views: vec![
+            DrawingViewSpec::new("front", DrawingViewKind::Front, [x2, y2], scale),
+            DrawingViewSpec::new("top", DrawingViewKind::Top, [x2, y1], scale),
+            DrawingViewSpec::new("right", DrawingViewKind::Right, [x1, y2], scale),
+            DrawingViewSpec::new("iso", DrawingViewKind::Isometric, [x1, y1], scale),
+        ],
+        dimensions: Vec::new(),
+    };
+    let mut doc = GbtDrawingDocument::from(legacy_sheet(sheet));
+    if !notes.is_empty() {
+        doc.sheet.technical_notes = Some(TechnicalNotesBlock {
+            origin_mm: [left, bottom - 8.0],
+            heading: None,
+            notes,
+        });
+    }
+    standard_title.part_name = title;
+    standard_title.drawing_number = args.drawing_number.clone().unwrap_or_default();
+    standard_title.material = args
+        .material
+        .clone()
+        .or_else(|| pmi.as_ref().and_then(|doc| doc.material.clone()))
+        .unwrap_or_default();
+    standard_title.scale = scale_label;
+    doc.gbt_title_block = Some(standard_title);
+    // An empty, process-neutral symbol marks where the author can add a general
+    // finish. A feature-specific roughness is never promoted to a general requirement.
+    doc.general_roughness = Some(GeneralRoughnessCorner {
+        spec: RoughnessSpec {
+            process: RoughnessProcess::Any,
+            parameter: String::new(),
+            value_um: None,
+            extra_note: None,
+        },
+        has_other_surfaces: false,
+        placement_mm: None,
+    });
+    let (lx, dy, hz) = (
+        length * scale / 2.0,
+        depth * scale / 2.0,
+        tall * scale / 2.0,
+    );
+    doc.explicit_dimensions = vec![
+        overall_dimension(
+            "overall-length",
+            "front",
+            [-lx, -hz],
+            [lx, -hz],
+            [0.0, -hz - 8.0],
+            length,
+        ),
+        overall_dimension(
+            "overall-width",
+            "top",
+            [lx, -dy],
+            [lx, dy],
+            [lx + 8.0, 0.0],
+            depth,
+        ),
+        overall_dimension(
+            "overall-height",
+            "front",
+            [lx, -hz],
+            [lx, hz],
+            [lx + 8.0, 0.0],
+            tall,
+        ),
+    ];
+    write_output(&args.out, serde_json::to_vec_pretty(&doc)?).map_err(anyhow::Error::msg)?;
+    Ok(
+        json!({"status": "ok", "out": args.out, "sheet_id": doc.sheet.base.sheet_id,
+        "paper": paper, "scale": scale, "pmi_count": pmi.as_ref().map_or(0, |doc| doc.annotations.len())}),
+    )
+}
+
+fn draft_scale(requested: Option<f64>, max: f64, paper: &str) -> Result<(f64, String)> {
+    const SCALES: [(f64, &str); 5] = [
+        (2.0, "2:1"),
+        (1.0, "1:1"),
+        (0.5, "1:2"),
+        (0.2, "1:5"),
+        (0.1, "1:10"),
+    ];
+    if let Some(scale) = requested {
+        if !scale.is_finite() || scale <= 0.0 || scale > max {
+            bail!("--scale must be finite, positive and fit on {paper} (maximum {max:.4})");
+        }
+        let label = SCALES
+            .iter()
+            .find(|(ratio, _)| *ratio == scale)
+            .map_or_else(
+                || {
+                    if scale >= 1.0 {
+                        format!("{scale}:1")
+                    } else {
+                        format!("1:{}", 1.0 / scale)
+                    }
+                },
+                |(_, name)| (*name).into(),
+            );
+        return Ok((scale, label));
+    }
+    SCALES
+        .into_iter()
+        .find(|(scale, _)| *scale <= max)
+        .map(|(scale, label)| (scale, label.into()))
+        .with_context(|| {
+            format!("no standard scale fits on {paper}; use larger paper or specify --scale")
+        })
+}
+
+fn overall_dimension(
+    id: &str,
+    view: &str,
+    a: [f64; 2],
+    b: [f64; 2],
+    text: [f64; 2],
+    nominal: f64,
+) -> ExplicitDimensionSpec {
+    ExplicitDimensionSpec {
+        id: id.into(),
+        view_id: Some(view.into()),
+        kind: DimDrawKind::Linear,
+        p1_mm: a,
+        p2_mm: Some(b),
+        arc_center_mm: None,
+        text_pos_mm: text,
+        nominal,
+        nominal_text: None,
+        prefix: None,
+        suffix: None,
+        tolerance: ToleranceSpec::None,
+        second_line: None,
+        taper_ratio: None,
+    }
+}

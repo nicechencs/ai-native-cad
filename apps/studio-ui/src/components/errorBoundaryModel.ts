@@ -1,3 +1,4 @@
+import type { UiLogRecord } from "../sync/workbenchBackend.ts";
 import { createTraceId } from "../utils/trace.ts";
 
 export interface RenderErrorEvent {
@@ -19,8 +20,46 @@ export function initialErrorBoundaryState(): ErrorBoundaryState {
   return { error: null, traceId: null, resetKey: 0 };
 }
 
+function safeReadErrorFields(
+  error: unknown,
+  fallbackMessage: string,
+): { readonly message: string; readonly name: string; readonly stack: string | null } {
+  try {
+    if (error instanceof Error) {
+      let name = "Error";
+      try {
+        name = typeof error.name === "string" && error.name ? error.name : "Error";
+      } catch {
+        name = "Error";
+      }
+      let message = "";
+      try {
+        message = typeof error.message === "string" ? error.message : String(error.message ?? "");
+      } catch {
+        message = "";
+      }
+      let stack: string | null = null;
+      try {
+        stack = typeof error.stack === "string" ? error.stack : null;
+      } catch {
+        stack = null;
+      }
+      return { message: message || fallbackMessage, name, stack };
+    }
+    if (typeof error === "string") {
+      return { message: error || fallbackMessage, name: "Error", stack: null };
+    }
+    return { message: String(error) || fallbackMessage, name: "Error", stack: null };
+  } catch {
+    return { message: fallbackMessage, name: "Error", stack: null };
+  }
+}
+
 export function deriveErrorBoundaryState(error: unknown): { readonly error: Error; readonly traceId: string } {
-  const normalized = error instanceof Error ? error : new Error(typeof error === "string" ? error : "工作台界面渲染失败");
+  const normalized =
+    error instanceof Error
+      ? error
+      : new Error(typeof error === "string" ? error : "工作台界面渲染失败");
   return { error: normalized, traceId: createTraceId() };
 }
 
@@ -29,13 +68,13 @@ export function formatRenderErrorEvent(
   error: unknown,
   componentStack: string | null | undefined,
 ): RenderErrorEvent {
-  const normalized = error instanceof Error ? error : new Error(String(error));
+  const fields = safeReadErrorFields(error, "Render error");
   return {
     event: "ui.error_boundary",
     trace_id: traceId,
-    message: normalized.message,
-    name: normalized.name || "Error",
-    stack: normalized.stack ?? null,
+    message: fields.message,
+    name: fields.name,
+    stack: fields.stack,
     component_stack: componentStack ?? null,
   };
 }
@@ -48,4 +87,15 @@ export function retryErrorBoundaryState(state: ErrorBoundaryState): ErrorBoundar
 /** Clear the error and remount the tree so workbench state starts over. */
 export function resetErrorBoundaryState(state: ErrorBoundaryState): ErrorBoundaryState {
   return { error: null, traceId: null, resetKey: state.resetKey + 1 };
+}
+
+export function buildErrorBoundaryLogRecord(traceId: string, error: unknown): UiLogRecord {
+  const fields = safeReadErrorFields(error, "");
+  return {
+    level: "error",
+    operation: "ui.error_boundary",
+    message: fields.message || fields.name || "Render error",
+    error_type: fields.name || "Error",
+    trace_id: traceId,
+  };
 }

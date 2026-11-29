@@ -298,6 +298,19 @@ pub fn revolve_polygon_shape(
             (loop_a.clone(), Some(loop_b.clone()), Vec::new())
         };
 
+        let axis_len = norm(axis);
+        let axis_dir = if axis_len > 1e-12 {
+            [axis[0] / axis_len, axis[1] / axis_len, axis[2] / axis_len]
+        } else {
+            [0.0, 0.0, 1.0]
+        };
+        let mid_pt = [
+            0.5 * (a3[0] + b3[0]),
+            0.5 * (a3[1] + b3[1]),
+            0.5 * (a3[2] + b3[2]),
+        ];
+        let axial_proj = mid_pt[0] * axis_dir[0] + mid_pt[1] * axis_dir[1] + mid_pt[2] * axis_dir[2];
+
         faces.push(BRepFace {
             face_id: format!("revolve_face_{i}"),
             surface_type: surf_ty,
@@ -311,13 +324,17 @@ pub fn revolve_polygon_shape(
                 let _ = nz;
                 [0.0, 0.0, if rb > ra { -1.0 } else { 1.0 }]
             } else {
-                [1.0, 0.0, 0.0]
+                axis_dir
             },
-            center_hint: [
-                0.5 * (a3[0] + b3[0]),
-                0.5 * (a3[1] + b3[1]),
-                0.5 * (a3[2] + b3[2]),
-            ],
+            center_hint: if is_planar_cap {
+                mid_pt
+            } else {
+                [
+                    axis_dir[0] * axial_proj,
+                    axis_dir[1] * axial_proj,
+                    axis_dir[2] * axial_proj,
+                ]
+            },
             radius_hint: Some(ra.max(rb)),
             area_mm2: seg_len * 2.0 * std::f64::consts::PI * 0.5 * (ra + rb),
             vertices: verts,

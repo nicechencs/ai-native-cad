@@ -2,16 +2,19 @@
 //! Enabled only with `--features occt-ffi` when linking against `cpp/occt-bridge`.
 
 use crate::{
-    BBox3, BRepEdge, BRepFace, CheckReport, ComponentMeta, CsgNode, CurveType, KernelError,
-    KernelOperationError, KernelPayload, Mat4, OcctImportFormat, OcctImportMetadata,
-    OcctNativeError, SketchPlane, SolidShape, SurfaceType,
+    AssemblyInterference, AssemblyInterferenceKind, BBox3, BRepEdge, BRepFace, BrepDiagnostics,
+    CheckReport, ComponentMeta, CsgNode, CurveType, ExactDistanceExtrema, KernelError,
+    KernelFaceHistory, KernelOperationError, KernelPayload, Mat4, NativeSolidKind,
+    NativeSolidSummary, OcctImportFormat, OcctImportMetadata, OcctNativeError, OcctRepairOptions,
+    OcctRepairReport, ProfileFrame3D, ProfileLoop2D, ProfileSegment2D, SketchPlane, SolidShape,
+    SplitStepArtifact, SurfaceType, SweepSpine3D,
     brep_gen::{transform_preview, transform_preview_geometry},
     freeform::{BsplineLoftSpec, DraftFacesSpec, QuadGridSurfaceSpec, VariableFilletSpec},
     sketch_plane_to_occt_code,
 };
 use cad_syntax::Span;
-use std::collections::{BTreeMap, BTreeSet};
-use std::ffi::{CString, c_char, c_double, c_int};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::ffi::{CString, c_char, c_double, c_int, c_void};
 use std::fs::{self, OpenOptions};
 use std::hash::{BuildHasher, RandomState};
 use std::io::{self, Write};
@@ -121,6 +124,32 @@ pub struct OcctBridgeMetrics {
 }
 
 #[repr(C)]
+struct OcctBrepDiagnosticsRaw {
+    default_valid: i32,
+    exact_valid: i32,
+    closed_shells: i32,
+    manifold_edges: i32,
+    open_shell_count: i32,
+    self_intersection_pairs: i32,
+    has_solid_overlap: i32,
+    measured_volume_mm3: f64,
+    summary: [c_char; 256],
+}
+
+#[derive(Clone)]
+#[repr(C)]
+struct OcctAssemblyInterferenceRaw {
+    body_a: i32,
+    body_b: i32,
+    kind: i32,
+    _reserved: i32,
+    overlap_volume_mm3: f64,
+    clearance_mm: f64,
+    name_a: [c_char; 128],
+    name_b: [c_char; 128],
+}
+
+#[repr(C)]
 pub struct OcctImportMetadataRaw {
     pub unit_detected: [c_char; 16],
     pub is_watertight_solid: i32,
@@ -160,6 +189,53 @@ pub struct OcctComponentDescriptor {
     pub shape_handle: u64,
 }
 
+#[derive(Clone)]
+#[repr(C)]
+struct OcctSolidDescriptorRaw {
+    solid_index: i32,
+    component_index: i32,
+    topology_kind: i32,
+    is_watertight: i32,
+    is_valid_brep: i32,
+    is_manifold: i32,
+    face_count: i32,
+    edge_count: i32,
+    free_edge_count: i32,
+    non_manifold_edge_count: i32,
+    shell_count: i32,
+    plane_face_count: i32,
+    cylinder_face_count: i32,
+    cone_face_count: i32,
+    sphere_face_count: i32,
+    torus_face_count: i32,
+    bspline_face_count: i32,
+    other_face_count: i32,
+    volume_mm3: f64,
+    surface_area_mm2: f64,
+    bbox: OcctBridgeBBox,
+    part_name: [c_char; 128],
+    shape_handle: u64,
+}
+
+#[derive(Clone, Default)]
+#[repr(C)]
+struct OcctRepairReportRaw {
+    solids_before: i32,
+    solids_after: i32,
+    open_shells_before: i32,
+    open_shells_after: i32,
+    free_faces_before: i32,
+    free_faces_after: i32,
+    free_edges_before: i32,
+    free_edges_after: i32,
+    non_manifold_edges_before: i32,
+    non_manifold_edges_after: i32,
+    duplicated_shared_faces: i32,
+    synthesized_cap_faces: i32,
+    canonical_faces_converted: i32,
+    repaired_watertight: i32,
+}
+
 #[derive(Default)]
 #[repr(C)]
 struct OcctBridgeSymmetricDifference {
@@ -175,7 +251,182 @@ struct OcctBridgeLastError {
     message: [c_char; 512],
 }
 
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct OcctProfileSegment2D {
+    kind: i32,
+    reserved: i32,
+    u0: f64,
+    v0: f64,
+    u1: f64,
+    v1: f64,
+    u_mid: f64,
+    v_mid: f64,
+}
+
+#[repr(C)]
+#[derive(Default)]
+struct OcctDistanceExtremaResult {
+    min_distance_mm: f64,
+    witness_a: [f64; 3],
+    witness_b: [f64; 3],
+    intersects: i32,
+    penetration_volume_mm3: f64,
+}
+
+#[repr(C)]
+struct OcctProfileFrame3D {
+    origin: [f64; 3],
+    normal: [f64; 3],
+    x_dir: [f64; 3],
+}
+
+impl From<ProfileFrame3D> for OcctProfileFrame3D {
+    fn from(frame: ProfileFrame3D) -> Self {
+        Self {
+            origin: frame.origin_mm,
+            normal: frame.normal,
+            x_dir: frame.x_dir,
+        }
+    }
+}
+
 unsafe extern "C" {
+    fn occt_bridge_make_sphere(cx: f64, cy: f64, cz: f64, radius_mm: f64) -> u64;
+    fn occt_bridge_make_torus(
+        cx: f64,
+        cy: f64,
+        cz: f64,
+        ax: f64,
+        ay: f64,
+        az: f64,
+        major_r_mm: f64,
+        minor_r_mm: f64,
+    ) -> u64;
+    fn occt_bridge_split_solid(target: u64, tool: u64) -> u64;
+    fn occt_bridge_section_plane(
+        target: u64,
+        ox: f64,
+        oy: f64,
+        oz: f64,
+        nx: f64,
+        ny: f64,
+        nz: f64,
+    ) -> u64;
+    fn occt_bridge_make_half_space(ox: f64, oy: f64, oz: f64, nx: f64, ny: f64, nz: f64) -> u64;
+    fn occt_bridge_shell_faces(
+        target: u64,
+        thickness_mm: f64,
+        open_face_indices: *const u32,
+        open_face_count: u32,
+        outward: i32,
+    ) -> u64;
+    fn occt_bridge_variable_fillet_edges(
+        target: u64,
+        edge_indices: *const u32,
+        r_start_mm: *const f64,
+        r_end_mm: *const f64,
+        count: u32,
+    ) -> u64;
+    fn occt_bridge_distance_extrema(a: u64, b: u64, out: *mut OcctDistanceExtremaResult) -> i32;
+    fn occt_bridge_get_last_history(result: u64, out_json: *mut c_char, out_cap: u32) -> i32;
+    fn occt_bridge_revolve_profile(
+        frame: *const OcctProfileFrame3D,
+        segments: *const OcctProfileSegment2D,
+        segment_count: i32,
+        axis_origin: *const f64,
+        axis_dir: *const f64,
+        angle_deg: f64,
+    ) -> u64;
+    fn occt_bridge_sweep_profile(
+        frame: *const OcctProfileFrame3D,
+        segments: *const OcctProfileSegment2D,
+        segment_count: i32,
+        path_xyz: *const f64,
+        path_count: i32,
+    ) -> u64;
+    fn occt_bridge_sweep_curve_profile(
+        frame: *const OcctProfileFrame3D,
+        segments: *const OcctProfileSegment2D,
+        segment_count: i32,
+        curve_kind: i32,
+        path_xyz: *const f64,
+        path_count: i32,
+        closed: i32,
+        has_start_tangent: i32,
+        start_tangent: *const f64,
+        has_end_tangent: i32,
+        end_tangent: *const f64,
+        keep_normal: i32,
+    ) -> u64;
+    fn occt_bridge_sweep_curve_polygon(
+        profile_xy: *const f64,
+        profile_count: i32,
+        curve_kind: i32,
+        path_xyz: *const f64,
+        path_count: i32,
+        closed: i32,
+        has_start_tangent: i32,
+        start_tangent: *const f64,
+        has_end_tangent: i32,
+        end_tangent: *const f64,
+        keep_normal: i32,
+    ) -> u64;
+    fn occt_bridge_loft_profiles(
+        section_count: i32,
+        frames: *const OcctProfileFrame3D,
+        section_segment_counts: *const i32,
+        segments: *const OcctProfileSegment2D,
+        total_segment_count: i32,
+        ruled: i32,
+    ) -> u64;
+    fn occt_bridge_sweep_profile_loops(
+        frame: *const OcctProfileFrame3D,
+        segments: *const OcctProfileSegment2D,
+        total_segment_count: i32,
+        loop_segment_counts: *const i32,
+        loop_is_outer: *const i32,
+        loop_count: i32,
+        path_xyz: *const f64,
+        path_count: i32,
+    ) -> u64;
+    fn occt_bridge_sweep_curve_profile_loops(
+        frame: *const OcctProfileFrame3D,
+        segments: *const OcctProfileSegment2D,
+        total_segment_count: i32,
+        loop_segment_counts: *const i32,
+        loop_is_outer: *const i32,
+        loop_count: i32,
+        curve_kind: i32,
+        path_xyz: *const f64,
+        path_count: i32,
+        closed: i32,
+        has_start_tangent: i32,
+        start_tangent: *const f64,
+        has_end_tangent: i32,
+        end_tangent: *const f64,
+        keep_normal: i32,
+    ) -> u64;
+    fn occt_bridge_loft_profiles_loops(
+        section_count: i32,
+        frames: *const OcctProfileFrame3D,
+        section_loop_counts: *const i32,
+        loop_segment_counts: *const i32,
+        loop_is_outer: *const i32,
+        total_loop_count: i32,
+        segments: *const OcctProfileSegment2D,
+        total_segment_count: i32,
+        ruled: i32,
+    ) -> u64;
+    fn occt_bridge_sew_quad_grids(
+        patch_count: i32,
+        nu_list: *const i32,
+        nv_list: *const i32,
+        xyz_grids: *const f64,
+        sewing_tol_mm: f64,
+        make_solid: i32,
+    ) -> u64;
+
     fn occt_bridge_take_last_error(out: *mut OcctBridgeLastError) -> i32;
     pub fn occt_bridge_version() -> *const c_char;
     pub fn occt_bridge_make_box(
@@ -193,7 +444,20 @@ unsafe extern "C" {
         oy: c_double,
         oz: c_double,
     ) -> u64;
+    fn occt_bridge_classify_point_in_solid(handle: u64, point_mm: *const f64, tol_mm: f64) -> i32;
+    fn occt_bridge_make_cone_axis(
+        d1: f64,
+        d2: f64,
+        height: f64,
+        origin: *const f64,
+        axis: *const f64,
+    ) -> u64;
     pub fn occt_bridge_boolean_cut(base_handle: u64, tool_handle: u64) -> u64;
+    pub fn occt_bridge_boolean_cut_many(
+        base_handle: u64,
+        tool_handles: *const u64,
+        tool_count: i32,
+    ) -> u64;
     fn occt_bridge_make_cylinder_axis(
         diameter: c_double,
         height: c_double,
@@ -215,6 +479,8 @@ unsafe extern "C" {
         ruled: i32,
     ) -> u64;
     pub fn occt_bridge_boolean_union(base_handle: u64, tool_handle: u64) -> u64;
+    fn occt_bridge_boolean_union_many(handles: *const u64, count: i32) -> u64;
+    fn occt_bridge_make_compound(handles: *const u64, count: i32) -> u64;
     pub fn occt_bridge_boolean_intersect(base_handle: u64, tool_handle: u64) -> u64;
     fn occt_bridge_has_exact_interference() -> i32;
     fn occt_bridge_check_interference(
@@ -271,12 +537,29 @@ unsafe extern "C" {
         edge_indices: *const i32,
         edge_count: i32,
     ) -> u64;
+    fn occt_bridge_chamfer_edges_asymmetric_on_face(
+        handle: u64,
+        d1: c_double,
+        d2_or_angle_deg: c_double,
+        mode: i32,
+        edge_indices: *const i32,
+        edge_count: i32,
+        ref_normal: *const f64,
+    ) -> u64;
     pub fn occt_bridge_shell(
         handle: u64,
         thickness: c_double,
         open_nx: c_double,
         open_ny: c_double,
         open_nz: c_double,
+    ) -> u64;
+    pub fn occt_bridge_shell_directed(
+        handle: u64,
+        thickness: c_double,
+        open_nx: c_double,
+        open_ny: c_double,
+        open_nz: c_double,
+        outward: i32,
     ) -> u64;
     pub fn occt_bridge_extrude_polygon(
         plane_code: c_int,
@@ -285,21 +568,44 @@ unsafe extern "C" {
         height: c_double,
         symmetric: c_int,
     ) -> u64;
+    fn occt_bridge_extrude_profile(
+        plane_code: c_int,
+        segments: *const OcctProfileSegment2D,
+        total_segment_count: c_int,
+        loop_segment_counts: *const c_int,
+        loop_is_outer: *const c_int,
+        loop_count: c_int,
+        offset_mm: c_double,
+        height: c_double,
+        symmetric: c_int,
+    ) -> u64;
     pub fn occt_bridge_check(handle: u64, out_metrics: *mut OcctBridgeMetrics) -> c_int;
+    fn occt_bridge_check_diagnostics(handle: u64, out_diag: *mut OcctBrepDiagnosticsRaw) -> i32;
+    fn occt_bridge_check_assembly_interferences(
+        handle: u64,
+        min_clearance_mm: f64,
+        out_pairs: *mut OcctAssemblyInterferenceRaw,
+        max_pairs: i32,
+    ) -> i32;
     pub fn occt_bridge_volume_centroid(handle: u64, out_mm: *mut f64) -> c_int;
     pub fn occt_bridge_export_step_named(
         handle: u64,
         path_utf8: *const c_char,
         name_utf8: *const c_char,
     ) -> c_int;
-    fn occt_bridge_export_step_assembly(
+    fn occt_bridge_export_step_assembly_colored(
         count: i32,
         handles: *const u64,
         names_utf8: *const *const c_char,
+        colors_rgba: *const f64,
         assembly_name_utf8: *const c_char,
         path_utf8: *const c_char,
     ) -> c_int;
     pub fn occt_bridge_free(handle: u64);
+    fn occt_bridge_serialize_bin(handle: u64, out_bytes: *mut *mut u8, out_len: *mut usize) -> i32;
+    fn occt_bridge_free_bytes(ptr: *mut u8);
+    fn occt_bridge_deserialize_bin(bytes: *const u8, len: usize) -> u64;
+    fn occt_bridge_purge_memory();
     pub fn occt_bridge_import_file(
         path_utf8: *const c_char,
         format: i32,
@@ -356,6 +662,15 @@ unsafe extern "C" {
         neutral_origin: *const f64,
         neutral_normal: *const f64,
     ) -> u64;
+    fn occt_bridge_draft_selected_faces(
+        handle: u64,
+        draft_angle_deg: f64,
+        pull_dir: *const f64,
+        neutral_origin: *const f64,
+        neutral_normal: *const f64,
+        face_indices: *const i32,
+        face_count: i32,
+    ) -> u64;
     fn occt_bridge_variable_fillet(handle: u64, r_start_mm: f64, r_end_mm: f64) -> u64;
     fn occt_bridge_quad_grid_to_bspline_surface(
         nu: i32,
@@ -363,12 +678,55 @@ unsafe extern "C" {
         xyz_grid: *const f64,
         thickness_mm: f64,
     ) -> u64;
+    fn occt_bridge_inspect_solids(
+        handle: u64,
+        include_handles: i32,
+        out_items: *mut OcctSolidDescriptorRaw,
+        max_items: i32,
+    ) -> i32;
+    fn occt_bridge_repair_solids(
+        handle: u64,
+        opts: *const OcctRepairOptions,
+        out_report: *mut OcctRepairReportRaw,
+    ) -> u64;
+    fn occt_bridge_filter_watertight_solids(handle: u64) -> u64;
+    fn occt_bridge_set_progress_callback(
+        callback: Option<OcctNativeProgressCallback>,
+        user_data: *mut c_void,
+    );
+    fn occt_bridge_extract_solid_handle(handle: u64, solid_index: i32) -> u64;
+}
+
+pub(crate) type OcctNativeProgressCallback = unsafe extern "C" fn(
+    stage_utf8: *const c_char,
+    detail_utf8: *const c_char,
+    fraction: f64,
+    current: i64,
+    total: i64,
+    user_data: *mut c_void,
+);
+
+pub(crate) fn set_progress_bridge(
+    callback: Option<OcctNativeProgressCallback>,
+    user_data: *mut c_void,
+) {
+    unsafe { occt_bridge_set_progress_callback(callback, user_data) };
 }
 
 #[derive(Debug)]
-struct ShapeId(NonZeroU64);
+struct ShapeId {
+    raw: NonZeroU64,
+    is_half_space: bool,
+}
 
 impl ShapeId {
+    fn from_nonzero(raw: NonZeroU64) -> Self {
+        Self {
+            raw,
+            is_half_space: false,
+        }
+    }
+
     fn new(raw: u64, op: &str) -> Result<Self, KernelError> {
         verify_abi_handshake()?;
         Self::from_ffi(raw, op).map_err(Into::into)
@@ -377,12 +735,12 @@ impl ShapeId {
     fn from_ffi(raw: u64, op: &str) -> Result<Self, KernelOperationError> {
         verify_abi_handshake()?;
         NonZeroU64::new(raw)
-            .map(Self)
+            .map(Self::from_nonzero)
             .ok_or_else(|| ffi_failure(op))
     }
 
     fn raw(&self) -> u64 {
-        self.0.get()
+        self.raw.get()
     }
 
     fn metrics(&self) -> Result<OcctBridgeMetrics, KernelError> {
@@ -406,15 +764,57 @@ impl ShapeId {
         Ok(metrics)
     }
 
+    fn check_diagnostics(&self) -> Result<BrepDiagnostics, KernelError> {
+        let mut raw = std::mem::MaybeUninit::<OcctBrepDiagnosticsRaw>::uninit();
+        // The bridge initializes the entire output struct on success.
+        status(
+            unsafe { occt_bridge_check_diagnostics(self.raw(), raw.as_mut_ptr()) },
+            "inspect B-Rep diagnostics",
+        )?;
+        let raw = unsafe { raw.assume_init() };
+        Ok(BrepDiagnostics {
+            default_valid: raw.default_valid == 1,
+            exact_valid: raw.exact_valid == 1,
+            closed_shells: raw.closed_shells == 1,
+            manifold_edges: raw.manifold_edges == 1,
+            open_shell_count: raw.open_shell_count.max(0) as u32,
+            self_intersection_pairs: raw.self_intersection_pairs,
+            has_solid_overlap: raw.has_solid_overlap == 1,
+            measured_volume_mm3: raw.measured_volume_mm3,
+            summary: text(&raw.summary),
+        })
+    }
+
+    fn invalid_brep_issues(&self) -> Vec<String> {
+        if self.is_half_space {
+            return vec!["unbounded half-space has no finite volume".into()];
+        }
+        let Ok(diag) = self.check_diagnostics() else {
+            return vec![KernelError::OpenShell.to_string()];
+        };
+        let mut issues = Vec::new();
+        if !diag.closed_shells || !diag.manifold_edges || diag.open_shell_count > 0 {
+            issues.push(KernelError::OpenShell.to_string());
+        }
+        if !diag.summary.is_empty() {
+            issues.push(diag.summary);
+        } else if issues.is_empty() {
+            issues.push("native B-Rep failed the watertight check".into());
+        }
+        issues
+    }
+
     fn transformed(&self, matrix: Mat4) -> Result<Self, KernelError> {
         if !is_rigid(matrix) {
             return Err(failure("placement is not a finite rigid transform"));
         }
         let data: [f64; 16] = std::array::from_fn(|i| matrix.m[i % 4][i / 4]);
-        Self::new(
+        let mut transformed = Self::new(
             unsafe { occt_bridge_transform(self.raw(), data.as_ptr()) },
             "transform",
-        )
+        )?;
+        transformed.is_half_space = self.is_half_space;
+        Ok(transformed)
     }
 }
 
@@ -467,6 +867,7 @@ pub struct OcctShapeGuard {
     metrics: OcctBridgeMetrics,
     options: OcctImportOptions,
     components: Vec<NativeComponent>,
+    pub(crate) brep_only: bool,
 }
 
 impl OcctShapeGuard {
@@ -475,10 +876,34 @@ impl OcctShapeGuard {
     }
 
     pub(crate) fn is_open_shell(&self) -> bool {
-        self.metrics.watertight != 1
+        !self.id.is_half_space
+            && self.metrics.watertight != 1
             && (self.metrics.face_count > 0
                 || self.metrics.edge_count > 0
                 || !self.components.is_empty())
+    }
+
+    /// Classifies a point against the native solids, including their boundary.
+    pub fn contains_point(&self, point_mm: [f64; 3]) -> Option<bool> {
+        match unsafe {
+            occt_bridge_classify_point_in_solid(
+                self.id.raw(),
+                point_mm.as_ptr(),
+                cad_math::tolerance::LINEAR_TOLERANCE_MM,
+            )
+        } {
+            1 => Some(true),
+            0 => Some(false),
+            _ => None,
+        }
+    }
+
+    fn check_diagnostics(&self) -> Result<BrepDiagnostics, KernelError> {
+        self.id.check_diagnostics()
+    }
+
+    pub(crate) fn is_watertight(&self) -> bool {
+        self.metrics.watertight == 1
     }
 
     pub(crate) fn report(&self, shape: &SolidShape) -> CheckReport {
@@ -493,9 +918,27 @@ impl OcctShapeGuard {
             },
             face_count: m.face_count as usize,
             edge_count: m.edge_count as usize,
-            // The ABI reports topology counts, not individual open edges.
-            open_edge_count: 0,
-            issues: if self.is_open_shell() {
+            open_edge_count: if m.watertight == 1 || self.id.is_half_space {
+                0
+            } else {
+                match inspect_solids(self) {
+                    Ok(solids) if !solids.is_empty() => {
+                        solids.iter().map(|solid| solid.free_edge_count).sum()
+                    }
+                    _ => crate::topology::extract(self).map_or(0, |topology| {
+                        topology
+                            .edges
+                            .iter()
+                            .filter(|edge| !edge.is_degenerate && edge.face_uses.len() == 1)
+                            .count()
+                    }),
+                }
+            },
+            issues: if self.id.is_half_space {
+                vec!["unbounded half-space has no finite volume".into()]
+            } else if m.watertight != 1 && m.face_count > 0 {
+                self.id.invalid_brep_issues()
+            } else if self.is_open_shell() {
                 vec![KernelError::OpenShell.to_string()]
             } else if m.face_count == 0 {
                 vec!["solid has zero B-Rep faces".into()]
@@ -518,16 +961,22 @@ impl OcctShapeGuard {
     pub(crate) fn export_step(&self, name: &str) -> Result<String, KernelOperationError> {
         let dir = PrivateDir::new()?;
         let path = dir.0.join("export.step");
-        let path_c = path_string(&path)?;
-        let name_c = CString::new(name).map_err(|_| failure("STEP product name contains NUL"))?;
-        ffi_status(
-            unsafe { occt_bridge_export_step_named(self.id.raw(), path_c.as_ptr(), name_c.as_ptr()) },
-            "export STEP",
-        )?;
+        self.export_step_to_path(name, &path)?;
         fs::read_to_string(path)
             .map(|text| compact_step_entities(&text))
             .map_err(io_failure)
             .map_err(Into::into)
+    }
+
+    pub(crate) fn export_step_to_path(&self, name: &str, path: &Path) -> Result<(), KernelError> {
+        let path_c = path_string(path)?;
+        let name_c = CString::new(name).map_err(|_| failure("STEP product name contains NUL"))?;
+        status(
+            unsafe {
+                occt_bridge_export_step_named(self.id.raw(), path_c.as_ptr(), name_c.as_ptr())
+            },
+            "export STEP",
+        )
     }
 }
 
@@ -557,18 +1006,22 @@ fn failure(op: &str) -> KernelError {
 }
 
 /// Call only on the same thread and before the next bridge operation.
-pub(crate) fn take_last_error() -> Option<OcctNativeError> {
+fn take_bridge_error() -> Option<OcctNativeError> {
     let mut raw = std::mem::MaybeUninit::<OcctBridgeLastError>::uninit();
     if unsafe { occt_bridge_take_last_error(raw.as_mut_ptr()) } != 1 {
         return None;
     }
     // The bridge initializes the record and NUL-terminates both arrays on success.
     let raw = unsafe { raw.assume_init() };
-    let err = OcctNativeError {
+    Some(OcctNativeError {
         operation: text(&raw.operation),
         status_code: raw.status_code,
         message: text(&raw.message),
-    };
+    })
+}
+
+pub(crate) fn take_last_error() -> Option<OcctNativeError> {
+    let err = take_bridge_error()?;
     crate::record_native_error(&err);
     Some(err)
 }
@@ -595,14 +1048,80 @@ fn status(status: i32, op: &str) -> Result<(), KernelError> {
     ffi_status(status, op).map_err(Into::into)
 }
 
+pub(crate) fn serialize_solid_brep_bin(solid: &SolidShape) -> Result<Option<Vec<u8>>, KernelError> {
+    let KernelPayload::Occt(guard) = &solid.payload else {
+        return Ok(None);
+    };
+    // BinTools stores the shape, not the bridge's component registry, special
+    // half-space semantics, or the preview-only policy on the handle.
+    if !guard.components.is_empty() || guard.brep_only || guard.id.is_half_space {
+        return Ok(None);
+    }
+    let mut bytes = std::ptr::null_mut();
+    let mut len = 0;
+    let result = unsafe { occt_bridge_serialize_bin(guard.raw_handle(), &mut bytes, &mut len) };
+    if result == -4 {
+        return Ok(None);
+    }
+    status(result, "serialize binary B-Rep")?;
+
+    struct BridgeBytes(*mut u8);
+    impl Drop for BridgeBytes {
+        fn drop(&mut self) {
+            unsafe { occt_bridge_free_bytes(self.0) };
+        }
+    }
+    let bytes = BridgeBytes(bytes);
+    if bytes.0.is_null() || len == 0 || len > isize::MAX as usize {
+        return Err(failure("invalid buffer returned by binary B-Rep serialization"));
+    }
+    // The bridge owns this buffer until BridgeBytes drops it.
+    Ok(Some(unsafe { std::slice::from_raw_parts(bytes.0, len) }.to_vec()))
+}
+
+pub(crate) fn deserialize_solid_brep_bin(bytes: &[u8], name: &str) -> Result<SolidShape, KernelError> {
+    let id = ShapeId::new(
+        unsafe { occt_bridge_deserialize_bin(bytes.as_ptr(), bytes.len()) },
+        "deserialize binary B-Rep",
+    )?;
+    build_shape(
+        Arc::new(id),
+        name,
+        Span::default(),
+        OcctImportOptions::default(),
+        Vec::new(),
+    )
+}
+
+pub(crate) fn purge_kernel_memory() {
+    unsafe { occt_bridge_purge_memory() };
+}
+
 fn io_failure(err: io::Error) -> KernelError {
     failure(&format!("temporary file I/O failed: {err}"))
 }
 
+fn strip_windows_verbatim_prefix(path: &Path) -> PathBuf {
+    #[cfg(windows)]
+    {
+        if let Some(s) = path.to_str() {
+            if let Some(unc) = s.strip_prefix(r"\\?\UNC\") {
+                return PathBuf::from(format!(r"\\{unc}"));
+            }
+            if let Some(rest) = s.strip_prefix(r"\\?\") {
+                return PathBuf::from(rest);
+            }
+        }
+    }
+    path.to_path_buf()
+}
+
 fn path_string(path: &Path) -> Result<CString, KernelError> {
-    path.to_str()
+    let cleaned = strip_windows_verbatim_prefix(path);
+    cleaned
+        .to_str()
         .and_then(|s| CString::new(s).ok())
-        .ok_or_else(|| failure("temporary path cannot be encoded as UTF-8"))
+        .ok_or_else(|| failure("path cannot be encoded as UTF-8"))
 }
 
 struct PrivateDir(PathBuf);
@@ -756,7 +1275,7 @@ fn component_descriptors(root: &ShapeId) -> Result<Vec<NativeComponent>, KernelE
     let mut items = Vec::new();
     let mut missing = false;
     for (index, item) in buf.into_iter().enumerate() {
-        let Some(shape) = NonZeroU64::new(item.shape_handle).map(ShapeId) else {
+        let Some(shape) = NonZeroU64::new(item.shape_handle).map(ShapeId::from_nonzero) else {
             missing = true;
             continue;
         };
@@ -781,18 +1300,7 @@ fn component_descriptors(root: &ShapeId) -> Result<Vec<NativeComponent>, KernelE
     Ok(items)
 }
 
-pub(crate) fn import_bytes(
-    bytes: &[u8],
-    format: OcctImportFormat,
-    options: &OcctImportOptions,
-    component: Option<&str>,
-    allow_open_shell: bool,
-    span: Span,
-) -> Result<(SolidShape, OcctImportMetadata), KernelError> {
-    verify_abi_handshake()?;
-    if bytes.is_empty() {
-        return Err(failure("empty import"));
-    }
+fn validate_import_options(options: &OcctImportOptions) -> Result<(), KernelError> {
     if ![
         options.sewing_tol_mm,
         options.linear_deflection_mm,
@@ -803,13 +1311,34 @@ pub(crate) fn import_bytes(
     {
         return Err(failure("import tolerances must be positive and finite"));
     }
-    let mut raw = OcctImportMetadataRaw {
-        unit_detected: [0; 16],
-        is_watertight_solid: 0,
-        open_shell_count: 0,
-        component_count: 0,
-    };
-    let mut error = [0; 1024];
+    Ok(())
+}
+
+pub(crate) fn import_bytes(
+    bytes: &[u8],
+    format: OcctImportFormat,
+    options: &OcctImportOptions,
+    component: Option<&str>,
+    allow_open_shell: bool,
+    span: Span,
+) -> Result<(SolidShape, OcctImportMetadata), KernelError> {
+    import_bytes_with_mode(bytes, format, options, component, allow_open_shell, span, false)
+}
+
+pub(crate) fn import_bytes_with_mode(
+    bytes: &[u8],
+    format: OcctImportFormat,
+    options: &OcctImportOptions,
+    component: Option<&str>,
+    allow_open_shell: bool,
+    span: Span,
+    brep_only: bool,
+) -> Result<(SolidShape, OcctImportMetadata), KernelError> {
+    verify_abi_handshake()?;
+    if bytes.is_empty() {
+        return Err(failure("empty import"));
+    }
+    validate_import_options(options)?;
     let dir = PrivateDir::new()?;
     let name = match format {
         OcctImportFormat::Step => "import.step",
@@ -824,10 +1353,62 @@ pub(crate) fn import_bytes(
         .map_err(io_failure)?;
     file.write_all(bytes).map_err(io_failure)?;
     drop(file);
-    let path = path_string(&path)?;
+    let result = import_path_inner(
+        &path, format, options, component, allow_open_shell, span, brep_only,
+    );
+    drop(dir);
+    result
+}
+
+pub(crate) fn import_file_direct(
+    path: &Path,
+    format: OcctImportFormat,
+    options: &OcctImportOptions,
+    component: Option<&str>,
+    allow_open_shell: bool,
+    span: Span,
+) -> Result<(SolidShape, OcctImportMetadata), KernelError> {
+    import_file_direct_with_mode(path, format, options, component, allow_open_shell, span, false)
+}
+
+pub(crate) fn import_file_direct_with_mode(
+    path: &Path,
+    format: OcctImportFormat,
+    options: &OcctImportOptions,
+    component: Option<&str>,
+    allow_open_shell: bool,
+    span: Span,
+    brep_only: bool,
+) -> Result<(SolidShape, OcctImportMetadata), KernelError> {
+    verify_abi_handshake()?;
+    validate_import_options(options)?;
+    let meta = fs::metadata(path).map_err(io_failure)?;
+    if meta.len() == 0 {
+        return Err(failure("empty import"));
+    }
+    import_path_inner(path, format, options, component, allow_open_shell, span, brep_only)
+}
+
+fn import_path_inner(
+    path: &Path,
+    format: OcctImportFormat,
+    options: &OcctImportOptions,
+    component: Option<&str>,
+    allow_open_shell: bool,
+    span: Span,
+    brep_only: bool,
+) -> Result<(SolidShape, OcctImportMetadata), KernelError> {
+    let mut raw = OcctImportMetadataRaw {
+        unit_detected: [0; 16],
+        is_watertight_solid: 0,
+        open_shell_count: 0,
+        component_count: 0,
+    };
+    let mut error = [0; 1024];
+    let path_c = path_string(path)?;
     let root_raw = unsafe {
         occt_bridge_import_file(
-            path.as_ptr(),
+            path_c.as_ptr(),
             format as i32,
             options,
             &mut raw,
@@ -836,7 +1417,6 @@ pub(crate) fn import_bytes(
         )
     };
     let root = ShapeId::new(root_raw, &format!("import failed: {}", text(&error)))?;
-    drop(dir);
     if component.is_none() && !allow_open_shell && raw.is_watertight_solid != 1 {
         return Err(KernelError::OpenShell);
     }
@@ -895,7 +1475,7 @@ pub(crate) fn import_bytes(
         };
         (root, name, metadata)
     };
-    let solid = build_shape(Arc::new(id), &name, span, *options, parts)?;
+    let solid = build_shape_with_mode(Arc::new(id), &name, span, *options, parts, brep_only)?;
     if !allow_open_shell
         && let KernelPayload::Occt(handle) = &solid.payload
         && handle.is_open_shell()
@@ -984,7 +1564,18 @@ fn vertices_and_faces(
                 .chain(&desc.normal_or_axis)
                 .all(|x| x.is_finite())
         {
-            return Err(failure("invalid face descriptor"));
+            return Err(failure(&format!(
+                "invalid face descriptor (face_index={}, kind={}, area={}, origin={:?}, normal={:?}, vr={:?}/next={}, ir={:?}/next={})",
+                desc.face_index,
+                desc.surface_kind,
+                desc.area_mm2,
+                desc.origin_or_center,
+                desc.normal_or_axis,
+                vr,
+                next_vert,
+                ir,
+                next_index,
+            )));
         }
         next_vert = vr.end;
         next_index = ir.end;
@@ -1003,7 +1594,7 @@ fn vertices_and_faces(
         let (outer_loop, inner_loops) = face_boundaries(vertices, face_indices, |p, q| {
             // Collect unique mesh-boundary segments; they are later grouped onto
             // exact native B-Rep edges so a hole rim stays one Circle, not dozens
-            // of Other polylines (TES-1-C3).
+            // of Other polylines.
             if p != q {
                 mesh_segments.push((p, q));
             }
@@ -1040,7 +1631,13 @@ fn vertices_and_faces(
     if next_vert != positions.len() || next_index != indices.len() {
         return Err(failure("incomplete tessellation ranges"));
     }
-    let edges = preview_edges_from_native_topology(id, &faces, &mesh_segments, span)?;
+    let edges = if faces.len() > 4000 {
+        // Large single-prototype assemblies (thousands of faces) skip O(N) native
+        // edge-to-chord regrouping to avoid multi-minute spatial indexing overhead.
+        preview_edges_from_mesh_chords(&mesh_segments, span)
+    } else {
+        preview_edges_from_native_topology(id, &faces, &mesh_segments, span)?
+    };
     Ok((faces, edges))
 }
 
@@ -1058,124 +1655,195 @@ fn quantize_point(p: [f64; 3]) -> [i64; 3] {
     p.map(|x| (x * 1e7).round() as i64)
 }
 
-fn point_on_face(face: &BRepFace, p: [f64; 3]) -> bool {
-    const TOL_SQ: f64 = 1e-8;
-    face.vertices.chunks_exact(3).any(|chunk| {
-        let d0 = chunk[0] - p[0];
-        let d1 = chunk[1] - p[1];
-        let d2 = chunk[2] - p[2];
-        d0 * d0 + d1 * d1 + d2 * d2 <= TOL_SQ
-    })
-}
-
 fn face_index_of(face: &BRepFace) -> Option<u32> {
     face.face_id
         .strip_prefix("occt_face_")
         .and_then(|s| s.parse().ok())
 }
 
-fn face_bbox_expanded(face: &BRepFace, tol: f64) -> Option<BBox3> {
-    let mut min = [f64::INFINITY; 3];
-    let mut max = [f64::NEG_INFINITY; 3];
-    let mut any = false;
-    for chunk in face.vertices.chunks_exact(3) {
-        any = true;
-        for axis in 0..3 {
-            min[axis] = min[axis].min(chunk[axis]);
-            max[axis] = max[axis].max(chunk[axis]);
-        }
-    }
-    any.then(|| BBox3 {
-        min: [min[0] - tol, min[1] - tol, min[2] - tol],
-        max: [max[0] + tol, max[1] + tol, max[2] + tol],
-    })
+struct FaceVertexSpatialIndex {
+    inv_cell: f64,
+    tol_sq: f64,
+    cells: HashMap<[i64; 3], Vec<(u32, [f64; 3])>>,
 }
 
-fn bbox_contains_point(bbox: &BBox3, p: [f64; 3]) -> bool {
-    (0..3).all(|axis| p[axis] >= bbox.min[axis] && p[axis] <= bbox.max[axis])
-}
-
-fn incident_face_indices(
-    face_entries: &[(u32, BBox3, &BRepFace)],
-    p: [f64; 3],
-    q: [f64; 3],
-) -> BTreeSet<u32> {
-    let mut out = BTreeSet::new();
-    for &(idx, bbox, face) in face_entries {
-        if bbox_contains_point(&bbox, p)
-            && bbox_contains_point(&bbox, q)
-            && point_on_face(face, p)
-            && point_on_face(face, q)
-        {
-            out.insert(idx);
+impl FaceVertexSpatialIndex {
+    fn build(faces: &[BRepFace], tol: f64) -> Self {
+        let inv_cell = 1.0 / tol;
+        let tol_sq = tol * tol;
+        let total_verts: usize = faces.iter().map(|f| f.vertices.len() / 3).sum();
+        let mut cells: HashMap<[i64; 3], Vec<(u32, [f64; 3])>> =
+            HashMap::with_capacity(total_verts);
+        for face in faces {
+            let Some(idx) = face_index_of(face) else {
+                continue;
+            };
+            for chunk in face.vertices.chunks_exact(3) {
+                let p = [chunk[0], chunk[1], chunk[2]];
+                let key = Self::cell_of(p, inv_cell);
+                cells.entry(key).or_default().push((idx, p));
+            }
+        }
+        Self {
+            inv_cell,
+            tol_sq,
+            cells,
         }
     }
-    out
+
+    #[inline]
+    fn cell_of(p: [f64; 3], inv_cell: f64) -> [i64; 3] {
+        [
+            (p[0] * inv_cell).floor() as i64,
+            (p[1] * inv_cell).floor() as i64,
+            (p[2] * inv_cell).floor() as i64,
+        ]
+    }
+
+    fn faces_near(&self, p: [f64; 3], out: &mut BTreeSet<u32>) {
+        out.clear();
+        let base = Self::cell_of(p, self.inv_cell);
+        for dx in -1..=1 {
+            for dy in -1..=1 {
+                for dz in -1..=1 {
+                    let key = [base[0] + dx, base[1] + dy, base[2] + dz];
+                    if let Some(bucket) = self.cells.get(&key) {
+                        for &(face_idx, v) in bucket {
+                            let d0 = v[0] - p[0];
+                            let d1 = v[1] - p[1];
+                            let d2 = v[2] - p[2];
+                            if d0 * d0 + d1 * d1 + d2 * d2 <= self.tol_sq {
+                                out.insert(face_idx);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn incident_faces(&self, p: [f64; 3], q: [f64; 3], scratch_p: &mut BTreeSet<u32>, scratch_q: &mut BTreeSet<u32>) -> BTreeSet<u32> {
+        self.faces_near(p, scratch_p);
+        if scratch_p.is_empty() {
+            return BTreeSet::new();
+        }
+        self.faces_near(q, scratch_q);
+        scratch_p.intersection(scratch_q).copied().collect()
+    }
 }
 
 fn chain_segment_polylines(segments: &[([f64; 3], [f64; 3])]) -> Vec<Vec<f64>> {
     if segments.is_empty() {
         return Vec::new();
     }
-    let mut adjacency: BTreeMap<[i64; 3], Vec<(usize, bool)>> = BTreeMap::new();
-    for (i, (a, b)) in segments.iter().enumerate() {
-        adjacency.entry(quantize_point(*a)).or_default().push((i, false));
-        adjacency.entry(quantize_point(*b)).or_default().push((i, true));
+    // Map quantized vertices to dense deterministic vertex IDs (BTreeMap order matches
+    // the previous deterministic ordering while eliminating O(E^2) full-map scans).
+    let mut key_to_vid: BTreeMap<[i64; 3], usize> = BTreeMap::new();
+    let seg_keys: Vec<([i64; 3], [i64; 3])> = segments
+        .iter()
+        .map(|(a, b)| (quantize_point(*a), quantize_point(*b)))
+        .collect();
+    for &(ka, kb) in &seg_keys {
+        key_to_vid.entry(ka).or_insert(0);
+        key_to_vid.entry(kb).or_insert(0);
     }
+    let num_verts = key_to_vid.len();
+    for (vid, slot) in key_to_vid.values_mut().enumerate() {
+        *slot = vid;
+    }
+    let mut adjacency: Vec<Vec<(usize, bool, usize)>> = vec![Vec::new(); num_verts];
+    let mut degree: Vec<usize> = vec![0; num_verts];
+    for (seg_idx, &(ka, kb)) in seg_keys.iter().enumerate() {
+        let va = key_to_vid[&ka];
+        let vb = key_to_vid[&kb];
+        adjacency[va].push((seg_idx, false, vb));
+        adjacency[vb].push((seg_idx, true, va));
+        degree[va] += 1;
+        degree[vb] += 1;
+    }
+    let mut adj_cursor = vec![0usize; num_verts];
     let mut used = vec![false; segments.len()];
+    let mut open_queue: Vec<usize> = (0..num_verts).rev().filter(|&v| degree[v] == 1).collect();
+    let mut next_loop_v = 0usize;
     let mut chains = Vec::new();
+
+    let take_next = |v: usize,
+                     adjacency: &[Vec<(usize, bool, usize)>],
+                     adj_cursor: &mut [usize],
+                     used: &mut [bool],
+                     degree: &mut [usize],
+                     open_queue: &mut Vec<usize>|
+     -> Option<(usize, bool, usize)> {
+        let entries = &adjacency[v];
+        while adj_cursor[v] < entries.len() {
+            let (seg_idx, reversed, other_v) = entries[adj_cursor[v]];
+            adj_cursor[v] += 1;
+            if !used[seg_idx] {
+                used[seg_idx] = true;
+                degree[v] = degree[v].saturating_sub(1);
+                degree[other_v] = degree[other_v].saturating_sub(1);
+                if degree[other_v] == 1 {
+                    open_queue.push(other_v);
+                }
+                return Some((seg_idx, reversed, other_v));
+            }
+        }
+        None
+    };
 
     loop {
         // Prefer open endpoints (degree == 1 among unused segments) so open edges
         // trace end-to-end rather than splitting in the middle; otherwise pick
-        // the first remaining vertex to trace a closed loop.
-        let mut open_start = None;
-        let mut fallback_start = None;
-        for (key, entries) in &adjacency {
-            let remaining = entries.iter().filter(|(idx, _)| !used[*idx]).count();
-            if remaining == 1 {
-                open_start = Some(*key);
+        // the next remaining vertex to trace a closed loop.
+        let mut start_v = None;
+        while let Some(v) = open_queue.pop() {
+            if degree[v] == 1 {
+                start_v = Some(v);
                 break;
             }
-            if remaining > 0 && fallback_start.is_none() {
-                fallback_start = Some(*key);
+        }
+        if start_v.is_none() {
+            while next_loop_v < num_verts && degree[next_loop_v] == 0 {
+                next_loop_v += 1;
+            }
+            if next_loop_v < num_verts {
+                start_v = Some(next_loop_v);
             }
         }
-        let Some(start_key) = open_start.or(fallback_start) else {
+        let Some(start_v) = start_v else {
             break;
         };
 
-        let mut points = Vec::new();
-        let mut key = start_key;
-        let Some((first, reversed)) = adjacency
-            .get(&key)
-            .and_then(|v| v.iter().copied().find(|(i, _)| !used[*i]))
-        else {
-            break;
+        let Some((first, reversed, mut cur_v)) = take_next(
+            start_v,
+            &adjacency,
+            &mut adj_cursor,
+            &mut used,
+            &mut degree,
+            &mut open_queue,
+        ) else {
+            continue;
         };
-        used[first] = true;
+        let mut points = Vec::new();
         let (a, b) = segments[first];
         let (start, end) = if reversed { (b, a) } else { (a, b) };
         points.extend(start);
         points.extend(end);
-        key = quantize_point(end);
 
-        if key != start_key {
-            loop {
-                let Some(candidates) = adjacency.get(&key) else {
-                    break;
-                };
-                let Some((idx, reversed)) =
-                    candidates.iter().copied().find(|(i, _)| !used[*i])
-                else {
-                    break;
-                };
-                used[idx] = true;
+        if cur_v != start_v {
+            while let Some((idx, reversed, next_v)) = take_next(
+                cur_v,
+                &adjacency,
+                &mut adj_cursor,
+                &mut used,
+                &mut degree,
+                &mut open_queue,
+            ) {
                 let (a, b) = segments[idx];
                 let end = if reversed { a } else { b };
                 points.extend(end);
-                key = quantize_point(end);
-                if points.len() >= 6 && key == start_key {
+                cur_v = next_v;
+                if points.len() >= 6 && cur_v == start_v {
                     break;
                 }
             }
@@ -1195,14 +1863,7 @@ fn preview_edges_from_native_topology(
 ) -> Result<Vec<BRepEdge>, KernelError> {
     const FACE_TOL: f64 = 1e-4;
     let topo = crate::topology::extract_from_handle(id.raw())?;
-    let face_entries: Vec<(u32, BBox3, &BRepFace)> = faces
-        .iter()
-        .filter_map(|face| {
-            let idx = face_index_of(face)?;
-            let bbox = face_bbox_expanded(face, FACE_TOL)?;
-            Some((idx, bbox, face))
-        })
-        .collect();
+    let spatial = FaceVertexSpatialIndex::build(faces, FACE_TOL);
 
     let native_meta: Vec<(usize, crate::topology::CurveKind, BTreeSet<u32>, BTreeSet<u32>)> = topo
         .edges
@@ -1221,21 +1882,41 @@ fn preview_edges_from_native_topology(
         })
         .collect();
 
+    // Inverted index: face_index -> ascending list of native_meta indices incident to that face.
+    // Every matching native edge must include every face in `incident` within `all_faces`,
+    // so probing the incident face with the fewest candidate edges is O(1) and mathematically exact.
+    let mut face_to_meta: HashMap<u32, Vec<usize>> = HashMap::with_capacity(faces.len());
+    for (meta_idx, (_, _, _, all_faces)) in native_meta.iter().enumerate() {
+        for &face_idx in all_faces {
+            face_to_meta.entry(face_idx).or_default().push(meta_idx);
+        }
+    }
+
     let mut unique = BTreeSet::new();
     let mut buckets: BTreeMap<Vec<usize>, Vec<([f64; 3], [f64; 3])>> = BTreeMap::new();
+    let mut scratch_p = BTreeSet::new();
+    let mut scratch_q = BTreeSet::new();
     for &(p, q) in mesh_segments {
         let mut key = [quantize_point(p), quantize_point(q)];
         key.sort_unstable();
         if key[0] == key[1] || !unique.insert(key) {
             continue;
         }
-        let incident = incident_face_indices(&face_entries, p, q);
+        let incident = spatial.incident_faces(p, q, &mut scratch_p, &mut scratch_q);
         if incident.is_empty() {
             continue;
         }
-        let matching: Vec<usize> = native_meta
+        let Some(candidates) = incident
             .iter()
-            .filter_map(|(native_idx, _, face_set, all_faces)| {
+            .filter_map(|face_idx| face_to_meta.get(face_idx))
+            .min_by_key(|list| list.len())
+        else {
+            continue;
+        };
+        let matching: Vec<usize> = candidates
+            .iter()
+            .filter_map(|&meta_idx| {
+                let (native_idx, _, ref face_set, ref all_faces) = native_meta[meta_idx];
                 let hits = if !face_set.is_empty()
                     && incident.is_subset(face_set)
                     && incident.len() >= face_set.len().min(2)
@@ -1244,30 +1925,75 @@ fn preview_edges_from_native_topology(
                 } else {
                     !all_faces.is_empty() && incident == *all_faces
                 };
-                hits.then_some(*native_idx)
+                hits.then_some(native_idx)
             })
             .collect();
+        if matching.len() > 1 {
+            // If every candidate is a line with native 3D endpoints, assign this chord
+            // to the closest line segment so disjoint/coplanar lines never chain together.
+            let line_best = matching
+                .iter()
+                .filter_map(|&idx| {
+                    let edge = &topo.edges[idx];
+                    let geom = (edge.curve_kind == crate::topology::CurveKind::Line)
+                        .then_some(edge.geometry)??;
+                    let mid = [
+                        0.5 * (p[0] + q[0]),
+                        0.5 * (p[1] + q[1]),
+                        0.5 * (p[2] + q[2]),
+                    ];
+                    let err = crate::topology::point_segment_dist(p, geom.start_mm, geom.end_mm)
+                        .max(crate::topology::point_segment_dist(q, geom.start_mm, geom.end_mm))
+                        .max(crate::topology::point_segment_dist(mid, geom.start_mm, geom.end_mm));
+                    Some((err, idx))
+                })
+                .min_by(|a, b| a.0.total_cmp(&b.0));
+            if let Some((err, best_idx)) = line_best
+                && err <= 0.15
+            {
+                buckets.entry(vec![best_idx]).or_default().push((p, q));
+                continue;
+            }
+        }
         if !matching.is_empty() {
             buckets.entry(matching).or_default().push((p, q));
         }
     }
 
     let mut keyed_edges: Vec<((usize, usize), BRepEdge)> = Vec::new();
+    let mut assigned_native_counts: BTreeMap<usize, usize> = BTreeMap::new();
     for (matching, segs) in buckets {
         let polylines = chain_segment_polylines(&segs);
-        for (chain_idx, polyline) in polylines.into_iter().enumerate() {
-            let native_idx = matching
-                .get(chain_idx)
-                .copied()
-                .unwrap_or(matching[0]);
+        for polyline in polylines {
+            let native_idx = if matching.len() == 1 {
+                matching[0]
+            } else {
+                matching
+                    .iter()
+                    .filter_map(|&idx| {
+                        let err = topo.edges[idx]
+                            .geometry
+                            .as_ref()
+                            .map(|g| crate::topology::edge_polyline_match_error(g, &polyline))
+                            .unwrap_or(f64::INFINITY);
+                        let used_penalty = if assigned_native_counts.contains_key(&idx) { 1u8 } else { 0u8 };
+                        Some((used_penalty, err, idx))
+                    })
+                    .min_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.total_cmp(&b.1)).then_with(|| a.2.cmp(&b.2)))
+                    .map(|(_, _, idx)| idx)
+                    .unwrap_or(matching[0])
+            };
+            let seen_count = assigned_native_counts.entry(native_idx).or_insert(0);
+            let sub_idx = *seen_count;
+            *seen_count += 1;
             let curve_kind = topo.edges[native_idx].curve_kind;
-            let edge_id = if chain_idx < matching.len() {
+            let edge_id = if sub_idx == 0 {
                 format!("occt_edge_{native_idx}")
             } else {
-                format!("occt_edge_{native_idx}_{chain_idx}")
+                format!("occt_edge_{native_idx}_{sub_idx}")
             };
             keyed_edges.push((
-                (native_idx, chain_idx),
+                (native_idx, sub_idx),
                 BRepEdge {
                     edge_id,
                     curve_type: curve_type_from_native(curve_kind),
@@ -1437,20 +2163,51 @@ impl ComponentGeometry {
         })
     }
 
-    fn translated(&self, pose: Mat4) -> Option<Self> {
-        let min = pose.transform_point(self.metrics.bbox.min);
-        let max = pose.transform_point(self.metrics.bbox.max);
-        if !min.into_iter().chain(max).all(f64::is_finite) {
+    fn transformed_rigid(&self, pose: Mat4) -> Option<Self> {
+        let corner_bbox = transform_bbox_corners(&self.metrics.bbox, pose);
+        if !corner_bbox
+            .min
+            .into_iter()
+            .chain(corner_bbox.max)
+            .all(f64::is_finite)
+        {
             return None;
         }
-        // A translation preserves the exact B-Rep AABB extents, volume and
-        // orientation. This AABB comes from the native B-Rep, not its mesh.
-        let mut metrics = self.metrics.clone();
-        metrics.bbox = OcctBridgeBBox { min, max };
         let (mut faces, mut edges) = (self.faces.clone(), self.edges.clone());
         if pose != Mat4::identity() {
             transform_preview_geometry(&mut faces, &mut edges, pose);
         }
+        // Rigid transforms preserve volume, topology counts, and watertightness.
+        // For pure translations and 90-degree axis-aligned rotations/reflections,
+        // transforming the 8 B-Rep AABB corners is mathematically exact.
+        // For arbitrary rotations, derive a tight AABB from the transformed vertices
+        // clamped inside the transformed corner hull.
+        let bbox = if is_axis_aligned_rigid(pose) || faces.is_empty() {
+            corner_bbox
+        } else {
+            let mut min = [f64::INFINITY; 3];
+            let mut max = [f64::NEG_INFINITY; 3];
+            let mut any = false;
+            for f in &faces {
+                for chunk in f.vertices.chunks_exact(3) {
+                    any = true;
+                    for axis in 0..3 {
+                        min[axis] = min[axis].min(chunk[axis]);
+                        max[axis] = max[axis].max(chunk[axis]);
+                    }
+                }
+            }
+            if any && min.into_iter().chain(max).all(f64::is_finite) {
+                OcctBridgeBBox {
+                    min: std::array::from_fn(|a| min[a].max(corner_bbox.min[a])),
+                    max: std::array::from_fn(|a| max[a].min(corner_bbox.max[a])),
+                }
+            } else {
+                corner_bbox
+            }
+        };
+        let mut metrics = self.metrics.clone();
+        metrics.bbox = bbox;
         Some(Self {
             metrics,
             faces,
@@ -1459,15 +2216,36 @@ impl ComponentGeometry {
     }
 }
 
-fn is_pure_translation(matrix: Mat4) -> bool {
-    let mut rotation = matrix;
-    for i in 0..3 {
-        if !rotation.m[i][3].is_finite() {
-            return false;
-        }
-        rotation.m[i][3] = 0.0;
+fn is_axis_aligned_rigid(matrix: Mat4) -> bool {
+    if !is_rigid(matrix) {
+        return false;
     }
-    rotation == Mat4::identity()
+    (0..3).all(|i| {
+        (0..3).all(|j| {
+            let v = matrix.m[i][j].abs();
+            v <= 1e-9 || (v - 1.0).abs() <= 1e-9
+        })
+    })
+}
+
+fn transform_bbox_corners(bbox: &OcctBridgeBBox, pose: Mat4) -> OcctBridgeBBox {
+    let mut min = [f64::INFINITY; 3];
+    let mut max = [f64::NEG_INFINITY; 3];
+    for ix in 0..2 {
+        let x = if ix == 0 { bbox.min[0] } else { bbox.max[0] };
+        for iy in 0..2 {
+            let y = if iy == 0 { bbox.min[1] } else { bbox.max[1] };
+            for iz in 0..2 {
+                let z = if iz == 0 { bbox.min[2] } else { bbox.max[2] };
+                let p = pose.transform_point([x, y, z]);
+                for a in 0..3 {
+                    min[a] = min[a].min(p[a]);
+                    max[a] = max[a].max(p[a]);
+                }
+            }
+        }
+    }
+    OcctBridgeBBox { min, max }
 }
 
 fn build_shape(
@@ -1477,31 +2255,54 @@ fn build_shape(
     options: OcctImportOptions,
     parts: Vec<NativeComponent>,
 ) -> Result<SolidShape, KernelError> {
+    build_shape_with_mode(id, name, span, options, parts, false)
+}
+
+fn build_shape_with_mode(
+    id: Arc<ShapeId>,
+    name: &str,
+    span: Span,
+    options: OcctImportOptions,
+    parts: Vec<NativeComponent>,
+    brep_only: bool,
+) -> Result<SolidShape, KernelError> {
     let metrics = id.metrics()?;
-    let mut components = Vec::with_capacity(parts.len());
-    let (faces, edges) = if !parts.is_empty() {
+    let brep_only = brep_only || id.is_half_space;
+    let mut components = Vec::new();
+    let (faces, edges) = if brep_only {
+        components = brep_only_component_metadata(&parts)?;
+        (Vec::new(), Vec::new())
+    } else if !parts.is_empty() {
         // The root is still authoritative for exact shape metrics and
-        // watertightness. Reuse local tessellation only for repeated, pure
-        // translations of one exact native prototype, not equal-looking parts.
-        let mut translation_counts = BTreeMap::new();
+        // watertightness. Reuse local tessellation across all rigidly placed
+        // occurrences of the same native prototype.
+        let mut rigid_counts = BTreeMap::new();
         for part in &parts {
-            if is_pure_translation(part.matrix) {
-                *translation_counts.entry(part.prototype).or_insert(0usize) += 1;
+            if is_rigid(part.matrix) {
+                *rigid_counts.entry(part.prototype).or_insert(0usize) += 1;
             }
         }
         let mut prototypes = BTreeMap::new();
         let mut faces = Vec::new();
         let mut edges = Vec::new();
+        let large_assembly = parts.len() > 8;
+        components.reserve(parts.len());
         for part in &parts {
-            let reused = if is_pure_translation(part.matrix)
-                && translation_counts[&part.prototype] > 1
-            {
+            let reused = if is_rigid(part.matrix) && rigid_counts[&part.prototype] > 1 {
                 if let std::collections::btree_map::Entry::Vacant(entry) =
                     prototypes.entry(part.prototype)
                 {
                     entry.insert(ComponentGeometry::read(&part.shape, &options, span)?);
                 }
-                prototypes[&part.prototype].translated(part.matrix)
+                prototypes[&part.prototype].transformed_rigid(part.matrix)
+            } else if part.matrix != Mat4::identity()
+                && is_rigid(part.matrix)
+                && (is_axis_aligned_rigid(part.matrix) || large_assembly)
+            {
+                // Avoid deep-copying large single-instance B-Rep prototypes via
+                // BRepBuilderAPI_Transform just to tessellate in world space.
+                ComponentGeometry::read(&part.shape, &options, span)?
+                    .transformed_rigid(part.matrix)
             } else {
                 None
             };
@@ -1539,6 +2340,7 @@ fn build_shape(
         metrics,
         options,
         components: parts,
+        brep_only,
     });
     Ok(SolidShape {
         csg: native_csg(&faces, &guard),
@@ -1548,6 +2350,31 @@ fn build_shape(
         payload: KernelPayload::Occt(guard),
         ..SolidShape::empty(name)
     })
+}
+
+fn brep_only_component_metadata(
+    parts: &[NativeComponent],
+) -> Result<Vec<ComponentMeta>, KernelError> {
+    let mut prototypes = BTreeMap::<_, OcctBridgeMetrics>::new();
+    let mut components = Vec::with_capacity(parts.len());
+    for part in parts {
+        let metrics = if is_rigid(part.matrix) {
+            // Rigid placements preserve volume. Map the prototype bounds into world space.
+            let metrics = match prototypes.entry(part.prototype) {
+                std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+                std::collections::btree_map::Entry::Vacant(entry) => {
+                    entry.insert(part.shape.metrics()?)
+                }
+            };
+            let mut metrics = metrics.clone();
+            metrics.bbox = transform_bbox_corners(&metrics.bbox, part.matrix);
+            metrics
+        } else {
+            part.placed_shape()?.metrics()?
+        };
+        components.push(part.metadata(&metrics));
+    }
+    Ok(components)
 }
 
 fn component_metadata(parts: &[NativeComponent]) -> Result<Vec<ComponentMeta>, KernelError> {
@@ -1564,21 +2391,359 @@ pub(crate) fn transform(
 ) -> Result<SolidShape, KernelError> {
     let id = handle.id.transformed(matrix)?;
     let mut out = transform_preview(shape, matrix);
-    let metrics = id.metrics()?;
+    let mut metrics = id.metrics()?;
+    // Rigid placement cannot repair a native import that failed CheckerSI.
+    if !handle.is_watertight() {
+        metrics.watertight = 0;
+    }
     let mut parts = handle.components.clone();
     for part in &mut parts {
         part.matrix = matrix.mul_mat(part.matrix);
     }
-    out.components = component_metadata(&parts)?;
+    out.components = if handle.brep_only {
+        brep_only_component_metadata(&parts)?
+    } else {
+        component_metadata(&parts)?
+    };
     let guard = Arc::new(OcctShapeGuard {
         id: Arc::new(id),
         metrics,
         components: parts,
         options: handle.options,
+        brep_only: handle.brep_only,
     });
     out.csg = native_csg(&out.faces, &guard);
     out.payload = KernelPayload::Occt(guard);
     Ok(out)
+}
+
+fn raw_solid_summary(item: &OcctSolidDescriptorRaw) -> NativeSolidSummary {
+    NativeSolidSummary {
+        solid_index: item.solid_index.max(0) as usize,
+        component_index: (item.component_index >= 0).then_some(item.component_index as usize),
+        part_name: text(&item.part_name),
+        kind: match item.topology_kind {
+            0 => NativeSolidKind::ClosedSolid,
+            1 => NativeSolidKind::OpenShell,
+            _ => NativeSolidKind::FreeFaceGroup,
+        },
+        watertight: item.is_watertight == 1,
+        valid_brep: item.is_valid_brep == 1,
+        manifold: item.is_manifold == 1,
+        face_count: item.face_count.max(0) as usize,
+        edge_count: item.edge_count.max(0) as usize,
+        free_edge_count: item.free_edge_count.max(0) as usize,
+        non_manifold_edge_count: item.non_manifold_edge_count.max(0) as usize,
+        shell_count: item.shell_count.max(0) as usize,
+        plane_faces: item.plane_face_count.max(0) as usize,
+        cylinder_faces: item.cylinder_face_count.max(0) as usize,
+        cone_faces: item.cone_face_count.max(0) as usize,
+        sphere_faces: item.sphere_face_count.max(0) as usize,
+        torus_faces: item.torus_face_count.max(0) as usize,
+        bspline_faces: item.bspline_face_count.max(0) as usize,
+        other_faces: item.other_face_count.max(0) as usize,
+        volume_mm3: item.volume_mm3,
+        surface_area_mm2: item.surface_area_mm2,
+        bbox_mm: BBox3 {
+            min: item.bbox.min,
+            max: item.bbox.max,
+        },
+    }
+}
+
+fn zero_solid_descriptor_raw() -> OcctSolidDescriptorRaw {
+    OcctSolidDescriptorRaw {
+        solid_index: 0,
+        component_index: -1,
+        topology_kind: 0,
+        is_watertight: 0,
+        is_valid_brep: 0,
+        is_manifold: 0,
+        face_count: 0,
+        edge_count: 0,
+        free_edge_count: 0,
+        non_manifold_edge_count: 0,
+        shell_count: 0,
+        plane_face_count: 0,
+        cylinder_face_count: 0,
+        cone_face_count: 0,
+        sphere_face_count: 0,
+        torus_face_count: 0,
+        bspline_face_count: 0,
+        other_face_count: 0,
+        volume_mm3: 0.0,
+        surface_area_mm2: 0.0,
+        bbox: OcctBridgeBBox::default(),
+        part_name: [0; 128],
+        shape_handle: 0,
+    }
+}
+
+fn sanitize_split_stem(part_name: &str, kind: NativeSolidKind) -> String {
+    let fallback = match kind {
+        NativeSolidKind::ClosedSolid => "solid",
+        NativeSolidKind::OpenShell => "open_shell",
+        NativeSolidKind::FreeFaceGroup => "free_faces",
+    };
+    let mut out = String::new();
+    let mut prev_sep = false;
+    for ch in part_name.trim().chars() {
+        if out.chars().count() >= 48 {
+            break;
+        }
+        let illegal = ch.is_control()
+            || matches!(ch, '\\' | '/' | ':' | '*' | '?' | '"' | '<' | '>' | '|');
+        if illegal || ch.is_whitespace() {
+            if !prev_sep && !out.is_empty() {
+                out.push('_');
+                prev_sep = true;
+            }
+        } else {
+            out.push(ch);
+            prev_sep = false;
+        }
+    }
+    let cleaned = out.trim_matches(['_', '.', ' ']);
+    if cleaned.is_empty() {
+        fallback.to_owned()
+    } else {
+        cleaned.to_owned()
+    }
+}
+
+pub(crate) fn inspect_brep_diagnostics(shape: &SolidShape) -> Option<BrepDiagnostics> {
+    let KernelPayload::Occt(handle) = &shape.payload else {
+        return None;
+    };
+    handle.check_diagnostics().ok()
+}
+
+pub(crate) fn inspect_solids(handle: &OcctShapeGuard) -> Result<Vec<NativeSolidSummary>, KernelError> {
+    verify_abi_handshake()?;
+    let count = unsafe { occt_bridge_inspect_solids(handle.id.raw(), 0, std::ptr::null_mut(), 0) };
+    if count < 0 {
+        return Err(ffi_failure("inspect solids count failed").into());
+    }
+    if count == 0 {
+        return Ok(Vec::new());
+    }
+    let mut raw_items = buffer(count as usize, zero_solid_descriptor_raw())?;
+    let got = unsafe {
+        occt_bridge_inspect_solids(handle.id.raw(), 0, raw_items.as_mut_ptr(), count)
+    };
+    if got != count {
+        return Err(ffi_failure("inspect solids fill failed").into());
+    }
+    Ok(raw_items.iter().map(raw_solid_summary).collect())
+}
+
+pub(crate) fn inspect_assembly_interferences(
+    handle: &OcctShapeGuard,
+    min_clearance_mm: f64,
+) -> Result<Vec<AssemblyInterference>, KernelError> {
+    verify_abi_handshake()?;
+    // SAFETY: The guard owns a live handle. A null buffer with zero capacity queries the count.
+    let count = unsafe {
+        occt_bridge_check_assembly_interferences(
+            handle.id.raw(),
+            min_clearance_mm,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    match count {
+        -4 => return Err(KernelError::BackendUnavailable),
+        ..=-1 => return Err(ffi_failure("query assembly interference count").into()),
+        0 => return Ok(Vec::new()),
+        _ => {}
+    }
+    let mut raw_pairs = buffer(
+        count as usize,
+        OcctAssemblyInterferenceRaw {
+            body_a: -1,
+            body_b: -1,
+            kind: 0,
+            _reserved: 0,
+            overlap_volume_mm3: 0.0,
+            clearance_mm: 0.0,
+            name_a: [0; 128],
+            name_b: [0; 128],
+        },
+    )?;
+    // SAFETY: The buffer holds `count` writable entries with the C ABI layout.
+    let got = unsafe {
+        occt_bridge_check_assembly_interferences(
+            handle.id.raw(),
+            min_clearance_mm,
+            raw_pairs.as_mut_ptr(),
+            count,
+        )
+    };
+    if got == -4 {
+        return Err(KernelError::BackendUnavailable);
+    }
+    if got < 0 {
+        return Err(ffi_failure("read assembly interferences").into());
+    }
+    if got != count {
+        return Err(failure(
+            "assembly interference count changed between queries",
+        ));
+    }
+    raw_pairs
+        .iter()
+        .map(|raw| {
+            let kind = match raw.kind {
+                1 => AssemblyInterferenceKind::Overlap,
+                2 => AssemblyInterferenceKind::ClearanceViolation,
+                _ => return Err(failure("unknown assembly interference kind")),
+            };
+            let body_index = |index| {
+                usize::try_from(index)
+                    .map_err(|_| failure("invalid assembly interference body index"))
+            };
+            Ok(AssemblyInterference {
+                body_a: body_index(raw.body_a)?,
+                body_b: body_index(raw.body_b)?,
+                name_a: text(&raw.name_a),
+                name_b: text(&raw.name_b),
+                kind,
+                overlap_volume_mm3: raw.overlap_volume_mm3,
+                clearance_mm: raw.clearance_mm,
+            })
+        })
+        .collect()
+}
+
+pub(crate) fn split_solids_to_steps(
+    handle: &OcctShapeGuard,
+    out_dir: &Path,
+    include_open: bool,
+    max_bodies: Option<usize>,
+) -> Result<(Vec<NativeSolidSummary>, Vec<SplitStepArtifact>), KernelError> {
+    let all_summaries = inspect_solids(handle)?;
+    if all_summaries.is_empty() {
+        return Ok((Vec::new(), Vec::new()));
+    }
+
+    fs::create_dir_all(out_dir).map_err(io_failure)?;
+    let limit = max_bodies.unwrap_or(usize::MAX);
+    let selected: Vec<NativeSolidSummary> = all_summaries
+        .iter()
+        .filter(|summary| include_open || matches!(summary.kind, NativeSolidKind::ClosedSolid))
+        .take(limit)
+        .cloned()
+        .collect();
+    let export_total = selected.len() as i64;
+    let mut exported = Vec::with_capacity(selected.len());
+    for (idx, summary) in selected.into_iter().enumerate() {
+        let seq = idx + 1;
+        let stem = sanitize_split_stem(&summary.part_name, summary.kind);
+        let file_name = format!("{seq:04}_{stem}.stp");
+        let out_path = out_dir.join(&file_name);
+        crate::emit_occt_progress(
+            "split_export",
+            &file_name,
+            (idx as f64) / (export_total.max(1) as f64),
+            idx as i64,
+            export_total,
+        );
+        let solid_idx = i32::try_from(summary.solid_index)
+            .map_err(|_| failure("split solid index exceeds i32 range"))?;
+        let body_raw = unsafe { occt_bridge_extract_solid_handle(handle.id.raw(), solid_idx) };
+        let body_id = ShapeId::new(body_raw, "extract split solid")?;
+        let path_c = path_string(&out_path)?;
+        let product_name = if summary.part_name.trim().is_empty() {
+            format!("body_{seq:04}")
+        } else {
+            summary.part_name.replace('\0', "")
+        };
+        let name_c = CString::new(product_name)
+            .map_err(|_| failure("STEP product name contains NUL"))?;
+        status(
+            unsafe {
+                occt_bridge_export_step_named(body_id.raw(), path_c.as_ptr(), name_c.as_ptr())
+            },
+            "export split STEP",
+        )?;
+        let bytes = fs::metadata(&out_path).map_err(io_failure)?.len();
+        exported.push(SplitStepArtifact {
+            solid: summary,
+            file_name,
+            path: out_path.to_string_lossy().into_owned(),
+            bytes,
+        });
+    }
+    if export_total > 0 {
+        crate::emit_occt_progress("split_export", "done", 1.0, export_total, export_total);
+    }
+    Ok((all_summaries, exported))
+}
+
+pub(crate) fn repair_solids(
+    shape: &SolidShape,
+    handle: &OcctShapeGuard,
+    options: &OcctRepairOptions,
+    span: Span,
+) -> Result<(SolidShape, OcctRepairReport), KernelError> {
+    verify_abi_handshake()?;
+    if !options.sewing_tol_mm.is_finite()
+        || options.sewing_tol_mm < 0.0
+        || !options.max_tol_mm.is_finite()
+        || options.max_tol_mm < 0.0
+    {
+        return Err(failure("repair tolerances must be finite and non-negative"));
+    }
+    let mut raw_report = OcctRepairReportRaw::default();
+    let new_raw = unsafe {
+        occt_bridge_repair_solids(handle.id.raw(), options, &mut raw_report)
+    };
+    let new_root = ShapeId::new(new_raw, "repair solids")?;
+    let parts = component_descriptors(&new_root)?;
+    let repaired = build_shape_with_mode(
+        Arc::new(new_root),
+        &shape.part_name,
+        span,
+        handle.options,
+        parts,
+        handle.brep_only,
+    )?;
+    let report = OcctRepairReport {
+        solids_before: raw_report.solids_before.max(0) as usize,
+        solids_after: raw_report.solids_after.max(0) as usize,
+        open_shells_before: raw_report.open_shells_before.max(0) as usize,
+        open_shells_after: raw_report.open_shells_after.max(0) as usize,
+        free_faces_before: raw_report.free_faces_before.max(0) as usize,
+        free_faces_after: raw_report.free_faces_after.max(0) as usize,
+        free_edges_before: raw_report.free_edges_before.max(0) as usize,
+        free_edges_after: raw_report.free_edges_after.max(0) as usize,
+        non_manifold_edges_before: raw_report.non_manifold_edges_before.max(0) as usize,
+        non_manifold_edges_after: raw_report.non_manifold_edges_after.max(0) as usize,
+        duplicated_shared_faces: raw_report.duplicated_shared_faces.max(0) as usize,
+        synthesized_cap_faces: raw_report.synthesized_cap_faces.max(0) as usize,
+        canonical_faces_converted: raw_report.canonical_faces_converted.max(0) as usize,
+        repaired_watertight: raw_report.repaired_watertight == 1,
+    };
+    Ok((repaired, report))
+}
+
+pub(crate) fn filter_watertight_solids(
+    shape: &SolidShape,
+    handle: &OcctShapeGuard,
+    span: Span,
+) -> Result<SolidShape, KernelError> {
+    verify_abi_handshake()?;
+    let new_raw = unsafe { occt_bridge_filter_watertight_solids(handle.id.raw()) };
+    let new_root = ShapeId::new(new_raw, "filter watertight solids")?;
+    let parts = component_descriptors(&new_root)?;
+    build_shape_with_mode(
+        Arc::new(new_root),
+        &shape.part_name,
+        span,
+        handle.options,
+        parts,
+        handle.brep_only,
+    )
 }
 
 pub(crate) fn through_hole_radii(
@@ -1726,24 +2891,87 @@ pub(crate) fn draft_solid_faces(
     spec: &DraftFacesSpec,
     span: Span,
 ) -> Result<SolidShape, KernelError> {
+    draft_solid_faces_impl(shape, spec, None, span)
+}
+
+pub(crate) fn draft_solid_selected_faces(
+    shape: &SolidShape,
+    spec: &DraftFacesSpec,
+    face_indices: &[usize],
+    span: Span,
+) -> Result<SolidShape, KernelError> {
+    draft_solid_faces_impl(shape, spec, Some(face_indices), span)
+}
+
+fn draft_solid_faces_impl(
+    shape: &SolidShape,
+    spec: &DraftFacesSpec,
+    selected_faces: Option<&[usize]>,
+    span: Span,
+) -> Result<SolidShape, KernelError> {
     // Scale before OCCT normalizes the directions to avoid squaring very large or small components.
     fn scaled_direction(direction: [f64; 3]) -> [f64; 3] {
         let scale = direction.into_iter().map(f64::abs).fold(0.0, f64::max);
         direction.map(|component| component / scale)
     }
 
+    let native_indices = match selected_faces {
+        Some(indices) => {
+            if indices.is_empty() {
+                return Err(failure("draft requires at least one selected face"));
+            }
+            let mut seen = std::collections::BTreeSet::new();
+            let mut mapped = Vec::with_capacity(indices.len());
+            for &idx in indices {
+                let face = shape
+                    .faces
+                    .get(idx)
+                    .ok_or_else(|| failure("draft face index out of range"))?;
+                let native_idx = face_index_of(face).ok_or_else(|| {
+                    failure("selective face draft requires a native OCCT solid with native face IDs")
+                })?;
+                if !seen.insert(native_idx) {
+                    return Err(failure("duplicate draft face index"));
+                }
+                let raw_idx = i32::try_from(native_idx)
+                    .map_err(|_| failure("draft face index out of range"))?;
+                mapped.push(raw_idx);
+            }
+            let _ = i32::try_from(mapped.len())
+                .map_err(|_| failure("too many draft faces selected"))?;
+            Some(mapped)
+        }
+        None => None,
+    };
+
     let pull = scaled_direction(spec.pull_dir);
     let normal = scaled_direction(spec.neutral_normal);
-    edit_freeform_shape(shape, span, "draft faces", |handle| {
+    let operation = if native_indices.is_some() {
+        "draft selected faces"
+    } else {
+        "draft faces"
+    };
+    edit_freeform_shape(shape, span, operation, |handle| {
         // All three pointers refer to live three-element arrays.
         unsafe {
-            occt_bridge_draft_faces(
-                handle,
-                spec.draft_angle_deg,
-                pull.as_ptr(),
-                spec.neutral_origin_mm.as_ptr(),
-                normal.as_ptr(),
-            )
+            match native_indices.as_deref() {
+                Some(indices) => occt_bridge_draft_selected_faces(
+                    handle,
+                    spec.draft_angle_deg,
+                    pull.as_ptr(),
+                    spec.neutral_origin_mm.as_ptr(),
+                    normal.as_ptr(),
+                    indices.as_ptr(),
+                    indices.len() as i32,
+                ),
+                None => occt_bridge_draft_faces(
+                    handle,
+                    spec.draft_angle_deg,
+                    pull.as_ptr(),
+                    spec.neutral_origin_mm.as_ptr(),
+                    normal.as_ptr(),
+                ),
+            }
         }
     })
 }
@@ -1848,6 +3076,605 @@ pub(crate) fn quad_grid_to_bspline_solid(
     )
 }
 
+pub(crate) fn make_sphere(
+    [x, y, z]: [f64; 3],
+    radius_mm: f64,
+    span: Span,
+) -> Result<SolidShape, KernelOperationError> {
+    let raw = unsafe { occt_bridge_make_sphere(x, y, z, radius_mm) };
+    constructed(ShapeId::from_ffi(raw, "sphere")?, "sphere", span)
+}
+
+pub(crate) fn make_torus(
+    [x, y, z]: [f64; 3],
+    [ax, ay, az]: [f64; 3],
+    major_r_mm: f64,
+    minor_r_mm: f64,
+    span: Span,
+) -> Result<SolidShape, KernelOperationError> {
+    let raw = unsafe { occt_bridge_make_torus(x, y, z, ax, ay, az, major_r_mm, minor_r_mm) };
+    constructed(ShapeId::from_ffi(raw, "torus")?, "torus", span)
+}
+
+pub(crate) fn split_solid(
+    target: &SolidShape,
+    tool: &SolidShape,
+    span: Span,
+) -> Result<SolidShape, KernelOperationError> {
+    let tool = exact_geometry_operand(tool, "split tool")?;
+    edit_native_shape(target, span, "split solid", |target| unsafe {
+        occt_bridge_split_solid(target, tool.raw())
+    })
+}
+
+pub(crate) fn section_plane(
+    target: &SolidShape,
+    [ox, oy, oz]: [f64; 3],
+    [nx, ny, nz]: [f64; 3],
+    span: Span,
+) -> Result<SolidShape, KernelOperationError> {
+    let target_id = exact_geometry_operand(target, "section target")?;
+    let raw = unsafe { occt_bridge_section_plane(target_id.raw(), ox, oy, oz, nx, ny, nz) };
+    let id = Arc::new(ShapeId::from_ffi(raw, "plane section")?);
+    Ok(build_shape(
+        id,
+        &target.part_name,
+        span,
+        native_options([target]),
+        vec![],
+    )?)
+}
+
+pub(crate) fn make_half_space(
+    [ox, oy, oz]: [f64; 3],
+    [nx, ny, nz]: [f64; 3],
+    span: Span,
+) -> Result<SolidShape, KernelOperationError> {
+    let raw = unsafe { occt_bridge_make_half_space(ox, oy, oz, nx, ny, nz) };
+    let mut id = ShapeId::from_ffi(raw, "half-space")?;
+    id.is_half_space = true;
+    Ok(build_shape(
+        Arc::new(id),
+        "half-space",
+        span,
+        OcctImportOptions::default(),
+        vec![],
+    )?)
+}
+
+pub(crate) fn shell_faces(
+    target: &SolidShape,
+    thickness_mm: f64,
+    open_face_indices: &[u32],
+    outward: bool,
+    span: Span,
+) -> Result<SolidShape, KernelOperationError> {
+    let count =
+        u32::try_from(open_face_indices.len()).map_err(|_| failure("too many open faces"))?;
+    edit_native_shape(target, span, "shell faces", |target| unsafe {
+        occt_bridge_shell_faces(
+            target,
+            thickness_mm,
+            open_face_indices.as_ptr(),
+            count,
+            i32::from(outward),
+        )
+    })
+}
+
+pub(crate) fn variable_fillet_edges(
+    target: &SolidShape,
+    edge_radii: &[(u32, f64, f64)],
+    span: Span,
+) -> Result<SolidShape, KernelOperationError> {
+    let count = u32::try_from(edge_radii.len()).map_err(|_| failure("too many fillet edges"))?;
+    let mut indices = Vec::with_capacity(edge_radii.len());
+    let mut starts = Vec::with_capacity(edge_radii.len());
+    let mut ends = Vec::with_capacity(edge_radii.len());
+    for &(index, start, end) in edge_radii {
+        indices.push(index);
+        starts.push(start);
+        ends.push(end);
+    }
+    edit_native_shape(target, span, "variable fillet edges", |target| unsafe {
+        occt_bridge_variable_fillet_edges(
+            target,
+            indices.as_ptr(),
+            starts.as_ptr(),
+            ends.as_ptr(),
+            count,
+        )
+    })
+}
+
+fn encode_profile_segments(
+    segments: &[ProfileSegment2D],
+) -> Result<(Vec<OcctProfileSegment2D>, i32), KernelOperationError> {
+    let count = i32::try_from(segments.len()).map_err(|_| failure("too many profile segments"))?;
+    let encoded = segments
+        .iter()
+        .copied()
+        .map(encode_profile_segment)
+        .collect::<Result<_, _>>()?;
+    Ok((encoded, count))
+}
+
+pub(crate) fn revolve_profile(
+    frame: ProfileFrame3D,
+    segments: &[ProfileSegment2D],
+    axis_origin_mm: [f64; 3],
+    axis_dir: [f64; 3],
+    angle_deg: f64,
+    span: Span,
+) -> Result<SolidShape, KernelOperationError> {
+    let (segments, count) = encode_profile_segments(segments)?;
+    let raw = unsafe {
+        occt_bridge_revolve_profile(
+            &frame.into(),
+            segments.as_ptr(),
+            count,
+            axis_origin_mm.as_ptr(),
+            axis_dir.as_ptr(),
+            angle_deg,
+        )
+    };
+    constructed(
+        ShapeId::from_ffi(raw, "profile revolve")?,
+        "profile revolve",
+        span,
+    )
+}
+
+struct EncodedSweepSpine<'a> {
+    curve_kind: i32,
+    points: &'a [[f64; 3]],
+    path_count: i32,
+    closed: i32,
+    has_start_tangent: i32,
+    has_end_tangent: i32,
+    start_tangent: Option<[f64; 3]>,
+    end_tangent: Option<[f64; 3]>,
+}
+
+fn encode_sweep_spine<'a>(
+    spine: &'a SweepSpine3D,
+) -> Result<EncodedSweepSpine<'a>, KernelOperationError> {
+    let (curve_kind, points, closed, start_tangent, end_tangent) = match spine {
+        SweepSpine3D::Polyline { points, closed } => (0, points.as_slice(), *closed, None, None),
+        SweepSpine3D::BSplineInterpolate {
+            points,
+            closed,
+            start_tangent,
+            end_tangent,
+            ..
+        } => (1, points.as_slice(), *closed, *start_tangent, *end_tangent),
+    };
+    if points.len() < 2 {
+        return Err(failure("sweep path requires at least 2 3D points").into());
+    }
+    for point in points {
+        finite_vector(point, "sweep path point")?;
+    }
+    let path_count = i32::try_from(points.len()).map_err(|_| failure("sweep path is too large"))?;
+    let has_start_tangent = match start_tangent {
+        Some(ref tangent) => {
+            finite_vector(tangent, "sweep start tangent")?;
+            1
+        }
+        None => 0,
+    };
+    let has_end_tangent = match end_tangent {
+        Some(ref tangent) => {
+            finite_vector(tangent, "sweep end tangent")?;
+            1
+        }
+        None => 0,
+    };
+    Ok(EncodedSweepSpine {
+        curve_kind,
+        points,
+        path_count,
+        closed: i32::from(closed),
+        has_start_tangent,
+        has_end_tangent,
+        start_tangent,
+        end_tangent,
+    })
+}
+
+pub(crate) fn sweep_profile(
+    frame: ProfileFrame3D,
+    segments: &[ProfileSegment2D],
+    path_xyz: &[[f64; 3]],
+    span: Span,
+) -> Result<SolidShape, KernelOperationError> {
+    let path_count =
+        i32::try_from(path_xyz.len()).map_err(|_| failure("too many sweep path points"))?;
+    let (segments, count) = encode_profile_segments(segments)?;
+    let raw = unsafe {
+        occt_bridge_sweep_profile(
+            &frame.into(),
+            segments.as_ptr(),
+            count,
+            path_xyz.as_flattened().as_ptr(),
+            path_count,
+        )
+    };
+    constructed(
+        ShapeId::from_ffi(raw, "profile sweep")?,
+        "profile sweep",
+        span,
+    )
+}
+
+pub(crate) fn sweep_curve_profile(
+    frame: ProfileFrame3D,
+    segments: &[ProfileSegment2D],
+    spine: &SweepSpine3D,
+    keep_normal: bool,
+    span: Span,
+) -> Result<SolidShape, KernelOperationError> {
+    let (segments, count) = encode_profile_segments(segments)?;
+    let encoded = encode_sweep_spine(spine)?;
+    let start_ptr = encoded
+        .start_tangent
+        .as_ref()
+        .map_or(std::ptr::null(), |v| v.as_ptr());
+    let end_ptr = encoded
+        .end_tangent
+        .as_ref()
+        .map_or(std::ptr::null(), |v| v.as_ptr());
+    let raw = unsafe {
+        occt_bridge_sweep_curve_profile(
+            &frame.into(),
+            segments.as_ptr(),
+            count,
+            encoded.curve_kind,
+            encoded.points.as_flattened().as_ptr(),
+            encoded.path_count,
+            encoded.closed,
+            encoded.has_start_tangent,
+            start_ptr,
+            encoded.has_end_tangent,
+            end_ptr,
+            i32::from(keep_normal),
+        )
+    };
+    constructed(
+        ShapeId::from_ffi(raw, "curve profile sweep")?,
+        "curve profile sweep",
+        span,
+    )
+}
+
+pub(crate) fn loft_profiles(
+    frames: &[ProfileFrame3D],
+    section_segments: &[Vec<ProfileSegment2D>],
+    ruled: bool,
+    span: Span,
+) -> Result<SolidShape, KernelOperationError> {
+    if frames.len() < 2 || frames.len() != section_segments.len() {
+        return Err(failure(
+            "profile loft requires at least two frames and one segment list per frame",
+        )
+        .into());
+    }
+    let section_count =
+        i32::try_from(frames.len()).map_err(|_| failure("too many loft sections"))?;
+    let frames: Vec<_> = frames
+        .iter()
+        .copied()
+        .map(OcctProfileFrame3D::from)
+        .collect();
+    let mut counts = Vec::with_capacity(frames.len());
+    let mut segments = Vec::new();
+    let mut total = 0i32;
+    for section in section_segments {
+        let count = i32::try_from(section.len()).map_err(|_| failure("too many loft segments"))?;
+        total = total
+            .checked_add(count)
+            .ok_or_else(|| failure("too many loft segments"))?;
+        counts.push(count);
+        for &segment in section {
+            segments.push(encode_profile_segment(segment)?);
+        }
+    }
+    let raw = unsafe {
+        occt_bridge_loft_profiles(
+            section_count,
+            frames.as_ptr(),
+            counts.as_ptr(),
+            segments.as_ptr(),
+            total,
+            i32::from(ruled),
+        )
+    };
+    constructed(
+        ShapeId::from_ffi(raw, "profile loft")?,
+        "profile loft",
+        span,
+    )
+}
+
+fn encode_profile_loop_list(
+    loops: &[ProfileLoop2D],
+    encoded_segments: &mut Vec<OcctProfileSegment2D>,
+    loop_segment_counts: &mut Vec<i32>,
+    loop_is_outer: &mut Vec<i32>,
+) -> Result<(), KernelOperationError> {
+    if loops.is_empty() {
+        return Err(failure("profile requires at least one closed loop").into());
+    }
+    for lp in loops {
+        let mut count = 0i32;
+        if !lp.segments.is_empty() {
+            for &seg in &lp.segments {
+                encoded_segments.push(encode_profile_segment(seg)?);
+                count = count
+                    .checked_add(1)
+                    .ok_or_else(|| failure("too many profile segments"))?;
+            }
+        } else if lp.polygon_2d.len() >= 3 {
+            let n = lp.polygon_2d.len();
+            for i in 0..n {
+                let seg = ProfileSegment2D::Line {
+                    start: lp.polygon_2d[i],
+                    end: lp.polygon_2d[(i + 1) % n],
+                };
+                encoded_segments.push(encode_profile_segment(seg)?);
+                count = count
+                    .checked_add(1)
+                    .ok_or_else(|| failure("too many profile segments"))?;
+            }
+        } else {
+            return Err(failure("profile loop has no valid segments").into());
+        }
+        loop_segment_counts.push(count);
+        loop_is_outer.push(i32::from(lp.is_outer));
+    }
+    Ok(())
+}
+
+pub(crate) fn sweep_profile_loops(
+    frame: ProfileFrame3D,
+    loops: &[ProfileLoop2D],
+    path_xyz: &[[f64; 3]],
+    span: Span,
+) -> Result<SolidShape, KernelOperationError> {
+    let path_count =
+        i32::try_from(path_xyz.len()).map_err(|_| failure("too many sweep path points"))?;
+    let mut segments = Vec::new();
+    let mut loop_counts = Vec::with_capacity(loops.len());
+    let mut loop_outer = Vec::with_capacity(loops.len());
+    encode_profile_loop_list(loops, &mut segments, &mut loop_counts, &mut loop_outer)?;
+    let total_segs =
+        i32::try_from(segments.len()).map_err(|_| failure("too many profile segments"))?;
+    let total_loops =
+        i32::try_from(loop_counts.len()).map_err(|_| failure("too many profile loops"))?;
+    let raw = unsafe {
+        occt_bridge_sweep_profile_loops(
+            &frame.into(),
+            segments.as_ptr(),
+            total_segs,
+            loop_counts.as_ptr(),
+            loop_outer.as_ptr(),
+            total_loops,
+            path_xyz.as_flattened().as_ptr(),
+            path_count,
+        )
+    };
+    constructed(
+        ShapeId::from_ffi(raw, "profile sweep loops")?,
+        "profile sweep loops",
+        span,
+    )
+}
+
+pub(crate) fn sweep_curve_profile_loops(
+    frame: ProfileFrame3D,
+    loops: &[ProfileLoop2D],
+    spine: &SweepSpine3D,
+    keep_normal: bool,
+    span: Span,
+) -> Result<SolidShape, KernelOperationError> {
+    let mut segments = Vec::new();
+    let mut loop_counts = Vec::with_capacity(loops.len());
+    let mut loop_outer = Vec::with_capacity(loops.len());
+    encode_profile_loop_list(loops, &mut segments, &mut loop_counts, &mut loop_outer)?;
+    let total_segs =
+        i32::try_from(segments.len()).map_err(|_| failure("too many profile segments"))?;
+    let total_loops =
+        i32::try_from(loop_counts.len()).map_err(|_| failure("too many profile loops"))?;
+    let encoded = encode_sweep_spine(spine)?;
+    let start_ptr = encoded
+        .start_tangent
+        .as_ref()
+        .map_or(std::ptr::null(), |v| v.as_ptr());
+    let end_ptr = encoded
+        .end_tangent
+        .as_ref()
+        .map_or(std::ptr::null(), |v| v.as_ptr());
+    let raw = unsafe {
+        occt_bridge_sweep_curve_profile_loops(
+            &frame.into(),
+            segments.as_ptr(),
+            total_segs,
+            loop_counts.as_ptr(),
+            loop_outer.as_ptr(),
+            total_loops,
+            encoded.curve_kind,
+            encoded.points.as_flattened().as_ptr(),
+            encoded.path_count,
+            encoded.closed,
+            encoded.has_start_tangent,
+            start_ptr,
+            encoded.has_end_tangent,
+            end_ptr,
+            i32::from(keep_normal),
+        )
+    };
+    constructed(
+        ShapeId::from_ffi(raw, "curve profile sweep loops")?,
+        "curve profile sweep loops",
+        span,
+    )
+}
+
+pub(crate) fn loft_profiles_loops(
+    frames: &[ProfileFrame3D],
+    section_loops: &[Vec<ProfileLoop2D>],
+    ruled: bool,
+    span: Span,
+) -> Result<SolidShape, KernelOperationError> {
+    if frames.len() < 2 || frames.len() != section_loops.len() {
+        return Err(failure(
+            "profile loft requires at least two frames and one loop list per frame",
+        )
+        .into());
+    }
+    let section_count =
+        i32::try_from(frames.len()).map_err(|_| failure("too many loft sections"))?;
+    let frames: Vec<_> = frames
+        .iter()
+        .copied()
+        .map(OcctProfileFrame3D::from)
+        .collect();
+    let mut section_loop_counts = Vec::with_capacity(frames.len());
+    let mut loop_counts = Vec::new();
+    let mut loop_outer = Vec::new();
+    let mut segments = Vec::new();
+    for sec in section_loops {
+        let lc = i32::try_from(sec.len()).map_err(|_| failure("too many loft loops"))?;
+        section_loop_counts.push(lc);
+        encode_profile_loop_list(sec, &mut segments, &mut loop_counts, &mut loop_outer)?;
+    }
+    let total_loops =
+        i32::try_from(loop_counts.len()).map_err(|_| failure("too many loft loops"))?;
+    let total_segs =
+        i32::try_from(segments.len()).map_err(|_| failure("too many loft segments"))?;
+    let raw = unsafe {
+        occt_bridge_loft_profiles_loops(
+            section_count,
+            frames.as_ptr(),
+            section_loop_counts.as_ptr(),
+            loop_counts.as_ptr(),
+            loop_outer.as_ptr(),
+            total_loops,
+            segments.as_ptr(),
+            total_segs,
+            i32::from(ruled),
+        )
+    };
+    constructed(
+        ShapeId::from_ffi(raw, "profile loft loops")?,
+        "profile loft loops",
+        span,
+    )
+}
+
+pub(crate) fn sew_bspline_patches(
+    patches: &[QuadGridSurfaceSpec],
+    sewing_tol_mm: f64,
+    make_solid: bool,
+    span: Span,
+) -> Result<SolidShape, KernelOperationError> {
+    crate::freeform::validate_sewing(patches, sewing_tol_mm)?;
+    let count = i32::try_from(patches.len()).map_err(|_| failure("too many B-spline patches"))?;
+    let mut nu = Vec::with_capacity(patches.len());
+    let mut nv = Vec::with_capacity(patches.len());
+    let mut points = Vec::new();
+    for patch in patches {
+        // validate_sewing bounds both dimensions and checks the exact buffer length.
+        nu.push(patch.nu as i32);
+        nv.push(patch.nv as i32);
+        points.extend_from_slice(&patch.xyz_grid);
+    }
+    let raw = unsafe {
+        occt_bridge_sew_quad_grids(
+            count,
+            nu.as_ptr(),
+            nv.as_ptr(),
+            points.as_flattened().as_ptr(),
+            sewing_tol_mm,
+            i32::from(make_solid),
+        )
+    };
+    let id = ShapeId::from_ffi(raw, "sew B-spline patches")?;
+    if make_solid {
+        constructed(id, "sewn B-spline solid", span)
+    } else {
+        Ok(build_shape(
+            Arc::new(id),
+            "sewn B-spline patches",
+            span,
+            OcctImportOptions::default(),
+            vec![],
+        )?)
+    }
+}
+
+fn exact_geometry_operand(
+    shape: &SolidShape,
+    name: &str,
+) -> Result<Arc<ShapeId>, KernelOperationError> {
+    if let KernelPayload::Occt(handle) = &shape.payload
+        && handle.metrics.edge_count > 0
+    {
+        return Ok(handle.id.clone());
+    }
+    native_operand(shape)?
+        .ok_or_else(|| failure(&format!("{name} requires nonempty geometry")).into())
+}
+
+pub(crate) fn distance_extrema(
+    a: &SolidShape,
+    b: &SolidShape,
+) -> Result<ExactDistanceExtrema, KernelOperationError> {
+    let a = exact_geometry_operand(a, "first distance operand")?;
+    let b = exact_geometry_operand(b, "second distance operand")?;
+    let mut out = OcctDistanceExtremaResult::default();
+    ffi_status(
+        unsafe { occt_bridge_distance_extrema(a.raw(), b.raw(), &mut out) },
+        "distance extrema",
+    )?;
+    Ok(ExactDistanceExtrema {
+        min_distance_mm: out.min_distance_mm,
+        witness_a_mm: out.witness_a,
+        witness_b_mm: out.witness_b,
+        intersects: out.intersects != 0,
+        penetration_volume_mm3: out.penetration_volume_mm3,
+    })
+}
+
+pub(crate) fn last_operation_history(result: &SolidShape) -> Option<KernelFaceHistory> {
+    let KernelPayload::Occt(handle) = &result.payload else {
+        return None;
+    };
+    let mut json = vec![0u8; 4096];
+    let max_cap = i32::MAX as usize + 1;
+    loop {
+        let status = unsafe {
+            occt_bridge_get_last_history(
+                handle.raw_handle(),
+                json.as_mut_ptr().cast(),
+                json.len() as u32,
+            )
+        };
+        if let Ok(len) = usize::try_from(status) {
+            return KernelFaceHistory::from_bridge_json(json.get(..len)?);
+        }
+        // Missing history uses the same return code as an undersized buffer.
+        // Only retry the latter, and consume the diagnostic without publishing it.
+        let err = take_bridge_error()?;
+        if err.message != "History output buffer is too small" || json.len() == max_cap {
+            return None;
+        }
+        let cap = json.len().saturating_mul(2).min(max_cap);
+        json.try_reserve_exact(cap - json.len()).ok()?;
+        json.resize(cap, 0);
+    }
+}
+
 type NativeBoolean = unsafe extern "C" fn(u64, u64) -> u64;
 
 fn apply(
@@ -1944,25 +3771,33 @@ pub(crate) fn boolean_union(
     name: &str,
 ) -> Result<SolidShape, KernelOperationError> {
     let options = native_options(&shapes);
-    let mut operands = shapes.iter().enumerate().filter_map(|(i, shape)| {
-        native_operand(shape)
-            .transpose()
-            .map(|id| id.map(|id| (i, id)))
-    });
-    let Some((i, mut id)) = operands.next().transpose()? else {
-        return Ok(SolidShape::empty(name));
+    let operands: Vec<_> = shapes
+        .iter()
+        .enumerate()
+        .filter_map(|(i, shape)| {
+            native_operand(shape)
+                .transpose()
+                .map(|id| id.map(|id| (i, id)))
+        })
+        .collect::<Result<_, _>>()?;
+    let id = match operands.as_slice() {
+        [] => return Ok(SolidShape::empty(name)),
+        [(i, _)] => {
+            let mut solid = shapes.swap_remove(*i);
+            solid.part_name = name.into();
+            return Ok(solid);
+        }
+        [(_, a), (_, b)] => apply(occt_bridge_boolean_union, a, b)?,
+        _ => {
+            let handles: Vec<_> = operands.iter().map(|(_, id)| id.raw()).collect();
+            let count = i32::try_from(handles.len())
+                .map_err(|_| failure("boolean union operand count exceeds ABI limit"))?;
+            // SAFETY: `handles` contains `count` live native handles owned by `operands`.
+            let raw = unsafe { occt_bridge_boolean_union_many(handles.as_ptr(), count) };
+            Arc::new(ShapeId::from_ffi(raw, "boolean union many")?)
+        }
     };
-    if let Some(other) = operands.next() {
-        id = apply(occt_bridge_boolean_union, &id, &other?.1)?;
-    } else {
-        let mut solid = shapes.swap_remove(i);
-        solid.part_name = name.into();
-        return Ok(solid);
-    }
-    for other in operands {
-        id = apply(occt_bridge_boolean_union, &id, &other?.1)?;
-    }
-    let span = first_span(&shapes[i]);
+    let span = first_span(&shapes[operands[0].0]);
     let mut result = build_boolean(id, name, span, options)?;
     propagate_face_tags(&mut result, shapes.iter().flat_map(|shape| &shape.faces));
     result
@@ -1976,19 +3811,29 @@ pub(crate) fn boolean_subtract(
     tools: Vec<SolidShape>,
 ) -> Result<SolidShape, KernelOperationError> {
     let options = native_options(std::iter::once(&base).chain(&tools));
-    let Some(mut id) = native_operand(&base)? else {
+    let Some(base_id) = native_operand(&base)? else {
         return Ok(base);
     };
-    let mut changed = false;
+    let mut tool_ids = Vec::with_capacity(tools.len());
     for tool in &tools {
-        if let Some(tool) = native_operand(tool)? {
-            id = apply(occt_bridge_boolean_cut, &id, &tool)?;
-            changed = true;
+        if let Some(tool_id) = native_operand(tool)? {
+            tool_ids.push(tool_id);
         }
     }
-    if !changed {
+    if tool_ids.is_empty() {
         return Ok(base);
     }
+    let id = if tool_ids.len() == 1 {
+        apply(occt_bridge_boolean_cut, &base_id, &tool_ids[0])?
+    } else {
+        let handles: Vec<u64> = tool_ids.iter().map(|tool_id| tool_id.raw()).collect();
+        let count = i32::try_from(handles.len())
+            .map_err(|_| failure("boolean subtract tool count exceeds ABI limit"))?;
+        std::sync::Arc::new(ShapeId::from_ffi(
+            unsafe { occt_bridge_boolean_cut_many(base_id.raw(), handles.as_ptr(), count) },
+            "boolean cut many",
+        )?)
+    };
     let mut result = build_boolean(id, &base.part_name, first_span(&base), options)?;
     propagate_face_tags(
         &mut result,
@@ -2164,6 +4009,65 @@ fn constructed(id: ShapeId, name: &str, span: Span) -> Result<SolidShape, Kernel
     }
 }
 
+fn encode_profile_segment(
+    segment: ProfileSegment2D,
+) -> Result<OcctProfileSegment2D, KernelOperationError> {
+    Ok(match segment {
+        ProfileSegment2D::Line { start, end } => {
+            finite_vector(&start, "profile line start")?;
+            finite_vector(&end, "profile line end")?;
+            OcctProfileSegment2D {
+                kind: 0,
+                reserved: 0,
+                u0: start[0],
+                v0: start[1],
+                u1: end[0],
+                v1: end[1],
+                u_mid: 0.0,
+                v_mid: 0.0,
+            }
+        }
+        ProfileSegment2D::Arc { start, mid, end } => {
+            finite_vector(&start, "profile arc start")?;
+            finite_vector(&mid, "profile arc mid")?;
+            finite_vector(&end, "profile arc end")?;
+            OcctProfileSegment2D {
+                kind: 1,
+                reserved: 0,
+                u0: start[0],
+                v0: start[1],
+                u1: end[0],
+                v1: end[1],
+                u_mid: mid[0],
+                v_mid: mid[1],
+            }
+        }
+        ProfileSegment2D::Circle {
+            center,
+            radius,
+            ccw,
+        } => {
+            finite_vector(&center, "profile circle center")?;
+            if !radius.is_finite() || radius <= 1e-7 {
+                return Err(failure(&format!(
+                    "profile circle radius must be finite and > 1e-7 mm (got {radius})"
+                ))
+                .into());
+            }
+            OcctProfileSegment2D {
+                kind: 2,
+                reserved: 0,
+                u0: center[0],
+                v0: center[1],
+                u1: radius,
+                v1: if ccw { 1.0 } else { -1.0 },
+                u_mid: 0.0,
+                v_mid: 0.0,
+            }
+        }
+    })
+}
+
 fn finite_vector(values: &[f64], what: &str) -> Result<(), KernelOperationError> {
     if values.iter().all(|value| value.is_finite()) {
         Ok(())
@@ -2214,6 +4118,21 @@ pub(crate) fn make_cylinder(
     constructed(id, "cylinder", span)
 }
 
+pub(crate) fn make_cone_axis(
+    d1: f64,
+    d2: f64,
+    height: f64,
+    origin: [f64; 3],
+    axis: [f64; 3],
+    span: Span,
+) -> Result<SolidShape, KernelOperationError> {
+    let id = ShapeId::from_ffi(
+        unsafe { occt_bridge_make_cone_axis(d1, d2, height, origin.as_ptr(), axis.as_ptr()) },
+        "make cone",
+    )?;
+    constructed(id, "cone", span)
+}
+
 /// Native prism of a sketch polygon. Non-symmetric extrusions run from the
 /// sketch plane along the signed `height`; symmetric ones span `±height/2`.
 pub(crate) fn extrude(
@@ -2239,6 +4158,100 @@ pub(crate) fn extrude(
         "extrude polygon",
     )?;
     constructed(id, "extrude", span)
+}
+
+/// Native exact multi-loop prism of planar closed contours formed from lines,
+/// 3-point circular arcs, and full circles with nested inner cavities.
+pub(crate) fn extrude_profile(
+    plane: SketchPlane,
+    offset_mm: f64,
+    loops: &[ProfileLoop2D],
+    height: f64,
+    symmetric: bool,
+    span: Span,
+) -> Result<SolidShape, KernelOperationError> {
+    if !offset_mm.is_finite() || !height.is_finite() || height.abs() <= 1e-9 {
+        return Err(failure(&format!(
+            "extrude_profile requires finite offset ({offset_mm}) and non-zero height ({height})"
+        ))
+        .into());
+    }
+    if loops.is_empty() {
+        return Err(failure("extrude_profile requires at least one closed loop").into());
+    }
+
+    let mut flat_segments = Vec::new();
+    let mut loop_counts = Vec::with_capacity(loops.len());
+    let mut loop_outers = Vec::with_capacity(loops.len());
+    let mut has_outer = false;
+
+    for loop_spec in loops {
+        if loop_spec.is_outer {
+            has_outer = true;
+        }
+        let start_len = flat_segments.len();
+        if !loop_spec.segments.is_empty() {
+            for &segment in &loop_spec.segments {
+                flat_segments.push(encode_profile_segment(segment)?);
+            }
+        } else {
+            let mut poly = loop_spec.polygon_2d.as_slice();
+            if poly.len() > 3
+                && (poly[0][0] - poly[poly.len() - 1][0]).abs() <= 1e-9
+                && (poly[0][1] - poly[poly.len() - 1][1]).abs() <= 1e-9
+            {
+                poly = &poly[..poly.len() - 1];
+            }
+            if poly.len() < 3 {
+                return Err(failure("profile loop polygon requires at least 3 distinct vertices").into());
+            }
+            for i in 0..poly.len() {
+                let start = poly[i];
+                let end = poly[(i + 1) % poly.len()];
+                finite_vector(&start, "profile polygon vertex")?;
+                flat_segments.push(OcctProfileSegment2D {
+                    kind: 0,
+                    reserved: 0,
+                    u0: start[0],
+                    v0: start[1],
+                    u1: end[0],
+                    v1: end[1],
+                    u_mid: 0.0,
+                    v_mid: 0.0,
+                });
+            }
+        }
+        let seg_count = i32::try_from(flat_segments.len() - start_len)
+            .map_err(|_| failure("profile loop segment count exceeds i32"))?;
+        loop_counts.push(seg_count);
+        loop_outers.push(i32::from(loop_spec.is_outer));
+    }
+
+    if !has_outer {
+        return Err(failure("extrude_profile requires at least one outer loop").into());
+    }
+    let total_segments = i32::try_from(flat_segments.len())
+        .map_err(|_| failure("total profile segment count exceeds i32"))?;
+    let loop_count = i32::try_from(loops.len())
+        .map_err(|_| failure("profile loop count exceeds i32"))?;
+
+    let id = ShapeId::from_ffi(
+        unsafe {
+            occt_bridge_extrude_profile(
+                sketch_plane_to_occt_code(plane),
+                flat_segments.as_ptr(),
+                total_segments,
+                loop_counts.as_ptr(),
+                loop_outers.as_ptr(),
+                loop_count,
+                offset_mm,
+                height,
+                i32::from(symmetric),
+            )
+        },
+        "extrude profile",
+    )?;
+    constructed(id, "extrude_profile", span)
 }
 
 /// Native revolution of a sketch polygon about `axis` through the world origin.
@@ -2299,6 +4312,85 @@ pub(crate) fn sweep(
         edge_id: "sweep_spine".to_string(),
         curve_type: CurveType::Polyline,
         polyline: path.as_flattened().to_vec(),
+        provenance_tags: Vec::new(),
+        component_id: None,
+        ast_span: span,
+    });
+    Ok(solid)
+}
+
+/// Native curve sweep of a closed 2D polygon along a 3D spine (`Polyline` or `BSplineInterpolate`).
+pub(crate) fn sweep_curve_polygon(
+    profile: &[[f64; 2]],
+    spine: &SweepSpine3D,
+    keep_normal: bool,
+    span: Span,
+) -> Result<SolidShape, KernelOperationError> {
+    let (data, count) = polygon_data(profile)?;
+    if count < 3 {
+        return Err(failure("sweep profile requires at least 3 vertices").into());
+    }
+    let encoded = encode_sweep_spine(spine)?;
+    let start_ptr = encoded
+        .start_tangent
+        .as_ref()
+        .map_or(std::ptr::null(), |v| v.as_ptr());
+    let end_ptr = encoded
+        .end_tangent
+        .as_ref()
+        .map_or(std::ptr::null(), |v| v.as_ptr());
+    let id = ShapeId::from_ffi(
+        unsafe {
+            occt_bridge_sweep_curve_polygon(
+                data.as_ptr(),
+                count,
+                encoded.curve_kind,
+                encoded.points.as_flattened().as_ptr(),
+                encoded.path_count,
+                encoded.closed,
+                encoded.has_start_tangent,
+                start_ptr,
+                encoded.has_end_tangent,
+                end_ptr,
+                i32::from(keep_normal),
+            )
+        },
+        "sweep curve polygon",
+    )?;
+    let mut solid = constructed(id, "sweep", span)?;
+    let (curve_type, polyline) = match spine {
+        SweepSpine3D::Polyline { points, closed } => {
+            let mut poly = points.as_flattened().to_vec();
+            if *closed && points.first() != points.last()
+                && let Some(first) = points.first()
+            {
+                poly.extend_from_slice(first);
+            }
+            (CurveType::Polyline, poly)
+        }
+        SweepSpine3D::BSplineInterpolate {
+            points,
+            closed,
+            start_tangent,
+            end_tangent,
+            samples_per_span,
+        } => {
+            let poly = cad_math::BSpline3D::interpolate(points, *closed, *start_tangent, *end_tangent)
+                .map(|curve| {
+                    curve
+                        .sample(*samples_per_span)
+                        .into_iter()
+                        .flatten()
+                        .collect()
+                })
+                .unwrap_or_else(|_| points.as_flattened().to_vec());
+            (CurveType::Bspline, poly)
+        }
+    };
+    solid.edges.push(BRepEdge {
+        edge_id: "sweep_spine".to_string(),
+        curve_type,
+        polyline,
         provenance_tags: Vec::new(),
         component_id: None,
         ast_span: span,
@@ -2543,6 +4635,41 @@ impl DressUpKind {
     }
 }
 
+fn collect_dressup_edge_indices(
+    shape: &SolidShape,
+    name: &str,
+    edges: &[usize],
+) -> Result<(Vec<i32>, i32), KernelOperationError> {
+    if !matches!(shape.payload, KernelPayload::Occt(_)) {
+        return Err(failure(&format!(
+            "{name} by edge index requires a native solid whose topology defines the indices"
+        ))
+        .into());
+    }
+    let indices = edges
+        .iter()
+        .map(|&edge| i32::try_from(edge))
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|_| failure(&format!("{name} edge index out of range")))?;
+    let count =
+        i32::try_from(indices.len()).map_err(|_| failure(&format!("too many {name} edges")))?;
+    if count == 0 {
+        return Err(failure(&format!("{name} requires at least one edge")).into());
+    }
+    Ok((indices, count))
+}
+
+fn finalize_dressup(
+    id: Arc<ShapeId>,
+    shape: &SolidShape,
+    span: Span,
+) -> Result<SolidShape, KernelOperationError> {
+    let mut result = build_boolean(id, &shape.part_name, span, native_options([shape]))?;
+    propagate_face_tags(&mut result, shape.faces.iter());
+    result.pmi.clone_from(&shape.pmi);
+    Ok(result)
+}
+
 /// Dress up all sharp edges (`edges == None`) or exactly the listed zero-based
 /// native edge indices (as reported by `topology::extract` for this shape).
 /// Fails instead of returning the unmodified input.
@@ -2559,59 +4686,120 @@ pub(crate) fn dress_up(
             "{name} requires a finite positive size in mm (got {size_mm})"
         )));
     }
-    if edges.is_some() && !matches!(shape.payload, KernelPayload::Occt(_)) {
-        return Err(failure(&format!(
-            "{name} by edge index requires a native solid whose topology defines the indices"
-        )));
-    }
+    let edge_buf = match edges {
+        None => None,
+        Some(slice) => Some(collect_dressup_edge_indices(shape, name, slice)?),
+    };
     let operand = native_operand(shape)?
         .ok_or_else(|| failure(&format!("{name} requires a nonempty solid")))?;
-    let raw = match edges {
+    let raw = match &edge_buf {
         None => unsafe {
             match kind {
                 DressUpKind::Fillet => occt_bridge_fillet_all(operand.raw(), size_mm),
                 DressUpKind::Chamfer => occt_bridge_chamfer_all(operand.raw(), size_mm),
             }
         },
-        Some(edges) => {
-            let indices = edges
-                .iter()
-                .map(|&edge| i32::try_from(edge))
-                .collect::<Result<Vec<_>, _>>()
-                .map_err(|_| failure(&format!("{name} edge index out of range")))?;
-            let count = i32::try_from(indices.len())
-                .map_err(|_| failure(&format!("too many {name} edges")))?;
-            if count == 0 {
-                return Err(failure(&format!("{name} requires at least one edge")));
-            }
-            // `indices` holds `count` initialized values and outlives the call.
-            unsafe {
-                match kind {
-                    DressUpKind::Fillet => {
-                        occt_bridge_fillet_edges(operand.raw(), size_mm, indices.as_ptr(), count)
-                    }
-                    DressUpKind::Chamfer => {
-                        occt_bridge_chamfer_edges(operand.raw(), size_mm, indices.as_ptr(), count)
-                    }
+        Some((indices, count)) => unsafe {
+            match kind {
+                DressUpKind::Fillet => {
+                    occt_bridge_fillet_edges(operand.raw(), size_mm, indices.as_ptr(), *count)
+                }
+                DressUpKind::Chamfer => {
+                    occt_bridge_chamfer_edges(operand.raw(), size_mm, indices.as_ptr(), *count)
                 }
             }
-        }
+        },
     };
     let id = Arc::new(ShapeId::new(
         raw,
         &format!("{name} of {size_mm} mm could not produce a valid closed solid"),
     )?);
-    let mut result = build_boolean(id, &shape.part_name, span, native_options([shape]))?;
-    propagate_face_tags(&mut result, shape.faces.iter());
-    result.pmi.clone_from(&shape.pmi);
-    Ok(result)
+    finalize_dressup(id, shape, span).map_err(Into::into)
+}
+
+/// Apply an asymmetric chamfer (`mode = 0`: two distances `d1 x d2`, `mode = 1`:
+/// distance + angle `d1 x angle_deg`) to all sharp edges (`edges == None`) or
+/// the listed zero-based native edge indices.
+pub(crate) fn chamfer_edges_asymmetric_on_face(
+    shape: &SolidShape,
+    d1: f64,
+    d2_or_angle_deg: f64,
+    is_distance_angle: bool,
+    edges: Option<&[usize]>,
+    ref_face_normal: Option<[f64; 3]>,
+    span: Span,
+) -> Result<SolidShape, KernelOperationError> {
+    if !d1.is_finite() || d1 <= 0.0 {
+        return Err(failure(&format!(
+            "asymmetric chamfer requires a finite positive distance d1 in mm (got {d1})"
+        ))
+        .into());
+    }
+    let mode = if is_distance_angle {
+        if !d2_or_angle_deg.is_finite() || d2_or_angle_deg <= 0.0 || d2_or_angle_deg >= 90.0 {
+            return Err(failure(&format!(
+                "chamfer angle must be finite and strictly between 0 and 90 degrees (got {d2_or_angle_deg})"
+            ))
+            .into());
+        }
+        1
+    } else {
+        if !d2_or_angle_deg.is_finite() || d2_or_angle_deg <= 0.0 {
+            return Err(failure(&format!(
+                "asymmetric chamfer requires a finite positive distance d2 in mm (got {d2_or_angle_deg})"
+            ))
+            .into());
+        }
+        0
+    };
+    let edge_buf = match edges {
+        None => None,
+        Some(slice) => Some(collect_dressup_edge_indices(shape, "chamfer", slice)?),
+    };
+    let operand = native_operand(shape)?
+        .ok_or_else(|| failure("chamfer requires a nonempty solid"))?;
+    let (ptr, count) = match &edge_buf {
+        None => (std::ptr::null(), 0),
+        Some((indices, count)) => (indices.as_ptr(), *count),
+    };
+    let raw = unsafe {
+        occt_bridge_chamfer_edges_asymmetric_on_face(
+            operand.raw(),
+            d1,
+            d2_or_angle_deg,
+            mode,
+            ptr,
+            count,
+            ref_face_normal
+                .as_ref()
+                .map_or(std::ptr::null(), |normal| normal.as_ptr()),
+        )
+    };
+    let id = Arc::new(ShapeId::from_ffi(
+        raw,
+        "asymmetric chamfer could not produce a valid closed solid",
+    )?);
+    finalize_dressup(id, shape, span)
 }
 
 /// Hollow a solid inward with one opening face selected by its outward normal.
+#[allow(dead_code)]
 pub(crate) fn shell_open_normals(
     shape: &SolidShape,
     thickness_mm: f64,
     open_normals: &[[f64; 3]],
+    span: Span,
+) -> Result<SolidShape, KernelError> {
+    shell_open_normals_directed(shape, thickness_mm, open_normals, true, span)
+}
+
+/// Shell a solid inward (`inward == true`) or outward (`inward == false`) with
+/// one opening face selected by its outward normal.
+pub(crate) fn shell_open_normals_directed(
+    shape: &SolidShape,
+    thickness_mm: f64,
+    open_normals: &[[f64; 3]],
+    inward: bool,
     span: Span,
 ) -> Result<SolidShape, KernelError> {
     let normal = match open_normals {
@@ -2627,17 +4815,15 @@ pub(crate) fn shell_open_normals(
         native_operand(shape)?.ok_or_else(|| failure("shell requires a nonempty solid"))?;
     let [nx, ny, nz] = crate::validate_occt_bridge_shell_params(operand.raw(), thickness_mm, normal)
         .map_err(KernelError::OperationFailed)?;
-    let raw = unsafe { occt_bridge_shell(operand.raw(), thickness_mm, nx, ny, nz) };
+    let outward = if inward { 0 } else { 1 };
+    let raw = unsafe { occt_bridge_shell_directed(operand.raw(), thickness_mm, nx, ny, nz, outward) };
     let id = Arc::new(ShapeId::new(
         raw,
         &format!(
             "shell of {thickness_mm} mm could not produce a valid closed solid (opening normal must match a face)"
         ),
     )?);
-    let mut result = build_boolean(id, &shape.part_name, span, native_options([shape]))?;
-    propagate_face_tags(&mut result, shape.faces.iter());
-    result.pmi.clone_from(&shape.pmi);
-    Ok(result)
+    finalize_dressup(id, shape, span).map_err(Into::into)
 }
 
 /// Export the exact native B-Rep (lifting exact analytic constructions first).
@@ -2649,63 +4835,105 @@ pub(crate) fn export_native_step(shape: &SolidShape) -> Result<String, KernelErr
     }
 }
 
-/// Collect the exact shapes of a grouping `csg` (an assembly): nested unions
-/// whose leaves are native nodes, optionally under rigid placements. Returns
-/// `None` when any leaf is not native, so callers never substitute geometry.
-fn native_group_ids(csg: &CsgNode) -> Result<Option<Vec<Arc<ShapeId>>>, KernelError> {
-    fn collect(csg: &CsgNode, out: &mut Vec<Arc<ShapeId>>) -> Result<bool, KernelError> {
+pub(crate) struct NativeGroupMember {
+    id: Arc<ShapeId>,
+    source_watertight: bool,
+}
+
+/// Owns a temporary, unfused compound for exact projection.
+pub(crate) fn make_compound(members: &[NativeGroupMember]) -> Result<OcctShapeGuard, KernelError> {
+    verify_abi_handshake()?;
+    let count = i32::try_from(members.len()).map_err(|_| failure("too many compound members"))?;
+    let handles: Vec<_> = members.iter().map(|member| member.id.raw()).collect();
+    let raw = unsafe { occt_bridge_make_compound(handles.as_ptr(), count) };
+    Ok(OcctShapeGuard {
+        id: Arc::new(ShapeId::new(raw, "make_compound")?),
+        metrics: OcctBridgeMetrics::default(),
+        options: OcctImportOptions::default(),
+        components: Vec::new(),
+        brep_only: true,
+    })
+}
+
+/// Collect native assembly members, lifting exact analytic members to OCCT.
+pub(crate) fn native_group_ids(
+    csg: &CsgNode,
+) -> Result<Option<Vec<NativeGroupMember>>, KernelError> {
+    if !is_native_group(csg) {
+        return Ok(None);
+    }
+    fn collect(csg: &CsgNode, out: &mut Vec<NativeGroupMember>) -> Result<bool, KernelError> {
+        if crate::is_liftable_exact_csg(csg) {
+            let Some(id) = lift_analytic_to_occt(csg)? else {
+                return Ok(false);
+            };
+            out.push(NativeGroupMember {
+                id,
+                source_watertight: true,
+            });
+            return Ok(true);
+        }
         match csg {
-            CsgNode::Occt {
-                native: Some(guard),
-                ..
-            } if guard.metrics.face_count > 0 => {
-                out.push(guard.id.clone());
-                Ok(true)
-            }
-            CsgNode::Union(items) if !items.is_empty() => {
+            CsgNode::Occt { native: Some(guard), .. } => out.push(NativeGroupMember {
+                id: guard.id.clone(),
+                source_watertight: guard.is_watertight(),
+            }),
+            CsgNode::Union(items) => {
                 for item in items {
                     if !collect(item, out)? {
                         return Ok(false);
                     }
                 }
-                Ok(true)
             }
-            CsgNode::Transform { child, fwd, .. } => place(child, *fwd, out),
-            CsgNode::Reflect { child, plane } => place(child, Mat4::reflect(*plane), out),
-            _ => Ok(false),
-        }
-    }
-    fn place(child: &CsgNode, matrix: Mat4, out: &mut Vec<Arc<ShapeId>>) -> Result<bool, KernelError> {
-        let mut inner = Vec::new();
-        if !collect(child, &mut inner)? {
-            return Ok(false);
-        }
-        for id in inner {
-            out.push(Arc::new(id.transformed(matrix)?));
+            CsgNode::Transform { child, fwd, .. } => return place(child, *fwd, out),
+            CsgNode::Reflect { child, plane } => return place(child, Mat4::reflect(*plane), out),
+            _ => return Ok(false),
         }
         Ok(true)
     }
-    let mut ids = Vec::new();
-    Ok(collect(csg, &mut ids)?.then_some(ids))
+    fn place(
+        child: &CsgNode,
+        matrix: Mat4,
+        out: &mut Vec<NativeGroupMember>,
+    ) -> Result<bool, KernelError> {
+        let start = out.len();
+        if !collect(child, out)? {
+            return Ok(false);
+        }
+        for member in &mut out[start..] {
+            member.id = Arc::new(member.id.transformed(matrix)?);
+        }
+        Ok(true)
+    }
+    let mut members = Vec::new();
+    Ok(collect(csg, &mut members)?.then_some(members))
 }
 
-/// Whether `csg` groups only native solids (see [`native_group_ids`]).
+/// A native group contains at least one native B-Rep and only exact members.
 pub(crate) fn is_native_group(csg: &CsgNode) -> bool {
-    match csg {
-        CsgNode::Occt {
-            native: Some(guard),
-            ..
-        } => guard.metrics.face_count > 0,
-        CsgNode::Union(items) => !items.is_empty() && items.iter().all(is_native_group),
-        CsgNode::Transform { child, .. } | CsgNode::Reflect { child, .. } => is_native_group(child),
-        _ => false,
+    // None indicates an unsupported member. The bool records native presence.
+    fn has_native_member(csg: &CsgNode) -> Option<bool> {
+        match csg {
+            CsgNode::Occt { native: Some(guard), .. } if guard.metrics.face_count > 0 => Some(true),
+            CsgNode::Empty => None,
+            CsgNode::Union(items) if items.is_empty() => None,
+            CsgNode::Union(items) => items.iter().try_fold(false, |has_native, item| {
+                Some(has_native_member(item)? || has_native)
+            }),
+            CsgNode::Transform { child, .. } | CsgNode::Reflect { child, .. } => {
+                has_native_member(child)
+            }
+            _ if crate::is_liftable_exact_csg(csg) => Some(false),
+            _ => None,
+        }
     }
+    has_native_member(csg) == Some(true)
 }
 
 /// Exact checks of every grouped native solid, aggregated like an assembly:
 /// each member must be watertight; volumes, areas and counts are summed.
 pub(crate) fn native_group_report(shape: &SolidShape) -> Result<CheckReport, KernelError> {
-    let ids = native_group_ids(&shape.csg)?
+    let members = native_group_ids(&shape.csg)?
         .ok_or_else(|| failure("assembly contains a non-native member"))?;
     let mut report = CheckReport {
         watertight: true,
@@ -2717,13 +4945,16 @@ pub(crate) fn native_group_report(shape: &SolidShape) -> Result<CheckReport, Ker
         open_edge_count: 0,
         issues: Vec::new(),
     };
-    for (index, id) in ids.iter().enumerate() {
+    for (index, member) in members.iter().enumerate() {
+        let id = &member.id;
         let metrics = id.metrics()?;
-        if metrics.watertight != 1 {
+        if !member.source_watertight || metrics.watertight != 1 {
             report.watertight = false;
-            report
-                .issues
-                .push(format!("member {index}: {}", KernelError::OpenShell));
+            report.issues.extend(
+                id.invalid_brep_issues()
+                    .into_iter()
+                    .map(|issue| format!("member {index}: {issue}")),
+            );
         }
         report.volume_mm3 += metrics.volume_mm3;
         report.bbox_mm = report.bbox_mm.union(BBox3 {
@@ -2736,26 +4967,110 @@ pub(crate) fn native_group_report(shape: &SolidShape) -> Result<CheckReport, Ker
     Ok(report)
 }
 
+pub(crate) fn export_solid_step_xcaf(
+    path: &Path,
+    shape: &SolidShape,
+    assembly_name: &str,
+    pmi_items: &[crate::xcaf::XcafPmiItem],
+) -> Result<(), KernelOperationError> {
+    use crate::xcaf::{XcafNativePart, export_native_parts_step_xcaf};
+
+    verify_abi_handshake()?;
+    let mut members = Vec::new();
+    if let KernelPayload::Occt(handle) = &shape.payload
+        && !handle.components.is_empty()
+    {
+        for component in &handle.components {
+            let name = if component.name.is_empty() {
+                &component.id
+            } else {
+                &component.name
+            };
+            // XCAF placements must preserve orientation. Bake reflected placements
+            // into the shape, as the existing native component reader does.
+            let (id, matrix) = if component.matrix.linear_determinant() < 0.0 {
+                (Arc::new(component.placed_shape()?), None)
+            } else {
+                let matrix = std::array::from_fn(|i| component.matrix.m[i % 4][i / 4]);
+                (component.shape.clone(), Some(matrix))
+            };
+            members.push((name.clone(), component.id.as_str(), id, matrix));
+        }
+    } else if matches!(shape.payload, KernelPayload::Analytic)
+        && let Some(group) = native_group_ids(&shape.csg)?
+    {
+        for (index, member) in group.into_iter().enumerate() {
+            let (name, part_name) = match shape.components.get(index) {
+                Some(meta) => (meta.component_id.clone(), meta.part_name.as_str()),
+                None => (
+                    format!("{}_{index}", shape.part_name),
+                    shape.part_name.as_str(),
+                ),
+            };
+            members.push((name, part_name, member.id, None));
+        }
+    } else {
+        let id = native_operand(shape)?
+            .ok_or_else(|| failure("cannot export an empty solid as STEP XCAF"))?;
+        let name = if shape.part_name.is_empty() {
+            "part"
+        } else {
+            &shape.part_name
+        };
+        members.push((name.to_owned(), name, id, None));
+    }
+
+    // `members` keeps each handle alive during the synchronous native export.
+    let parts: Vec<_> = members
+        .iter()
+        .map(|(name, part_name, id, matrix)| XcafNativePart {
+            name,
+            shape_handle: id.raw(),
+            color_rgba: cad_stdlib::component_step_color_rgba(name, part_name),
+            transform_col_major: *matrix,
+        })
+        .collect();
+    export_native_parts_step_xcaf(path, assembly_name, &parts, pmi_items)
+}
+
 /// Export a group of native solids as one AP242 assembly through OCCT XCAF.
-/// Component products are named after `shape.components` when they match.
+/// Component products are named after `shape.components` when they match, and
+/// assigned deterministic per-component surface colors from `cad_stdlib`.
 pub(crate) fn export_native_group_step(shape: &SolidShape) -> Result<String, KernelOperationError> {
-    let ids = native_group_ids(&shape.csg)?.ok_or_else(|| {
+    if !shape.exact_brep {
+        return Err(failure("native assembly STEP export requires exact B-Rep geometry").into());
+    }
+    let members = native_group_ids(&shape.csg)?.ok_or_else(|| {
         failure("native assembly STEP export requires every member to be an exact native solid")
     })?;
-    let names = ids
+    for (index, member) in members.iter().enumerate() {
+        let id = &member.id;
+        if !member.source_watertight || id.metrics()?.watertight != 1 {
+            return Err(failure(&format!(
+                "assembly member {index} failed the watertight check: {}",
+                id.invalid_brep_issues().join("; ")
+            ))
+            .into());
+        }
+    }
+    let mut colors_rgba = Vec::with_capacity(members.len() * 4);
+    let names = members
         .iter()
         .enumerate()
         .map(|(index, _)| {
-            let name = match shape.components.get(index) {
-                Some(meta) if shape.components.len() == ids.len() => meta.component_id.clone(),
-                _ => format!("{}_{index}", shape.part_name),
+            let (name, part_name) = match shape.components.get(index) {
+                Some(meta) if shape.components.len() == members.len() => {
+                    (meta.component_id.clone(), meta.part_name.as_str())
+                }
+                _ => (format!("{}_{index}", shape.part_name), shape.part_name.as_str()),
             };
+            colors_rgba.extend_from_slice(&cad_stdlib::component_step_color_rgba(&name, part_name));
             CString::new(name).map_err(|_| failure("STEP component name contains NUL"))
         })
         .collect::<Result<Vec<_>, _>>()?;
     let name_ptrs: Vec<*const c_char> = names.iter().map(|name| name.as_ptr()).collect();
-    let handles: Vec<u64> = ids.iter().map(|id| id.raw()).collect();
-    let count = i32::try_from(ids.len()).map_err(|_| failure("too many assembly members"))?;
+    let handles: Vec<u64> = members.iter().map(|member| member.id.raw()).collect();
+    let count = i32::try_from(members.len()).map_err(|_| failure("too many assembly members"))?;
     let assembly = CString::new(if shape.part_name.is_empty() {
         "assembly"
     } else {
@@ -2765,14 +5080,15 @@ pub(crate) fn export_native_group_step(shape: &SolidShape) -> Result<String, Ker
     let dir = PrivateDir::new()?;
     let path = dir.0.join("assembly.step");
     let path_c = path_string(&path)?;
-    // Every buffer holds `count` live entries and outlives the call; `ids`
-    // keeps the native handles alive.
+    // Every buffer holds `count` live entries (and `4 * count` RGBA values) and
+    // outlives the call; `members` keeps the native handles alive.
     ffi_status(
         unsafe {
-            occt_bridge_export_step_assembly(
+            occt_bridge_export_step_assembly_colored(
                 count,
                 handles.as_ptr(),
                 name_ptrs.as_ptr(),
+                colors_rgba.as_ptr(),
                 assembly.as_ptr(),
                 path_c.as_ptr(),
             )
@@ -2800,6 +5116,28 @@ struct RawHlrResult {
     storage: *mut std::ffi::c_void,
 }
 
+#[repr(C)]
+struct RawSectionLoop {
+    point_offset: u32,
+    point_count: u32,
+    body_index: i32,
+    is_hole: i32,
+}
+
+#[derive(Default)]
+#[repr(C)]
+struct RawSectionHlrResult {
+    hlr_points: *const [f64; 2],
+    hlr_polylines: *const RawHlrPolyline,
+    hlr_point_count: u32,
+    hlr_polyline_count: u32,
+    hatch_points: *const [f64; 2],
+    hatch_loops: *const RawSectionLoop,
+    hatch_point_count: u32,
+    hatch_loop_count: u32,
+    storage: *mut std::ffi::c_void,
+}
+
 unsafe extern "C" {
     fn occt_bridge_compute_hlr(
         handle: u64,
@@ -2809,11 +5147,27 @@ unsafe extern "C" {
         out: *mut RawHlrResult,
     ) -> i32;
     fn occt_bridge_free_hlr(result: *mut RawHlrResult);
+    fn occt_bridge_compute_section_hlr(
+        handle: u64,
+        plane_origin_mm: *const f64,
+        plane_normal: *const f64,
+        view_x: *const f64,
+        deflection_mm: f64,
+        section_only: i32,
+        out: *mut RawSectionHlrResult,
+    ) -> i32;
+    fn occt_bridge_free_section_hlr(result: *mut RawSectionHlrResult);
 }
 
 impl Drop for RawHlrResult {
     fn drop(&mut self) {
         unsafe { occt_bridge_free_hlr(self) };
+    }
+}
+
+impl Drop for RawSectionHlrResult {
+    fn drop(&mut self) {
+        unsafe { occt_bridge_free_section_hlr(self) };
     }
 }
 
@@ -2838,36 +5192,125 @@ pub(crate) fn compute_hlr(
         return Err(KernelError::BackendUnavailable);
     }
     status(code, "exact hidden-line projection")?;
+    // The bridge owns both arrays for the lifetime of `raw`.
+    unsafe {
+        decode_hlr(
+            raw.points,
+            raw.point_count,
+            raw.polylines,
+            raw.polyline_count,
+        )
+    }
+}
+
+pub(crate) fn compute_section_hlr(
+    handle: &OcctShapeGuard,
+    plane_origin_mm: [f64; 3],
+    plane_normal: [f64; 3],
+    view_x: [f64; 3],
+    deflection_mm: f64,
+    section_only: bool,
+) -> Result<crate::hlr::SectionHlrProjection, KernelError> {
+    verify_abi_handshake()?;
+    let mut raw = RawSectionHlrResult::default();
+    let code = unsafe {
+        occt_bridge_compute_section_hlr(
+            handle.raw_handle(),
+            plane_origin_mm.as_ptr(),
+            plane_normal.as_ptr(),
+            view_x.as_ptr(),
+            deflection_mm,
+            i32::from(section_only),
+            &mut raw,
+        )
+    };
+    if code == -4 {
+        return Err(KernelError::BackendUnavailable);
+    }
+    status(code, "exact section projection")?;
+    // All arrays remain owned by `raw` until its Drop.
+    let hlr = unsafe {
+        decode_hlr(
+            raw.hlr_points,
+            raw.hlr_point_count,
+            raw.hlr_polylines,
+            raw.hlr_polyline_count,
+        )?
+    };
+    let invalid = || failure("invalid section hatch output");
+    let hatch_points = unsafe { projection_buffer(raw.hatch_points, raw.hatch_point_count) }
+        .ok_or_else(invalid)?;
+    let hatch_loops =
+        unsafe { projection_buffer(raw.hatch_loops, raw.hatch_loop_count) }.ok_or_else(invalid)?;
+    let hatch_loops = hatch_loops
+        .iter()
+        .map(|contour| {
+            Ok(crate::hlr::SectionHatchLoop {
+                points: projection_curve(
+                    hatch_points,
+                    contour.point_offset,
+                    contour.point_count,
+                    3,
+                )
+                .ok_or_else(invalid)?,
+                body_index: usize::try_from(contour.body_index).map_err(|_| invalid())?,
+                is_hole: match contour.is_hole {
+                    0 => false,
+                    1 => true,
+                    _ => return Err(invalid()),
+                },
+            })
+        })
+        .collect::<Result<Vec<_>, KernelError>>()?;
+    Ok(crate::hlr::SectionHlrProjection {
+        visible: hlr.visible,
+        hidden: hlr.hidden,
+        hatch_loops,
+    })
+}
+
+// Nonempty arrays must point to live, initialized bridge buffers for the returned lifetime.
+unsafe fn projection_buffer<'a, T>(ptr: *const T, count: u32) -> Option<&'a [T]> {
+    let count = count as usize;
+    if count == 0 {
+        return Some(&[]);
+    }
+    if ptr.is_null() || count > isize::MAX as usize / size_of::<T>() {
+        return None;
+    }
+    Some(unsafe { std::slice::from_raw_parts(ptr, count) })
+}
+
+fn projection_curve(
+    points: &[[f64; 2]],
+    offset: u32,
+    count: u32,
+    min_points: usize,
+) -> Option<Vec<[f64; 2]>> {
+    let start = offset as usize;
+    let end = start.checked_add(count as usize)?;
+    let curve = points.get(start..end)?;
+    (curve.len() >= min_points && curve.iter().flatten().all(|p| p.is_finite()))
+        .then(|| curve.to_vec())
+}
+
+// The caller keeps the bridge buffers alive for the duration of the call.
+unsafe fn decode_hlr(
+    points: *const [f64; 2],
+    point_count: u32,
+    polylines: *const RawHlrPolyline,
+    polyline_count: u32,
+) -> Result<crate::hlr::HlrProjection, KernelError> {
     let invalid = || failure("invalid hidden-line projection output");
-    fn valid_buffer<T>(ptr: *const T, count: usize) -> bool {
-        count == 0 || (!ptr.is_null() && count <= isize::MAX as usize / size_of::<T>())
-    }
-    let point_count = raw.point_count as usize;
-    let polyline_count = raw.polyline_count as usize;
-    if !valid_buffer(raw.points, point_count) || !valid_buffer(raw.polylines, polyline_count) {
-        return Err(invalid());
-    }
-    if polyline_count == 0 {
-        return Ok(crate::hlr::HlrProjection::default());
-    }
-    if point_count == 0 {
-        return Err(invalid());
-    }
-    // Both buffers are owned by `raw` and remain live until its Drop.
-    let points = unsafe { std::slice::from_raw_parts(raw.points, point_count) };
-    let polylines = unsafe { std::slice::from_raw_parts(raw.polylines, polyline_count) };
+    let points = unsafe { projection_buffer(points, point_count) }.ok_or_else(invalid)?;
+    let polylines = unsafe { projection_buffer(polylines, polyline_count) }.ok_or_else(invalid)?;
     let mut output = crate::hlr::HlrProjection::default();
     for line in polylines {
-        let start = line.point_offset as usize;
-        let count = line.point_count as usize;
-        let end = start.checked_add(count).ok_or_else(invalid)?;
-        let curve = points.get(start..end).ok_or_else(invalid)?;
-        if count < 2 || !curve.iter().flatten().all(|p| p.is_finite()) {
-            return Err(invalid());
-        }
+        let curve =
+            projection_curve(points, line.point_offset, line.point_count, 2).ok_or_else(invalid)?;
         match line.hidden {
-            0 => output.visible.push(curve.to_vec()),
-            1 => output.hidden.push(curve.to_vec()),
+            0 => output.visible.push(curve),
+            1 => output.hidden.push(curve),
             _ => return Err(invalid()),
         }
     }

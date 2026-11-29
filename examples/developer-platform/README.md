@@ -1,6 +1,6 @@
 # Developer Platform Examples (`aicad` Python SDK + `cad-cli`)
 
-End-to-end runnable examples demonstrating how to drive the AI-Native CAD V2
+End-to-end runnable examples demonstrating how to drive the AI-Native CAD
 semantic runtime (`GraphEvaluator` / `.aicad` projects) from Python using the
 official `aicad` SDK and a real `cad-cli` binary.
 

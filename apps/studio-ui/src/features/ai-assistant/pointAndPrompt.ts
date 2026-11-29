@@ -2,7 +2,12 @@
  * Point-and-Prompt request builder.
  * Selected faces, edges, and features travel as structured ids. The prompt text stays as the user typed it.
  */
-import type { AiGenerateMode, AiLlmConfig, SelectionTarget } from "../../types/scene.ts";
+import type {
+  AiGenerateMode,
+  AiLlmConfig,
+  AiReferenceImagePayload,
+  SelectionTarget,
+} from "../../types/scene.ts";
 
 export interface PointAndPromptPayload {
   readonly prompt: string;
@@ -40,6 +45,7 @@ export function buildAiGenerateRequest(input: {
   readonly llm?: AiLlmConfig;
   readonly selectedTopoRefs?: readonly string[];
   readonly selectedNodeIds?: readonly string[];
+  readonly referenceImages?: readonly AiReferenceImagePayload[];
 }): {
   readonly prompt: string;
   readonly material: string;
@@ -51,6 +57,7 @@ export function buildAiGenerateRequest(input: {
   readonly llm: AiLlmConfig | undefined;
   readonly selectedTopoRefs: readonly string[];
   readonly selectedNodeIds: readonly string[];
+  readonly referenceImages?: readonly AiReferenceImagePayload[];
 } {
   const projectPath = typeof input.projectPath === "string" && input.projectPath.trim()
     ? input.projectPath.trim()
@@ -75,6 +82,9 @@ export function buildAiGenerateRequest(input: {
       : undefined,
     selectedTopoRefs: [...(input.selectedTopoRefs ?? [])],
     selectedNodeIds: [...(input.selectedNodeIds ?? [])],
+    ...(input.referenceImages && input.referenceImages.length > 0
+      ? { referenceImages: [...input.referenceImages] }
+      : {}),
   };
 }
 

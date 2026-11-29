@@ -4,6 +4,7 @@ use std::{
     fs,
     io,
     path::{Path, PathBuf},
+    time::Instant,
 };
 
 use serde::{Deserialize, Serialize};
@@ -43,15 +44,56 @@ impl AicadProject {
     /// Automatically detect the underlying container format (`SqliteContainer`, `UnpackedShardedDir`,
     /// or `UnpackedSingleGraphDir`) and load the full project.
     pub fn load_any(path: &Path) -> Result<Self, ContainerError> {
-        match detect_storage_kind(path)? {
+        let started = Instant::now();
+        let kind = match detect_storage_kind(path) {
+            Ok(kind) => kind,
+            Err(err) => {
+                crate::log_container_error(
+                    "cad-container.directory",
+                    "load_any",
+                    path,
+                    started.elapsed().as_millis() as u64,
+                    &err,
+                );
+                return Err(err);
+            }
+        };
+        match kind {
             StorageKind::UnpackedSingleGraphDir => Self::load_directory(path),
             StorageKind::UnpackedShardedDir => Self::load_sharded_directory(path),
-            StorageKind::SqliteContainer => Self::load_sqlite(path),
+            StorageKind::SqliteContainer => {
+                let res = Self::load_sqlite(path);
+                if let Err(err) = &res {
+                    crate::log_container_error(
+                        "cad-container.directory",
+                        "load_any",
+                        path,
+                        started.elapsed().as_millis() as u64,
+                        err,
+                    );
+                }
+                res
+            }
         }
     }
 
     /// Save the project as an unpacked single-graph directory, creating it if needed.
     pub fn save_directory(&self, dir: &Path) -> Result<(), ContainerError> {
+        let started = Instant::now();
+        let res = self.save_directory_inner(dir);
+        if let Err(err) = &res {
+            crate::log_container_error(
+                "cad-container.directory",
+                "save_directory",
+                dir,
+                started.elapsed().as_millis() as u64,
+                err,
+            );
+        }
+        res
+    }
+
+    fn save_directory_inner(&self, dir: &Path) -> Result<(), ContainerError> {
         let mut entries = self.entries_single_graph()?;
         let _guard = commit::DIRECTORY_IO
             .write()
@@ -105,6 +147,21 @@ impl AicadProject {
 
     /// Save the project as a Git-friendly sharded directory (`graphs/00_header.ir.json` + `graphs/<shard>.ir.json`).
     pub fn save_sharded_directory(&self, dir: &Path) -> Result<(), ContainerError> {
+        let started = Instant::now();
+        let res = self.save_sharded_directory_inner(dir);
+        if let Err(err) = &res {
+            crate::log_container_error(
+                "cad-container.directory",
+                "save_sharded_directory",
+                dir,
+                started.elapsed().as_millis() as u64,
+                err,
+            );
+        }
+        res
+    }
+
+    fn save_sharded_directory_inner(&self, dir: &Path) -> Result<(), ContainerError> {
         let mut entries = self.entries_sharded_graph()?;
         let _guard = commit::DIRECTORY_IO
             .write()
@@ -170,39 +227,77 @@ impl AicadProject {
     /// Load an unpacked project directory (automatically supporting both single-graph and sharded directories)
     /// and verify all referenced blob payloads.
     pub fn load_directory(dir: &Path) -> Result<Self, ContainerError> {
-        let shards = {
+        let started = Instant::now();
+        let shards = match (|| {
             let _guard = commit::DIRECTORY_IO
                 .read()
                 .map_err(|_| commit::poisoned())?;
-            directory_shards(dir)?
+            directory_shards(dir)
+        })() {
+            Ok(shards) => shards,
+            Err(err) => {
+                crate::log_container_error(
+                    "cad-container.directory",
+                    "load_directory",
+                    dir,
+                    started.elapsed().as_millis() as u64,
+                    &err,
+                );
+                return Err(err);
+            }
         };
         if !shards.is_empty() {
             return Self::load_sharded_directory(dir);
         }
-        let _guard = commit::DIRECTORY_IO
-            .read()
-            .map_err(|_| commit::poisoned())?;
-        load_project_single(directory_drawings(dir)?, |path| {
-            let path = directory_path(dir, path, false)?;
-            optional_io(fs::read(path))
-        })
+        let res = (|| {
+            let _guard = commit::DIRECTORY_IO
+                .read()
+                .map_err(|_| commit::poisoned())?;
+            load_project_single(directory_drawings(dir)?, |path| {
+                let path = directory_path(dir, path, false)?;
+                optional_io(fs::read(path))
+            })
+        })();
+        if let Err(err) = &res {
+            crate::log_container_error(
+                "cad-container.directory",
+                "load_directory",
+                dir,
+                started.elapsed().as_millis() as u64,
+                err,
+            );
+        }
+        res
     }
 
     /// Explicitly load a sharded Git-collaborative project directory (`graphs/*.ir.json`).
     pub fn load_sharded_directory(dir: &Path) -> Result<Self, ContainerError> {
-        let _guard = commit::DIRECTORY_IO
-            .read()
-            .map_err(|_| commit::poisoned())?;
-        let shard_paths = directory_shards(dir)?;
-        if shard_paths.is_empty() {
-            return Err(ContainerError::MissingEntry(
-                SHARDED_ENTRY_GRAPH_PATH.to_owned(),
-            ));
+        let started = Instant::now();
+        let res = (|| {
+            let _guard = commit::DIRECTORY_IO
+                .read()
+                .map_err(|_| commit::poisoned())?;
+            let shard_paths = directory_shards(dir)?;
+            if shard_paths.is_empty() {
+                return Err(ContainerError::MissingEntry(
+                    SHARDED_ENTRY_GRAPH_PATH.to_owned(),
+                ));
+            }
+            load_project_sharded(directory_drawings(dir)?, shard_paths, |path| {
+                let path = directory_path(dir, path, false)?;
+                optional_io(fs::read(path))
+            })
+        })();
+        if let Err(err) = &res {
+            crate::log_container_error(
+                "cad-container.directory",
+                "load_sharded_directory",
+                dir,
+                started.elapsed().as_millis() as u64,
+                err,
+            );
         }
-        load_project_sharded(directory_drawings(dir)?, shard_paths, |path| {
-            let path = directory_path(dir, path, false)?;
-            optional_io(fs::read(path))
-        })
+        res
     }
 
     fn entries_single_graph(&self) -> Result<Entries<'_>, ContainerError> {

@@ -4,7 +4,7 @@
 //! The current step appends `Split`, `Merged`, `Trimmed`, or `Survived` instead of
 //! minting a new `Created` identity. A face with no parent match is created here.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::fingerprint::{
     CurveClass, EntityKind, SurfaceClass, euclidean_distance, normalize_vector,
@@ -98,6 +98,34 @@ pub struct LineageParent {
     pub edges: Vec<TopologySample>,
 }
 
+/// A face in one input to a feature, using zero-based indexes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct ParentEntityRef {
+    /// Index into the `parents` slice.
+    pub parent_index: usize,
+    /// Index into that parent's face samples (not its entire snapshot).
+    pub entity_index: usize,
+}
+
+/// Kernel-neutral face history for a single feature step.
+///
+/// Output indexes refer to the child `faces` slice. The counts must agree with
+/// the supplied samples; otherwise the whole mapping is ignored. Out-of-range
+/// links are ignored. Edges still use geometric matching.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct KernelHistoryMapping {
+    pub parent_face_counts: Vec<usize>,
+    pub child_face_count: usize,
+    /// Unchanged input faces and their output indexes.
+    pub survived: Vec<(ParentEntityRef, usize)>,
+    /// Edited input faces and their descendants.
+    pub modified: Vec<(ParentEntityRef, Vec<usize>)>,
+    /// Sources of new faces, which do not inherit the sources' identities.
+    pub generated: Vec<(ParentEntityRef, Vec<usize>)>,
+    /// Input faces to record as deleted. Deletion takes precedence over inheritance.
+    pub deleted: Vec<ParentEntityRef>,
+}
+
 /// Build the child snapshot for `step_node_id`.
 ///
 /// Parents are listed base-first. A boolean tool that must not donate identity,
@@ -110,12 +138,60 @@ pub fn propagate_lineage(
     edges: &[TopologySample],
     options: &EvolutionOptions,
 ) -> TopoSnapshot {
-    let face_candidates = propagate_group(step_node_id, parents, faces, EntityKind::Face, options);
-    let edge_candidates = propagate_group(step_node_id, parents, edges, EntityKind::Edge, options);
-    TopoSnapshot::new(face_candidates.into_iter().chain(edge_candidates).collect())
+    propagate_lineage_with_history(step_node_id, parents, faces, edges, options, None)
+}
+
+/// Build the child snapshot, applying exact face history before geometric matching.
+///
+/// Exact descendants keep their input identity; generated-only faces are created
+/// in this step and named from their source. Geometry can match only unassigned
+/// outputs with inputs not already inherited or deleted. Explicit deletions are
+/// recorded after the live faces and edges, preserving their sample indexes.
+/// With no history, this is equivalent to [`propagate_lineage`].
+pub fn propagate_lineage_with_history(
+    step_node_id: &str,
+    parents: &[LineageParent],
+    faces: &[TopologySample],
+    edges: &[TopologySample],
+    options: &EvolutionOptions,
+    history: Option<&KernelHistoryMapping>,
+) -> TopoSnapshot {
+    let history = history.filter(|history| {
+        history.child_face_count == faces.len()
+            && history.parent_face_counts.len() == parents.len()
+            && history
+                .parent_face_counts
+                .iter()
+                .zip(parents)
+                .all(|(&count, parent)| count == parent.faces.len())
+    });
+    let (face_candidates, deleted) = propagate_group(
+        step_node_id,
+        parents,
+        faces,
+        EntityKind::Face,
+        options,
+        history,
+    );
+    let (edge_candidates, _) = propagate_group(
+        step_node_id,
+        parents,
+        edges,
+        EntityKind::Edge,
+        options,
+        None,
+    );
+    TopoSnapshot::new(
+        face_candidates
+            .into_iter()
+            .chain(edge_candidates)
+            .chain(deleted)
+            .collect(),
+    )
 }
 
 struct IndexedSample<'a> {
+    input: ParentEntityRef,
     candidate: &'a CandidateEntity,
     sample: &'a TopologySample,
 }
@@ -126,26 +202,56 @@ fn propagate_group(
     children: &[TopologySample],
     kind: EntityKind,
     options: &EvolutionOptions,
-) -> Vec<CandidateEntity> {
-    let parent_entities = parent_entities(parents, kind);
-    let mut assigned = if kind == EntityKind::Edge {
-        assign_edges(step_node_id, &parent_entities, children, options)
-    } else if parent_entities.is_empty() {
-        children
-            .iter()
-            .enumerate()
-            .map(|(index, sample)| created_entity(step_node_id, index, sample, options.fresh_slots))
-            .collect()
-    } else {
-        assign_faces(step_node_id, &parent_entities, children, options)
-    };
-    disambiguate_created(step_node_id, &mut assigned, children);
-    assigned
+    history: Option<&KernelHistoryMapping>,
+) -> (Vec<CandidateEntity>, Vec<CandidateEntity>) {
+    let mut parent_entities = parent_entities(parents, kind);
+    let mut assigned = vec![None; children.len()];
+    let mut deleted = Vec::new();
+    if let Some(history) = history {
+        let (reserved, tombstones) = assign_history(
+            step_node_id,
+            &parent_entities,
+            children,
+            history,
+            &mut assigned,
+        );
+        parent_entities.retain(|parent| !reserved.contains(&parent.input));
+        deleted = tombstones;
+    }
+    if !parent_entities.is_empty() {
+        if kind == EntityKind::Edge {
+            assign_edges(
+                step_node_id,
+                &parent_entities,
+                children,
+                options,
+                &mut assigned,
+            );
+        } else {
+            assign_faces(
+                step_node_id,
+                &parent_entities,
+                children,
+                options,
+                &mut assigned,
+            );
+        }
+    }
+    let mut candidates: Vec<_> = assigned
+        .into_iter()
+        .zip(children)
+        .enumerate()
+        .map(|(index, (slot, sample))| {
+            slot.unwrap_or_else(|| created_entity(step_node_id, index, sample, options.fresh_slots))
+        })
+        .collect();
+    disambiguate_created(step_node_id, &mut candidates, children);
+    (candidates, deleted)
 }
 
 fn parent_entities(parents: &[LineageParent], kind: EntityKind) -> Vec<IndexedSample<'_>> {
     let mut aligned = Vec::new();
-    for parent in parents {
+    for (parent_index, parent) in parents.iter().enumerate() {
         let samples = match kind {
             EntityKind::Face => &parent.faces,
             EntityKind::Edge => &parent.edges,
@@ -155,19 +261,154 @@ fn parent_entities(parents: &[LineageParent], kind: EntityKind) -> Vec<IndexedSa
             .snapshot
             .candidates
             .iter()
-            .filter(|candidate| candidate.fingerprint.entity_kind == kind)
+            .filter(|candidate| {
+                candidate.fingerprint.entity_kind == kind && !candidate.is_deleted()
+            })
             .collect();
         if candidates.len() != samples.len() {
             continue;
         }
-        aligned.extend(
-            candidates
-                .into_iter()
-                .zip(samples)
-                .map(|(candidate, sample)| IndexedSample { candidate, sample }),
-        );
+        aligned.extend(candidates.into_iter().zip(samples).enumerate().map(
+            |(entity_index, (candidate, sample))| IndexedSample {
+                input: ParentEntityRef {
+                    parent_index,
+                    entity_index,
+                },
+                candidate,
+                sample,
+            },
+        ));
     }
     aligned
+}
+
+fn assign_history(
+    step_node_id: &str,
+    parents: &[IndexedSample<'_>],
+    children: &[TopologySample],
+    history: &KernelHistoryMapping,
+    assigned: &mut [Option<CandidateEntity>],
+) -> (BTreeSet<ParentEntityRef>, Vec<CandidateEntity>) {
+    let parent_index = |input| {
+        parents
+            .binary_search_by_key(&input, |parent| parent.input)
+            .ok()
+    };
+    let mut reserved: BTreeSet<_> = history.deleted.iter().copied().collect();
+    let deleted = reserved
+        .iter()
+        .filter_map(|&input| {
+            let parent = &parents[parent_index(input)?];
+            let mut candidate = parent.candidate.clone();
+            candidate.evolution_chain.push(EvolutionRecord {
+                step_node_id: step_node_id.to_owned(),
+                op: EvolutionOp::Deleted,
+                note: None,
+            });
+            Some(candidate)
+        })
+        .collect();
+    // One relation per input/output pair; an explicit edit supersedes a survival.
+    let mut descendants = vec![BTreeMap::new(); parents.len()];
+    for &(input, child) in &history.survived {
+        if let Some(index) =
+            parent_index(input).filter(|_| !reserved.contains(&input) && child < children.len())
+        {
+            descendants[index].insert(child, EvolutionOp::Survived);
+        }
+    }
+    for (input, outputs) in &history.modified {
+        if let Some(index) = parent_index(*input).filter(|_| !reserved.contains(input)) {
+            descendants[index].extend(
+                outputs
+                    .iter()
+                    .copied()
+                    .filter(|&child| child < children.len())
+                    .map(|child| (child, EvolutionOp::Trimmed)),
+            );
+        }
+    }
+
+    let mut sources = vec![Vec::new(); children.len()];
+    let mut split_parts = vec![BTreeMap::new(); parents.len()];
+    for (index, outputs) in descendants.iter().enumerate() {
+        if outputs.is_empty() {
+            continue;
+        }
+        reserved.insert(parents[index].input);
+        for &child in outputs.keys() {
+            sources[child].push(index);
+        }
+        if outputs.len() > 1 {
+            let indexes: Vec<_> = outputs.keys().copied().collect();
+            for (part, child) in centroid_order(children, &indexes).into_iter().enumerate() {
+                split_parts[index].insert(child, u32::try_from(part).unwrap_or(u32::MAX));
+            }
+        }
+    }
+
+    for (child, inputs) in sources
+        .iter()
+        .enumerate()
+        .filter(|(_, inputs)| !inputs.is_empty())
+    {
+        let primary = choose_primary(parents, inputs);
+        let parent = parents[primary].candidate;
+        let part = split_parts[primary].get(&child).copied();
+        let mut entity = if inputs.len() > 1 {
+            inherit_one(
+                step_node_id,
+                parent,
+                &children[child],
+                EvolutionOp::Merged {
+                    sources: source_labels(parents, inputs),
+                },
+            )
+        } else {
+            let op = part.map_or_else(
+                || descendants[primary][&child].clone(),
+                |part_index| EvolutionOp::Split { part_index },
+            );
+            inherit_one(step_node_id, parent, &children[child], op)
+        };
+        if inputs.len() > 1
+            && let Some(part_index) = part
+        {
+            append_split(step_node_id, &mut entity, part_index);
+        }
+        assigned[child] = Some(entity);
+    }
+
+    let mut generators: Vec<Option<String>> = vec![None; children.len()];
+    for (input, outputs) in &history.generated {
+        if let Some(index) = parent_index(*input) {
+            let candidate = parents[index].candidate;
+            // Use durable lineage, not the kernel ID, which can change on reevaluation.
+            let mut source = source_label(candidate);
+            for record in &candidate.evolution_chain {
+                if let EvolutionOp::Split { part_index } = record.op {
+                    use std::fmt::Write as _;
+                    let _ = write!(source, "#split:{part_index}");
+                }
+            }
+            for &child in outputs {
+                if let Some(generator) = generators.get_mut(child)
+                    && generator.as_ref().is_none_or(|other| source < *other)
+                {
+                    *generator = Some(source.clone());
+                }
+            }
+        }
+    }
+    for (child, generator) in generators.into_iter().enumerate() {
+        if assigned[child].is_none()
+            && let Some(source) = generator
+        {
+            let slot = format!("generated:{source}");
+            assigned[child] = Some(created_with_slot(step_node_id, &children[child], slot));
+        }
+    }
+    (reserved, deleted)
 }
 
 fn assign_faces(
@@ -175,11 +416,18 @@ fn assign_faces(
     parents: &[IndexedSample<'_>],
     children: &[TopologySample],
     options: &EvolutionOptions,
-) -> Vec<CandidateEntity> {
+    assigned: &mut [Option<CandidateEntity>],
+) {
     let child_base = parents.len();
+    let available: Vec<_> = assigned
+        .iter()
+        .enumerate()
+        .filter_map(|(index, slot)| slot.is_none().then_some(index))
+        .collect();
     let mut forest = UnionFind::new(parents.len() + children.len());
     for (parent_index, parent) in parents.iter().enumerate() {
-        for (child_index, child) in children.iter().enumerate() {
+        for &child_index in &available {
+            let child = &children[child_index];
             if same_support(parent.sample, child, &options.tolerances)
                 && overlap_score(parent.sample, child) >= SUPPORT_OVERLAP
             {
@@ -189,11 +437,9 @@ fn assign_faces(
     }
 
     let mut groups: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
-    for index in 0..parents.len() + children.len() {
+    for index in (0..parents.len()).chain(available.into_iter().map(|child| child_base + child)) {
         groups.entry(forest.find(index)).or_default().push(index);
     }
-
-    let mut assigned = vec![None; children.len()];
     for members in groups.values() {
         let parent_indexes: Vec<usize> = members
             .iter()
@@ -213,20 +459,9 @@ fn assign_faces(
             &parent_indexes,
             &child_indexes,
             options,
-            &mut assigned,
+            assigned,
         );
     }
-    for (index, slot) in assigned.iter_mut().enumerate() {
-        if slot.is_none() {
-            *slot = Some(created_entity(
-                step_node_id,
-                index,
-                &children[index],
-                options.fresh_slots,
-            ));
-        }
-    }
-    assigned.into_iter().flatten().collect()
 }
 
 fn assign_cluster(
@@ -238,18 +473,7 @@ fn assign_cluster(
     options: &EvolutionOptions,
     assigned: &mut [Option<CandidateEntity>],
 ) {
-    if child_indexes.is_empty() {
-        return;
-    }
-    if parent_indexes.is_empty() {
-        for &child_index in child_indexes {
-            assigned[child_index] = Some(created_entity(
-                step_node_id,
-                child_index,
-                &children[child_index],
-                options.fresh_slots,
-            ));
-        }
+    if child_indexes.is_empty() || parent_indexes.is_empty() {
         return;
     }
 
@@ -334,14 +558,11 @@ fn assign_mixed_cluster(
                     sources: sources.clone(),
                 },
             );
-            entity.evolution_chain.push(EvolutionRecord {
-                step_node_id: step_node_id.to_owned(),
-                op: EvolutionOp::Split {
-                    part_index: u32::try_from(part_index).unwrap_or(u32::MAX),
-                },
-                note: None,
-            });
-            entity.entity_id = TopoEntityId(format!("{}#split:{part_index}", primary.entity_id.0));
+            append_split(
+                step_node_id,
+                &mut entity,
+                u32::try_from(part_index).unwrap_or(u32::MAX),
+            );
             assigned[child_index] = Some(entity);
         }
         return;
@@ -350,12 +571,6 @@ fn assign_mixed_cluster(
     let mut grouped: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
     for (offset, &child_index) in child_indexes.iter().enumerate() {
         let Some(parent_index) = best_parent(parents, &hits[offset], &children[child_index]) else {
-            assigned[child_index] = Some(created_entity(
-                step_node_id,
-                child_index,
-                &children[child_index],
-                options.fresh_slots,
-            ));
             continue;
         };
         grouped.entry(parent_index).or_default().push(child_index);
@@ -428,7 +643,8 @@ fn assign_edges(
     parents: &[IndexedSample<'_>],
     children: &[TopologySample],
     options: &EvolutionOptions,
-) -> Vec<CandidateEntity> {
+    assigned: &mut [Option<CandidateEntity>],
+) {
     let mut pairs = Vec::new();
     for (parent_index, parent) in parents.iter().enumerate() {
         for (child_index, child) in children.iter().enumerate() {
@@ -448,31 +664,20 @@ fn assign_edges(
             .then(left.2.cmp(&right.2))
     });
     let mut parent_used = vec![false; parents.len()];
-    let mut matches = vec![None; children.len()];
     for (_, parent_index, child_index) in pairs {
-        if parent_used[parent_index] || matches[child_index].is_some() {
+        if parent_used[parent_index] || assigned[child_index].is_some() {
             continue;
         }
         parent_used[parent_index] = true;
-        matches[child_index] = Some(parent_index);
+        let parent = &parents[parent_index];
+        let child = &children[child_index];
+        assigned[child_index] = Some(inherit_one(
+            step_node_id,
+            parent.candidate,
+            child,
+            survive_or_trim(parent.sample, child, &options.tolerances),
+        ));
     }
-    children
-        .iter()
-        .enumerate()
-        .map(|(child_index, child)| {
-            matches[child_index].map_or_else(
-                || created_entity(step_node_id, child_index, child, options.fresh_slots),
-                |parent_index| {
-                    inherit_one(
-                        step_node_id,
-                        parents[parent_index].candidate,
-                        child,
-                        survive_or_trim(parents[parent_index].sample, child, &options.tolerances),
-                    )
-                },
-            )
-        })
-        .collect()
 }
 
 fn created_entity(
@@ -481,7 +686,10 @@ fn created_entity(
     sample: &TopologySample,
     fresh_slots: FreshSlotStyle,
 ) -> CandidateEntity {
-    let slot = fresh_slot(fresh_slots, index, sample);
+    created_with_slot(step_node_id, sample, fresh_slot(fresh_slots, index, sample))
+}
+
+fn created_with_slot(step_node_id: &str, sample: &TopologySample, slot: String) -> CandidateEntity {
     CandidateEntity {
         entity_id: TopoEntityId(format!("{step_node_id}:{slot}")),
         creator_node_id: step_node_id.to_owned(),
@@ -522,6 +730,15 @@ fn inherit_one(
         fingerprint: child.fingerprint.clone(),
         provenance_tags: child.provenance_tags.clone(),
     }
+}
+
+fn append_split(step_node_id: &str, entity: &mut CandidateEntity, part_index: u32) {
+    entity.entity_id = TopoEntityId(format!("{}#split:{part_index}", entity.entity_id.0));
+    entity.evolution_chain.push(EvolutionRecord {
+        step_node_id: step_node_id.to_owned(),
+        op: EvolutionOp::Split { part_index },
+        note: None,
+    });
 }
 
 fn disambiguate_created(

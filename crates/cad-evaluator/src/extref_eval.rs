@@ -3,13 +3,17 @@
 
 use std::{
     collections::BTreeMap,
-    fs,
-    path::{Component, Path, PathBuf},
+    path::{Path, PathBuf},
+    sync::Arc,
 };
 
+#[cfg(feature = "container")]
+use std::{fs, path::Component};
+
+#[cfg(feature = "container")]
 use cad_container::{
-    AicadProject, BundledRefEntry, LazyProjectReader, SqliteContainer, StorageKind,
-    compute_sha256_hex, detect_storage_kind, is_reparse_or_symlink,
+    AicadProject, LazyProjectReader, SqliteContainer, StorageKind, compute_sha256_hex,
+    detect_storage_kind, is_reparse_or_symlink,
 };
 use cad_ir::{
     CanonicalGraph, ExternalRefDef, ExternalRefId, IrType, IrValue, NodeId, NodeKind, NodeState,
@@ -44,10 +48,88 @@ pub(crate) enum ResolvedExtRefPayload {
     DeferredProxy(Box<DeferredComponentSummary>),
 }
 
-#[derive(Debug, Clone)]
+/// Borrowed project data for an evaluation, including any preloaded external references.
+pub struct ProjectEvalInput<'a> {
+    pub graph: &'a CanonicalGraph,
+    /// Verified blob bytes keyed by manifest path or blob handle.
+    pub blobs: &'a BTreeMap<String, Vec<u8>>,
+    pub parent_container: Option<&'a Path>,
+    pub workspace_root: Option<&'a Path>,
+    pub external_refs: Option<&'a PreloadedExternalRefs>,
+}
+
+#[derive(Debug)]
+pub(crate) struct ExternalProject {
+    graph: CanonicalGraph,
+    blobs: BTreeMap<String, Vec<u8>>,
+    project_name: String,
+    bom_count: usize,
+    has_cadpack: bool,
+}
+
+#[cfg(feature = "container")]
+impl From<AicadProject> for ExternalProject {
+    fn from(project: AicadProject) -> Self {
+        Self {
+            graph: project.graph,
+            blobs: project.blobs,
+            project_name: project.manifest.project_name,
+            bom_count: project.engineering.bom.len(),
+            has_cadpack: project.cadpack_bytes.is_some(),
+        }
+    }
+}
+
+#[derive(Debug)]
 pub(crate) struct BundledRefSnapshot {
-    pub(crate) entry: BundledRefEntry,
-    pub(crate) project: Option<AicadProject>,
+    ref_id: String,
+    original_container_path: String,
+    pub(crate) container_sha256: String,
+    pub(crate) project: Option<Arc<ExternalProject>>,
+}
+
+/// Bundled external references loaded before evaluation. Cloning shares the loaded payloads.
+#[derive(Debug, Clone, Default)]
+pub struct PreloadedExternalRefs {
+    pub(crate) bundled_refs: BTreeMap<String, Arc<BundledRefSnapshot>>,
+}
+
+impl PreloadedExternalRefs {
+    /// Load bundle metadata, and load child projects when the graph needs eager geometry.
+    #[cfg(feature = "container")]
+    pub fn preload_from_sqlite(
+        container: &SqliteContainer,
+        graph: &CanonicalGraph,
+    ) -> Result<Self, cad_container::ContainerError> {
+        if graph.external_refs.is_empty() {
+            return Ok(Self::default());
+        }
+
+        let eager_needed = graph
+            .external_refs
+            .values()
+            .any(|def| def.payload_policy == PayloadPolicy::Eager);
+        let mut bundled_refs = BTreeMap::new();
+        for entry in container.list_bundled_refs()? {
+            let project = if eager_needed {
+                container
+                    .load_bundled_ref_project(&entry.ref_id)?
+                    .map(|project| Arc::new(project.into()))
+            } else {
+                None
+            };
+            bundled_refs.insert(
+                entry.ref_id.clone(),
+                Arc::new(BundledRefSnapshot {
+                    ref_id: entry.ref_id,
+                    original_container_path: entry.original_container_path,
+                    container_sha256: entry.container_sha256,
+                    project,
+                }),
+            );
+        }
+        Ok(Self { bundled_refs })
+    }
 }
 
 /// Resolution environment for external `.aicad` references during graph evaluation.
@@ -55,47 +137,23 @@ pub(crate) struct BundledRefSnapshot {
 pub(crate) struct ExternalRefContext {
     pub(crate) parent_container: Option<PathBuf>,
     pub(crate) workspace_root: Option<PathBuf>,
-    pub(crate) registered_projects: BTreeMap<String, AicadProject>,
-    pub(crate) bundled_refs: BTreeMap<String, BundledRefSnapshot>,
+    pub(crate) registered_projects: BTreeMap<String, Arc<ExternalProject>>,
+    pub(crate) preloaded: PreloadedExternalRefs,
     pub(crate) active_chain: Vec<String>,
 }
 
 impl ExternalRefContext {
-    pub(crate) fn preload_from_sqlite(
-        &mut self,
-        container: &SqliteContainer,
-        eager_needed: bool,
-    ) -> Result<(), cad_container::ContainerError> {
-        self.parent_container = Some(container.path().to_path_buf());
-        if let Ok(canon) = fs::canonicalize(container.path()) {
-            let root_key = format!("path:{}", canon.display());
-            if !self.active_chain.contains(&root_key) {
-                self.active_chain.push(root_key);
-            }
-        }
-        for entry in container.list_bundled_refs()? {
-            let project = if eager_needed {
-                container.load_bundled_ref_project(&entry.ref_id)?
-            } else {
-                None
-            };
-            self.bundled_refs.insert(
-                entry.ref_id.clone(),
-                BundledRefSnapshot {
-                    entry: entry.clone(),
-                    project,
-                },
-            );
-        }
-        Ok(())
-    }
-
     fn find_bundled(&self, def: &ExternalRefDef) -> Option<&BundledRefSnapshot> {
-        self.bundled_refs.get(&def.ref_id.0).or_else(|| {
-            self.bundled_refs
-                .values()
-                .find(|item| item.entry.original_container_path == def.container_path)
-        })
+        self.preloaded
+            .bundled_refs
+            .get(&def.ref_id.0)
+            .or_else(|| {
+                self.preloaded
+                    .bundled_refs
+                    .values()
+                    .find(|item| item.original_container_path == def.container_path)
+            })
+            .map(Arc::as_ref)
     }
 }
 
@@ -107,7 +165,7 @@ pub(crate) fn evaluate_external_ref_component(
     parent_cache: &GraphEvalCache,
     def: &ExternalRefDef,
     ext_ctx: &ExternalRefContext,
-    merkle_cache: &mut MerkleEvalCache,
+    merkle_cache: &MerkleEvalCache,
     kernel: &dyn GeometryKernel,
 ) -> Result<ResolvedExtRefPayload, String> {
     validate_relative_container_path(&def.container_path)?;
@@ -150,24 +208,24 @@ fn evaluate_deferred_ref(
                 node_id: node_id.clone(),
                 ref_id: def.ref_id.clone(),
                 container_path: def.container_path.clone(),
-                project_name: Some(proj.manifest.project_name.clone()),
+                project_name: Some(proj.project_name.clone()),
                 proxy_bbox_mm: local_proxy_bbox,
-                bom_count: proj.engineering.bom.len(),
-                has_cadpack: proj.cadpack_bytes.is_some(),
+                bom_count: proj.bom_count,
+                has_cadpack: proj.has_cadpack,
             },
         )));
     }
 
     // 2. Check inline `bundled_refs` metadata (zero B-Rep evaluation).
     if let Some(bundled) = ext_ctx.find_bundled(def) {
-        verify_expected_sha256(def, &bundled.entry.container_sha256)?;
+        verify_expected_sha256(def, &bundled.container_sha256)?;
         let (project_name, bom_count, has_cadpack) = match &bundled.project {
             Some(proj) => {
                 check_target_graph_id(def, &proj.graph.graph_id)?;
                 (
-                    Some(proj.manifest.project_name.clone()),
-                    proj.engineering.bom.len(),
-                    proj.cadpack_bytes.is_some(),
+                    Some(proj.project_name.clone()),
+                    proj.bom_count,
+                    proj.has_cadpack,
                 )
             }
             None => (None, 0, false),
@@ -188,6 +246,7 @@ fn evaluate_deferred_ref(
     // 3. If filesystem roots are configured and target container exists on disk, read metadata lazily
     // via `LazyProjectReader` (zero B-Rep evaluation, zero heavy blob allocation).
     // If unmounted or no filesystem context is configured, return lightweight proxy cleanly.
+    #[cfg(feature = "container")]
     if let Some(resolved_path) = try_resolve_disk_path_optional(ext_ctx, &def.container_path)? {
         let cycle_key = format!("path:{}", resolved_path.display());
         if ext_ctx.active_chain.contains(&cycle_key) {
@@ -238,7 +297,7 @@ fn evaluate_eager_ref(
     parent_cache: &GraphEvalCache,
     def: &ExternalRefDef,
     ext_ctx: &ExternalRefContext,
-    merkle_cache: &mut MerkleEvalCache,
+    merkle_cache: &MerkleEvalCache,
     kernel: &dyn GeometryKernel,
 ) -> Result<ResolvedExtRefPayload, String> {
     let (child_project, cycle_key, next_parent_path) = resolve_eager_project(def, ext_ctx)?;
@@ -263,11 +322,14 @@ fn evaluate_eager_ref(
         child_ctx.parent_container = Some(path);
     }
 
-    let mut child_eval = GraphEvaluator::with_merkle_cache(kernel, std::mem::take(merkle_cache));
+    let mut child_eval = GraphEvaluator::new(kernel);
     child_eval.set_external_ref_context(child_ctx);
-    let eval_result =
-        child_eval.evaluate_graph_with_blobs(&child_graph, &child_project.blobs, kernel);
-    *merkle_cache = child_eval.take_merkle_cache();
+    let eval_result = child_eval.evaluate_graph_with_blobs_and_shared_merkle(
+        &child_graph,
+        &child_project.blobs,
+        kernel,
+        merkle_cache,
+    );
 
     let child_report = eval_result.map_err(|err| err.to_string())?;
     let solid = extract_child_primary_solid(&child_graph, &child_report, kernel, &def.ref_id.0)?;
@@ -277,7 +339,7 @@ fn evaluate_eager_ref(
 fn resolve_eager_project(
     def: &ExternalRefDef,
     ext_ctx: &ExternalRefContext,
-) -> Result<(AicadProject, String, Option<PathBuf>), String> {
+) -> Result<(Arc<ExternalProject>, String, Option<PathBuf>), String> {
     // 1. Pre-registered in-memory projects.
     if let Some(proj) = ext_ctx
         .registered_projects
@@ -289,19 +351,30 @@ fn resolve_eager_project(
 
     // 2. Self-contained `bundled_refs` from parent SQLite container.
     if let Some(bundled) = ext_ctx.find_bundled(def) {
-        verify_expected_sha256(def, &bundled.entry.container_sha256)?;
+        verify_expected_sha256(def, &bundled.container_sha256)?;
         if let Some(proj) = &bundled.project {
-            let key = format!(
-                "bundled:{}:{}",
-                bundled.entry.ref_id, bundled.entry.container_sha256
-            );
+            let key = format!("bundled:{}:{}", bundled.ref_id, bundled.container_sha256);
             return Ok((proj.clone(), key, None));
         }
     }
 
-    // 3. Safe relative path resolution on disk.
-    let resolved_path = try_resolve_disk_path_optional(ext_ctx, &def.container_path)?
-        .ok_or_else(|| {
+    #[cfg(feature = "container")]
+    return resolve_disk_project(def, ext_ctx);
+
+    #[cfg(not(feature = "container"))]
+    Err(format!(
+        "external reference `{}` (`{}`) requires a preloaded project",
+        def.ref_id, def.container_path
+    ))
+}
+
+#[cfg(feature = "container")]
+fn resolve_disk_project(
+    def: &ExternalRefDef,
+    ext_ctx: &ExternalRefContext,
+) -> Result<(Arc<ExternalProject>, String, Option<PathBuf>), String> {
+    let resolved_path =
+        try_resolve_disk_path_optional(ext_ctx, &def.container_path)?.ok_or_else(|| {
             format!(
                 "external reference `{}` container `{}` was not found in bundled_refs or workspace",
                 def.ref_id, def.container_path
@@ -325,7 +398,7 @@ fn resolve_eager_project(
         )
     })?;
     let key = format!("path:{}", resolved_path.display());
-    Ok((project, key, Some(resolved_path)))
+    Ok((Arc::new(project.into()), key, Some(resolved_path)))
 }
 
 fn extract_child_primary_solid(
@@ -499,6 +572,7 @@ fn validate_relative_container_path(raw: &str) -> Result<(), String> {
     Ok(())
 }
 
+#[cfg(feature = "container")]
 fn try_resolve_disk_path_optional(
     ext_ctx: &ExternalRefContext,
     raw_rel: &str,
@@ -549,6 +623,7 @@ fn try_resolve_disk_path_optional(
     Ok(None)
 }
 
+#[cfg(feature = "container")]
 fn walk_safe_path(
     base_dir: &Path,
     canon_workspace: Option<&Path>,
@@ -609,6 +684,7 @@ fn walk_safe_path(
     Ok(Some(canon))
 }
 
+#[cfg(feature = "container")]
 fn compute_container_sha256(path: &Path) -> Result<String, String> {
     let kind = detect_storage_kind(path).map_err(|err| err.to_string())?;
     match kind {

@@ -48,6 +48,38 @@ pub enum RuntimeMode {
     LiveAttached,
 }
 
+/// Host-authorized mutation operations for a live-attached desktop session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LiveAttachOperation {
+    ApplyMain,
+    ApplyBranch,
+    SyncKclView,
+    CommitPreview,
+    DiscardPreview,
+    Undo,
+    Redo,
+}
+
+/// Request from the desktop host to mint a single-use approval token bound to `(operation, branch, revision)`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LiveAttachApprovalRequest {
+    pub operation: LiveAttachOperation,
+    pub branch: String,
+    pub revision: u64,
+    pub main_revision: Option<u64>,
+}
+
+/// Single-use host approval token returned to the desktop host for forwarding to an authorized caller.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LiveAttachApprovalGrant {
+    pub token: String,
+    pub operation: LiveAttachOperation,
+    pub branch: String,
+    pub revision: u64,
+    pub main_revision: Option<u64>,
+}
+
 /// Camera placement in millimetres. Axes follow the document frame.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CameraPose {
@@ -191,6 +223,14 @@ pub struct CommitIfPassOutcome {
     pub report: VerificationReport,
 }
 
+/// Result of verifying one candidate branch in [`crate::DocumentSession::verify_branches_concurrent`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BranchVerificationOutcome {
+    pub branch: String,
+    pub report: VerificationReport,
+    pub solids: SolidDigest,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum HistoryDirection {
@@ -234,7 +274,7 @@ pub struct ExportArtifactReport {
     /// True when the session geometry kernel supports authoritative B-Rep delivery (OCCT).
     #[serde(default)]
     pub kernel_authoritative: bool,
-    /// `EXACT` for authoritative STEP/DXF/SVG, `APPROXIMATE` for non-authoritative DXF/SVG, `MESH` for 3MF.
+    /// `EXACT` for authoritative STEP or exact-HLR SVG, `APPROXIMATE` for DXF, non-exact SVG, or preview STEP, `MESH` for 3MF.
     pub geometry_bytes: String,
     pub preserved: Vec<String>,
     pub not_preserved: Vec<String>,

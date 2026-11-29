@@ -1,8 +1,9 @@
 //! Preconditions checked before a command is turned into patch operations.
 
 use cad_ir::{
-    CanonicalGraph, DimInput, IntInput, IrNode, IrType, IrValue, NodeId, NodeKind, ParamId,
-    ParameterDef, Quantity, SketchConstraint2D, SketchDimValue, SketchEntity2D, StructuredSketch2D,
+    CanonicalGraph, Curve3DDef, DatumFrameDef, DatumPlaneDef, DimInput, IntInput, IrNode, IrType,
+    IrValue, NodeId, NodeKind, ParamId, ParameterDef, Point3Input, Quantity, SketchConstraint2D,
+    SketchDimValue, SketchEntity2D, SketchPlaneSpec, StructuredSketch2D,
 };
 
 use crate::error::SemanticApiError;
@@ -161,6 +162,9 @@ pub(crate) fn require_sketch_dim(
 ) -> Result<(), SemanticApiError> {
     match dim {
         SketchDimValue::Literal(quantity) => check_quantity(quantity, expected, field),
+        SketchDimValue::Driven(_) => Err(SemanticApiError::invalid(format!(
+            "{field} needs a driving value"
+        ))),
         SketchDimValue::Param { param_id } => {
             require_param_type(graph, param_id, expected, field)?;
             Ok(())
@@ -184,6 +188,13 @@ pub(crate) fn check_parameter_value(
         ) => check_quantity(quantity, ir_type, "parameter value"),
         (IrType::Scalar, IrValue::Scalar(number)) => {
             if number.is_finite() {
+                Ok(())
+            } else {
+                Err(SemanticApiError::invalid("parameter value must be finite"))
+            }
+        }
+        (IrType::Vec3Length | IrType::Vec3Dir, IrValue::Vec3(vector)) => {
+            if vector.iter().all(|component| component.is_finite()) {
                 Ok(())
             } else {
                 Err(SemanticApiError::invalid("parameter value must be finite"))
@@ -255,20 +266,15 @@ pub(crate) fn check_sketch_bindings(
     graph: &CanonicalGraph,
     sketch: &StructuredSketch2D,
 ) -> Result<(), SemanticApiError> {
-    if let Some(dim) = plane_offset(&sketch.plane) {
-        require_sketch_dim(graph, dim, IrType::Length, "sketch plane offset")?;
-    }
+    check_plane_spec(graph, &sketch.plane, "sketch plane")?;
     for constraint in &sketch.constraints {
-        match constraint {
-            SketchConstraint2D::Distance { value, .. }
-            | SketchConstraint2D::Radius { value, .. }
-            | SketchConstraint2D::Diameter { value, .. } => {
-                require_sketch_dim(graph, value, IrType::Length, "sketch constraint")?;
-            }
-            SketchConstraint2D::Angle { value, .. } => {
-                require_sketch_dim(graph, value, IrType::Angle, "sketch angle constraint")?;
-            }
-            _ => {}
+        let Some(value) = constraint.dimension().filter(|value| !value.is_driven()) else {
+            continue;
+        };
+        if matches!(constraint, SketchConstraint2D::Angle { .. }) {
+            require_sketch_dim(graph, value, IrType::Angle, "sketch angle constraint")?;
+        } else {
+            require_sketch_dim(graph, value, IrType::Length, "sketch constraint")?;
         }
     }
     for entity in &sketch.entities {
@@ -284,10 +290,133 @@ pub(crate) fn check_sketch_bindings(
     Ok(())
 }
 
-fn plane_offset(plane: &cad_ir::SketchPlaneSpec) -> Option<&SketchDimValue> {
+pub(crate) fn check_plane_spec(
+    graph: &CanonicalGraph,
+    plane: &SketchPlaneSpec,
+    context: &str,
+) -> Result<(), SemanticApiError> {
     match plane {
-        cad_ir::SketchPlaneSpec::Datum { offset, .. }
-        | cad_ir::SketchPlaneSpec::FaceRef { offset, .. } => offset.as_ref(),
-        cad_ir::SketchPlaneSpec::Custom { .. } => None,
+        SketchPlaneSpec::FaceRef { face, .. } if face.trim().is_empty() => {
+            return Err(SemanticApiError::invalid(format!(
+                "{context} face reference cannot be empty"
+            )));
+        }
+        SketchPlaneSpec::FrameRef { frame, .. } => {
+            require_node_type(graph, frame, &[IrType::Frame], context)?;
+        }
+        SketchPlaneSpec::PlaneRef { plane, .. } => {
+            require_node_type(graph, plane, &[IrType::Plane], context)?;
+        }
+        _ => {}
     }
+    if let Some(dim) = plane_offset(plane) {
+        require_sketch_dim(graph, dim, IrType::Length, &format!("{context} offset"))?;
+    }
+    Ok(())
+}
+
+fn plane_offset(plane: &SketchPlaneSpec) -> Option<&SketchDimValue> {
+    match plane {
+        SketchPlaneSpec::Datum { offset, .. }
+        | SketchPlaneSpec::FaceRef { offset, .. }
+        | SketchPlaneSpec::FrameRef { offset, .. }
+        | SketchPlaneSpec::PlaneRef { offset, .. } => offset.as_ref(),
+        SketchPlaneSpec::Custom { .. } => None,
+    }
+}
+
+pub(crate) fn check_point3_input(
+    graph: &CanonicalGraph,
+    point: &Point3Input,
+    context: &str,
+) -> Result<(), SemanticApiError> {
+    match point {
+        Point3Input::Literal { position_mm } => {
+            if position_mm.iter().all(|v| v.is_finite()) {
+                Ok(())
+            } else {
+                Err(SemanticApiError::invalid(format!(
+                    "{context} must be finite"
+                )))
+            }
+        }
+        Point3Input::DatumPoint { node_id } => {
+            require_node_type(graph, node_id, &[IrType::Point3], context)?;
+            Ok(())
+        }
+    }
+}
+
+pub(crate) fn check_datum_frame_def(
+    graph: &CanonicalGraph,
+    def: &DatumFrameDef,
+) -> Result<(), SemanticApiError> {
+    match def {
+        DatumFrameDef::ThreePointRefs {
+            origin,
+            x_point,
+            xy_point,
+        } => {
+            check_point3_input(graph, origin, "datum frame origin")?;
+            check_point3_input(graph, x_point, "datum frame x_point")?;
+            check_point3_input(graph, xy_point, "datum frame xy_point")?;
+        }
+        DatumFrameDef::OnCurve { curve, .. } => {
+            require_node_type(graph, curve, &[IrType::Curve3D], "datum frame curve")?;
+        }
+        DatumFrameDef::OriginNormalX { .. }
+        | DatumFrameDef::OriginXY { .. }
+        | DatumFrameDef::ThreePoints { .. }
+        | DatumFrameDef::Pose { .. }
+        | DatumFrameDef::FromMatrix { .. } => {}
+    }
+    Ok(())
+}
+
+pub(crate) fn check_datum_plane_def(
+    graph: &CanonicalGraph,
+    def: &DatumPlaneDef,
+) -> Result<(), SemanticApiError> {
+    match def {
+        DatumPlaneDef::FromFrame { frame, offset, .. } => {
+            require_node_type(graph, frame, &[IrType::Frame], "datum plane frame")?;
+            if let Some(dim) = offset {
+                require_sketch_dim(graph, dim, IrType::Length, "datum plane offset")?;
+            }
+        }
+        DatumPlaneDef::OffsetDatum { offset, .. } => {
+            require_sketch_dim(graph, offset, IrType::Length, "datum plane offset")?;
+        }
+        DatumPlaneDef::ThroughThreePoints {
+            origin,
+            x_point,
+            xy_point,
+        } => {
+            check_point3_input(graph, origin, "datum plane origin")?;
+            check_point3_input(graph, x_point, "datum plane x_point")?;
+            check_point3_input(graph, xy_point, "datum plane xy_point")?;
+        }
+        DatumPlaneDef::NormalToCurve { curve, .. } => {
+            require_node_type(graph, curve, &[IrType::Curve3D], "datum plane curve")?;
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn check_curve_3d_def(
+    graph: &CanonicalGraph,
+    def: &Curve3DDef,
+) -> Result<(), SemanticApiError> {
+    match def {
+        Curve3DDef::SplineInterpolate { points, .. } | Curve3DDef::Polyline { points, .. } => {
+            for (idx, point) in points.iter().enumerate() {
+                check_point3_input(graph, point, &format!("curve_3d point[{idx}]"))?;
+            }
+        }
+        Curve3DDef::Helix { radius, pitch, .. } => {
+            require_dim(graph, radius, IrType::Length, "curve_3d helix radius")?;
+            require_dim(graph, pitch, IrType::Length, "curve_3d helix pitch")?;
+        }
+    }
+    Ok(())
 }

@@ -28,6 +28,8 @@
         "R016_IO_ERROR"
       ]
     },
+    "diagnostic_code": { "type": "string", "minLength": 1, "maxLength": 128 },
+    "exit_code": { "type": "integer" },
     "error_type": { "type": "string" },
     "node_id": { "type": "string" },
     "session_id": { "type": "string" },

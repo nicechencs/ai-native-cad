@@ -6,6 +6,7 @@ license.workspace = true
 
 [dependencies]
 cad-ir.workspace = true
+cad-observe.workspace = true
 cad-topo.workspace = true
 rusqlite = { version = "0.32", features = ["bundled", "blob"] }
 serde.workspace = true
@@ -13,3 +14,7 @@ serde_json.workspace = true
 sha2 = "0.10"
 thiserror.workspace = true
 zstd = "0.13"
+
+[dev-dependencies]
+cad-observe = { workspace = true, features = ["sink"] }
+tracing-subscriber.workspace = true

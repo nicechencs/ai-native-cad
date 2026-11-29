@@ -2,7 +2,11 @@ use cad_evaluator::{
     EvaluatedImport, FsAssetResolver, ImportOptions, LengthUnit, evaluate_import_with_kernel,
 };
 use cad_hir::{Diagnostic, Severity};
-use cad_kernel_occt::{BBox3, BRepFace, GeometryKernel, SurfaceType};
+use cad_kernel_occt::{
+    AssemblyInterference, AssemblyInterferenceKind, BBox3, BRepFace, BrepDiagnostics,
+    GeometryKernel, KernelError, NativeSolidKind, NativeSolidSummary, SurfaceType,
+    inspect_assembly_interferences, inspect_brep_diagnostics, inspect_native_solids,
+};
 use cad_syntax::Span;
 use clap::Args;
 use serde::Serialize;
@@ -23,8 +27,135 @@ pub(crate) struct InspectArgs {
     /// Sewing tolerance in millimeters (defaults to 0.001)
     #[arg(long, value_name = "MM", requires = "heal")]
     sewing_tol: Option<f64>,
+    /// Linear tessellation deflection in millimeters (defaults to 0.05; 0.25 for files > 64 MiB)
+    #[arg(long, value_name = "MM")]
+    deflection: Option<f64>,
+    /// Include face types, individual solids, and B-Rep diagnostics in JSON output
+    #[arg(long)]
+    detailed: bool,
+    /// Check native OCCT assembly solids for overlaps and optional clearance violations
+    #[arg(long)]
+    check_interference: bool,
+    /// Minimum clearance in millimeters (defaults to 0)
+    #[arg(
+        long,
+        value_name = "MM",
+        requires = "check_interference",
+        allow_hyphen_values = true
+    )]
+    min_clearance: Option<f64>,
     #[arg(long)]
     json: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+pub(crate) struct FaceTypeSummary {
+    pub total: usize,
+    pub plane: usize,
+    pub cylinder: usize,
+    pub cone: usize,
+    pub sphere: usize,
+    pub torus: usize,
+    pub bspline: usize,
+    pub other: usize,
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+pub(crate) struct SolidTopologySummary {
+    pub total_bodies: usize,
+    pub closed_solids: usize,
+    pub watertight_solids: usize,
+    pub open_shells: usize,
+    pub free_face_groups: usize,
+    pub total_free_edges: usize,
+    pub total_non_manifold_edges: usize,
+}
+
+pub(crate) fn summarize_faces(faces: &[BRepFace]) -> FaceTypeSummary {
+    let mut out = FaceTypeSummary {
+        total: faces.len(),
+        ..Default::default()
+    };
+    for face in faces {
+        match face.surface_type {
+            SurfaceType::Plane => out.plane += 1,
+            SurfaceType::Cylinder => out.cylinder += 1,
+            SurfaceType::Cone => out.cone += 1,
+            SurfaceType::Sphere => out.sphere += 1,
+            SurfaceType::Torus => out.torus += 1,
+            SurfaceType::Bspline => out.bspline += 1,
+            SurfaceType::Mesh => out.other += 1,
+        }
+    }
+    out
+}
+
+pub(crate) fn summarize_faces_from_solids(solids: &[NativeSolidSummary]) -> FaceTypeSummary {
+    let mut out = FaceTypeSummary::default();
+    for solid in solids {
+        out.total += solid.face_count;
+        out.plane += solid.plane_faces;
+        out.cylinder += solid.cylinder_faces;
+        out.cone += solid.cone_faces;
+        out.sphere += solid.sphere_faces;
+        out.torus += solid.torus_faces;
+        out.bspline += solid.bspline_faces;
+        out.other += solid.other_faces;
+    }
+    out
+}
+
+pub(crate) fn summarize_solids(solids: &[NativeSolidSummary]) -> SolidTopologySummary {
+    let mut out = SolidTopologySummary {
+        total_bodies: solids.len(),
+        ..Default::default()
+    };
+    for s in solids {
+        match s.kind {
+            NativeSolidKind::ClosedSolid => {
+                out.closed_solids += 1;
+                if s.watertight {
+                    out.watertight_solids += 1;
+                }
+            }
+            NativeSolidKind::OpenShell => out.open_shells += 1,
+            NativeSolidKind::FreeFaceGroup => out.free_face_groups += 1,
+        }
+        out.total_free_edges += s.free_edge_count;
+        out.total_non_manifold_edges += s.non_manifold_edge_count;
+    }
+    out
+}
+
+fn reconcile_native_solids(
+    watertight: bool,
+    solids: &mut [NativeSolidSummary],
+    brep_diagnostics: Option<&BrepDiagnostics>,
+) {
+    // A shape-level failure identifies the offending body only when there is one solid.
+    if !watertight
+        && let [solid] = solids
+        && solid.kind == NativeSolidKind::ClosedSolid
+        && solid.watertight
+        && let Some(diag) = brep_diagnostics
+        && (diag.self_intersection_pairs > 0 || !diag.exact_valid)
+    {
+        solid.watertight = false;
+        solid.valid_brep &= diag.exact_valid && diag.default_valid;
+    }
+}
+
+#[derive(Serialize)]
+struct DetailedSummary<'a> {
+    #[serde(flatten)]
+    base: Summary<'a>,
+    face_summary: FaceTypeSummary,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    solid_summary: Option<SolidTopologySummary>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    solids: Vec<NativeSolidSummary>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    brep_diagnostics: Option<BrepDiagnostics>,
 }
 
 #[derive(Serialize)]
@@ -35,12 +166,16 @@ struct Summary<'a> {
     sha256: &'a str,
     unit_detected: &'a str,
     watertight: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    issues: Vec<String>,
     bbox_mm: BBox3,
     volume_mm3: f64,
     components: Vec<Component<'a>>,
     datum_planes: Vec<DatumPlane>,
     hole_groups: Vec<HoleGroup>,
     cylindrical_bosses: Vec<Boss>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    interferences: Option<Vec<AssemblyInterference>>,
 }
 
 #[derive(Serialize)]
@@ -80,9 +215,16 @@ struct Boss {
     base_center_mm: Vec3,
 }
 
+const ASSEMBLY_INTERFERENCE: &str = "E411_ASSEMBLY_INTERFERENCE";
+
 pub(crate) fn run(args: InspectArgs, kernel: &dyn GeometryKernel) -> ExitCode {
     let file = args.asset_path.to_string_lossy();
     let result = (|| -> Result<u8, Diagnostic> {
+        let min_clearance = validate_min_clearance(args.min_clearance)?;
+        // Without the native backend, STEP import can fail before the assembly check.
+        if args.check_interference && !kernel.supports_authoritative_delivery() {
+            return Err(exact_interference_unavailable());
+        }
         let (root, path) = if let Some(root) = args.workspace_root.as_deref() {
             // Do not split or normalize the path: the resolver must check every component.
             (root, args.asset_path.as_os_str())
@@ -102,20 +244,76 @@ pub(crate) fn run(args: InspectArgs, kernel: &dyn GeometryKernel) -> ExitCode {
                 format!("cannot open asset directory `{}`: {e}", root.display()),
             )
         })?;
+        let default_deflection = match std::fs::metadata(root.join(path)).ok().map(|m| m.len()) {
+            Some(len) if len > 256 * 1024 * 1024 => 1.0,
+            Some(len) if len > 64 * 1024 * 1024 => 0.5,
+            _ => 0.05,
+        };
         let options = ImportOptions {
             source_unit: args.source_unit,
+            deflection_mm: args.deflection.unwrap_or(default_deflection),
             heal: args.heal,
             sewing_tol_mm: args.sewing_tol,
             // Inspection reports open shells; it does not accept them as manufacturing solids.
             allow_open_shell: true,
             ..Default::default()
         };
-        let import = evaluate_import_with_kernel(&resolver, path, &options, Span::default(), kernel)?;
-        let summary = summarize(&file, &import, args.source_unit)?;
-        let exit_code = inspection_exit_code(summary.format, summary.watertight);
+        let import =
+            evaluate_import_with_kernel(&resolver, path, &options, Span::default(), kernel)?;
+        let mut summary = summarize(&file, &import, args.source_unit)?;
+        let solid_exit_code = inspection_exit_code(summary.format, summary.watertight);
+        let mut exit_code = solid_exit_code;
+        if args.check_interference {
+            match inspect_assembly_interferences(&import.solid, min_clearance) {
+                Ok(pairs) => {
+                    if !pairs.is_empty() {
+                        summary.status = "error";
+                        exit_code = 1;
+                        summary.issues.push(interference_issue(pairs.len()));
+                    }
+                    summary.interferences = Some(pairs);
+                }
+                Err(KernelError::BackendUnavailable) => {
+                    return Err(exact_interference_unavailable());
+                }
+                Err(err) if exit_code == 0 => {
+                    return Err(error(ASSEMBLY_INTERFERENCE, err.to_string()));
+                }
+                Err(_) => {}
+            }
+        }
+        let brep_diagnostics = if args.detailed || (!args.json && solid_exit_code != 0) {
+            inspect_brep_diagnostics(&import.solid)
+        } else {
+            None
+        };
+        let native_solids = if args.detailed || !args.json {
+            inspect_native_solids(&import.solid).ok().map(|mut solids| {
+                reconcile_native_solids(summary.watertight, &mut solids, brep_diagnostics.as_ref());
+                solids
+            })
+        } else {
+            None
+        };
+        let solid_summary = native_solids.as_deref().map(summarize_solids);
         if args.json {
-            println!("{}", serde_json::to_string_pretty(&summary).unwrap());
-        } else if exit_code == 0 {
+            if args.detailed {
+                let face_summary = summarize_faces(&import.solid.faces);
+                let detailed = DetailedSummary {
+                    base: summary,
+                    face_summary,
+                    solid_summary,
+                    solids: native_solids.unwrap_or_default(),
+                    brep_diagnostics,
+                };
+                println!("{}", serde_json::to_string_pretty(&detailed).unwrap());
+            } else {
+                println!("{}", serde_json::to_string_pretty(&summary).unwrap());
+            }
+            return Ok(exit_code);
+        }
+        if exit_code == 0 {
+            let face_summary = summarize_faces(&import.solid.faces);
             println!(
                 "[OK] {} ({}; source unit {}; watertight={}; volume={:.3} mm³)",
                 file, summary.format, summary.unit_detected, summary.watertight, summary.volume_mm3
@@ -131,13 +329,86 @@ pub(crate) fn run(args: InspectArgs, kernel: &dyn GeometryKernel) -> ExitCode {
                 summary.hole_groups.len(),
                 summary.cylindrical_bosses.len()
             );
+            println!(
+                "  faces ({}): plane={}, cylinder={}, cone={}, sphere={}, torus={}, bspline={}, other={}",
+                face_summary.total,
+                face_summary.plane,
+                face_summary.cylinder,
+                face_summary.cone,
+                face_summary.sphere,
+                face_summary.torus,
+                face_summary.bspline,
+                face_summary.other,
+            );
+            if let Some(ss) = &solid_summary {
+                println!(
+                    "  solids: {} closed ({} watertight), {} open shells, {} free-face groups (free_edges={}, nm_edges={})",
+                    ss.closed_solids,
+                    ss.watertight_solids,
+                    ss.open_shells,
+                    ss.free_face_groups,
+                    ss.total_free_edges,
+                    ss.total_non_manifold_edges,
+                );
+            }
             for diagnostic in &import.diagnostics {
                 eprintln!("  [{}] {}", diagnostic.code, diagnostic.message);
             }
-        } else {
+        } else if solid_exit_code != 0 {
+            let face_summary = summarize_faces(&import.solid.faces);
             eprintln!(
                 "[ERROR] {file}: [E410_NOT_WATERTIGHT] imported shape is not a watertight solid"
             );
+            eprintln!(
+                "  faces ({}): plane={}, cylinder={}, cone={}, sphere={}, torus={}, bspline={}, other={}",
+                face_summary.total,
+                face_summary.plane,
+                face_summary.cylinder,
+                face_summary.cone,
+                face_summary.sphere,
+                face_summary.torus,
+                face_summary.bspline,
+                face_summary.other,
+            );
+            if let Some(ss) = &solid_summary {
+                eprintln!(
+                    "  solids: {} closed ({} watertight), {} open shells, {} free-face groups (free_edges={}, nm_edges={})",
+                    ss.closed_solids,
+                    ss.watertight_solids,
+                    ss.open_shells,
+                    ss.free_face_groups,
+                    ss.total_free_edges,
+                    ss.total_non_manifold_edges,
+                );
+            }
+            for issue in &summary.issues {
+                eprintln!("  issue: {issue}");
+            }
+            if let Some(diag) = &brep_diagnostics
+                && !diag.summary.is_empty()
+            {
+                eprintln!("  B-Rep diagnostics: {}", diag.summary);
+            }
+            if solid_summary
+                .as_ref()
+                .is_none_or(|ss| ss.open_shells > 0 || ss.total_free_edges > 0)
+            {
+                eprintln!(
+                    "  hint: run `cad-cli repair \"{file}\" --out-step repaired.step` to recover shared/missing faces and sew open shells"
+                );
+            } else {
+                eprintln!(
+                    "  hint: check for B-Rep self-intersection, overlapping solids, or tangent boolean interference in the source model"
+                );
+                if let Some(diag) = &brep_diagnostics
+                    && diag.measured_volume_mm3 > 0.0
+                {
+                    eprintln!("  measured volume: {:.3} mm³", diag.measured_volume_mm3);
+                }
+            }
+        }
+        if let Some(pairs) = summary.interferences.as_deref() {
+            print_interferences(&file, pairs, min_clearance);
         }
         Ok(exit_code)
     })();
@@ -183,6 +454,53 @@ pub(crate) fn inspection_exit_code(format: &str, watertight: bool) -> u8 {
     // watertight is a failed inspection.
     let exact = matches!(format, "STEP" | "BREP" | "IGES");
     u8::from(exact && !watertight)
+}
+
+fn validate_min_clearance(value: Option<f64>) -> Result<f64, Diagnostic> {
+    let value = value.unwrap_or(0.0);
+    if !value.is_finite() || value < 0.0 {
+        return Err(error(
+            ASSEMBLY_INTERFERENCE,
+            "--min-clearance must be a finite, nonnegative number in millimeters",
+        ));
+    }
+    Ok(value)
+}
+
+fn exact_interference_unavailable() -> Diagnostic {
+    error(
+        "E412_EXACT_INTERFERENCE_UNAVAILABLE",
+        "exact assembly interference checking requires the native OCCT backend",
+    )
+}
+
+fn interference_issue(count: usize) -> String {
+    format!("{count} assembly interference(s) detected")
+}
+
+fn print_interferences(file: &str, pairs: &[AssemblyInterference], min_clearance: f64) {
+    if pairs.is_empty() {
+        println!("  interferences: 0 (min_clearance={min_clearance:.3} mm)");
+        return;
+    }
+    eprintln!(
+        "[ERROR] {file}: [{ASSEMBLY_INTERFERENCE}] {}",
+        interference_issue(pairs.len())
+    );
+    for pair in pairs {
+        let measurement = match pair.kind {
+            AssemblyInterferenceKind::Overlap => {
+                format!("overlap {:.6} mm³", pair.overlap_volume_mm3)
+            }
+            AssemblyInterferenceKind::ClearanceViolation => {
+                format!(
+                    "clearance {:.6} mm (minimum {min_clearance:.6} mm)",
+                    pair.clearance_mm
+                )
+            }
+        };
+        eprintln!("  {} vs {}: {measurement}", pair.name_a, pair.name_b);
+    }
 }
 
 fn error(code: &str, message: impl Into<String>) -> Diagnostic {
@@ -249,12 +567,14 @@ fn summarize<'a>(
         sha256: &import.sha256,
         unit_detected,
         watertight: report.watertight,
+        issues: report.issues.clone(),
         bbox_mm: report.bbox_mm,
         volume_mm3: report.volume_mm3.max(0.0),
         components,
         datum_planes,
         hole_groups,
         cylindrical_bosses,
+        interferences: None,
     })
 }
 

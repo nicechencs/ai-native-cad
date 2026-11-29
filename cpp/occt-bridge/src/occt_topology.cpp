@@ -1,4 +1,5 @@
 #include "occt_topology.h"
+#include "occt_canonical.h"
 
 #include <BRepAdaptor_Curve.hxx>
 #include <BRepAdaptor_Surface.hxx>
@@ -12,8 +13,10 @@
 #include <TopoDS.hxx>
 #include <TopoDS_Edge.hxx>
 #include <TopoDS_Face.hxx>
+#include <gp_Pnt.hxx>
 
 #include <algorithm>
+#include <cmath>
 #include <limits>
 #include <memory>
 #include <stdexcept>
@@ -28,17 +31,7 @@ struct Storage {
 };
 
 int32_t surface_kind(const TopoDS_Face& face) {
-    TopLoc_Location location;
-    if (BRep_Tool::Surface(face, location).IsNull()) return 6;
-    switch (BRepAdaptor_Surface(face).GetType()) {
-        case GeomAbs_Plane: return 0;
-        case GeomAbs_Cylinder: return 1;
-        case GeomAbs_Cone: return 2;
-        case GeomAbs_Sphere: return 3;
-        case GeomAbs_Torus: return 4;
-        case GeomAbs_BSplineSurface: return 5;
-        default: return 6;
-    }
+    return occt_canonical::surface_kind(face);
 }
 
 int32_t curve_kind(const TopoDS_Edge& edge) {
@@ -52,6 +45,40 @@ int32_t curve_kind(const TopoDS_Edge& edge) {
         case GeomAbs_Ellipse: return 2;
         case GeomAbs_BSplineCurve: return 3;
         default: return 4;
+    }
+}
+
+bool sample_edge_geometry(
+    const TopoDS_Edge& edge, double start_mm[3], double mid_mm[3], double end_mm[3]) {
+    for (int k = 0; k < 3; ++k) {
+        start_mm[k] = 0.0;
+        mid_mm[k] = 0.0;
+        end_mm[k] = 0.0;
+    }
+    if (BRep_Tool::Degenerated(edge)) return false;
+    try {
+        const BRepAdaptor_Curve curve(edge);
+        const double first = curve.FirstParameter();
+        const double last = curve.LastParameter();
+        if (!std::isfinite(first) || !std::isfinite(last)) return false;
+        const double mid_u = 0.5 * (first + last);
+        const gp_Pnt p0 = curve.Value(first);
+        const gp_Pnt pm = curve.Value(mid_u);
+        const gp_Pnt p1 = curve.Value(last);
+        const double s[3] = {p0.X(), p0.Y(), p0.Z()};
+        const double m[3] = {pm.X(), pm.Y(), pm.Z()};
+        const double e[3] = {p1.X(), p1.Y(), p1.Z()};
+        for (int k = 0; k < 3; ++k) {
+            if (!std::isfinite(s[k]) || !std::isfinite(m[k]) || !std::isfinite(e[k])) {
+                return false;
+            }
+            start_mm[k] = s[k];
+            mid_mm[k] = m[k];
+            end_mm[k] = e[k];
+        }
+        return true;
+    } catch (...) {
+        return false;
     }
 }
 }
@@ -88,7 +115,11 @@ void extract(const TopoDS_Shape& shape, OcctTopologyResult& out) {
                 [](const auto& a, const auto& b) { return a.face_index < b.face_index; });
         }
         const auto count = static_cast<uint32_t>(data->uses.size()) - offset;
-        data->edges.push_back({curve_kind(edge), BRep_Tool::Degenerated(edge) ? 1 : 0, offset, count});
+        OcctTopologyEdge entry{
+            curve_kind(edge), BRep_Tool::Degenerated(edge) ? 1 : 0, offset, count, 0, 0, {}, {}, {}};
+        entry.has_geometry =
+            sample_edge_geometry(edge, entry.start_mm, entry.mid_mm, entry.end_mm) ? 1 : 0;
+        data->edges.push_back(entry);
     }
     out = {data->surface_kinds.data(), data->edges.data(), data->uses.data(),
         static_cast<uint32_t>(data->surface_kinds.size()), static_cast<uint32_t>(data->edges.size()),

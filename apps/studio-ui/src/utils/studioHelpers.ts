@@ -9,6 +9,43 @@ import type {
   Vec3,
 } from "../types/scene.ts";
 
+import { isExportDiscardError } from "../../../desktop/src/ipcBridge.ts";
+import type { WorkbenchBackend } from "../sync/workbenchBackend.ts";
+
+export const EXPORT_CANCELLED_MESSAGE = "导出已取消";
+
+/** Keep export cancellation on the existing backend and document cleanup paths. */
+export function createCancellableArtifactExport(backend: WorkbenchBackend) {
+  const inFlight = new Set<AbortController>();
+  const exportArtifact: WorkbenchBackend["exportArtifact"] = async (kind, document, model, signal, options) => {
+    const request = new AbortController();
+    inFlight.add(request);
+    try {
+      const exportSignal = AbortSignal.any([signal, request.signal]);
+      exportSignal.throwIfAborted();
+      const output = await backend.exportArtifact(kind, document, model, exportSignal, options);
+      exportSignal.throwIfAborted();
+      return output;
+    } catch (error) {
+      if (request.signal.aborted && !isExportDiscardError(error)) throw new Error(EXPORT_CANCELLED_MESSAGE);
+      throw error;
+    } finally {
+      inFlight.delete(request);
+    }
+  };
+  const cancelExport = () => {
+    let cancelled = false;
+    for (const controller of inFlight) {
+      if (!controller.signal.aborted) {
+        controller.abort();
+        cancelled = true;
+      }
+    }
+    return cancelled;
+  };
+  return { exportArtifact, cancelExport };
+}
+
 const KCL_BUILTIN_COMPLETIONS: readonly LspCompletionItem[] = [
   {
     label: "shell",
@@ -797,6 +834,103 @@ function insertQuickFeatureBeforeReturn(
   return kclSource;
 }
 
+const LOCAL_OCCT_EDGE_ID = /^occt_edge_\d+(?:_\d+)?$/;
+const OCCT_EDGE_ID_SHAPE = /(?:^|_)occt_edge_\d+(?:_\d+)?$/;
+const OCCT_FACE_ID_SHAPE = /(?:^|_)occt_face_\d+$/;
+const OCCT_EDGE_SELECTION_ATTEMPT = /(?:^|_|-)occt[-_]edge(?:[-_]|$)/;
+
+/** Viewport / mesh edge ids, plus malformed edge-like tokens that must be refused rather than dropping edges. */
+export function isOcctEdgeSelectionId(id: string): boolean {
+  const trimmed = id.trim();
+  if (OCCT_FACE_ID_SHAPE.test(trimmed)) return false;
+  return OCCT_EDGE_ID_SHAPE.test(trimmed) || OCCT_EDGE_SELECTION_ATTEMPT.test(trimmed);
+}
+
+/**
+ * Map a viewport edge id onto the kernel-local `@topo` id of `targetSolid`.
+ *
+ * Only two exact shapes are accepted (including multi-chain `occt_edge_N_M` ids):
+ * - unprefixed `occt_edge_N` / `occt_edge_N_M` (single returned solid, already mapped to targetSolid)
+ * - `{targetSolid}_occt_edge_N` / `{targetSolid}_occt_edge_N_M` where targetSolid is the already verified ident
+ *
+ * Do not split on a bare `_occt_edge_` suffix: a solid ident may itself contain
+ * `_occt_`. The prefix must be the verified solid name, not a shorter leftover.
+ */
+export function kernelEdgeIdFromSelection(selectionId: string, targetSolid: string): string | null {
+  const id = selectionId.trim();
+  const solid = targetSolid.trim();
+  if (!id || !solid) return null;
+  if (LOCAL_OCCT_EDGE_ID.test(id)) return id;
+  const prefix = `${solid}_occt_edge_`;
+  if (!id.startsWith(prefix)) return null;
+  const local = id.slice(solid.length + 1);
+  return LOCAL_OCCT_EDGE_ID.test(local) ? local : null;
+}
+
+export function topoEdgeListForSelection(selectionId: string, targetSolid: string): string | null {
+  const kernelId = kernelEdgeIdFromSelection(selectionId, targetSolid);
+  if (!kernelId) return null;
+  return `[@topo(${JSON.stringify(kernelId)})]`;
+}
+
+function applyIrDressupFeature(
+  kclSource: string,
+  selectionId: string,
+  operator: "fillet" | "chamfer",
+  field: "radius" | "distance",
+  valueText: string,
+  featureLabel: string,
+): { nextSource: string; summary: string } {
+  const faceLabel = selectionId && selectionId.trim() ? selectionId.trim() : "当前实体";
+  const targetVar = mapIrSelectionToSolid(selectionId, kclSource) ?? "";
+  if (!targetVar) {
+    return { nextSource: kclSource, summary: `无法应用该特征` };
+  }
+  if (isOcctEdgeSelectionId(selectionId) && !topoEdgeListForSelection(selectionId, targetVar)) {
+    return { nextSource: kclSource, summary: `无法应用该特征` };
+  }
+  const stripped = stripIllegalPipeDressup(kclSource, targetVar);
+  const updated = updateIrDressupField(stripped, operator, targetVar, field, valueText);
+  if (updated) {
+    return {
+      nextSource: updated,
+      summary: `已在 ${faceLabel} 更新${featureLabel} ${operator}(${field} = ${valueText})`,
+    };
+  }
+  let freshName = "";
+  let insertedSolidName = "";
+  let wroteEdges = false;
+  const inserted = insertQuickFeatureBeforeReturn(
+    stripped,
+    (indent, solidName) => {
+      insertedSolidName = solidName;
+      freshName = allocateKclIdent(stripped, `${solidName}_${operator}`);
+      const edgesList = topoEdgeListForSelection(selectionId, solidName);
+      wroteEdges = Boolean(edgesList);
+      return [
+        `${indent}let ${freshName} = ${operator} {`,
+        `${indent}    solid = ${solidName},`,
+        ...(edgesList ? [`${indent}    edges = ${edgesList},`] : []),
+        `${indent}    ${field} = ${valueText},`,
+        `${indent}} -> Solid`,
+      ];
+    },
+    selectionId,
+  );
+  if (inserted === stripped || !freshName || insertedSolidName !== targetVar) {
+    return { nextSource: kclSource, summary: `无法应用该特征` };
+  }
+  if (isOcctEdgeSelectionId(selectionId) && !wroteEdges) {
+    return { nextSource: kclSource, summary: `无法应用该特征` };
+  }
+  return {
+    nextSource: rewriteReturnIdent(inserted, targetVar, freshName),
+    summary: wroteEdges
+      ? `已在 ${faceLabel} 添加${featureLabel} ${operator}(${field} = ${valueText})`
+      : `已在 ${targetVar} 添加${featureLabel} ${operator}(${field} = ${valueText})`,
+  };
+}
+
 export function applyFaceQuickFeatureToKcl(
   kclSource: string,
   faceId: string,
@@ -812,39 +946,7 @@ export function applyFaceQuickFeatureToKcl(
         : 2.0;
     const rText = `${rVal.toFixed(1)}mm`;
     if (isIrSchemaKcl(kclSource)) {
-      const targetVar = mapIrSelectionToSolid(faceId, kclSource) ?? "";
-      if (!targetVar) {
-        return { nextSource: kclSource, summary: `无法应用该特征` };
-      }
-      const stripped = stripIllegalPipeDressup(kclSource, targetVar);
-      const updated = updateIrDressupField(stripped, "fillet", targetVar, "radius", rText);
-      if (updated) {
-        return {
-          nextSource: updated,
-          summary: `已在 ${faceLabel} 更新圆角特征 fillet(radius = ${rText})`,
-        };
-      }
-      let freshName = "";
-      const inserted = insertQuickFeatureBeforeReturn(
-        stripped,
-        (indent, solidName) => {
-          freshName = allocateKclIdent(stripped, `${solidName}_fillet`);
-          return [
-            `${indent}let ${freshName} = fillet {`,
-            `${indent}    solid = ${solidName},`,
-            `${indent}    radius = ${rText},`,
-            `${indent}} -> Solid`,
-          ];
-        },
-        faceId,
-      );
-      if (inserted === stripped || !freshName) {
-        return { nextSource: kclSource, summary: `无法应用该特征` };
-      }
-      return {
-        nextSource: rewriteReturnIdent(inserted, targetVar, freshName),
-        summary: `已在 ${faceLabel} 添加圆角特征 fillet(radius = ${rText})`,
-      };
+      return applyIrDressupFeature(kclSource, faceId, "fillet", "radius", rText, "圆角特征");
     }
     const existingFilletRe = /(\|>\s*fillet\(\s*(?:r\s*=\s*)?)(\d+(?:\.\d+)?)mm(\s*\))/;
     if (existingFilletRe.test(kclSource)) {
@@ -874,39 +976,7 @@ export function applyFaceQuickFeatureToKcl(
         : 1.5;
     const dText = `${dVal.toFixed(1)}mm`;
     if (isIrSchemaKcl(kclSource)) {
-      const targetVar = mapIrSelectionToSolid(faceId, kclSource) ?? "";
-      if (!targetVar) {
-        return { nextSource: kclSource, summary: `无法应用该特征` };
-      }
-      const stripped = stripIllegalPipeDressup(kclSource, targetVar);
-      const updated = updateIrDressupField(stripped, "chamfer", targetVar, "distance", dText);
-      if (updated) {
-        return {
-          nextSource: updated,
-          summary: `已在 ${faceLabel} 更新倒角特征 chamfer(distance = ${dText})`,
-        };
-      }
-      let freshName = "";
-      const inserted = insertQuickFeatureBeforeReturn(
-        stripped,
-        (indent, solidName) => {
-          freshName = allocateKclIdent(stripped, `${solidName}_chamfer`);
-          return [
-            `${indent}let ${freshName} = chamfer {`,
-            `${indent}    solid = ${solidName},`,
-            `${indent}    distance = ${dText},`,
-            `${indent}} -> Solid`,
-          ];
-        },
-        faceId,
-      );
-      if (inserted === stripped || !freshName) {
-        return { nextSource: kclSource, summary: `无法应用该特征` };
-      }
-      return {
-        nextSource: rewriteReturnIdent(inserted, targetVar, freshName),
-        summary: `已在 ${faceLabel} 添加倒角特征 chamfer(distance = ${dText})`,
-      };
+      return applyIrDressupFeature(kclSource, faceId, "chamfer", "distance", dText, "倒角特征");
     }
     const existingChamferRe = /(\|>\s*chamfer\(\s*(?:d\s*=\s*)?)(\d+(?:\.\d+)?)mm(\s*\))/;
     if (existingChamferRe.test(kclSource)) {
@@ -1453,11 +1523,101 @@ export function generateFallbackDxfFromMesh(sceneMesh: SceneMeshPayload): string
   return `${lines.join("\n")}\n`;
 }
 
+function extractProjectedSilhouetteSegments(
+  sceneMesh: SceneMeshPayload,
+  project: (point: Vec3) => readonly [number, number],
+): Array<readonly [readonly [number, number], readonly [number, number]]> {
+  const quant = (n: number) => Math.round(n * 100);
+  const keyOf = (x: number, y: number, z: number) => `${quant(x)},${quant(y)},${quant(z)}`;
+  const segments: Array<readonly [readonly [number, number], readonly [number, number]]> = [];
+  for (const face of sceneMesh.faces) {
+    const verts = face.vertices;
+    const indices = face.indices;
+    if (!verts || !indices || indices.length < 3) continue;
+    const edgeMap = new Map<
+      string,
+      { front: boolean; back: boolean; count: number; a: readonly [number, number]; b: readonly [number, number] }
+    >();
+    for (let i = 0; i + 2 < indices.length; i += 3) {
+      const i0 = indices[i] * 3;
+      const i1 = indices[i + 1] * 3;
+      const i2 = indices[i + 2] * 3;
+      const p0: Vec3 = [verts[i0], verts[i0 + 1], verts[i0 + 2]];
+      const p1: Vec3 = [verts[i1], verts[i1 + 1], verts[i1 + 2]];
+      const p2: Vec3 = [verts[i2], verts[i2 + 1], verts[i2 + 2]];
+      const q0 = project(p0);
+      const q1 = project(p1);
+      const q2 = project(p2);
+      const area2 = (q1[0] - q0[0]) * (q2[1] - q0[1]) - (q1[1] - q0[1]) * (q2[0] - q0[0]);
+      if (Math.abs(area2) < 1e-6) continue;
+      const isFront = area2 > 0;
+      const triEdges: readonly [readonly [Vec3, readonly [number, number]], readonly [Vec3, readonly [number, number]]][] = [
+        [[p0, q0], [p1, q1]],
+        [[p1, q1], [p2, q2]],
+        [[p2, q2], [p0, q0]],
+      ];
+      for (const [[va, qa], [vb, qb]] of triEdges) {
+        const ka = keyOf(va[0], va[1], va[2]);
+        const kb = keyOf(vb[0], vb[1], vb[2]);
+        const ek = ka < kb ? `${ka}|${kb}` : `${kb}|${ka}`;
+        let entry = edgeMap.get(ek);
+        if (!entry) {
+          entry = { front: false, back: false, count: 0, a: qa, b: qb };
+          edgeMap.set(ek, entry);
+        }
+        entry.count += 1;
+        if (isFront) entry.front = true;
+        else entry.back = true;
+      }
+    }
+    for (const entry of edgeMap.values()) {
+      if (entry.front && entry.back) {
+        const dx = entry.b[0] - entry.a[0];
+        const dy = entry.b[1] - entry.a[1];
+        if (dx * dx + dy * dy > 1e-4) {
+          segments.push([entry.a, entry.b]);
+        }
+      }
+    }
+  }
+  return segments;
+}
+
 export function generateFallbackDrawingSvg(
   sceneMesh: SceneMeshPayload,
   metrics: GeometryMetrics,
   views: Readonly<Record<string, string | undefined>>,
+  theme: "dark" | "light" = "dark",
 ): string {
+  const palette = theme === "light"
+    ? {
+        sheetBg: "#f8fafc",
+        sheetBorder: "#94a3b8",
+        viewBg: "#ffffff",
+        viewBorder: "#cbd5e1",
+        viewTitle: "#475569",
+        stroke: "#0f172a",
+        silhouetteStroke: "#334155",
+        titleBg: "#f1f5f9",
+        titleBorder: "#cbd5e1",
+        titlePrimary: "#0f172a",
+        titleSub: "#475569",
+        titleAccent: "#0284c7",
+      }
+    : {
+        sheetBg: "#090d14",
+        sheetBorder: "#64748b",
+        viewBg: "#0d131d",
+        viewBorder: "#334155",
+        viewTitle: "#94a3b8",
+        stroke: "#cbd5e1",
+        silhouetteStroke: "#94a3b8",
+        titleBg: "#111827",
+        titleBorder: "#475569",
+        titlePrimary: "#e2e8f0",
+        titleSub: "#94a3b8",
+        titleAccent: "#38bdf8",
+      };
   const min = metrics.bbox_mm.min;
   const max = metrics.bbox_mm.max;
   const sx = (max[0] - min[0]).toFixed(1);
@@ -1481,8 +1641,9 @@ export function generateFallbackDrawingSvg(
       const height = root[1].match(/\bheight=["']([\d.]+)(?:px)?["']/i)?.[1];
       if (!viewBox && width && height) bounds = `0 0 ${width} ${height}`;
       inner = root[2];
-    } else if (polylines.some((points) => points.length > 1)) {
+    } else if (polylines.some((points) => points.length > 1) || sceneMesh.faces.length > 0) {
       const projected = polylines.map((points) => points.map(project));
+      const silhouettes = extractProjectedSilhouetteSegments(sceneMesh, project);
       let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
       for (const points of projected) {
         for (const [px, py] of points) {
@@ -1492,32 +1653,49 @@ export function generateFallbackDrawingSvg(
           maxY = Math.max(maxY, py);
         }
       }
-      const padding = Math.max(1, Math.max(maxX - minX, maxY - minY) * 0.07);
-      bounds = `${minX - padding} ${minY - padding} ${maxX - minX + 2 * padding} ${maxY - minY + 2 * padding}`;
-      inner = projected.map((points) =>
-        `<polyline points="${points.map(([px, py]) => `${px},${py}`).join(" ")}" fill="none" stroke="#cbd5e1" vector-effect="non-scaling-stroke"/>`,
-      ).join("");
+      for (const [a, b] of silhouettes) {
+        minX = Math.min(minX, a[0], b[0]);
+        maxX = Math.max(maxX, a[0], b[0]);
+        minY = Math.min(minY, a[1], b[1]);
+        maxY = Math.max(maxY, a[1], b[1]);
+      }
+      if (Number.isFinite(minX) && Number.isFinite(minY)) {
+        const padding = Math.max(1, Math.max(maxX - minX, maxY - minY) * 0.08);
+        bounds = `${minX - padding} ${minY - padding} ${maxX - minX + 2 * padding} ${maxY - minY + 2 * padding}`;
+        const silhouetteMarkup = silhouettes
+          .map(
+            ([a, b]) =>
+              `<line x1="${a[0]}" y1="${a[1]}" x2="${b[0]}" y2="${b[1]}" stroke="${palette.silhouetteStroke}" stroke-width="1.2" vector-effect="non-scaling-stroke"/>`,
+          )
+          .join("");
+        const edgeMarkup = projected
+          .map((points) =>
+            `<polyline points="${points.map(([px, py]) => `${px},${py}`).join(" ")}" fill="none" stroke="${palette.stroke}" stroke-width="1.2" vector-effect="non-scaling-stroke"/>`,
+          )
+          .join("");
+        inner = `${silhouetteMarkup}${edgeMarkup}`;
+      }
     }
     return `<g transform="translate(${x}, ${y})">
-      <rect x="0" y="0" width="420" height="260" fill="#0d131d" stroke="#334155" stroke-width="1"/>
-      <text x="12" y="20" fill="#94a3b8" font-size="12" font-family="monospace">${title}</text>
+      <rect x="0" y="0" width="420" height="260" fill="${palette.viewBg}" stroke="${palette.viewBorder}" stroke-width="1"/>
+      <text x="12" y="20" fill="${palette.viewTitle}" font-size="12" font-family="monospace">${title}</text>
       <svg x="2" y="26" width="416" height="232" viewBox="${bounds}" overflow="hidden">${inner}</svg>
     </g>`;
   };
   const partName = sceneMesh.part_name.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
 
   return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 920 640" width="920" height="640">
-  <rect x="0" y="0" width="920" height="640" fill="#090d14"/>
-  <rect x="14" y="14" width="892" height="612" fill="none" stroke="#64748b" stroke-width="2"/>
+  <rect x="0" y="0" width="920" height="640" fill="${palette.sheetBg}"/>
+  <rect x="14" y="14" width="892" height="612" fill="none" stroke="${palette.sheetBorder}" stroke-width="2"/>
   ${embedView(views.front, 30, 28, "FRONT VIEW (X–Z)", ([x, , z]) => [x, -z])}
   ${embedView(views.top, 470, 28, "TOP VIEW (X–Y)", ([x, y]) => [x, -y])}
   ${embedView(views.right, 30, 302, "RIGHT VIEW (Y–Z)", ([, y, z]) => [y, -z])}
   ${embedView(views.iso, 470, 302, "ISOMETRIC VIEW", ([x, y, z]) => [(x - y) * Math.sqrt(3) / 2, (x + y) / 2 - z])}
   <g transform="translate(30, 574)">
-    <rect x="0" y="0" width="860" height="42" fill="#111827" stroke="#475569" stroke-width="1"/>
-    <text x="14" y="17" fill="#e2e8f0" font-size="13" font-family="monospace" font-weight="bold">PART: ${partName} (${sceneMesh.kind ?? "part"})</text>
-    <text x="14" y="34" fill="#94a3b8" font-size="11" font-family="monospace">BBOX: ${sx} x ${sy} x ${sz} mm | VOL: ${metrics.volume_mm3.toFixed(1)} mm3 | ISO 2768-mK</text>
-    <text x="640" y="26" fill="#38bdf8" font-size="12" font-family="monospace">FACES: ${metrics.face_count} / EDGES: ${metrics.edge_count}</text>
+    <rect x="0" y="0" width="860" height="42" fill="${palette.titleBg}" stroke="${palette.titleBorder}" stroke-width="1"/>
+    <text x="14" y="17" fill="${palette.titlePrimary}" font-size="13" font-family="monospace" font-weight="bold">PART: ${partName} (${sceneMesh.kind ?? "part"})</text>
+    <text x="14" y="34" fill="${palette.titleSub}" font-size="11" font-family="monospace">BBOX: ${sx} x ${sy} x ${sz} mm | VOL: ${metrics.volume_mm3.toFixed(1)} mm3 | ISO 2768-mK</text>
+    <text x="640" y="26" fill="${palette.titleAccent}" font-size="12" font-family="monospace">FACES: ${metrics.face_count} / EDGES: ${metrics.edge_count}</text>
   </g>
 </svg>`;
 }

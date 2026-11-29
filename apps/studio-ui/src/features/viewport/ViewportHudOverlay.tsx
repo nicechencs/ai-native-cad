@@ -1,4 +1,5 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState, useSyncExternalStore } from "react";
+import { getCameraOrientation, subscribeCameraOrientation } from "./cameraOrientationStore.ts";
 import {
   BUILTIN_DISPLAY_PRESETS,
   countHiddenEntities,
@@ -22,7 +23,6 @@ import { TURN_LEFT_YAW, TURN_RIGHT_YAW } from "./viewOrientation.ts";
 
 export interface ViewportHudOverlayProps {
   readonly viewportTab: "3d" | "drawing";
-  readonly onSelectViewportTab: (tab: "3d" | "drawing") => void;
   readonly onApplyPreset: (preset: ViewPreset) => void;
   readonly onFitView: () => void;
   readonly onNormalToSelection?: () => void;
@@ -78,14 +78,12 @@ function visualStyleIcon(style: VisualStyle): CadIconName {
  */
 export function ViewportHudOverlay({
   viewportTab,
-  onSelectViewportTab,
   onApplyPreset,
   onFitView,
   onNormalToSelection,
   onZoomBy,
   onRotateStep,
   onOrbitBy,
-  cameraOrientation,
   displayState,
   onChangeVisualStyle,
   onToggleProjection,
@@ -108,6 +106,7 @@ export function ViewportHudOverlay({
   explodeFactor,
   onChangeExplodeFactor,
 }: ViewportHudOverlayProps) {
+  const cameraOrientation = useSyncExternalStore(subscribeCameraOrientation, getCameraOrientation, getCameraOrientation);
   const [openMenu, setOpenMenu] = useState<"style" | "visibility" | "camera" | null>(null);
   const [newStateName, setNewStateName] = useState("");
   const hudBarRef = useRef<HTMLDivElement | null>(null);
@@ -122,10 +121,10 @@ export function ViewportHudOverlay({
     const handleKeyDown = (event: KeyboardEvent) => {
       if (event.key === "Escape") setOpenMenu(null);
     };
-    window.addEventListener("pointerdown", handlePointerDown);
+    window.addEventListener("pointerdown", handlePointerDown, true);
     window.addEventListener("keydown", handleKeyDown);
     return () => {
-      window.removeEventListener("pointerdown", handlePointerDown);
+      window.removeEventListener("pointerdown", handlePointerDown, true);
       window.removeEventListener("keydown", handleKeyDown);
     };
   }, [openMenu]);
@@ -136,456 +135,450 @@ export function ViewportHudOverlay({
   const translucentCount = countTranslucentEntities(displayState);
   const hasOverrides = hasActiveDisplayOverrides(displayState);
 
+  if (viewportTab !== "3d") return null;
+
   return (
     <>
-      {/* Top-Left: 3D / 2D Drawing Viewport Switcher */}
-      <div className="viewport-hud-top-left" role="tablist" aria-label="视口视图切换">
-        <button
-          type="button"
-          role="tab"
-          aria-selected={viewportTab === "3d"}
-          className={`hud-seg-btn${viewportTab === "3d" ? " is-active" : ""}`}
-          onClick={() => onSelectViewportTab("3d")}
-        >
-          <CadIcon name="view3d" size={14} />
-          <span>三维模型</span>
-        </button>
-        <button
-          type="button"
-          role="tab"
-          aria-selected={viewportTab === "drawing"}
-          className={`hud-seg-btn${viewportTab === "drawing" ? " is-active" : ""}`}
-          onClick={() => onSelectViewportTab("drawing")}
-        >
-          <CadIcon name="drawing2d" size={14} />
-          <span>2D 工程图</span>
-        </button>
-      </div>
+      {/* Top Floating Row: Centered Single-Line 3D Display Bar + Top-Right ViewCube */}
+      <div className="viewport-top-hud-row">
+        <div className="viewport-top-hud-spacer" aria-hidden="true" />
 
-      {/* Top-Center: Clean Creo-style In-Graphics Toolbar (Visual Display Only) */}
-      {viewportTab === "3d" && (
-        <div
-          ref={hudBarRef}
-          className="viewport-hud-headsup"
-          role="toolbar"
-          aria-label="3D 显示控制栏"
-        >
-          {/* Visual Style & Named Display States (View Manager) */}
-          <div className="hud-dropdown-anchor">
-            <button
-              type="button"
-              className={`hud-view-btn${openMenu === "style" ? " is-active" : ""}`}
-              aria-expanded={openMenu === "style"}
-              aria-haspopup="menu"
-              title={`显示样式：${currentStyleMeta.label}`}
-              onClick={() => setOpenMenu((cur) => (cur === "style" ? null : "style"))}
-            >
-              <CadIcon name={visualStyleIcon(displayState.visualStyle)} size={13} />
-              <span>{currentStyleMeta.shortLabel}</span>
-              <CadIcon name="chevronDown" size={11} />
-            </button>
-
-            {openMenu === "style" && (
-              <div className="hud-popover-menu" role="menu" aria-label="显示样式与预设">
-                <div className="hud-popover-section-title">视觉样式 (L0)</div>
-                {VISUAL_STYLE_OPTIONS.map((opt) => (
+        <div ref={hudBarRef} className="viewport-igr-bar">
+          <div
+            className="viewport-hud-headsup"
+            role="toolbar"
+            aria-label="3D 显示控制栏"
+          >
+                {/* Visual Style & Named Display States (View Manager) */}
+                <div className="hud-dropdown-anchor">
                   <button
-                    key={opt.id}
                     type="button"
-                    role="menuitemradio"
-                    aria-checked={displayState.visualStyle === opt.id}
-                    className={`hud-popover-item${displayState.visualStyle === opt.id ? " is-selected" : ""}`}
-                    onClick={() => {
-                      onChangeVisualStyle(opt.id);
-                      setOpenMenu(null);
-                    }}
+                    className={`hud-view-btn${openMenu === "style" ? " is-active" : ""}`}
+                    aria-expanded={openMenu === "style"}
+                    aria-haspopup="menu"
+                    title={`显示样式：${currentStyleMeta.label}`}
+                    onClick={() => setOpenMenu((cur) => (cur === "style" ? null : "style"))}
                   >
-                    <CadIcon name={visualStyleIcon(opt.id)} size={14} />
-                    <div className="hud-popover-item-text">
-                      <strong>{opt.label}</strong>
-                      <span>{opt.description}</span>
-                    </div>
-                    {displayState.visualStyle === opt.id && <CadIcon name="check" size={13} />}
+                    <CadIcon name={visualStyleIcon(displayState.visualStyle)} size={13} />
+                    <span>{currentStyleMeta.shortLabel}</span>
+                    <CadIcon name="chevronDown" size={11} />
                   </button>
-                ))}
-                <div className="hud-popover-divider" role="separator" />
-                <div className="hud-popover-section-title">快速显示方案 (View Manager)</div>
-                <div className="hud-preset-grid">
-                  {BUILTIN_DISPLAY_PRESETS.map((preset) => (
-                    <button
-                      key={preset.id}
-                      type="button"
-                      className="hud-preset-chip"
-                      onClick={() => {
-                        onApplyDisplayPreset(preset);
-                        setOpenMenu(null);
-                      }}
-                    >
-                      {preset.name}
-                    </button>
-                  ))}
-                </div>
-                {onSaveDisplayState && (
-                  <>
-                    <div className="hud-popover-divider" role="separator" />
-                    <div className="hud-popover-section-title">命名显示状态 (Display States)</div>
-                    {savedDisplayStates.length > 0 && (
-                      <div className="hud-saved-states-list">
-                        {savedDisplayStates.map((saved) => (
-                          <div key={saved.id} className="hud-saved-state-row">
-                            <button
-                              type="button"
-                              className="hud-saved-state-btn"
-                              onClick={() => {
-                                onRestoreDisplayState?.(saved);
-                                setOpenMenu(null);
-                              }}
-                            >
-                              <span>{saved.name}</span>
+
+                  {openMenu === "style" && (
+                    <div className="hud-popover-menu" role="menu" aria-label="显示样式与预设">
+                      <div className="hud-popover-section-title">画面风格</div>
+                      {VISUAL_STYLE_OPTIONS.map((opt) => (
+                        <button
+                          key={opt.id}
+                          type="button"
+                          role="menuitemradio"
+                          aria-checked={displayState.visualStyle === opt.id}
+                          className={`hud-popover-item${displayState.visualStyle === opt.id ? " is-selected" : ""}`}
+                          onClick={() => {
+                            onChangeVisualStyle(opt.id);
+                            setOpenMenu(null);
+                          }}
+                        >
+                          <CadIcon name={visualStyleIcon(opt.id)} size={14} />
+                          <div className="hud-popover-item-text">
+                            <strong>{opt.label}</strong>
+                            <span>{opt.description}</span>
+                          </div>
+                          {displayState.visualStyle === opt.id && <CadIcon name="check" size={13} />}
+                        </button>
+                      ))}
+                      <div className="hud-popover-divider" role="separator" />
+                      <div className="hud-popover-section-title">常用视图方案</div>
+                      <div className="hud-preset-grid">
+                        {BUILTIN_DISPLAY_PRESETS.map((preset) => (
+                          <button
+                            key={preset.id}
+                            type="button"
+                            className="hud-preset-chip"
+                            onClick={() => {
+                              onApplyDisplayPreset(preset);
+                              setOpenMenu(null);
+                            }}
+                          >
+                            {preset.name}
+                          </button>
+                        ))}
+                      </div>
+                      {onSaveDisplayState && (
+                        <>
+                          <div className="hud-popover-divider" role="separator" />
+                          <div className="hud-popover-section-title">已保存的显示状态</div>
+                          {savedDisplayStates.length > 0 && (
+                            <div className="hud-saved-states-list">
+                              {savedDisplayStates.map((saved) => (
+                                <div key={saved.id} className="hud-saved-state-row">
+                                  <button
+                                    type="button"
+                                    className="hud-saved-state-btn"
+                                    onClick={() => {
+                                      onRestoreDisplayState?.(saved);
+                                      setOpenMenu(null);
+                                    }}
+                                  >
+                                    <span>{saved.name}</span>
+                                  </button>
+                                  {onDeleteDisplayState && (
+                                    <button
+                                      type="button"
+                                      className="icon-ghost-btn"
+                                      aria-label={`删除显示状态 ${saved.name}`}
+                                      onClick={() => onDeleteDisplayState(saved.id)}
+                                    >
+                                      <CadIcon name="close" size={11} />
+                                    </button>
+                                  )}
+                                </div>
+                              ))}
+                            </div>
+                          )}
+                          <form
+                            className="hud-save-state-form"
+                            onSubmit={(event) => {
+                              event.preventDefault();
+                              const label = newStateName.trim() || `状态 ${savedDisplayStates.length + 1}`;
+                              onSaveDisplayState(label);
+                              setNewStateName("");
+                            }}
+                          >
+                            <input
+                              type="text"
+                              className="hud-save-state-input"
+                              placeholder="保存当前显示状态…"
+                              aria-label="命名显示状态名称"
+                              value={newStateName}
+                              onChange={(event) => setNewStateName(event.target.value)}
+                            />
+                            <button type="submit" className="hud-preset-chip">
+                              保存
                             </button>
-                            {onDeleteDisplayState && (
+                          </form>
+                        </>
+                      )}
+                    </div>
+                  )}
+                </div>
+
+                {/* Orthographic / Perspective Toggle */}
+                <button
+                  type="button"
+                  className={`hud-view-btn${displayState.projection === "perspective" ? " is-active" : ""}`}
+                  aria-pressed={displayState.projection === "perspective"}
+                  title={`切换正交 / 透视投影 (P) · 当前：${displayState.projection === "orthographic" ? "正交" : "透视"}`}
+                  onClick={() => {
+                    setOpenMenu(null);
+                    onToggleProjection();
+                  }}
+                >
+                  <CadIcon
+                    name={displayState.projection === "orthographic" ? "orthographic" : "perspective"}
+                    size={13}
+                  />
+                  <span>{displayState.projection === "orthographic" ? "正交" : "透视"}</span>
+                </button>
+
+                {/* Visibility Categories & Semantic Filter */}
+                <div className="hud-dropdown-anchor">
+                  <button
+                    type="button"
+                    className={`hud-view-btn${openMenu === "visibility" ? " is-active" : ""}`}
+                    aria-expanded={openMenu === "visibility"}
+                    aria-haspopup="menu"
+                    title="控制画面中显示或隐藏哪些元素"
+                    onClick={() => setOpenMenu((cur) => (cur === "visibility" ? null : "visibility"))}
+                  >
+                    <CadIcon name="layers" size={13} />
+                    <span>显示分层</span>
+                    <CadIcon name="chevronDown" size={11} />
+                  </button>
+
+                  {openMenu === "visibility" && (
+                    <div className="hud-popover-menu hud-visibility-menu" role="menu" aria-label="对象类别可见性">
+                      <div className="hud-popover-header">
+                        <span className="hud-popover-section-title">显示元素</span>
+                        <button type="button" className="hud-link-btn" onClick={onResetCategories}>
+                          恢复默认
+                        </button>
+                      </div>
+                      {DISPLAY_CATEGORY_META.map((cat) => {
+                        const checked = displayState.categories[cat.key];
+                        return (
+                          <label key={cat.key} className="hud-check-row" title={cat.description}>
+                            <input
+                              type="checkbox"
+                              checked={checked}
+                              onChange={() => onToggleCategory(cat.key)}
+                            />
+                            <CadIcon name={checked ? "eye" : "eyeOff"} size={13} />
+                            <span>{cat.label}</span>
+                          </label>
+                        );
+                      })}
+                      {availableSemanticTags.length > 0 && onSelectSemanticFilter && (
+                        <>
+                          <div className="hud-popover-divider" role="separator" />
+                          <div className="hud-popover-header">
+                            <span className="hud-popover-section-title">按标记筛选</span>
+                            {displayState.activeSemanticFilter && (
                               <button
                                 type="button"
-                                className="icon-ghost-btn"
-                                aria-label={`删除显示状态 ${saved.name}`}
-                                onClick={() => onDeleteDisplayState(saved.id)}
+                                className="hud-link-btn"
+                                onClick={() => onSelectSemanticFilter(null)}
                               >
-                                <CadIcon name="close" size={11} />
+                                清除筛选
                               </button>
                             )}
                           </div>
-                        ))}
-                      </div>
-                    )}
-                    <form
-                      className="hud-save-state-form"
-                      onSubmit={(event) => {
-                        event.preventDefault();
-                        const label = newStateName.trim() || `状态 ${savedDisplayStates.length + 1}`;
-                        onSaveDisplayState(label);
-                        setNewStateName("");
-                      }}
-                    >
-                      <input
-                        type="text"
-                        className="hud-save-state-input"
-                        placeholder="保存当前显示状态…"
-                        aria-label="命名显示状态名称"
-                        value={newStateName}
-                        onChange={(event) => setNewStateName(event.target.value)}
-                      />
-                      <button type="submit" className="hud-preset-chip">
-                        保存
-                      </button>
-                    </form>
-                  </>
-                )}
-              </div>
-            )}
-          </div>
-
-          <div className="hud-bar-divider" aria-hidden="true" />
-
-          {/* Orthographic / Perspective Toggle */}
-          <button
-            type="button"
-            className={`hud-view-btn${displayState.projection === "perspective" ? " is-active" : ""}`}
-            aria-pressed={displayState.projection === "perspective"}
-            title={`切换正交 / 透视投影 (P) · 当前：${displayState.projection === "orthographic" ? "正交" : "透视"}`}
-            onClick={onToggleProjection}
-          >
-            <CadIcon
-              name={displayState.projection === "orthographic" ? "orthographic" : "perspective"}
-              size={13}
-            />
-            <span>{displayState.projection === "orthographic" ? "正交" : "透视"}</span>
-          </button>
-
-          {/* Visibility Categories & Semantic Filter */}
-          <div className="hud-dropdown-anchor">
-            <button
-              type="button"
-              className={`hud-view-btn${openMenu === "visibility" ? " is-active" : ""}`}
-              aria-expanded={openMenu === "visibility"}
-              aria-haspopup="menu"
-              title="对象类别可见性分层 (L1)"
-              onClick={() => setOpenMenu((cur) => (cur === "visibility" ? null : "visibility"))}
-            >
-              <CadIcon name="layers" size={13} />
-              <span>显示分层</span>
-              <CadIcon name="chevronDown" size={11} />
-            </button>
-
-            {openMenu === "visibility" && (
-              <div className="hud-popover-menu hud-visibility-menu" role="menu" aria-label="对象类别可见性">
-                <div className="hud-popover-header">
-                  <span className="hud-popover-section-title">对象类别主控 (L1)</span>
-                  <button type="button" className="hud-link-btn" onClick={onResetCategories}>
-                    恢复默认
-                  </button>
-                </div>
-                {DISPLAY_CATEGORY_META.map((cat) => {
-                  const checked = displayState.categories[cat.key];
-                  return (
-                    <label key={cat.key} className="hud-check-row" title={cat.description}>
-                      <input
-                        type="checkbox"
-                        checked={checked}
-                        onChange={() => onToggleCategory(cat.key)}
-                      />
-                      <CadIcon name={checked ? "eye" : "eyeOff"} size={13} />
-                      <span>{cat.label}</span>
-                    </label>
-                  );
-                })}
-                {availableSemanticTags.length > 0 && onSelectSemanticFilter && (
-                  <>
-                    <div className="hud-popover-divider" role="separator" />
-                    <div className="hud-popover-header">
-                      <span className="hud-popover-section-title">语义标签过滤 (L2)</span>
-                      {displayState.activeSemanticFilter && (
-                        <button
-                          type="button"
-                          className="hud-link-btn"
-                          onClick={() => onSelectSemanticFilter(null)}
-                        >
-                          清除过滤
-                        </button>
+                          <div className="hud-semantic-tags">
+                            {availableSemanticTags.slice(0, 10).map((tag) => {
+                              const active = displayState.activeSemanticFilter === tag;
+                              return (
+                                <button
+                                  key={tag}
+                                  type="button"
+                                  className={`hud-preset-chip${active ? " is-active" : ""}`}
+                                  aria-pressed={active}
+                                  onClick={() => onSelectSemanticFilter(active ? null : tag)}
+                                >
+                                  {tag}
+                                </button>
+                              );
+                            })}
+                          </div>
+                        </>
+                      )}
+                      {hasOverrides && (
+                        <>
+                          <div className="hud-popover-divider" role="separator" />
+                          <div className="hud-popover-footer">
+                            <span className="hud-override-summary">
+                              {hiddenCount > 0 ? `隐藏 ${hiddenCount}` : ""}
+                              {hiddenCount > 0 && translucentCount > 0 ? " · " : ""}
+                              {translucentCount > 0 ? `半透明 ${translucentCount}` : ""}
+                              {displayState.isolatedIds ? " · 仅看选中" : ""}
+                            </span>
+                            <button
+                              type="button"
+                              className="hud-link-btn"
+                              onClick={() => {
+                                onClearAllOverrides();
+                                setOpenMenu(null);
+                              }}
+                            >
+                              恢复全部显示
+                            </button>
+                          </div>
+                        </>
                       )}
                     </div>
-                    <div className="hud-semantic-tags">
-                      {availableSemanticTags.slice(0, 10).map((tag) => {
-                        const active = displayState.activeSemanticFilter === tag;
-                        return (
+                  )}
+                </div>
+
+                <div className="hud-bar-divider" aria-hidden="true" />
+
+                {/* Standard Camera Views */}
+                <div className="hud-dropdown-anchor">
+                  <button
+                    type="button"
+                    className={`hud-view-btn${openMenu === "camera" ? " is-active" : ""}`}
+                    aria-expanded={openMenu === "camera"}
+                    aria-haspopup="menu"
+                    title="标准视角与相机控制 (Space)"
+                    onClick={() => setOpenMenu((cur) => (cur === "camera" ? null : "camera"))}
+                  >
+                    <CadIcon name="camera" size={13} />
+                    <span>视角</span>
+                    <CadIcon name="chevronDown" size={11} />
+                  </button>
+
+                  {openMenu === "camera" && (
+                    <div className="hud-popover-menu hud-camera-menu is-align-right" role="menu" aria-label="标准视角与相机控制">
+                      <div className="hud-popover-section-title">标准视角</div>
+                      <div className="hud-preset-grid">
+                        {VIEW_PRESET_OPTIONS.map((preset) => (
                           <button
-                            key={tag}
+                            key={preset.id}
                             type="button"
-                            className={`hud-preset-chip${active ? " is-active" : ""}`}
-                            aria-pressed={active}
-                            onClick={() => onSelectSemanticFilter(active ? null : tag)}
+                            className="hud-preset-chip"
+                            title={preset.shortcut ? `${preset.label} (${preset.shortcut})` : preset.label}
+                            onClick={() => {
+                              onApplyPreset(preset.id);
+                              setOpenMenu(null);
+                            }}
                           >
-                            {tag}
+                            {preset.shortLabel}
                           </button>
-                        );
-                      })}
-                    </div>
-                  </>
-                )}
-                {hasOverrides && (
-                  <>
-                    <div className="hud-popover-divider" role="separator" />
-                    <div className="hud-popover-footer">
-                      <span className="hud-override-summary">
-                        {hiddenCount > 0 ? `隐藏 ${hiddenCount}` : ""}
-                        {hiddenCount > 0 && translucentCount > 0 ? " · " : ""}
-                        {translucentCount > 0 ? `半透明 ${translucentCount}` : ""}
-                        {displayState.isolatedIds ? " · 孤立中" : ""}
-                      </span>
+                        ))}
+                      </div>
+                      <div className="hud-popover-divider" role="separator" />
+                      <div className="hud-popover-section-title">视角变换与缩放</div>
+                      <div className="hud-camera-actions-row">
+                        {onRotateStep && (
+                          <>
+                            <button
+                              type="button"
+                              className="hud-preset-chip"
+                              title="左转 90°"
+                              onClick={() => onRotateStep(TURN_LEFT_YAW)}
+                            >
+                              <CadIcon name="rotateLeft" size={12} />
+                              <span>左转90°</span>
+                            </button>
+                            <button
+                              type="button"
+                              className="hud-preset-chip"
+                              title="右转 90°"
+                              onClick={() => onRotateStep(TURN_RIGHT_YAW)}
+                            >
+                              <CadIcon name="rotateRight" size={12} />
+                              <span>右转90°</span>
+                            </button>
+                          </>
+                        )}
+                        {onZoomBy && (
+                          <>
+                            <button
+                              type="button"
+                              className="hud-preset-chip"
+                              title="放大视角"
+                              onClick={() => onZoomBy(1.25)}
+                            >
+                              <CadIcon name="zoomIn" size={12} />
+                              <span>放大</span>
+                            </button>
+                            <button
+                              type="button"
+                              className="hud-preset-chip"
+                              title="缩小视角"
+                              onClick={() => onZoomBy(0.8)}
+                            >
+                              <CadIcon name="zoomOut" size={12} />
+                              <span>缩小</span>
+                            </button>
+                          </>
+                        )}
+                      </div>
+                      <div className="hud-popover-divider" role="separator" />
                       <button
                         type="button"
-                        className="hud-link-btn"
+                        role="menuitem"
+                        className="hud-popover-item"
                         onClick={() => {
-                          onClearAllOverrides();
+                          onFitView();
                           setOpenMenu(null);
                         }}
                       >
-                        清除全部覆写
+                        <CadIcon name="fitView" size={14} />
+                        <div className="hud-popover-item-text">
+                          <strong>适应窗口 (Home / 双击中键)</strong>
+                          <span>居中并缩放模型至完整视口</span>
+                        </div>
                       </button>
+                      {onNormalToSelection && (
+                        <button
+                          type="button"
+                          role="menuitem"
+                          className="hud-popover-item"
+                          disabled={selectedTarget?.kind !== "face"}
+                          onClick={() => {
+                            onNormalToSelection();
+                            setOpenMenu(null);
+                          }}
+                        >
+                          <CadIcon name="normalTo" size={14} />
+                          <div className="hud-popover-item-text">
+                            <strong>正视于选中面 (F8 / N)</strong>
+                            <span>{selectedTarget?.kind === "face" ? "将相机正对当前选中平面" : "请先选中一个平面"}</span>
+                          </div>
+                        </button>
+                      )}
                     </div>
+                  )}
+                </div>
+
+                <button
+                  type="button"
+                  className="hud-view-btn"
+                  title="适应窗口 (Home / 双击中键)"
+                  onClick={() => {
+                    setOpenMenu(null);
+                    onFitView();
+                  }}
+                >
+                  <CadIcon name="fitView" size={13} />
+                  <span>适配</span>
+                </button>
+
+                <button
+                  type="button"
+                  className={`hud-view-btn${sectionCut.enabled ? " is-active" : ""}`}
+                  aria-pressed={sectionCut.enabled}
+                  aria-label={sectionCut.enabled ? "退出实时剖切" : "开启实时剖切"}
+                  title="开启 / 关闭实时剖切 (X)"
+                  onClick={() => {
+                    setOpenMenu(null);
+                    onChangeSectionCut({ ...sectionCut, enabled: !sectionCut.enabled });
+                  }}
+                >
+                  <CadIcon name="sectionCut" size={13} />
+                  <span>剖切</span>
+                </button>
+
+                {isAssembly && (
+                  <button
+                    type="button"
+                    className={`hud-view-btn${explodeFactor > 0 ? " is-active" : ""}`}
+                    aria-pressed={explodeFactor > 0}
+                    title="切换装配爆炸图 (Shift+E)"
+                    onClick={() => {
+                      setOpenMenu(null);
+                      onChangeExplodeFactor(explodeFactor > 0 ? 0 : 0.6);
+                    }}
+                  >
+                    <CadIcon name="explode" size={13} />
+                    <span>爆炸</span>
+                  </button>
+                )}
+
+                {(hiddenCount > 0 || translucentCount > 0) && !displayState.isolatedIds && (
+                  <>
+                    <div className="hud-bar-divider" aria-hidden="true" />
+                    <button
+                      type="button"
+                      className="hud-view-btn is-warning"
+                      title="显示全部已隐藏对象 (Ctrl+Shift+B)"
+                      onClick={() => {
+                        setOpenMenu(null);
+                        onShowAllEntities();
+                      }}
+                    >
+                      <CadIcon name="eye" size={13} />
+                      <span>
+                        {hiddenCount > 0 ? `显示全部 (${hiddenCount})` : `半透明 (${translucentCount})`}
+                      </span>
+                    </button>
                   </>
                 )}
               </div>
-            )}
-          </div>
-
-          <div className="hud-bar-divider" aria-hidden="true" />
-
-          {/* Standard Camera Views */}
-          <div className="hud-dropdown-anchor">
-            <button
-              type="button"
-              className={`hud-view-btn${openMenu === "camera" ? " is-active" : ""}`}
-              aria-expanded={openMenu === "camera"}
-              aria-haspopup="menu"
-              title="标准视角与相机控制 (Space)"
-              onClick={() => setOpenMenu((cur) => (cur === "camera" ? null : "camera"))}
-            >
-              <CadIcon name="camera" size={13} />
-              <span>视角</span>
-              <CadIcon name="chevronDown" size={11} />
-            </button>
-
-            {openMenu === "camera" && (
-              <div className="hud-popover-menu hud-camera-menu" role="menu" aria-label="标准视角与相机控制">
-                <div className="hud-popover-section-title">标准视角</div>
-                <div className="hud-preset-grid">
-                  {VIEW_PRESET_OPTIONS.map((preset) => (
-                    <button
-                      key={preset.id}
-                      type="button"
-                      className="hud-preset-chip"
-                      title={preset.shortcut ? `${preset.label} (${preset.shortcut})` : preset.label}
-                      onClick={() => {
-                        onApplyPreset(preset.id);
-                        setOpenMenu(null);
-                      }}
-                    >
-                      {preset.shortLabel}
-                    </button>
-                  ))}
-                </div>
-                <div className="hud-popover-divider" role="separator" />
-                <div className="hud-popover-section-title">视角变换与缩放</div>
-                <div className="hud-camera-actions-row">
-                  {onRotateStep && (
-                    <>
-                      <button
-                        type="button"
-                        className="hud-preset-chip"
-                        title="左转 90°"
-                        onClick={() => onRotateStep(TURN_LEFT_YAW)}
-                      >
-                        <CadIcon name="rotateLeft" size={12} />
-                        <span>左转90°</span>
-                      </button>
-                      <button
-                        type="button"
-                        className="hud-preset-chip"
-                        title="右转 90°"
-                        onClick={() => onRotateStep(TURN_RIGHT_YAW)}
-                      >
-                        <CadIcon name="rotateRight" size={12} />
-                        <span>右转90°</span>
-                      </button>
-                    </>
-                  )}
-                  {onZoomBy && (
-                    <>
-                      <button
-                        type="button"
-                        className="hud-preset-chip"
-                        title="放大视角"
-                        onClick={() => onZoomBy(1.25)}
-                      >
-                        <CadIcon name="zoomIn" size={12} />
-                        <span>放大</span>
-                      </button>
-                      <button
-                        type="button"
-                        className="hud-preset-chip"
-                        title="缩小视角"
-                        onClick={() => onZoomBy(0.8)}
-                      >
-                        <CadIcon name="zoomOut" size={12} />
-                        <span>缩小</span>
-                      </button>
-                    </>
-                  )}
-                </div>
-                <div className="hud-popover-divider" role="separator" />
-                <button
-                  type="button"
-                  role="menuitem"
-                  className="hud-popover-item"
-                  onClick={() => {
-                    onFitView();
-                    setOpenMenu(null);
-                  }}
-                >
-                  <CadIcon name="fitView" size={14} />
-                  <div className="hud-popover-item-text">
-                    <strong>适应窗口 (Home / 双击中键)</strong>
-                    <span>居中并缩放模型至完整视口</span>
-                  </div>
-                </button>
-                {onNormalToSelection && (
-                  <button
-                    type="button"
-                    role="menuitem"
-                    className="hud-popover-item"
-                    disabled={selectedTarget?.kind !== "face"}
-                    onClick={() => {
-                      onNormalToSelection();
-                      setOpenMenu(null);
-                    }}
-                  >
-                    <CadIcon name="normalTo" size={14} />
-                    <div className="hud-popover-item-text">
-                      <strong>正视于选中面 (F8 / N)</strong>
-                      <span>{selectedTarget?.kind === "face" ? "将相机正对当前选中平面" : "请先选中一个平面"}</span>
-                    </div>
-                  </button>
-                )}
-              </div>
-            )}
-          </div>
-
-          <button
-            type="button"
-            className="hud-view-btn"
-            title="适应窗口 (Home / 双击中键)"
-            onClick={onFitView}
-          >
-            <CadIcon name="fitView" size={13} />
-            <span>适配</span>
-          </button>
-
-          <button
-            type="button"
-            className={`hud-view-btn${sectionCut.enabled ? " is-active" : ""}`}
-            aria-pressed={sectionCut.enabled}
-            title="开启 / 关闭实时剖切 (X)"
-            onClick={() => onChangeSectionCut({ ...sectionCut, enabled: !sectionCut.enabled })}
-          >
-            <CadIcon name="sectionCut" size={13} />
-            <span>剖切</span>
-          </button>
-
-          {isAssembly && (
-            <button
-              type="button"
-              className={`hud-view-btn${explodeFactor > 0 ? " is-active" : ""}`}
-              aria-pressed={explodeFactor > 0}
-              title="切换装配爆炸图 (Shift+E)"
-              onClick={() => onChangeExplodeFactor(explodeFactor > 0 ? 0 : 0.6)}
-            >
-              <CadIcon name="explode" size={13} />
-              <span>爆炸</span>
-            </button>
-          )}
-
-          {(hiddenCount > 0 || translucentCount > 0) && !displayState.isolatedIds && (
-            <>
-              <div className="hud-bar-divider" aria-hidden="true" />
-              <button
-                type="button"
-                className="hud-view-btn is-warning"
-                title="显示全部已隐藏对象 (Shift+Y)"
-                onClick={onShowAllEntities}
-              >
-                <CadIcon name="eye" size={13} />
-                <span>
-                  {hiddenCount > 0 ? `显示全部 (${hiddenCount})` : `半透明 (${translucentCount})`}
-                </span>
-              </button>
-            </>
-          )}
         </div>
-      )}
 
-      {/* Top-Right: Interactive ViewCube */}
-      {viewportTab === "3d" && (
-        <ViewCube
-          yaw={cameraOrientation.yaw}
-          pitch={cameraOrientation.pitch}
-          projection={displayState.projection}
-          onApplyPreset={onApplyPreset}
-          onFitView={onFitView}
-          onToggleProjection={onToggleProjection}
-          onRotateStep={onRotateStep}
-          onOrbitBy={onOrbitBy}
-        />
-      )}
+        <div className="viewport-top-hud-right-slot">
+          <ViewCube
+            yaw={cameraOrientation.yaw}
+            pitch={cameraOrientation.pitch}
+            projection={displayState.projection}
+            onApplyPreset={onApplyPreset}
+            onFitView={onFitView}
+            onToggleProjection={onToggleProjection}
+            onRotateStep={onRotateStep}
+            onOrbitBy={onOrbitBy}
+          />
+        </div>
+      </div>
 
       {/* Isolate Mode Banner */}
       {viewportTab === "3d" && displayState.isolatedIds && (
@@ -651,7 +644,8 @@ export function ViewportHudOverlay({
               <button
                 type="button"
                 className="icon-ghost-btn"
-                aria-label="关闭剖切"
+                title="关闭剖切面板"
+                aria-label="关闭剖切面板"
                 onClick={() => onChangeSectionCut({ ...sectionCut, enabled: false })}
               >
                 <CadIcon name="close" size={12} />

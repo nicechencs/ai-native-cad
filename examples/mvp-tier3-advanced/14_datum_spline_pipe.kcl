@@ -1,0 +1,59 @@
+// Spatial datum hierarchy, 3D interpolating B-Spline, curve-normal datum plane,
+// and RMF pipe sweep along a 3D S-curve.
+@ir_schema(1)
+@graph_id("datum_spline_pipe")
+@unit(length = mm, angle = deg, force = N, pressure = MPa, mass = kg)
+
+let root_frame = datum_frame {
+    definition = pose(translation = [0.0, 0.0, 0.0], rotation = [0.0, 0.0, 0.0]),
+} -> Frame
+
+let guide_frame = datum_frame {
+    definition = pose(translation = [10.0, 0.0, 0.0], rotation = [0.0, 0.0, 15.0]),
+    parent_frame = root_frame,
+} -> Frame
+
+let p0 = datum_point {
+    position = [0.0, 0.0, 0.0],
+    parent_frame = guide_frame,
+} -> Point3
+
+let p1 = datum_point {
+    position = [20.0, 12.0, 10.0],
+    parent_frame = guide_frame,
+} -> Point3
+
+let p2 = datum_point {
+    position = [45.0, -8.0, 24.0],
+    parent_frame = guide_frame,
+} -> Point3
+
+let p3 = datum_point {
+    position = [70.0, 6.0, 32.0],
+    parent_frame = guide_frame,
+} -> Point3
+
+let pipe_axis = curve_3d {
+    definition = spline_interpolate(points = [point_ref(p0), point_ref(p1), point_ref(p2), point_ref(p3)], samples_per_span = 16),
+} -> Curve3D
+
+let start_plane = datum_plane {
+    definition = normal_to_curve(curve = pipe_axis, parameter = 0.0),
+} -> Plane
+
+let pipe_profile = sketch_2d {
+    plane = plane(start_plane),
+    entities = [
+        circle(outer_wall, center = vec2(0, 0), radius = 5),
+    ],
+    profiles = [
+        loop(outer, entities = [outer_wall], outer = true),
+    ],
+} -> Sketch
+
+let spline_pipe = sweep {
+    profile = pipe_profile,
+    path = curve(pipe_axis),
+} -> Solid
+
+return [spline_pipe]

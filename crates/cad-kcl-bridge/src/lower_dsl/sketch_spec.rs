@@ -11,6 +11,7 @@ use super::{Inputs, Lowering};
 pub(super) struct BuiltStructuredSketch {
     pub(super) sketch: StructuredSketch2D,
     pub(super) anchor_tangents: Vec<AnchorTangentSpec>,
+    pub(super) unspecified_ccw_arcs: Vec<String>,
 }
 
 #[derive(serde::Serialize)]
@@ -71,6 +72,7 @@ impl Lowering {
         let mut profiles: Vec<SketchProfileLoop> = Vec::new();
         let mut constraints: Vec<SketchConstraint2D> = Vec::new();
         let mut anchor_tangents: Vec<AnchorTangentSpec> = Vec::new();
+        let mut unspecified_ccw_arcs: Vec<String> = Vec::new();
         let mut open_path_ids: Option<Vec<String>> = None;
         let mut local_ids: HashMap<i64, String> = HashMap::new();
         let mut local_points: HashMap<i64, [f64; 2]> = HashMap::new();
@@ -181,12 +183,24 @@ impl Lowering {
                         let dy = end_mm[1] - start_mm[1];
                         [mx - 0.5 * dy, my + 0.5 * dx]
                     };
+                    let explicit_ccw = match args.get("ccw").map(|v| self.nominal(v)) {
+                        Some(IrValue::Bool(b)) => Some(*b),
+                        _ => None,
+                    };
+                    let ccw = explicit_ccw.unwrap_or_else(|| {
+                        unspecified_ccw_arcs.push(entity_id.clone());
+                        let ax = start_mm[0] - center_mm[0];
+                        let ay = start_mm[1] - center_mm[1];
+                        let bx = end_mm[0] - center_mm[0];
+                        let by = end_mm[1] - center_mm[1];
+                        (ax * by - ay * bx) >= 0.0
+                    });
                     entities.push(SketchEntity2D::Arc {
                         id: entity_id.clone(),
                         center_mm,
                         start_mm,
                         end_mm,
-                        ccw: true,
+                        ccw,
                         construction: false,
                     });
                     constraints.push(SketchConstraint2D::Coincident {
@@ -522,6 +536,7 @@ impl Lowering {
         Some(BuiltStructuredSketch {
             sketch,
             anchor_tangents,
+            unspecified_ccw_arcs,
         })
     }
 

@@ -1,13 +1,19 @@
 //! Parametric [`CanonicalGraph`] reconstruction and zero-trust symmetric volume verification closure.
 
-use std::path::Path;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fmt::Write,
+    path::Path,
+};
 
-use cad_container::{AicadProject, ContainerError, ContainerManifest, KernelFingerprint, SqliteContainer};
+use cad_container::{
+    AicadProject, ContainerError, ContainerManifest, KernelFingerprint, SqliteContainer,
+};
 use cad_evaluator::GraphEvaluator;
 use cad_ir::{
-    BooleanOpKind, CanonicalGraph, DimInput, FeatureSpec, IntInput, IrError, IrNode, IrType,
-    IrValue, LengthUnit, LinearPatternAxisSpec, NodeId, NodeState, ParamId, ParameterDef,
-    Quantity, validate_graph,
+    BlobKind, BooleanOpKind, CanonicalGraph, DimInput, FeatureSpec, IntInput, IrError, IrNode,
+    IrType, IrValue, LengthUnit, LinearPatternAxisSpec, NodeId, NodeKind, NodeState, ParamId,
+    ParameterDef, Quantity, SketchPlaneSpec, StructuredSketch2D, validate_graph,
 };
 use cad_kcl_bridge::{BridgeError, emit_kcl};
 use cad_kernel_occt::{BBox3, CsgNode, GeometryKernel, KernelError, SolidShape};
@@ -35,6 +41,9 @@ pub struct DecompileOptions {
     pub max_bbox_delta_mm: f64,
     /// Lattice resolution per axis when falling back to analytic occupancy symmetric difference.
     pub analytic_sampling_resolution: usize,
+    /// Preserve the input as an imported reference alongside independently editable tools.
+    #[serde(default)]
+    pub allow_hybrid_fallback: bool,
 }
 
 impl Default for DecompileOptions {
@@ -45,6 +54,7 @@ impl Default for DecompileOptions {
             max_relative_volume_error: 1e-3,
             max_bbox_delta_mm: 0.05,
             analytic_sampling_resolution: 32,
+            allow_hybrid_fallback: false,
         }
     }
 }
@@ -65,6 +75,7 @@ pub enum VerificationMethod {
     OcctSymmetricDifference,
     AnalyticVolumeAndSampling,
     EvaluationFailed,
+    HybridReference,
 }
 
 /// Structured zero-trust verification report for a decompiled solid.
@@ -86,6 +97,9 @@ pub struct DecompileReport {
     pub total_face_count: usize,
     pub recognized_face_count: usize,
     pub unrecognized_face_count: usize,
+    /// Fraction of input faces explained by emitted parametric features.
+    #[serde(default)]
+    pub parametric_coverage_ratio: f64,
     pub parameter_count: usize,
     pub node_count: usize,
     pub notes: Vec<String>,
@@ -98,6 +112,8 @@ pub struct DecompileOutput {
     pub recognition: RecognitionResult,
     pub graph: CanonicalGraph,
     pub kcl_source: String,
+    /// Payloads referenced by the graph blob manifest, keyed by relative path.
+    pub blobs: BTreeMap<String, Vec<u8>>,
     pub report: DecompileReport,
 }
 
@@ -106,6 +122,8 @@ pub struct DecompileOutput {
 pub enum DecompileError {
     #[error("no prismatic base stock could be recognized from the input solid")]
     NoBaseStockRecognized,
+    #[error("hybrid reference requires a valid input tessellation")]
+    InvalidReferenceMesh,
     #[error("IR construction or validation failed: {0}")]
     Ir(#[from] IrError),
     #[error("KCL 2.0 emission failed: {0}")]
@@ -139,50 +157,29 @@ pub fn decompile_solid_with_recognizer(
         .clone()
         .unwrap_or_else(|| sanitize_graph_id(&solid.part_name));
 
-    let (graph, kcl_source, report) = match reconstruct_canonical_graph(&graph_id, &recognition) {
-        Ok(graph) => {
-            let kcl_source = emit_kcl(&graph)?;
-            let report = verify_decompilation(solid, &graph, &aag, &recognition, kernel, options);
-            (graph, kcl_source, report)
-        }
-        Err(DecompileError::NoBaseStockRecognized) => {
-            // Return an honest FAIL report rather than crashing so callers (e.g. CLI) receive
-            // structured diagnostics on freeform/non-prismatic solids.
-            let empty_graph = CanonicalGraph::new(&graph_id);
-            let kcl_source = emit_kcl(&empty_graph)?;
-            let report = DecompileReport {
-                status: DecompileStatus::Fail,
-                verification_method: VerificationMethod::EvaluationFailed,
-                original_volume_mm3: aag.solid_volume_mm3,
-                reconstructed_volume_mm3: 0.0,
-                symmetric_difference_mm3: aag.solid_volume_mm3,
-                relative_volume_error: 1.0,
-                max_relative_volume_error: options.max_relative_volume_error,
-                bbox_max_delta_mm: f64::INFINITY,
-                centroid_delta_mm: f64::INFINITY,
-                original_watertight: aag.is_watertight,
-                reconstructed_watertight: false,
-                recognized_features: recognition.features(),
-                dressup_hints: recognition.dressup_hints.clone(),
-                total_face_count: aag.faces.len(),
-                recognized_face_count: recognition.explained_face_ids.len(),
-                unrecognized_face_count: recognition.unrecognized_face_ids.len(),
-                parameter_count: 0,
-                node_count: 0,
-                notes: vec![
-                    "No prismatic base stock (BaseBox or BaseCylinder) could be recognized; solid appears to be freeform or non-prismatic.".to_owned(),
-                ],
-            };
-            (empty_graph, kcl_source, report)
-        }
-        Err(other) => return Err(other),
+    let hybrid = options.allow_hybrid_fallback
+        && (recognition.base_stock.is_none() || !recognition.unrecognized_face_ids.is_empty());
+    let (graph, blobs) = if hybrid {
+        reconstruct_hybrid_graph(&graph_id, solid, &recognition)?
+    } else {
+        let graph = match reconstruct_canonical_graph(&graph_id, &recognition) {
+            Ok(graph) => graph,
+            Err(DecompileError::NoBaseStockRecognized) => {
+                CanonicalGraph::new(sanitize_graph_id(&graph_id))
+            }
+            Err(error) => return Err(error),
+        };
+        (graph, BTreeMap::new())
     };
+    let kcl_source = emit_kcl(&graph)?;
+    let report = verify_decompilation(solid, &graph, &aag, &recognition, kernel, options);
 
     Ok(DecompileOutput {
         aag,
         recognition,
         graph,
         kcl_source,
+        blobs,
         report,
     })
 }
@@ -241,6 +238,9 @@ pub fn reconstruct_canonical_graph(
             )?;
             insert_node(&mut graph, node)
         }
+        BaseStock::SketchExtrusion {
+            profile, height_mm, ..
+        } => emit_sketch_extrusion(&mut graph, "base_stock", profile.sketch.clone(), *height_mm)?,
     };
 
     // 2. Uniform base stock dress-up (corner fillet or chamfer applied prior to boolean features).
@@ -336,17 +336,7 @@ pub fn reconstruct_canonical_graph(
         current_node = insert_node(&mut graph, sub_node);
     }
 
-    let mut hole_tools = Vec::new();
-    for (idx, hole) in recognition.holes.iter().enumerate() {
-        let k = idx + 1;
-        let tool_id = emit_hole_tool(&mut graph, &format!("hole_{k}"), hole)?;
-        hole_tools.push(tool_id);
-    }
-    for (idx, pat) in recognition.hole_patterns.iter().enumerate() {
-        let k = idx + 1;
-        let pat_id = emit_hole_pattern_tool(&mut graph, k, pat)?;
-        hole_tools.push(pat_id);
-    }
+    let hole_tools = emit_hole_tools(&mut graph, recognition)?;
     if !hole_tools.is_empty() {
         let sub_node = IrNode::from_feature_spec(
             "n_hole_subtract",
@@ -365,11 +355,149 @@ pub fn reconstruct_canonical_graph(
     Ok(graph)
 }
 
+fn emit_hole_tools(
+    graph: &mut CanonicalGraph,
+    recognition: &RecognitionResult,
+) -> Result<Vec<NodeId>, DecompileError> {
+    let mut hole_tools = Vec::new();
+    for (idx, hole) in recognition.holes.iter().enumerate() {
+        let k = idx + 1;
+        let tool_id = emit_hole_tool(graph, &format!("hole_{k}"), hole)?;
+        hole_tools.push(tool_id);
+    }
+    for (idx, pat) in recognition.hole_patterns.iter().enumerate() {
+        let k = idx + 1;
+        let pat_id = emit_hole_pattern_tool(graph, k, pat)?;
+        hole_tools.push(pat_id);
+    }
+    Ok(hole_tools)
+}
+
+type BlobPayloads = BTreeMap<String, Vec<u8>>;
+
+fn reconstruct_hybrid_graph(
+    graph_id: &str,
+    solid: &SolidShape,
+    recognition: &RecognitionResult,
+) -> Result<(CanonicalGraph, BlobPayloads), DecompileError> {
+    let graph = CanonicalGraph::new(sanitize_graph_id(graph_id));
+    let mut project = decompiled_project(graph, "reference_mesh");
+    let blob = project.put_blob(
+        "source_reference".into(),
+        BlobKind::Import,
+        reference_obj(solid)?,
+    )?;
+    let graph = &mut project.graph;
+    let reference = IrNode {
+        id: "n_source_reference".into(),
+        name: "source_reference".to_owned(),
+        kind: NodeKind::ImportAsset,
+        output_type: IrType::Solid,
+        inputs: BTreeMap::from([
+            ("blob".to_owned(), IrValue::BlobRef(blob.handle)),
+            ("format".to_owned(), IrValue::String("obj".to_owned())),
+            ("allow_open_shell".to_owned(), IrValue::Bool(true)),
+        ]),
+        state: NodeState::Valid,
+        kernel_op_version: None,
+        metadata: BTreeMap::new(),
+    };
+    let mut outputs = vec![insert_node(graph, reference)];
+    for (index, pocket) in recognition.pockets.iter().enumerate() {
+        outputs.push(emit_pocket_tool(graph, index + 1, pocket)?);
+    }
+    outputs.extend(emit_hole_tools(graph, recognition)?);
+    // The imported shape already includes the cuts. Keep the editable tools separate.
+    graph.outputs = outputs;
+    validate_graph(graph)?;
+    Ok((project.graph, project.blobs))
+}
+
+fn reference_obj(solid: &SolidShape) -> Result<Vec<u8>, DecompileError> {
+    let mut obj = String::new();
+    let mut first_index = 1_usize;
+    let mut has_triangles = false;
+    for face in &solid.faces {
+        if face.vertices.len() % 3 != 0
+            || face.indices.len() % 3 != 0
+            || face.vertices.iter().any(|v| !v.is_finite())
+        {
+            return Err(DecompileError::InvalidReferenceMesh);
+        }
+        for p in face.vertices.chunks_exact(3) {
+            writeln!(obj, "v {} {} {}", p[0], p[1], p[2]).expect("writing to String");
+        }
+        let vertex_count = face.vertices.len() / 3;
+        for triangle in face.indices.chunks_exact(3) {
+            let [a, b, c] = [triangle[0], triangle[1], triangle[2]].map(|i| i as usize);
+            if [a, b, c].iter().any(|&i| i >= vertex_count) {
+                return Err(DecompileError::InvalidReferenceMesh);
+            }
+            writeln!(
+                obj,
+                "f {} {} {}",
+                first_index + a,
+                first_index + b,
+                first_index + c
+            )
+            .expect("writing to String");
+            has_triangles = true;
+        }
+        first_index += vertex_count;
+    }
+    if !has_triangles {
+        return Err(DecompileError::InvalidReferenceMesh);
+    }
+    Ok(obj.into_bytes())
+}
+
+fn emit_sketch_extrusion(
+    graph: &mut CanonicalGraph,
+    name: &str,
+    sketch: StructuredSketch2D,
+    height: f64,
+) -> Result<NodeId, DecompileError> {
+    let distance = format!("{name}_height");
+    add_length_param(graph, &distance, height)?;
+    let sketch = IrNode::from_feature_spec(
+        format!("n_{name}_sketch"),
+        format!("{name}_sketch"),
+        FeatureSpec::Sketch2D(sketch),
+    )?;
+    let sketch = insert_node(graph, sketch);
+    let extrude = IrNode::from_feature_spec(
+        format!("n_{name}"),
+        name,
+        FeatureSpec::Extrude {
+            sketch,
+            distance: DimInput::param(distance),
+            direction: None,
+            symmetric: false,
+            operation: Default::default(),
+            target: None,
+        },
+    )?;
+    Ok(insert_node(graph, extrude))
+}
+
 fn emit_pocket_tool(
     graph: &mut CanonicalGraph,
     index: usize,
     pocket: &PocketFeature,
 ) -> Result<NodeId, DecompileError> {
+    if let (Some(profile), Some(depth)) = (&pocket.profile, pocket.depth_mm) {
+        let mut sketch = profile.sketch.clone();
+        let mut height = depth + CUT_OVERSHOOT_MM;
+        if pocket.is_through
+            && let SketchPlaneSpec::Custom {
+                origin_mm, normal, ..
+            } = &mut sketch.plane
+        {
+            *origin_mm = sub(*origin_mm, scale(*normal, CUT_OVERSHOOT_MM));
+            height += CUT_OVERSHOOT_MM;
+        }
+        return emit_sketch_extrusion(graph, &format!("pocket_{index}"), sketch, height);
+    }
     let mut origin = pocket.origin_mm;
     let mut size = pocket.size_mm;
 
@@ -499,6 +627,8 @@ fn emit_hole_pattern_tool(
                     solid: seed_tool,
                     axis_origin_mm: round_vec3(*axis_origin_mm),
                     axis_direction: round_vec3(*axis_direction),
+                    frame: None,
+                    axis_point: None,
                     count: IntInput::param(count_param),
                     total_angle: DimInput::deg(round_clean(*total_angle_deg))?,
                     radius: None,
@@ -545,6 +675,7 @@ fn emit_hole_pattern_tool(
                     count: IntInput::param(count1_param),
                     spacing: DimInput::param(spacing1_param),
                     second_direction: second,
+                    frame: None,
                 },
             )?;
             Ok(insert_node(graph, pat_node))
@@ -567,6 +698,22 @@ pub fn verify_decompilation(
     let mut notes = Vec::new();
     let orig_check = kernel.check_solid(original);
     let orig_vol = orig_check.volume_mm3.max(0.0);
+    if graph
+        .nodes
+        .values()
+        .any(|node| node.kind == NodeKind::ImportAsset)
+    {
+        let mut report = failed_report(orig_vol, orig_check.watertight, aag, recognition, graph, options,
+            vec!["The input tessellation is preserved as a reference. Recovered cutting tools are independent outputs. Geometric equivalence was not verified.".to_owned()]);
+        report.status = DecompileStatus::Unknown;
+        report.verification_method = VerificationMethod::HybridReference;
+        report.reconstructed_volume_mm3 = f64::NAN;
+        report.symmetric_difference_mm3 = f64::NAN;
+        report.relative_volume_error = f64::NAN;
+        report.bbox_max_delta_mm = f64::NAN;
+        report.centroid_delta_mm = f64::NAN;
+        return report;
+    }
     let orig_bbox = if orig_check.bbox_mm.is_valid() {
         orig_check.bbox_mm
     } else {
@@ -609,7 +756,11 @@ pub fn verify_decompilation(
     }
 
     let Some(out_id) = graph.outputs.first() else {
-        notes.push("Reconstructed graph produced no output node.".to_owned());
+        notes.push(if recognition.base_stock.is_none() {
+            "No prismatic base stock could be recognized.".to_owned()
+        } else {
+            "Reconstructed graph produced no output node.".to_owned()
+        });
         return failed_report(
             orig_vol,
             orig_check.watertight,
@@ -643,6 +794,7 @@ pub fn verify_decompilation(
     let bbox_max_delta_mm = bbox_max_delta(orig_bbox, recon_bbox);
     let centroid_delta_mm = centroid_delta(original, reconstructed);
 
+    let mut exact_sym_diff_failed = false;
     let (verification_method, symmetric_difference_mm3, relative_volume_error) =
         match kernel.measure_symmetric_difference(reconstructed, original) {
             Ok(sym) => (
@@ -672,6 +824,7 @@ pub fn verify_decompilation(
                 )
             }
             Err(err) => {
+                exact_sym_diff_failed = true;
                 notes.push(format!("Exact symmetric difference unavailable: {err}"));
                 let vol_diff = (recon_vol - orig_vol).abs();
                 let vol_rel = if orig_vol > 1e-9 {
@@ -716,14 +869,22 @@ pub fn verify_decompilation(
             notes.push("Reconstructed solid is not watertight.".to_owned());
         }
         DecompileStatus::Fail
-    } else if !orig_check.watertight || unrecognized_face_count > 0 {
+    } else if !orig_check.watertight || unrecognized_face_count > 0 || exact_sym_diff_failed {
         if !orig_check.watertight {
-            notes.push("Input solid is not watertight; volume closure cannot certify PASS.".to_owned());
+            notes.push(
+                "Input solid is not watertight; volume closure cannot certify PASS.".to_owned(),
+            );
         }
         if unrecognized_face_count > 0 {
             notes.push(format!(
                 "{unrecognized_face_count} face(s) were not explained by recognized prismatic features."
             ));
+        }
+        if exact_sym_diff_failed {
+            notes.push(
+                "Exact symmetric difference comparison failed; lattice sampling cannot certify PASS."
+                    .to_owned(),
+            );
         }
         DecompileStatus::Unknown
     } else {
@@ -747,27 +908,81 @@ pub fn verify_decompilation(
         total_face_count: aag.faces.len(),
         recognized_face_count: recognition.explained_face_ids.len(),
         unrecognized_face_count,
+        parametric_coverage_ratio: coverage_ratio(aag, recognition, false),
         parameter_count: graph.parameters.len(),
         node_count: graph.nodes.len(),
         notes,
     }
 }
 
-/// Save a decompiled [`CanonicalGraph`] and its `.kcl 2.0` view directly into a SQLite `.aicad` container.
+/// Save a decompiled [`CanonicalGraph`] with no blob payloads and its KCL view.
+/// Use [`DecompileOutput::save_project`] to include an embedded hybrid reference.
 pub fn save_decompiled_project(
     path: &Path,
     graph: &CanonicalGraph,
     kcl_source: &str,
     kernel_name: &str,
 ) -> Result<(), DecompileError> {
+    let mut project = decompiled_project(graph.clone(), kernel_name);
+    project.kcl_view = Some(kcl_source.to_owned());
+    SqliteContainer::create(path, &project)?;
+    Ok(())
+}
+
+impl DecompileOutput {
+    /// Save the graph, its KCL view, and any embedded reference payloads.
+    pub fn save_project(&self, path: &Path, kernel_name: &str) -> Result<(), DecompileError> {
+        let mut project = decompiled_project(self.graph.clone(), kernel_name);
+        project.kcl_view = Some(self.kcl_source.clone());
+        project.blobs.clone_from(&self.blobs);
+        SqliteContainer::create(path, &project)?;
+        Ok(())
+    }
+}
+
+fn decompiled_project(graph: CanonicalGraph, kernel_name: &str) -> AicadProject {
     let manifest = ContainerManifest::new(
         &graph.graph_id,
         KernelFingerprint::new(kernel_name, env!("CARGO_PKG_VERSION")),
     );
-    let mut project = AicadProject::new(manifest, graph.clone());
-    project.kcl_view = Some(kcl_source.to_owned());
-    SqliteContainer::create(path, &project)?;
-    Ok(())
+    AicadProject::new(manifest, graph)
+}
+
+fn coverage_ratio(
+    aag: &AttributedAdjacencyGraph,
+    recognition: &RecognitionResult,
+    hybrid: bool,
+) -> f64 {
+    if aag.faces.is_empty() {
+        return 0.0;
+    }
+    if !hybrid && recognition.base_stock.is_none() {
+        return 0.0;
+    }
+    let mut faces = BTreeSet::new();
+    if !hybrid {
+        faces.extend(recognition.explained_face_ids.iter().copied());
+    } else {
+        faces.extend(
+            recognition
+                .pockets
+                .iter()
+                .flat_map(|pocket| pocket.face_ids.iter().copied()),
+        );
+        faces.extend(
+            recognition
+                .holes
+                .iter()
+                .flat_map(|hole| hole.face_ids.iter().copied()),
+        );
+        faces.extend(
+            recognition
+                .hole_patterns
+                .iter()
+                .flat_map(|pattern| pattern.face_ids.iter().copied()),
+        );
+    }
+    faces.iter().filter(|&&id| id < aag.faces.len()).count() as f64 / aag.faces.len() as f64
 }
 
 fn failed_report(
@@ -796,6 +1011,14 @@ fn failed_report(
         total_face_count: aag.faces.len(),
         recognized_face_count: recognition.explained_face_ids.len(),
         unrecognized_face_count: recognition.unrecognized_face_ids.len(),
+        parametric_coverage_ratio: coverage_ratio(
+            aag,
+            recognition,
+            graph
+                .nodes
+                .values()
+                .any(|n| n.kind == NodeKind::ImportAsset),
+        ),
         parameter_count: graph.parameters.len(),
         node_count: graph.nodes.len(),
         notes,

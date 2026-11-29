@@ -18,7 +18,11 @@ pub use holes::{make_counterbore_shape, tap_drill_diameter_mm};
 pub use primitives::{make_box_shape, make_cylinder_shape};
 pub use sketch_features::{extrude_polygon_shape, revolve_polygon_shape};
 pub use subtraction::subtract_solids;
-pub use sweep_loft::{loft_sections_shape, sweep_profile_along_path};
+pub use sweep_loft::{
+    loft_profiles_loops_analytic, loft_rings_shape, loft_sections_shape,
+    sweep_curve_profile_loops_analytic, sweep_profile_along_curve, sweep_profile_along_path,
+    sweep_profile_loops_analytic,
+};
 pub use union::union_solids;
 
 use face_loops::retriangulate_face_in_place;
@@ -82,6 +86,7 @@ pub(crate) fn transform_preview(shape: &SolidShape, mat: Mat4) -> SolidShape {
 
 pub(crate) fn transform_preview_geometry(faces: &mut [BRepFace], edges: &mut [BRepEdge], mat: Mat4) {
     let reflected = mat.linear_determinant() < 0.0;
+    let spatial = cad_math::Mat4::from(mat);
     for f in faces {
         for chunk in f.vertices.chunks_exact_mut(3) {
             let p = mat.transform_point([chunk[0], chunk[1], chunk[2]]);
@@ -90,7 +95,9 @@ pub(crate) fn transform_preview_geometry(faces: &mut [BRepFace], edges: &mut [BR
             chunk[2] = p[2];
         }
         for chunk in f.normals.chunks_exact_mut(3) {
-            let n = mat.transform_dir([chunk[0], chunk[1], chunk[2]]);
+            let n = spatial
+                .transform_normal([chunk[0], chunk[1], chunk[2]])
+                .unwrap_or_else(|_| mat.transform_dir([chunk[0], chunk[1], chunk[2]]));
             chunk[0] = n[0];
             chunk[1] = n[1];
             chunk[2] = n[2];
@@ -112,7 +119,12 @@ pub(crate) fn transform_preview_geometry(faces: &mut [BRepFace], edges: &mut [BR
                 tri.swap(1, 2);
             }
         }
-        f.normal_hint = mat.transform_dir(f.normal_hint);
+        f.normal_hint = match f.surface_type {
+            SurfaceType::Cylinder | SurfaceType::Cone => mat.transform_dir(f.normal_hint),
+            _ => spatial
+                .transform_normal(f.normal_hint)
+                .unwrap_or_else(|_| mat.transform_dir(f.normal_hint)),
+        };
         f.center_hint = mat.transform_point(f.center_hint);
     }
     for e in edges {

@@ -42,6 +42,27 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
     cad_container::compute_sha256_hex(bytes)
 }
 
+/// Compute `(byte_len, lowercase_sha256_hex)` by streaming a file in 64 KiB chunks.
+pub fn sha256_file_streaming(path: &Path) -> std::io::Result<(u64, String)> {
+    use sha2::{Digest, Sha256};
+    use std::io::Read;
+
+    let mut file = std::fs::File::open(path)?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    let mut total = 0_u64;
+    loop {
+        let read = file.read(&mut buf)?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&buf[..read]);
+        total = total.saturating_add(read as u64);
+    }
+    let digest = hasher.finalize();
+    Ok((total, hex_encode(&digest)))
+}
+
 /// Default local IPC name for this workspace. The desktop host binds it later.
 pub fn default_ipc_endpoint(workspace_root: &Path) -> String {
     let identity = workspace_root.display().to_string();
@@ -129,11 +150,11 @@ fn remove_if_present(path: &Path) -> Result<(), RuntimeError> {
     }
 }
 
-fn fill_random(buf: &mut [u8]) -> Result<(), RuntimeError> {
+pub(crate) fn fill_random(buf: &mut [u8]) -> Result<(), RuntimeError> {
     getrandom::fill(buf).map_err(|err| RuntimeError::Discovery(err.to_string()))
 }
 
-fn hex_encode(bytes: &[u8]) -> String {
+pub(crate) fn hex_encode(bytes: &[u8]) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut out = String::with_capacity(bytes.len() * 2);
     for byte in bytes {

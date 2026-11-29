@@ -4,7 +4,7 @@ use cad_kcl_bridge::{
     KclSourceFlavor, bridge_error_diagnostic, diagnostic_error, inspect_graph_eval_readiness,
 };
 use cad_kernel_occt::{
-    BBox3, CheckReport, ComponentMeta, GeometryKernel, KernelError, KernelPayload, Mat4,
+    BBox3, CheckReport, ComponentMeta, GeometryKernel, KernelError, KernelPayload, Mat4 as KernelMat4,
     SolidShape, default_brep_kernel,
 };
 use cad_scene_mesh::{EditHandle, SceneMeshPayload, build_scene_mesh};
@@ -16,35 +16,66 @@ use std::time::Instant;
 use handles::hole_offset_handles;
 
 mod asset_resolver;
+pub mod brep_unfold;
+pub mod dfm_sheet_molding;
 mod eval_diagnostics;
 pub mod extref_eval;
 pub mod graph_eval;
+pub mod graph_eval_output;
+pub mod graph_eval_topo;
 mod handles;
 mod import_geometry;
+pub mod instanced_pattern;
 pub mod merkle_cache;
+mod physics_assert;
+mod scene_graph;
 pub mod sheet_metal_unfold;
 mod sketch_sample;
+#[cfg(feature = "container")]
 pub mod xcaf_import;
 
 pub use asset_resolver::{
-    AssetResolveError, AssetResolver, FsAssetResolver, NoopAssetResolver, asset_sha256,
+    AssetResolveError, AssetResolver, FsAssetResolver, MAX_ASSET_BYTES, MAX_EXACT_ASSET_BYTES,
+    NoopAssetResolver, VerifiedAssetFile, asset_sha256,
+};
+pub use brep_unfold::{
+    BRepSheetRecognition, BRepUnfoldOptions, FlatPatternInterferenceReport,
+    check_flat_pattern_self_intersection, recognize_and_unfold_brep,
+    stitch_flat_pattern_bend_bridges,
 };
 pub use cad_gcs::SolveStatus;
+pub use cad_math::{CoordFrame3D, Line3D, Mat3, Mat4, Plane3D, Quat, RigidFitResult, SpatialError};
 pub use cad_mesh_io::LengthUnit;
-pub use extref_eval::DeferredComponentSummary;
+pub use dfm_sheet_molding::{
+    DfmFinding, DfmSeverity, MoldDraftAudit, audit_molded_draft_angles,
+    audit_sheet_metal_flat_pattern,
+};
+pub use extref_eval::{DeferredComponentSummary, PreloadedExternalRefs, ProjectEvalInput};
 pub use graph_eval::{
-    GraphEvalCache, GraphEvalReport, GraphEvaluator, NodeEvalReport, NodeSnapshot,
-    SketchEvalSummary, graph_report_to_evaluation_output,
+    EvaluatedCurve3D, GraphEvalCache, GraphEvalReport, GraphEvaluator, NodeEvalReport,
+    NodeSnapshot, RecordedFlangeHole, RecordedSheetMetalBend, SheetMetalBodyState,
+    SketchEvalSummary,
+};
+pub use graph_eval_output::graph_report_to_evaluation_output;
+pub use graph_eval_topo::{
+    collect_consumed_node_ids, consumed_solid_ids, select_terminal_solid_and_pattern_ids,
+    select_terminal_solid_ids, snapshot_topology_from_solid, terminal_descendant_solid_ids,
 };
 pub use import_geometry::{
     EvaluatedImport, ImportFormat, ImportOptions, evaluate_import, evaluate_import_with_kernel,
 };
-pub use merkle_cache::MerkleEvalCache;
+pub use instanced_pattern::{
+    DatumArraySeed, EvaluatedDatumArray, EvaluatedInstancedPattern, LinearAxisStep,
+    MAX_FUSED_PATTERN_COPIES, MAX_INSTANCED_PATTERN_COPIES, PatternTransformRule,
+};
+pub use merkle_cache::{MerkleEvalCache, PersistentBrepCache};
+pub use scene_graph::{EvaluatedInstance, EvaluatedPrototype, EvaluatedScene, PrototypeHash};
 pub use sheet_metal_unfold::{
     BendLine2D, SheetMetalEdgeSide, SheetMetalFlangeSpec, SheetMetalPartSpec, UnfoldedSheetPattern,
-    unfold_sheet_metal_part,
+    unfold_sheet_metal_body, unfold_sheet_metal_part,
 };
 pub use sketch_sample::{sample_closed_spline_polygon, sample_helix_path, sample_spline3d_path};
+#[cfg(feature = "container")]
 pub use xcaf_import::{merge_xcaf_into_project, xcaf_metadata_to_engineering};
 
 const FACE_EXTREME_TOLERANCE: f64 = 1e-4;
@@ -98,8 +129,8 @@ pub(crate) fn is_imported_preview(solid: &SolidShape) -> bool {
             .is_some_and(|f| f.face_id.starts_with("import_preview_"))
 }
 
-pub(crate) fn placement(origin: [f64; 3], rotation: [f64; 3]) -> Mat4 {
-    Mat4::translate(origin[0], origin[1], origin[2]).mul_mat(Mat4::rotate_euler_deg(
+pub(crate) fn placement(origin: [f64; 3], rotation: [f64; 3]) -> KernelMat4 {
+    KernelMat4::translate(origin[0], origin[1], origin[2]).mul_mat(KernelMat4::rotate_euler_deg(
         rotation[0],
         rotation[1],
         rotation[2],

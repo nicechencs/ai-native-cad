@@ -35,7 +35,14 @@ from .compiler_bridge import (
 from .contracts import CompileResult, ContractValidationError, DesignContract
 from .llm import LLMClient
 
-DEFAULT_SUITE_PATH = Path(__file__).resolve().parents[2] / "benchmarks" / "prismatic_suite.json"
+
+def _default_suite_path() -> Path:
+    here = Path(__file__).resolve()
+    repo_root = here.parents[4] if len(here.parents) > 4 else here.parents[-1]
+    return repo_root / "tests" / "data" / "agent-eval" / "prismatic_suite.json"
+
+
+DEFAULT_SUITE_PATH = _default_suite_path()
 KNOWN_CATEGORIES = ("mounting_plate", "bracket", "fixture_jig", "motor_mount", "enclosure")
 
 

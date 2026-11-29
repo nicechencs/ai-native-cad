@@ -17,6 +17,7 @@ export interface KclMonarchLanguage {
   readonly defaultToken: string;
   readonly tokenPostfix: string;
   readonly keywords: readonly string[];
+  readonly builtinFunctions: readonly string[];
   readonly typeKeywords: readonly string[];
   readonly builtinConstants: readonly string[];
   readonly dimensionUnits: readonly string[];
@@ -85,6 +86,21 @@ export const KCL_KEYWORDS = [
   "profile::spline",
   "path::helix",
   "path::spline3d",
+  "datum_point",
+  "datum_frame",
+  "datum_plane",
+  "curve_3d",
+  "sketch_2d",
+  "point_ref",
+  "plane",
+  "curve",
+  "three_point_refs",
+  "on_curve",
+  "spline_interpolate",
+  "normal_to_curve",
+  "through_three_points",
+  "from_frame",
+  "offset_datum",
 ] as const;
 
 export const KCL_BUILTIN_FUNCTIONS = [
@@ -110,6 +126,21 @@ export const KCL_BUILTIN_FUNCTIONS = [
   "profile::spline",
   "path::helix",
   "path::spline3d",
+  "datum_point",
+  "datum_frame",
+  "datum_plane",
+  "curve_3d",
+  "sketch_2d",
+  "point_ref",
+  "plane",
+  "curve",
+  "three_point_refs",
+  "on_curve",
+  "spline_interpolate",
+  "normal_to_curve",
+  "through_three_points",
+  "from_frame",
+  "offset_datum",
 ] as const;
 
 export const KCL_TYPE_KEYWORDS = [
@@ -121,6 +152,10 @@ export const KCL_TYPE_KEYWORDS = [
   "Assembly",
   "Component",
   "Sketch",
+  "Frame",
+  "Plane",
+  "Point3",
+  "Curve3D",
   "Face",
   "Edge",
   "Point",
@@ -173,6 +208,7 @@ export const kclMonarchTokensProvider: KclMonarchLanguage = {
   defaultToken: "identifier",
   tokenPostfix: ".kcl",
   keywords: KCL_KEYWORDS,
+  builtinFunctions: KCL_BUILTIN_FUNCTIONS,
   typeKeywords: KCL_TYPE_KEYWORDS,
   builtinConstants: KCL_BUILTIN_CONSTANTS,
   dimensionUnits: KCL_DIMENSION_UNITS,
@@ -220,6 +256,7 @@ export const kclMonarchTokensProvider: KclMonarchLanguage = {
             "@typeKeywords": "type",
             "@builtinConstants": "constant.plane",
             "@dimensionUnits": "unit.dimension",
+            "@builtinFunctions": "support.function",
             "@default": "identifier",
           },
         },
@@ -268,6 +305,7 @@ export interface KclThemeRule {
 
 export const kclThemeRules: readonly KclThemeRule[] = [
   { token: "keyword.kcl", foreground: "C586C0", fontStyle: "bold" },
+  { token: "support.function.kcl", foreground: "DCDCAA" },
   { token: "type.kcl", foreground: "4EC9B0" },
   { token: "annotation.kcl", foreground: "DCDCAA" },
   { token: "namespace.call.kcl", foreground: "79C0FF" },
@@ -396,3 +434,23 @@ export function tokenizeKclLine(line: string): readonly KclHighlightToken[] {
 
   return tokens;
 }
+
+/**
+ * Delayer-safe standalone Monaco options for KCL: disables background async
+ * contributions (notably `WordHighlighter`, whose unawaited `Delayer.cancel()`
+ * emits an unhandled `Canceled` rejection on React 19 StrictMode unmount).
+ */
+export const KCL_MONACO_EDITOR_OPTIONS = {
+  theme: "kcl-dark",
+  automaticLayout: true,
+  fontSize: 12,
+  minimap: { enabled: false },
+  scrollBeyondLastLine: false,
+  renderValidationDecorations: "on",
+  wordBasedSuggestions: "off",
+  occurrencesHighlight: "off",
+  selectionHighlight: false,
+  links: false,
+  codeLens: false,
+  colorDecorators: false,
+} as const;

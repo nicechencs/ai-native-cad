@@ -11,17 +11,33 @@ import { buildChangePreviewView } from "./changePreviewModel.ts";
 export interface ChangePreviewCardProps {
   readonly preview: ChangePreview;
   readonly busy?: boolean;
+  readonly showingCandidatePreview?: boolean;
+  readonly canPreviewCandidate?: boolean;
+  readonly onTogglePreviewDisplayMode?: () => void;
   readonly onCommit: () => void | Promise<void>;
   readonly onDiscard: () => void | Promise<void>;
 }
 
-export function ChangePreviewCard({ preview, busy = false, onCommit, onDiscard }: ChangePreviewCardProps) {
+export function ChangePreviewCard({
+  preview,
+  busy = false,
+  showingCandidatePreview = false,
+  canPreviewCandidate = false,
+  onTogglePreviewDisplayMode,
+  onCommit,
+  onDiscard,
+}: ChangePreviewCardProps) {
   const view = buildChangePreviewView(preview);
   return (
     <section className="card change-preview-card" aria-label="变更预览">
       <div className="card-header">
         <span className="card-title">变更预览</span>
         <span className="mini-badge">{view.previewBranch}</span>
+        {showingCandidatePreview ? (
+          <span className="mini-badge is-ok">3D 实时预览</span>
+        ) : canPreviewCandidate ? (
+          <span className="mini-badge">正在对比原模型</span>
+        ) : null}
         <span className={verdictClassName(view.overall)}>{view.overall}</span>
       </div>
       <p className="contract-summary">{view.planSummary}</p>
@@ -53,6 +69,11 @@ export function ChangePreviewCard({ preview, busy = false, onCommit, onDiscard }
         </ul>
       )}
       <div className="pill-group">
+        {canPreviewCandidate && onTogglePreviewDisplayMode && (
+          <button type="button" className="studio-btn studio-btn-sm" onClick={onTogglePreviewDisplayMode}>
+            {showingCandidatePreview ? "对比原模型" : "查看 AI 3D 预览"}
+          </button>
+        )}
         <button type="button" className="studio-btn studio-btn-sm" disabled={busy} onClick={() => void onCommit()}>
           {busy ? "处理中…" : "确认合入"}
         </button>
@@ -66,12 +87,22 @@ export function ChangePreviewCard({ preview, busy = false, onCommit, onDiscard }
 
 export interface SessionChangePreviewCardProps {
   readonly busy?: boolean;
+  readonly showingCandidatePreview?: boolean;
+  readonly canPreviewCandidate?: boolean;
+  readonly onTogglePreviewDisplayMode?: () => void;
   readonly onCommit?: () => void | Promise<void>;
   readonly onDiscard?: () => void | Promise<void>;
 }
 
 /** Reads the open preview from the engineering session and dispatches confirm or discard. */
-export function SessionChangePreviewCard({ busy = false, onCommit, onDiscard }: SessionChangePreviewCardProps = {}) {
+export function SessionChangePreviewCard({
+  busy = false,
+  showingCandidatePreview,
+  canPreviewCandidate,
+  onTogglePreviewDisplayMode,
+  onCommit,
+  onDiscard,
+}: SessionChangePreviewCardProps = {}) {
   useLiveAttachPreviewReady();
   const session = useEngineeringSession();
   if (!session.preview) return null;
@@ -79,6 +110,9 @@ export function SessionChangePreviewCard({ busy = false, onCommit, onDiscard }: 
     <ChangePreviewCard
       preview={session.preview}
       busy={busy}
+      showingCandidatePreview={showingCandidatePreview}
+      canPreviewCandidate={canPreviewCandidate}
+      onTogglePreviewDisplayMode={onTogglePreviewDisplayMode}
       onCommit={
         onCommit ??
         (() => {

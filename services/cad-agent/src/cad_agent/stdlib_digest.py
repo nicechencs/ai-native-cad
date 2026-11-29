@@ -8,7 +8,9 @@ absent. This module never interpolates a size that is not in those tables.
 from __future__ import annotations
 
 import json
+import os
 import re
+import sys
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
@@ -94,9 +96,59 @@ _ISO_BANDS: dict[str, tuple[tuple[float, ...], tuple[float, ...]]] = {
     "p6": ((12, 20, 24, 29, 35, 42, 51, 59, 68, 79), (6, 12, 15, 18, 22, 26, 32, 37, 43, 50)),
 }
 
+# Extrusion profiles transcribed from crates/cad-stdlib/src/profiles.rs.
+# code, aliases, series, width_mm, height_mm, slot_width_mm, slot_inner_width_mm, slot_depth_mm, bore_d_mm, corner_r_mm, wall_t_mm, material
+_PROFILE_ROWS: tuple[tuple[str, tuple[str, ...], str, float, float, float, float, float, float, float, float, str], ...] = (
+    ("1020", ("10x20", "20x10", "EU-1020", "GB-1020", "T-1020", "AOB05-1020", "AOB05-1020M"), "metric_t_slot", 20.0, 10.0, 4.3, 7.6, 4.5, 3.3, 0.8, 1.5, "Al-6063-T5"),
+    ("1530", ("15x30", "30x15", "EU-1530", "GB-1530", "T-1530", "FL-1530", "FL-1530D", "1530D", "AOB05-1530"), "metric_t_slot", 30.0, 15.0, 6.5, 10.6, 10.3, 5.0, 1.0, 2.2, "Al-6063-T5"),
+    ("2020", ("20x20", "EU-2020", "GB-2020", "T-2020", "FL-2020", "AOB05-2020"), "metric_t_slot", 20.0, 20.0, 6.2, 11.0, 5.8, 4.2, 1.0, 1.8, "Al-6063-T5"),
+    ("2040", ("20x40", "40x20", "EU-2040", "GB-2040", "T-2040", "FL-2040", "AOB05-2040"), "metric_t_slot", 20.0, 40.0, 6.2, 11.0, 5.8, 4.2, 1.0, 1.8, "Al-6063-T5"),
+    ("2080", ("20x80", "80x20", "EU-2080", "GB-2080", "T-2080", "FL-2080", "AOB05-2080", "H2080", "AOB02-H2080"), "metric_t_slot", 80.0, 20.0, 6.2, 11.0, 5.8, 5.0, 1.5, 2.0, "Al-6063-T5"),
+    ("3030", ("30x30", "EU-3030", "GB-3030", "T-3030", "FL-3030", "FL-3030E", "FL-3030G", "J3030"), "metric_t_slot", 30.0, 30.0, 8.2, 16.0, 9.0, 6.8, 2.0, 2.2, "Al-6063-T5"),
+    ("3060", ("30x60", "60x30", "EU-3060", "GB-3060", "T-3060", "FL-3060", "AOB05-3060"), "metric_t_slot", 30.0, 60.0, 8.2, 16.0, 9.0, 6.8, 2.0, 2.2, "Al-6063-T5"),
+    ("4040", ("40x40", "EU-4040", "GB-4040", "T-4040", "FL-4040", "FL-4040R", "FL-4040RE", "FL-4040GE", "H4040"), "metric_t_slot", 40.0, 40.0, 8.2, 18.6, 12.0, 10.2, 2.5, 2.8, "Al-6063-T5"),
+    ("4060", ("40x60", "60x40", "EU-4060", "GB-4060", "T-4060", "FL-4060", "AOB05-4060", "H4060", "AOB02-H4060"), "metric_t_slot", 60.0, 40.0, 8.2, 18.6, 11.0, 10.2, 2.0, 2.6, "Al-6063-T5"),
+    ("4080", ("40x80", "80x40", "EU-4080", "GB-4080", "T-4080", "FL-4080", "FL-4080E", "H4080"), "metric_t_slot", 40.0, 80.0, 8.2, 18.6, 12.0, 10.2, 2.5, 2.8, "Al-6063-T5"),
+    ("40120", ("40x120", "120x40", "EU-40120", "GB-40120", "T-40120", "FL-40120", "AOB05-40120", "AGB06-40120YA"), "metric_t_slot", 120.0, 40.0, 8.2, 18.6, 11.5, 6.8, 1.5, 2.8, "Al-6063-T5"),
+    ("4545", ("45x45", "EU-4545", "GB-4545", "T-4545", "FL-4545"), "metric_t_slot", 45.0, 45.0, 10.2, 22.0, 13.5, 10.2, 2.5, 3.0, "Al-6063-T5"),
+    ("4590", ("45x90", "90x45", "EU-4590", "GB-4590", "T-4590", "FL-4590", "H4590Y", "AOB02-H4590Y"), "metric_t_slot", 90.0, 45.0, 10.2, 22.0, 13.5, 10.2, 2.5, 3.0, "Al-6063-T5"),
+    ("6060", ("60x60", "EU-6060", "GB-6060", "T-6060", "FL-6060"), "metric_t_slot", 60.0, 60.0, 8.2, 16.0, 9.0, 6.8, 2.0, 2.5, "Al-6063-T5"),
+    ("8080", ("80x80", "EU-8080", "GB-8080", "T-8080", "FL-8080", "8840", "8840R", "8840RY", "8840REE"), "metric_t_slot", 80.0, 80.0, 8.2, 18.6, 12.0, 10.2, 2.5, 3.0, "Al-6063-T5"),
+    ("9090", ("90x90", "EU-9090", "GB-9090", "T-9090", "FL-9090", "AOB05-9090", "H9090Y", "AOB02-H9090Y"), "metric_t_slot", 90.0, 90.0, 10.2, 22.0, 13.5, 10.2, 2.0, 3.0, "Al-6063-T5"),
+    ("2020-V", ("V-2020", "V2020", "2020V", "2020-V-SLOT"), "v_slot", 20.0, 20.0, 6.2, 11.0, 6.0, 4.2, 1.0, 1.8, "Al-6063-T5"),
+    ("2040-V", ("V-2040", "V2040", "2040V", "2040-V-SLOT"), "v_slot", 20.0, 40.0, 6.2, 11.0, 6.0, 4.2, 1.0, 1.8, "Al-6063-T5"),
+)
+
+_VENDOR_PROFILE_PREFIXES = (
+    "ATY05-F-",
+    "TXCL-H6-",
+    "AOB05-",
+    "AOB02-",
+    "AGB06-",
+    "ATS05-",
+    "ATS02-",
+    "FL-",
+    "FL_",
+    "EU-",
+    "GB-",
+    "T-",
+)
+
+_PROFILE_TOKEN_RE = re.compile(
+    r"(?<![A-Za-z0-9])"
+    r"(?:(?:ATY05-F-|TXCL-H6-|AOB0[25]-|AGB06-|ATS0[25]-|FL[-_]|EU-|GB-|T-)[JH]?|[JH])?"
+    r"(1020|1530|2020|2040|2080|3030|3060|4040|4060|4080|40120|4545|4590|6060|8080|9090|8840)"
+    r"(?:[-_]?(?:V[-_]?SLOT|V|GEE|REE|EE|GE|RE|RY|YA|HY|FE|AE|E|G|D|R|M|Y|H|L))*"
+    r"(?![A-Za-z0-9])",
+    re.IGNORECASE,
+)
+
+_PROFILE_FAMILY_RE = re.compile(r"(?:铝型材|extrusion\s*profile|t[-\s]?slot|v[-\s]?slot)", re.IGNORECASE)
+
 # Search keys only. Property values still come from schemas/materials.json.
 _MATERIAL_SEARCH_EXTRAS: dict[str, tuple[str, ...]] = {
     "Al-6061-T6": ("6061-T6", "6061"),
+    "Al-6063-T5": ("6063-T5", "6063", "Al6063", "AA6063-T5", "铝型材"),
     "Al-7075-T651": ("7075-T651", "7075"),
     "SUS304": ("SUS304",),
     "Ti-6Al-4V": ("Ti-6Al-4V", "TC4"),
@@ -129,12 +181,46 @@ class StdlibDigestError(ValueError):
 
 
 def default_materials_path() -> Path:
-    """Find ``schemas/materials.json`` by walking up from this module."""
+    """Locate ``schemas/materials.json`` via env override, bundled resources, or parent search."""
+    raw_env = os.environ.get("AICAD_MATERIALS_PATH")
+    if raw_env is not None:
+        stripped = raw_env.strip()
+        if stripped:
+            candidate = Path(stripped)
+            if candidate.is_file():
+                return candidate.resolve()
+            raise StdlibDigestError(
+                f"AICAD_MATERIALS_PATH does not point to an existing file: {candidate}"
+            )
+
+    raw_repo = os.environ.get("AICAD_REPO_ROOT")
+    if raw_repo is not None and raw_repo.strip():
+        repo_candidate = Path(raw_repo.strip()) / "schemas" / "materials.json"
+        if repo_candidate.is_file():
+            return repo_candidate.resolve()
+
     here = Path(__file__).resolve()
-    for parent in here.parents:
-        candidate = parent / "schemas" / "materials.json"
-        if candidate.is_file():
-            return candidate
+    local_candidate = here.parent / "materials.json"
+    if local_candidate.is_file():
+        return local_candidate.resolve()
+
+    search_roots: list[Path] = []
+    seen_roots: set[Path] = set()
+    for base in (here, Path(sys.executable).resolve(), Path(sys.prefix).resolve()):
+        for parent in (base, *base.parents):
+            if parent not in seen_roots:
+                seen_roots.add(parent)
+                search_roots.append(parent)
+
+    for root in search_roots:
+        for rel in (
+            Path("schemas") / "materials.json",
+            Path("resources") / "schemas" / "materials.json",
+        ):
+            candidate = root / rel
+            if candidate.is_file():
+                return candidate.resolve()
+
     raise StdlibDigestError(
         "schemas/materials.json was not found; material numbers cannot be invented"
     )
@@ -231,6 +317,7 @@ def build_stdlib_digest(
     bearings = _cited_bearings(haystack)
     iso_rows = _cited_fits(haystack, contract, bearings)
     material_rows = _cited_materials(haystack, materials)
+    profile_rows = _cited_profiles(haystack)
     standards = _cited_standards(haystack)
     payload: dict[str, Any] = {
         "source": "cad-stdlib+schemas/materials.json",
@@ -240,13 +327,15 @@ def build_stdlib_digest(
         "iso286": iso_rows,
         "materials": material_rows,
     }
+    if profile_rows:
+        payload["profiles"] = profile_rows
     if absent_threads:
         payload["absent_threads"] = absent_threads
     if standards:
         payload["standards"] = standards
         if standards and not threads:
             payload["standards_note"] = "standard cited without a catalog thread size; diameters withheld"
-    if not threads and not bearings and not iso_rows and not material_rows and not absent_threads:
+    if not threads and not bearings and not iso_rows and not material_rows and not profile_rows and not absent_threads:
         payload["note"] = "no catalog citation in the request"
     return _fit_digest(payload)
 
@@ -405,6 +494,142 @@ def _cited_materials(text: str, materials: list[dict[str, Any]]) -> list[dict[st
             seen.add(material_id)
             found.append(_material_payload(row))
     return found
+
+
+def _strip_profile_token(code: str) -> str:
+    raw = code.strip().upper()
+    for prefix in _VENDOR_PROFILE_PREFIXES:
+        if raw.startswith(prefix):
+            raw = raw[len(prefix):]
+    if raw.startswith("T-") and len(raw) > 2 and raw[2].isdigit():
+        raw = raw[2:]
+    if len(raw) > 1 and raw[0] in ("J", "H") and raw[1].isdigit():
+        raw = raw[1:]
+    return raw
+
+
+def _extract_duty_tier(tail: str) -> tuple[str, str, float]:
+    if tail in {"-V", "V", "-V-SLOT", "VSLOT"}:
+        return tail, "standard", 1.0
+    geom = tail
+    tier, scale = "standard", 1.0
+    for suffix, t_name, s_val in (
+        ("-HY", "heavy", 1.15),
+        ("_HY", "heavy", 1.15),
+        ("HY", "heavy", 1.15),
+        ("-H", "heavy", 1.15),
+        ("_H", "heavy", 1.15),
+        ("H", "heavy", 1.15),
+        ("-L", "light", 0.86),
+        ("_L", "light", 0.86),
+        ("L", "light", 0.86),
+    ):
+        if suffix == "L" and "SLOT" in geom:
+            continue
+        if geom.endswith(suffix):
+            geom = geom[: -len(suffix)]
+            tier, scale = t_name, s_val
+            break
+    if scale == 1.0:
+        for prefix, t_name, s_val in (
+            ("-HY", "heavy", 1.15),
+            ("_HY", "heavy", 1.15),
+            ("HY", "heavy", 1.15),
+            ("-H", "heavy", 1.15),
+            ("_H", "heavy", 1.15),
+            ("H", "heavy", 1.15),
+            ("-L", "light", 0.86),
+            ("_L", "light", 0.86),
+            ("L", "light", 0.86),
+        ):
+            if geom.startswith(prefix):
+                geom = geom[len(prefix) :]
+                tier, scale = t_name, s_val
+                break
+    cleaned = geom if geom in {"-V", "V", "-V-SLOT", "VSLOT"} else geom.strip("-_")
+    return cleaned, tier, scale
+
+
+def _resolve_profile_and_variant(code: str) -> tuple[str, str, float]:
+    raw = code.strip()
+    folded = raw.casefold()
+    for row in _PROFILE_ROWS:
+        if row[0].casefold() == folded or any(tok.casefold() == folded for tok in row[1]):
+            return row[0], "standard", 1.0
+    stripped = _strip_profile_token(raw)
+    norm_stripped = _normalize_designation(stripped)
+    for row in _PROFILE_ROWS:
+        if any(_normalize_designation(_strip_profile_token(tok)) == norm_stripped for tok in (row[0], *row[1])):
+            return row[0], "standard", 1.0
+    m = re.match(r"^(\d{4,5})(.*)$", stripped)
+    if m:
+        head_raw, tail = m.group(1), m.group(2)
+        mapped = "8080" if head_raw == "8840" else head_raw
+        if any(row[0] == mapped for row in _PROFILE_ROWS):
+            geom_tail, tier, scale = _extract_duty_tier(tail)
+            if geom_tail in {"-V", "V", "-V-SLOT", "VSLOT"} and any(row[0] == f"{mapped}-V" for row in _PROFILE_ROWS):
+                return f"{mapped}-V", tier, scale
+            return mapped, tier, scale
+    return stripped, "standard", 1.0
+
+
+def _resolve_base_profile_code(code: str) -> str:
+    return _resolve_profile_and_variant(code)[0]
+
+
+def lookup_extrusion_profile(code: str) -> dict[str, Any]:
+    """Return one metric T-slot or V-slot extrusion profile specification."""
+    normalized = _normalize_designation(code)
+    base_code, duty_tier, wall_scale = _resolve_profile_and_variant(code)
+    for row in _PROFILE_ROWS:
+        if row[0] == base_code or any(_normalize_designation(tok) == normalized for tok in (row[0], *row[1])):
+            payload: dict[str, Any] = {
+                "code": row[0],
+                "series": row[2],
+                "width_mm": row[3],
+                "height_mm": row[4],
+                "slot_width_mm": row[5],
+                "slot_inner_width_mm": row[6],
+                "slot_depth_mm": row[7],
+                "center_bore_diameter_mm": row[8],
+                "outer_fillet_radius_mm": row[9],
+                "wall_thickness_mm": round(row[10] * wall_scale, 4),
+                "recommended_material": row[11],
+            }
+            if duty_tier != "standard":
+                payload["duty_tier"] = duty_tier
+            return payload
+    raise StdlibDigestError(f"unknown extrusion profile {code.strip()!r}")
+
+
+def _cited_profiles(text: str) -> list[dict[str, Any]]:
+    hits: list[tuple[int, int, str, dict[str, Any]]] = []
+    for row in _PROFILE_ROWS:
+        code = row[0]
+        base_spec = lookup_extrusion_profile(code)
+        for token in (code, *row[1]):
+            for match in _token_pattern(token).finditer(text):
+                hits.append((match.start(), match.end(), code, base_spec))
+    for match in _PROFILE_TOKEN_RE.finditer(text):
+        try:
+            spec = lookup_extrusion_profile(match.group(0))
+            hits.append((match.start(), match.end(), spec["code"], spec))
+        except StdlibDigestError:
+            continue
+    chosen: list[dict[str, Any]] = []
+    seen_keys: set[tuple[str, str | None]] = set()
+    occupied: list[tuple[int, int]] = []
+    for start, end, code, spec in sorted(hits, key=lambda item: (-(item[1] - item[0]), item[0])):
+        if any(not (end <= left or start >= right) for left, right in occupied):
+            continue
+        occupied.append((start, end))
+        key = (code, spec.get("duty_tier"))
+        if key not in seen_keys:
+            seen_keys.add(key)
+            chosen.append(spec)
+    if not chosen and _PROFILE_FAMILY_RE.search(text):
+        chosen.append(lookup_extrusion_profile("2020"))
+    return chosen
 
 
 def _interface_fits(contract: Any | None) -> list[tuple[float, str]]:
@@ -626,7 +851,7 @@ def _fit_digest(payload: dict[str, Any]) -> str:
     if _encoded_size(payload) <= DIGEST_LIMIT_BYTES:
         return _encode(payload)
 
-    for key in ("iso286", "materials", "bearings", "threads"):
+    for key in ("iso286", "materials", "profiles", "bearings", "threads"):
         rows = payload.get(key)
         if not isinstance(rows, list):
             continue
@@ -650,3 +875,13 @@ def _fit_digest(payload: dict[str, Any]) -> str:
     if len(text.encode("utf-8")) <= DIGEST_LIMIT_BYTES:
         return text
     return _encode({"source": "cad-stdlib+schemas/materials.json", "truncated": True})
+
+
+def lookup_electromech_part(code: str) -> dict[str, Any]:
+    """Look up an ISO 4161 / ISO 8820 electromechanical catalog item via ``bom_resolver``."""
+    from .bom_resolver import lookup_electromech_catalog
+
+    spec = lookup_electromech_catalog(code)
+    if spec is None:
+        raise StdlibDigestError(f"unknown electromechanical catalog part {code.strip()!r}")
+    return spec

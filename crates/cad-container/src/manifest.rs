@@ -1,6 +1,7 @@
 //! Container manifest and versioned schema metadata.
 
-use cad_ir::{CanonicalGraph, IR_SCHEMA_VERSION};
+pub use cad_ir::KernelFingerprint;
+use cad_ir::{CanonicalGraph, IR_SCHEMA_VERSION, NodeKind};
 use serde::{Deserialize, Serialize};
 
 use crate::ContainerError;
@@ -11,6 +12,57 @@ pub const CONTAINER_FORMAT_VERSION: u32 = 1;
 pub const DEFAULT_KCL_VIEW_PATH: &str = "views/main.kcl";
 /// The conventional header path for sharded graph directories.
 pub const SHARDED_ENTRY_GRAPH_PATH: &str = "graphs/00_header.ir.json";
+
+/// Semantic role of a unified `.aicad` document (single part vs multi-component assembly).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DocumentKind {
+    /// A single parametric part document (may contain one or more bodies).
+    #[default]
+    Part,
+    /// A multi-component assembly or sub-assembly with component instances and/or mates.
+    Assembly,
+}
+
+impl DocumentKind {
+    /// Returns true when the kind matches the default (`Part`).
+    pub const fn is_default(&self) -> bool {
+        matches!(self, Self::Part)
+    }
+
+    /// Canonical string representation used in relational storage.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Part => "part",
+            Self::Assembly => "assembly",
+        }
+    }
+
+    /// Parse a document kind name stored in relational metadata.
+    pub fn parse_str(value: &str) -> Option<Self> {
+        match value {
+            "part" => Some(Self::Part),
+            "assembly" => Some(Self::Assembly),
+            _ => None,
+        }
+    }
+
+    /// Infer whether a canonical graph represents a `Part` or an `Assembly`.
+    pub fn infer_from_graph(graph: &CanonicalGraph) -> Self {
+        if !graph.external_refs.is_empty()
+            || graph.nodes.values().any(|node| {
+                matches!(
+                    node.kind,
+                    NodeKind::AssemblyComponent | NodeKind::AssemblyMate
+                )
+            })
+        {
+            Self::Assembly
+        } else {
+            Self::Part
+        }
+    }
+}
 
 /// Controls whether a `.kcl` text projection is materialized on disk or synthesized dynamically.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -47,23 +99,6 @@ impl KclProjectionPolicy {
     }
 }
 
-/// The kernel implementation that produced a project or cache entry.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct KernelFingerprint {
-    pub kernel_id: String,
-    pub kernel_version: String,
-}
-
-impl KernelFingerprint {
-    pub fn new(kernel_id: impl Into<String>, kernel_version: impl Into<String>) -> Self {
-        Self {
-            kernel_id: kernel_id.into(),
-            kernel_version: kernel_version.into(),
-        }
-    }
-}
-
 /// The top-level metadata needed to interpret a project container.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -71,6 +106,8 @@ pub struct ContainerManifest {
     pub format_version: u32,
     pub ir_schema_version: u32,
     pub project_name: String,
+    #[serde(default, skip_serializing_if = "DocumentKind::is_default")]
+    pub document_kind: DocumentKind,
     pub created_with_kernel: KernelFingerprint,
     pub entry_graph: String,
     #[serde(default)]
@@ -86,6 +123,7 @@ impl ContainerManifest {
             format_version: CONTAINER_FORMAT_VERSION,
             ir_schema_version: IR_SCHEMA_VERSION,
             project_name: project_name.into(),
+            document_kind: DocumentKind::default(),
             created_with_kernel: kernel,
             entry_graph: "graph.ir.json".to_owned(),
             kcl_view: Some(DEFAULT_KCL_VIEW_PATH.to_owned()),

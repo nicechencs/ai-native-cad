@@ -99,6 +99,44 @@ export function parseCommandLine(input: string): ParsedCommandLine {
     case "旋转":
       return { kind: "command", commandId: "model.revolve" };
 
+    case "sweep":
+    case "扫掠":
+      return { kind: "command", commandId: "model.sweep" };
+
+    case "loft":
+    case "放样":
+      return { kind: "command", commandId: "model.loft" };
+
+    case "datum":
+      if (arg1?.toLowerCase() === "point") return { kind: "command", commandId: "model.datumPoint" };
+      if (arg1?.toLowerCase() === "frame") return { kind: "command", commandId: "model.datumFrame" };
+      if (arg1?.toLowerCase() === "plane") return { kind: "command", commandId: "model.datumPlane" };
+      return { kind: "error", message: "请输入 datum point（基准点）、datum frame（基准坐标系）或 datum plane（参考面）" };
+
+    case "datum_point":
+    case "基准点":
+      return { kind: "command", commandId: "model.datumPoint" };
+
+    case "datum_frame":
+    case "基准坐标系":
+      return { kind: "command", commandId: "model.datumFrame" };
+
+    case "datum_plane":
+    case "参考面":
+    case "基准面":
+      return { kind: "command", commandId: "model.datumPlane" };
+
+    case "curve_3d":
+    case "spline_3d":
+    case "spline3d":
+    case "空间样条":
+      return { kind: "command", commandId: "model.curve3d" };
+
+    case "transform":
+    case "transform_solid":
+    case "移动实体":
+      return { kind: "command", commandId: "model.transformSolid" };
+
     case "shell":
     case "抽壳":
       return {
@@ -294,6 +332,14 @@ export function parseCommandLine(input: string): ParsedCommandLine {
     case "help":
     case "?":
       return { kind: "command", commandId: "help.shortcuts" };
+    case "settings":
+    case "prefs":
+    case "设置":
+      return { kind: "command", commandId: "prefs.openSettings" };
+    case "privacy":
+    case "隐私":
+    case "诊断":
+      return { kind: "command", commandId: "prefs.openPrivacy" };
 
     default:
       return {
@@ -309,6 +355,13 @@ export const COMMAND_LINE_SUGGESTIONS: readonly {
 }[] = [
   { syntax: "sketch", description: "新建 2D 参数化草图并进入草图上下文（简写 s）" },
   { syntax: "ext 20", description: "打开拉伸仪表板并预设 20mm（简写 e）" },
+  { syntax: "sweep", description: "选择截面及扫掠路径" },
+  { syntax: "loft", description: "按顺序选择放样截面" },
+  { syntax: "datum point", description: "通过坐标创建基准点" },
+  { syntax: "datum frame", description: "通过原点和旋转创建基准坐标系" },
+  { syntax: "datum plane", description: "基于坐标系、三点或曲线法向创建参考面" },
+  { syntax: "curve_3d", description: "通过 3D 基准点序列创建空间样条曲线" },
+  { syntax: "transform", description: "平移、旋转或按坐标系移动实体" },
   { syntax: "hole 8", description: "在选中面打开 Ø8mm 通孔仪表板（简写 h）" },
   { syntax: "cbore 10", description: "打开沉头孔/ISO 标准孔仪表板（简写 ch）" },
   { syntax: "fillet 2", description: "打开边缘圆角仪表板 R2mm（简写 f）" },
@@ -319,6 +372,7 @@ export const COMMAND_LINE_SUGGESTIONS: readonly {
   { syntax: "nav nx / sw / web", description: "切换鼠标导航预设（NX/Creo · SW · Web）" },
   { syntax: "regen", description: "重新编译并运行 L0-L4 工程验证（Ctrl+G）" },
   { syntax: "export step / dxf / svg", description: "导出当前模型工程文件" },
+  { syntax: "settings", description: "打开设置中心（外观、鼠标习惯、AI 与高级选项）" },
   { syntax: "/ai 加 4 个 M4 螺纹孔", description: "直接向 AI 助手发送增量修改指令" },
   { syntax: "/ai new 铝合金传感器支架", description: "使用 AI 从零生成新零件" },
 ];

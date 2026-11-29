@@ -1,6 +1,11 @@
-use std::path::Path;
+use std::{
+    path::Path,
+    sync::atomic::{AtomicU64, Ordering},
+    thread,
+    time::{Duration, Instant},
+};
 
-use rusqlite::Connection;
+use rusqlite::{Connection, ErrorCode, ffi};
 
 use crate::{
     ContainerError,
@@ -15,6 +20,8 @@ CREATE TABLE IF NOT EXISTS container_meta (
     format_version        INTEGER NOT NULL,
     ir_schema_version     INTEGER NOT NULL,
     project_name          TEXT    NOT NULL,
+    document_kind         TEXT    NOT NULL DEFAULT 'part'
+                          CHECK (document_kind IN ('part', 'assembly')),
     kernel_id             TEXT    NOT NULL,
     kernel_version        TEXT    NOT NULL,
     entry_graph           TEXT    NOT NULL DEFAULT 'graph.ir.json',
@@ -225,6 +232,36 @@ CREATE TABLE IF NOT EXISTS verification_reports (
     updated_at_ms    INTEGER NOT NULL,
     FOREIGN KEY (branch_name) REFERENCES branches(branch_name) ON DELETE CASCADE
 ) STRICT;
+
+CREATE TABLE IF NOT EXISTS redo_stack (
+    redo_id       INTEGER PRIMARY KEY AUTOINCREMENT,
+    branch_name   TEXT    NOT NULL,
+    actor         TEXT    NOT NULL DEFAULT 'human_gui'
+                          CHECK (actor IN ('human_gui', 'kcl_sync', 'python_sdk', 'ai_agent', 'system')),
+    description   TEXT    NOT NULL,
+    patch_json    TEXT    NOT NULL,
+    created_at_ms INTEGER NOT NULL,
+    FOREIGN KEY (branch_name) REFERENCES branches(branch_name) ON DELETE CASCADE
+) STRICT;
+
+CREATE INDEX IF NOT EXISTS idx_redo_stack_branch
+    ON redo_stack(branch_name, redo_id);
+";
+
+pub(super) const REDO_STACK_DDL: &str = "
+CREATE TABLE IF NOT EXISTS redo_stack (
+    redo_id       INTEGER PRIMARY KEY AUTOINCREMENT,
+    branch_name   TEXT    NOT NULL,
+    actor         TEXT    NOT NULL DEFAULT 'human_gui'
+                          CHECK (actor IN ('human_gui', 'kcl_sync', 'python_sdk', 'ai_agent', 'system')),
+    description   TEXT    NOT NULL,
+    patch_json    TEXT    NOT NULL,
+    created_at_ms INTEGER NOT NULL,
+    FOREIGN KEY (branch_name) REFERENCES branches(branch_name) ON DELETE CASCADE
+) STRICT;
+
+CREATE INDEX IF NOT EXISTS idx_redo_stack_branch
+    ON redo_stack(branch_name, redo_id);
 ";
 
 pub(super) const VERIFICATION_REPORTS_DDL: &str = "
@@ -242,26 +279,218 @@ CREATE TABLE IF NOT EXISTS verification_reports (
 ) STRICT;
 ";
 
+const JOURNAL_SWITCH_DEADLINE: Duration = Duration::from_millis(10_000);
+
+pub(super) fn open_connection_with_journal_policy(
+    path: &Path,
+    policy: JournalPolicy,
+) -> Result<Connection, ContainerError> {
+    let target_mode = resolve_journal_mode_for_path(path, policy);
+    if target_mode == "DELETE" {
+        open_connection_safe_rollback(path)
+    } else {
+        let conn = Connection::open(path)?;
+        conn.execute_batch("PRAGMA foreign_keys = ON;")?;
+        configure_journal_pragmas(&conn, path, policy)?;
+        Ok(conn)
+    }
+}
+
+fn open_connection_safe_rollback(path: &Path) -> Result<Connection, ContainerError> {
+    let deadline = Instant::now() + JOURNAL_SWITCH_DEADLINE;
+    let mut backoff_ms = 2_u64;
+
+    loop {
+        let conn = match Connection::open(path) {
+            Ok(conn) => conn,
+            Err(err) if is_sqlite_busy(&err) => {
+                let now = Instant::now();
+                if now >= deadline {
+                    return Err(err.into());
+                }
+                retry_sleep_with_jitter(backoff_ms, deadline.saturating_duration_since(now));
+                backoff_ms = (backoff_ms * 2).min(64);
+                continue;
+            }
+            Err(err) => return Err(err.into()),
+        };
+
+        conn.execute_batch("PRAGMA foreign_keys = ON;")?;
+
+        // Keep busy_timeout = 0 while probing/switching WAL -> DELETE so concurrent
+        // openers immediately close their WAL-attached Connection on SQLITE_BUSY and
+        // back off outside any open handle instead of livelocking against each other.
+        match conn.query_row("PRAGMA journal_mode;", [], |row| row.get::<_, String>(0)) {
+            Ok(current_mode) if current_mode.eq_ignore_ascii_case("DELETE") => {
+                conn.execute_batch(
+                    "PRAGMA busy_timeout = 10000;
+                     PRAGMA synchronous = FULL;",
+                )?;
+                return Ok(conn);
+            }
+            Ok(_) => {}
+            Err(err) if is_sqlite_busy(&err) => {
+                let now = Instant::now();
+                if now >= deadline {
+                    return Err(err.into());
+                }
+                drop(conn);
+                retry_sleep_with_jitter(backoff_ms, deadline.saturating_duration_since(now));
+                backoff_ms = (backoff_ms * 2).min(64);
+                continue;
+            }
+            Err(err) => return Err(err.into()),
+        }
+
+        match conn.query_row("PRAGMA journal_mode = DELETE;", [], |row| {
+            row.get::<_, String>(0)
+        }) {
+            Ok(resulting_mode) if resulting_mode.eq_ignore_ascii_case("DELETE") => {
+                conn.execute_batch(
+                    "PRAGMA busy_timeout = 10000;
+                     PRAGMA synchronous = FULL;",
+                )?;
+                return Ok(conn);
+            }
+            Ok(resulting_mode) => {
+                let now = Instant::now();
+                if now >= deadline {
+                    return Err(ContainerError::Sqlite(rusqlite::Error::SqliteFailure(
+                        ffi::Error::new(ffi::SQLITE_BUSY),
+                        Some(format!(
+                            "failed to switch SQLite journal_mode to DELETE (got {resulting_mode})"
+                        )),
+                    )));
+                }
+                drop(conn);
+                retry_sleep_with_jitter(backoff_ms, deadline.saturating_duration_since(now));
+                backoff_ms = (backoff_ms * 2).min(64);
+            }
+            Err(err) if is_sqlite_busy(&err) => {
+                let now = Instant::now();
+                if now >= deadline {
+                    return Err(err.into());
+                }
+                drop(conn);
+                retry_sleep_with_jitter(backoff_ms, deadline.saturating_duration_since(now));
+                backoff_ms = (backoff_ms * 2).min(64);
+            }
+            Err(err) => return Err(err.into()),
+        }
+    }
+}
+
 pub(super) fn configure_journal_pragmas(
     conn: &Connection,
     path: &Path,
     policy: JournalPolicy,
 ) -> Result<(), ContainerError> {
     let target_mode = resolve_journal_mode_for_path(path, policy);
+    if matches!(policy, JournalPolicy::Auto | JournalPolicy::Wal) && target_mode == "DELETE" {
+        cad_observe::tracing::warn!(
+            component = "cad-container.sqlite",
+            operation = "configure_journal",
+            error_type = "JournalPolicyFallback",
+            path = %path.display(),
+            "network/UNC path or safe-journal override detected; falling back from WAL to DELETE rollback journal"
+        );
+    }
     if target_mode == "DELETE" {
         conn.execute_batch(
-            "PRAGMA journal_mode = DELETE;
-             PRAGMA synchronous = FULL;
-             PRAGMA busy_timeout = 10000;",
+            "PRAGMA busy_timeout = 10000;
+             PRAGMA synchronous = FULL;",
         )?;
     } else {
         conn.execute_batch(
-            "PRAGMA locking_mode = NORMAL;
-             PRAGMA journal_mode = WAL;
+            "PRAGMA busy_timeout = 5000;
+             PRAGMA locking_mode = NORMAL;
              PRAGMA synchronous = NORMAL;
-             PRAGMA wal_autocheckpoint = 1000;
-             PRAGMA busy_timeout = 5000;",
+             PRAGMA wal_autocheckpoint = 1000;",
         )?;
     }
+    ensure_journal_mode(conn, target_mode)?;
     Ok(())
+}
+
+fn is_sqlite_busy(err: &rusqlite::Error) -> bool {
+    matches!(
+        err,
+        rusqlite::Error::SqliteFailure(
+            ffi::Error {
+                code: ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked,
+                ..
+            },
+            _,
+        )
+    )
+}
+
+fn retry_sleep_with_jitter(backoff_ms: u64, remaining: Duration) {
+    static RETRY_SEQ: AtomicU64 = AtomicU64::new(1);
+    if remaining.is_zero() {
+        return;
+    }
+    let seq = RETRY_SEQ.fetch_add(1, Ordering::Relaxed);
+    let mixed = seq.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    let jitter_window = (backoff_ms * 2).clamp(16, 128);
+    let jitter = (mixed >> 32) % jitter_window;
+    let sleep_dur = Duration::from_millis(backoff_ms + jitter).min(remaining);
+    thread::sleep(sleep_dur);
+}
+
+fn ensure_journal_mode(conn: &Connection, target_mode: &str) -> Result<(), ContainerError> {
+    let deadline = Instant::now() + JOURNAL_SWITCH_DEADLINE;
+    let mut backoff_ms = 2_u64;
+    let set_pragma = if target_mode.eq_ignore_ascii_case("DELETE") {
+        "PRAGMA journal_mode = DELETE;"
+    } else {
+        "PRAGMA journal_mode = WAL;"
+    };
+
+    loop {
+        match conn.query_row("PRAGMA journal_mode;", [], |row| row.get::<_, String>(0)) {
+            Ok(current_mode) if current_mode.eq_ignore_ascii_case(target_mode) => {
+                return Ok(());
+            }
+            Ok(_) => {}
+            Err(err) if is_sqlite_busy(&err) => {
+                let now = Instant::now();
+                if now < deadline {
+                    retry_sleep_with_jitter(backoff_ms, deadline.saturating_duration_since(now));
+                    backoff_ms = (backoff_ms * 2).min(50);
+                    continue;
+                }
+                return Err(err.into());
+            }
+            Err(err) => return Err(err.into()),
+        }
+
+        // Concurrent `DELETE <-> WAL` transitions can trigger SQLite's immediate
+        // lock-upgrade `SQLITE_BUSY` deadlock avoidance even with `busy_timeout` set,
+        // so retry transiently and re-check `PRAGMA journal_mode;` on the next pass.
+        match conn.query_row(set_pragma, [], |row| row.get::<_, String>(0)) {
+            Ok(resulting_mode) => {
+                if resulting_mode.eq_ignore_ascii_case(target_mode) {
+                    return Ok(());
+                }
+                if Instant::now() >= deadline {
+                    return Err(ContainerError::Sqlite(rusqlite::Error::SqliteFailure(
+                        ffi::Error::new(ffi::SQLITE_BUSY),
+                        Some(format!(
+                            "failed to switch SQLite journal_mode to {target_mode} (got {resulting_mode})"
+                        )),
+                    )));
+                }
+            }
+            Err(err) if is_sqlite_busy(&err) && Instant::now() < deadline => {}
+            Err(err) => return Err(err.into()),
+        }
+
+        let now = Instant::now();
+        if now >= deadline {
+            continue;
+        }
+        retry_sleep_with_jitter(backoff_ms, deadline.saturating_duration_since(now));
+        backoff_ms = (backoff_ms * 2).min(50);
+    }
 }

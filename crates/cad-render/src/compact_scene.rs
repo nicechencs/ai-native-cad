@@ -4,12 +4,20 @@
 use cad_kernel_occt::{BRepEdge, BRepFace, CurveType, Mat4, SolidShape, SurfaceType};
 use cad_syntax::Span;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
 
 const CMS2_MAGIC: &[u8; 4] = b"CMS2";
 const CMS2_VERSION: u32 = 1;
 const HEADER_BYTES: usize = 32;
 const DIRECTORY_BYTES: usize = 32;
+pub const CMS2_VERSION_V2: u32 = 2;
+pub const CMS2_V2_HEADER_BYTES: usize = 64;
+pub const CMS2_V2_DIRECTORY_BYTES: usize = 64;
+pub const CMS2_V2_INSTANCE_STRIDE_BYTES: usize = 64;
+pub const CMS2_DELTA_MAGIC: &[u8; 4] = b"CM2D";
+const DELTA_HEADER_BYTES: usize = 64;
+const DELTA_UPDATE_BYTES: usize = 4 + CMS2_V2_INSTANCE_STRIDE_BYTES;
+const NO_SOURCE: u32 = u32::MAX;
 
 /// Companion transport envelope magic (`CM2E`) pairing a 16-byte-aligned `CMS2`
 /// payload with UTF-8 JSON compile/diagnostics metadata for IPC/HTTP transport.
@@ -104,6 +112,23 @@ pub struct CompactScene {
     pub instances: Vec<SceneInstance>,
 }
 
+impl PartPrototype {
+    /// Compute a stable fingerprint of the GPU buffers.
+    pub fn content_hash(&self) -> u64 {
+        let mut hash = 0xcbf2_9ce4_8422_2325_u64;
+        let words = self
+            .vertices
+            .iter()
+            .flat_map(vertex_words)
+            .chain(self.indices.iter().copied())
+            .chain(self.edges.iter().flat_map(edge_words));
+        for byte in words.flat_map(u32::to_le_bytes) {
+            hash = (hash ^ u64::from(byte)).wrapping_mul(0x100_0000_01b3);
+        }
+        hash
+    }
+}
+
 impl CompactScene {
     /// Alias for [`CompactScene::from_solid`].
     pub fn from_solid_shape(shape: &SolidShape) -> Self {
@@ -128,12 +153,13 @@ impl CompactScene {
         let mut seen: HashMap<ProtoKey, u32> = HashMap::new();
 
         for group in &groups {
-            let local = LocalPart::from_group(group);
-            let prototype_index = if let Some(index) = seen.get(&local.key) {
+            let local = LocalPart::from_group(group, group.component_id.as_deref());
+            let key = local.key(&group.part_name);
+            let prototype_index = if let Some(index) = seen.get(&key) {
                 *index
             } else {
                 let index = prototypes.len() as u32;
-                seen.insert(local.key.clone(), index);
+                seen.insert(key, index);
                 prototypes.push(local.into_prototype(&group.part_name));
                 index
             };
@@ -155,6 +181,37 @@ impl CompactScene {
             kind: kind.to_string(),
             units: "mm".to_string(),
             prototypes,
+            instances,
+        }
+    }
+
+    /// Build buffers from local geometry in the supplied prototype order.
+    pub fn from_prototypes(
+        part_name: &str,
+        is_assembly: bool,
+        prototypes: &[(u64, &str, &SolidShape)],
+        mut instances: Vec<SceneInstance>,
+    ) -> Self {
+        let mut seen = HashMap::new();
+        let mut packed = Vec::with_capacity(prototypes.len());
+        let remap: Vec<_> = prototypes
+            .iter()
+            .map(|&(hash, name, solid)| {
+                *seen.entry(hash).or_insert_with(|| {
+                    let index = packed.len() as u32;
+                    packed.push(LocalPart::from_local(solid).into_prototype(name));
+                    index
+                })
+            })
+            .collect();
+        for instance in &mut instances {
+            instance.prototype_index = remap[instance.prototype_index as usize];
+        }
+        Self {
+            part_name: part_name.to_owned(),
+            kind: if is_assembly { "assembly" } else { "part" }.to_owned(),
+            units: "mm".to_owned(),
+            prototypes: packed,
             instances,
         }
     }
@@ -188,16 +245,7 @@ impl CompactScene {
             part_name: self.part_name.clone(),
             kind: self.kind.clone(),
             units: self.units.clone(),
-            prototypes: self
-                .prototypes
-                .iter()
-                .map(|prototype| ProtoMeta {
-                    part_name: prototype.part_name.clone(),
-                    anchor_mm: prototype.anchor_mm,
-                    face_table: prototype.face_table.clone(),
-                    edge_table: prototype.edge_table.clone(),
-                })
-                .collect(),
+            prototypes: self.prototypes.iter().map(ProtoMeta::from).collect(),
             instances: self.instances.clone(),
         };
         let json = serde_json::to_vec(&meta).expect("CMS2 metadata is plain data");
@@ -219,11 +267,179 @@ impl CompactScene {
         out
     }
 
+    /// CMS2 v2 keeps instance transforms and IDs out of the JSON metadata.
+    pub fn to_cms2_v2(&self) -> Vec<u8> {
+        let metadata = serde_json::to_vec(&Cms2V2Meta {
+            part_name: self.part_name.clone(),
+            kind: self.kind.clone(),
+            units: self.units.clone(),
+            prototypes: self.prototypes.iter().map(ProtoMeta::from).collect(),
+        })
+        .expect("CMS2 metadata is plain data");
+        let directory_offset = CMS2_V2_HEADER_BYTES;
+        let mut out = vec![0; directory_offset + self.prototypes.len() * CMS2_V2_DIRECTORY_BYTES];
+        for (i, prototype) in self.prototypes.iter().enumerate() {
+            let vertex_offset = out.len();
+            write_vertices(&mut out, &prototype.vertices);
+            let index_offset = out.len();
+            for &index in &prototype.indices {
+                write_u32(&mut out, index);
+            }
+            pad_16(&mut out);
+            let edge_offset = out.len();
+            write_edges(&mut out, &prototype.edges);
+
+            let mut entry = directory_offset + i * CMS2_V2_DIRECTORY_BYTES;
+            for count in [
+                prototype.vertices.len(),
+                prototype.indices.len(),
+                prototype.edges.len(),
+                prototype.face_table.len(),
+            ] {
+                out[entry..entry + 4].copy_from_slice(&wire_u32(count).to_le_bytes());
+                entry += 4;
+            }
+            for value in [
+                vertex_offset as u64,
+                index_offset as u64,
+                edge_offset as u64,
+                prototype.content_hash(),
+            ] {
+                out[entry..entry + 8].copy_from_slice(&value.to_le_bytes());
+                entry += 8;
+            }
+        }
+
+        let instance_offset = out.len();
+        let mut strings = Vec::new();
+        for instance in &self.instances {
+            write_instance(&mut out, &mut strings, instance);
+        }
+        let string_offset = out.len();
+        out.extend_from_slice(&strings);
+        pad_16(&mut out);
+        let json_offset = out.len();
+        out.extend_from_slice(&metadata);
+
+        let mut header = Vec::with_capacity(CMS2_V2_HEADER_BYTES);
+        header.extend_from_slice(CMS2_MAGIC);
+        write_u32(&mut header, CMS2_VERSION_V2);
+        write_u32(&mut header, wire_u32(self.prototypes.len()));
+        write_u32(&mut header, wire_u32(self.instances.len()));
+        for offset in [
+            directory_offset,
+            instance_offset,
+            string_offset,
+            json_offset,
+        ] {
+            header.extend_from_slice(&(offset as u64).to_le_bytes());
+        }
+        write_u32(&mut header, wire_u32(strings.len()));
+        write_u32(&mut header, wire_u32(metadata.len()));
+        header.extend_from_slice(&[0; 8]);
+        out[..CMS2_V2_HEADER_BYTES].copy_from_slice(&header);
+        out
+    }
+
+    fn from_cms2_v2(bytes: &[u8]) -> Result<Self, String> {
+        let prototype_count = read_u32(bytes, 8)? as usize;
+        let instance_count = read_u32(bytes, 12)? as usize;
+        let dir = read_offset(bytes, 16)?;
+        let instance_offset = read_offset(bytes, 24)?;
+        let string_offset = read_offset(bytes, 32)?;
+        let json_offset = read_offset(bytes, 40)?;
+        let string_len = read_u32(bytes, 48)? as usize;
+        let json_len = read_u32(bytes, 52)? as usize;
+        if dir != CMS2_V2_HEADER_BYTES || read_u64(bytes, 56)? != 0 {
+            return Err("invalid CMS2 v2 header".into());
+        }
+        let directory_end = section_end(
+            dir,
+            prototype_count,
+            CMS2_V2_DIRECTORY_BYTES,
+            instance_offset,
+        )?;
+        let instance_end = section_end(
+            instance_offset,
+            instance_count,
+            CMS2_V2_INSTANCE_STRIDE_BYTES,
+            string_offset,
+        )?;
+        let string_end = section_end(string_offset, string_len, 1, json_offset)?;
+        let json_end = section_end(json_offset, json_len, 1, bytes.len())?;
+        if json_end != bytes.len() {
+            return Err("CMS2 v2 metadata must end the file".into());
+        }
+        let meta: Cms2V2Meta = serde_json::from_slice(&bytes[json_offset..json_end])
+            .map_err(|err| format!("CMS2 v2 metadata: {err}"))?;
+        if meta.units != "mm" || meta.prototypes.len() != prototype_count {
+            return Err("CMS2 v2 invalid units or prototype count".into());
+        }
+        let strings = &bytes[string_offset..string_end];
+        std::str::from_utf8(strings).map_err(|_| "invalid CMS2 component string table")?;
+        let instances = bytes[instance_offset..instance_end]
+            .chunks_exact(CMS2_V2_INSTANCE_STRIDE_BYTES)
+            .map(|record| read_instance(record, strings, prototype_count))
+            .collect::<Result<Vec<_>, _>>()?;
+
+        let mut prototypes = Vec::with_capacity(prototype_count);
+        let mut last_end = directory_end;
+        for (i, meta) in meta.prototypes.into_iter().enumerate() {
+            let entry = dir + i * CMS2_V2_DIRECTORY_BYTES;
+            let vertex_count = read_u32(bytes, entry)? as usize;
+            let index_count = read_u32(bytes, entry + 4)? as usize;
+            let edge_count = read_u32(bytes, entry + 8)? as usize;
+            let face_count = read_u32(bytes, entry + 12)? as usize;
+            let vertex = read_offset(bytes, entry + 16)?;
+            let index = read_offset(bytes, entry + 24)?;
+            let edge = read_offset(bytes, entry + 32)?;
+            if vertex < last_end
+                || face_count != meta.face_table.len()
+                || read_u64(bytes, entry + 48)? != 0
+                || read_u64(bytes, entry + 56)? != 0
+            {
+                return Err("invalid CMS2 v2 directory entry".into());
+            }
+            section_end(vertex, vertex_count, 32, index)?;
+            section_end(index, index_count, 4, edge)?;
+            last_end = section_end(edge, edge_count, 32, instance_offset)?;
+            check_face_spans(&meta.face_table, vertex_count, index_count)?;
+            check_edge_spans(&meta.edge_table, edge_count)?;
+            let indices = read_indices(bytes, index, index_count)?;
+            if indices.iter().any(|&i| i as usize >= vertex_count) {
+                return Err("CMS2 v2 index points outside the vertex buffer".into());
+            }
+            let prototype = PartPrototype {
+                part_name: meta.part_name,
+                anchor_mm: meta.anchor_mm,
+                vertices: read_vertices(bytes, vertex, vertex_count)?,
+                indices,
+                edges: read_edges(bytes, edge, edge_count)?,
+                face_table: meta.face_table,
+                edge_table: meta.edge_table,
+            };
+            if prototype.content_hash() != read_u64(bytes, entry + 40)? {
+                return Err("CMS2 v2 prototype content hash mismatch".into());
+            }
+            prototypes.push(prototype);
+        }
+        Ok(Self {
+            part_name: meta.part_name,
+            kind: meta.kind,
+            units: meta.units,
+            prototypes,
+            instances,
+        })
+    }
+
     pub fn from_cms2(bytes: &[u8]) -> Result<Self, String> {
         if bytes.get(0..4) != Some(CMS2_MAGIC.as_slice()) {
             return Err("CMS2 magic mismatch".to_string());
         }
         let version = read_u32(bytes, 4)?;
+        if version == CMS2_VERSION_V2 {
+            return Self::from_cms2_v2(bytes);
+        }
         if version != CMS2_VERSION {
             return Err(format!("unsupported CMS2 version {version}"));
         }
@@ -324,6 +540,365 @@ impl CompactScene {
     }
 }
 
+#[derive(Debug, Clone, PartialEq)]
+pub struct InstanceUpdate {
+    /// Slot in the target scene, after applying the instance source map.
+    pub index: u32,
+    pub instance: SceneInstance,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct SceneDelta {
+    pub part_name: String,
+    pub kind: String,
+    pub units: String,
+    pub added_prototypes: Vec<(u64, PartPrototype)>,
+    /// Target order: indices into the base prototypes followed by added prototypes.
+    pub prototype_refs: Vec<u32>,
+    /// Target to base instance indices; MAX consumes the next added instance.
+    /// An empty map means identity (possibly truncating the base's tail).
+    pub instance_sources: Vec<u32>,
+    pub added_instances: Vec<SceneInstance>,
+    pub updated_instances: Vec<InstanceUpdate>,
+    pub target_instance_count: u32,
+}
+
+impl CompactScene {
+    pub fn diff_to(&self, next: &Self) -> SceneDelta {
+        let mut by_hash = HashMap::<u64, Vec<u32>>::new();
+        for (i, prototype) in self.prototypes.iter().enumerate() {
+            by_hash
+                .entry(prototype.content_hash())
+                .or_default()
+                .push(wire_u32(i));
+        }
+        let mut added_prototypes: Vec<(u64, PartPrototype)> = Vec::new();
+        let prototype_refs = next
+            .prototypes
+            .iter()
+            .map(|prototype| {
+                let hash = prototype.content_hash();
+                let candidates = by_hash.entry(hash).or_default();
+                // The fingerprint covers GPU bytes only. Compare the full prototype
+                // to distinguish metadata changes and hash collisions.
+                if let Some(&existing) = candidates.iter().find(|&&i| {
+                    let i = i as usize;
+                    let old = self
+                        .prototypes
+                        .get(i)
+                        .unwrap_or_else(|| &added_prototypes[i - self.prototypes.len()].1);
+                    old == prototype
+                }) {
+                    return existing;
+                }
+                let i = wire_u32(self.prototypes.len() + added_prototypes.len());
+                added_prototypes.push((hash, prototype.clone()));
+                candidates.push(i);
+                i
+            })
+            .collect();
+
+        let mut by_component = HashMap::<_, VecDeque<_>>::new();
+        for (i, instance) in self.instances.iter().enumerate() {
+            by_component
+                .entry(instance.component_id.as_deref())
+                .or_default()
+                .push_back(i);
+        }
+        let mut instance_sources = Vec::with_capacity(next.instances.len());
+        let mut added_instances = Vec::new();
+        let mut updated_instances = Vec::new();
+        for (i, instance) in next.instances.iter().enumerate() {
+            if let Some(from) = by_component
+                .get_mut(&instance.component_id.as_deref())
+                .and_then(VecDeque::pop_front)
+            {
+                instance_sources.push(wire_u32(from));
+                if self.instances[from] != *instance {
+                    updated_instances.push(InstanceUpdate {
+                        index: wire_u32(i),
+                        instance: instance.clone(),
+                    });
+                }
+            } else {
+                instance_sources.push(NO_SOURCE);
+                added_instances.push(instance.clone());
+            }
+        }
+        if instance_sources
+            .iter()
+            .enumerate()
+            .all(|(i, &from)| i == from as usize)
+        {
+            instance_sources.clear();
+        }
+        SceneDelta {
+            part_name: next.part_name.clone(),
+            kind: next.kind.clone(),
+            units: next.units.clone(),
+            added_prototypes,
+            prototype_refs,
+            instance_sources,
+            added_instances,
+            updated_instances,
+            target_instance_count: wire_u32(next.instances.len()),
+        }
+    }
+
+    /// Decode a binary delta through the crate's public `CompactScene` API.
+    pub fn decode_delta(bytes: &[u8]) -> Result<SceneDelta, String> {
+        SceneDelta::from_bytes(bytes)
+    }
+
+    pub fn apply_delta(&self, delta: &SceneDelta) -> Result<Self, String> {
+        delta.validate_instance_plan()?;
+        let prototype_pool = self
+            .prototypes
+            .len()
+            .checked_add(delta.added_prototypes.len())
+            .ok_or("CM2D prototype pool overflow")?;
+        if delta
+            .prototype_refs
+            .iter()
+            .any(|&i| i as usize >= prototype_pool)
+        {
+            return Err("CM2D prototype reference is outside the pool".into());
+        }
+        if delta
+            .added_prototypes
+            .iter()
+            .any(|(hash, prototype)| *hash != prototype.content_hash())
+        {
+            return Err("CM2D added prototype content hash mismatch".into());
+        }
+        let count = delta.target_instance_count as usize;
+        let base_count = self.instances.len();
+        if (delta.instance_sources.is_empty() && count > base_count)
+            || delta
+                .instance_sources
+                .iter()
+                .any(|&i| i != NO_SOURCE && i as usize >= base_count)
+        {
+            return Err("CM2D instance source is outside the base".into());
+        }
+        let mut adds = delta.added_instances.iter();
+        let mut instances = Vec::with_capacity(count);
+        for i in 0..count {
+            let from = delta.instance_sources.get(i).copied().unwrap_or(i as u32);
+            instances.push(if from == NO_SOURCE {
+                adds.next().expect("validated added instance count").clone()
+            } else {
+                self.instances[from as usize].clone()
+            });
+        }
+        for update in &delta.updated_instances {
+            instances[update.index as usize] = update.instance.clone();
+        }
+        if instances
+            .iter()
+            .any(|instance| instance.prototype_index as usize >= delta.prototype_refs.len())
+        {
+            return Err("CM2D instance points at a missing target prototype".into());
+        }
+        let prototypes = delta
+            .prototype_refs
+            .iter()
+            .map(|&i| {
+                let i = i as usize;
+                self.prototypes
+                    .get(i)
+                    .unwrap_or_else(|| &delta.added_prototypes[i - self.prototypes.len()].1)
+                    .clone()
+            })
+            .collect();
+        Ok(Self {
+            part_name: delta.part_name.clone(),
+            kind: delta.kind.clone(),
+            units: delta.units.clone(),
+            prototypes,
+            instances,
+        })
+    }
+}
+
+impl SceneDelta {
+    /// CM2D v1: 64-byte header, prototype refs, instance sources, added
+    /// instance rows, updated rows (target u32 + instance), UTF-8 strings,
+    /// padding to 16 bytes, optional prototype-only CMS2 v2, scene JSON.
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let block = if self.added_prototypes.is_empty() {
+            Vec::new()
+        } else {
+            CompactScene {
+                part_name: String::new(),
+                kind: "part".into(),
+                units: "mm".into(),
+                prototypes: self
+                    .added_prototypes
+                    .iter()
+                    .map(|(_, prototype)| prototype.clone())
+                    .collect(),
+                instances: Vec::new(),
+            }
+            .to_cms2_v2()
+        };
+        let metadata = serde_json::to_vec(&SceneMeta {
+            part_name: self.part_name.clone(),
+            kind: self.kind.clone(),
+            units: self.units.clone(),
+        })
+        .expect("CM2D metadata is plain data");
+        let mut out = vec![0; DELTA_HEADER_BYTES];
+        for &i in self.prototype_refs.iter().chain(&self.instance_sources) {
+            write_u32(&mut out, i);
+        }
+        let mut strings = Vec::new();
+        for instance in &self.added_instances {
+            write_instance(&mut out, &mut strings, instance);
+        }
+        for update in &self.updated_instances {
+            write_u32(&mut out, update.index);
+            write_instance(&mut out, &mut strings, &update.instance);
+        }
+        out.extend_from_slice(&strings);
+        pad_16(&mut out);
+        out.extend_from_slice(&block);
+        out.extend_from_slice(&metadata);
+        out[..4].copy_from_slice(CMS2_DELTA_MAGIC);
+        for (i, value) in [
+            1,
+            self.target_instance_count,
+            wire_u32(self.prototype_refs.len()),
+            wire_u32(self.instance_sources.len()),
+            wire_u32(self.added_instances.len()),
+            wire_u32(self.updated_instances.len()),
+            wire_u32(strings.len()),
+            wire_u32(block.len()),
+            wire_u32(metadata.len()),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let at = 4 + i * 4;
+            out[at..at + 4].copy_from_slice(&value.to_le_bytes());
+        }
+        out
+    }
+
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, String> {
+        if bytes.get(..4) != Some(CMS2_DELTA_MAGIC.as_slice()) || read_u32(bytes, 4)? != 1 {
+            return Err("invalid CM2D magic or version".into());
+        }
+        if bytes
+            .get(40..DELTA_HEADER_BYTES)
+            .is_none_or(|reserved| reserved.iter().any(|&b| b != 0))
+        {
+            return Err("invalid CM2D header reserved fields".into());
+        }
+        let target_instance_count = read_u32(bytes, 8)?;
+        let prototype_count = read_u32(bytes, 12)? as usize;
+        let source_count = read_u32(bytes, 16)? as usize;
+        let add_count = read_u32(bytes, 20)? as usize;
+        let update_count = read_u32(bytes, 24)? as usize;
+        let string_len = read_u32(bytes, 28)? as usize;
+        let block_len = read_u32(bytes, 32)? as usize;
+        let meta_len = read_u32(bytes, 36)? as usize;
+        let mut cursor = DELTA_HEADER_BYTES;
+        let mut take = |count, stride| {
+            let start = cursor;
+            cursor = range_end(start, count, stride, bytes.len())?;
+            Ok::<_, String>(&bytes[start..cursor])
+        };
+        let refs = take(prototype_count, 4)?;
+        let sources = take(source_count, 4)?;
+        let adds = take(add_count, CMS2_V2_INSTANCE_STRIDE_BYTES)?;
+        let updates = take(update_count, DELTA_UPDATE_BYTES)?;
+        let strings = take(string_len, 1)?;
+        let block_offset = cursor
+            .checked_next_multiple_of(16)
+            .ok_or("CM2D block alignment overflow")?;
+        let block_end = range_end(block_offset, block_len, 1, bytes.len())?;
+        if range_end(block_end, meta_len, 1, bytes.len())? != bytes.len() {
+            return Err("CM2D metadata must end the file".into());
+        }
+        let meta: SceneMeta = serde_json::from_slice(&bytes[block_end..])
+            .map_err(|err| format!("CM2D metadata: {err}"))?;
+        std::str::from_utf8(strings).map_err(|_| "invalid CM2D component string table")?;
+        let added_prototypes = if block_len > 0 {
+            let block = &bytes[block_offset..block_end];
+            if read_u32(block, 4)? != CMS2_VERSION_V2 {
+                return Err("CM2D added prototype block must be CMS2 v2".into());
+            }
+            let scene = CompactScene::from_cms2(block)?;
+            if scene.prototypes.is_empty() || !scene.instances.is_empty() {
+                return Err("CM2D added block must contain prototypes only".into());
+            }
+            scene
+                .prototypes
+                .into_iter()
+                .map(|p| (p.content_hash(), p))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let delta = Self {
+            part_name: meta.part_name,
+            kind: meta.kind,
+            units: meta.units,
+            added_prototypes,
+            prototype_refs: read_indices(refs, 0, prototype_count)?,
+            instance_sources: read_indices(sources, 0, source_count)?,
+            added_instances: adds
+                .chunks_exact(CMS2_V2_INSTANCE_STRIDE_BYTES)
+                .map(|record| read_instance(record, strings, prototype_count))
+                .collect::<Result<_, _>>()?,
+            updated_instances: updates
+                .chunks_exact(DELTA_UPDATE_BYTES)
+                .map(|record| {
+                    Ok(InstanceUpdate {
+                        index: read_u32(record, 0)?,
+                        instance: read_instance(&record[4..], strings, prototype_count)?,
+                    })
+                })
+                .collect::<Result<_, String>>()?,
+            target_instance_count,
+        };
+        delta.validate_instance_plan()?;
+        Ok(delta)
+    }
+
+    fn validate_instance_plan(&self) -> Result<(), String> {
+        let count = self.target_instance_count as usize;
+        if self.units != "mm"
+            || (!self.instance_sources.is_empty() && self.instance_sources.len() != count)
+        {
+            return Err("CM2D invalid units or instance source count".into());
+        }
+        let mut sources = HashSet::new();
+        let mut add_count = 0;
+        for &source in &self.instance_sources {
+            if source == NO_SOURCE {
+                add_count += 1;
+            } else if !sources.insert(source) {
+                return Err("CM2D duplicate instance source".into());
+            }
+        }
+        if add_count != self.added_instances.len() {
+            return Err("CM2D added instance count does not match source map".into());
+        }
+        let mut updated = HashSet::new();
+        for update in &self.updated_instances {
+            if update.index as usize >= count
+                || self.instance_sources.get(update.index as usize) == Some(&NO_SOURCE)
+                || !updated.insert(update.index)
+            {
+                return Err("CM2D invalid or duplicate update index".into());
+            }
+        }
+        Ok(())
+    }
+}
+
 #[derive(Clone)]
 struct Group {
     component_id: Option<String>,
@@ -340,8 +915,9 @@ struct ProtoKey {
     words: Vec<i64>,
 }
 
-struct LocalFace {
-    source: BRepFace,
+struct LocalFace<'a> {
+    source: &'a BRepFace,
+    local_id: &'a str,
     points: Vec<[f64; 3]>,
     normals: Vec<[f64; 3]>,
     center: [f64; 3],
@@ -350,49 +926,85 @@ struct LocalFace {
     axis_dir: [f64; 3],
 }
 
-struct LocalEdge {
-    source: BRepEdge,
+struct LocalEdge<'a> {
+    source: &'a BRepEdge,
+    local_id: &'a str,
     points: Vec<[f64; 3]>,
 }
 
-struct LocalPart {
-    key: ProtoKey,
+struct LocalPart<'a> {
     anchor: [f64; 3],
-    faces: Vec<LocalFace>,
-    edges: Vec<LocalEdge>,
+    faces: Vec<LocalFace<'a>>,
+    edges: Vec<LocalEdge<'a>>,
 }
 
-impl LocalPart {
-    fn from_group(group: &Group) -> Self {
-        let mut faces = Vec::with_capacity(group.faces.len());
-        let mut edges = Vec::with_capacity(group.edges.len());
-        let mut cloud = Vec::new();
-        for face in &group.faces {
-            let local = LocalFace::from_world(face, group.origin, group.rotation);
-            cloud.extend_from_slice(&local.points);
-            faces.push(local);
-        }
-        for edge in &group.edges {
-            let local = LocalEdge::from_world(edge, group.origin, group.rotation);
-            cloud.extend_from_slice(&local.points);
-            edges.push(local);
-        }
-        let anchor = anchor_from(&cloud);
-        let mut words = Vec::new();
-        for face in &faces {
-            face.push_key(&mut words);
-        }
-        for edge in &edges {
-            edge.push_key(&mut words);
-        }
+impl<'a> LocalPart<'a> {
+    fn from_group(group: &'a Group, component_id: Option<&str>) -> Self {
+        let matrix = Mat4::translate(group.origin[0], group.origin[1], group.origin[2])
+            .mul_mat(Mat4::rotate_euler_deg(
+                group.rotation[0],
+                group.rotation[1],
+                group.rotation[2],
+            ))
+            .inverse_rigid();
+        Self::from_geometry(&group.faces, &group.edges, Some(matrix), component_id)
+    }
+
+    fn from_local(solid: &'a SolidShape) -> Self {
+        Self::from_geometry(&solid.faces, &solid.edges, None, None)
+    }
+
+    fn from_geometry(
+        faces: &'a [BRepFace],
+        edges: &'a [BRepEdge],
+        world_to_local: Option<Mat4>,
+        component_id: Option<&str>,
+    ) -> Self {
+        let point = |p| {
+            let p = finite3(p);
+            world_to_local.map_or(p, |matrix| finite3(matrix.transform_point(p)))
+        };
+        let direction = |d| {
+            let d = finite3(d);
+            normalize(world_to_local.map_or(d, |matrix| {
+                let [x, y, z] = d;
+                std::array::from_fn(|i| {
+                    matrix.m[i][0] * x + matrix.m[i][1] * y + matrix.m[i][2] * z
+                })
+            }))
+        };
+        let faces: Vec<_> = faces
+            .iter()
+            .map(|face| LocalFace::new(face, point, direction, component_id))
+            .collect();
+        let edges: Vec<_> = edges
+            .iter()
+            .map(|edge| LocalEdge::new(edge, point, component_id))
+            .collect();
+        let anchor = anchor_from(
+            faces
+                .iter()
+                .flat_map(|face| &face.points)
+                .chain(edges.iter().flat_map(|edge| &edge.points)),
+        );
         Self {
-            key: ProtoKey {
-                part_name: group.part_name.clone(),
-                words,
-            },
             anchor,
             faces,
             edges,
+        }
+    }
+
+    fn key(&self, part_name: &str) -> ProtoKey {
+        let mut words = Vec::new();
+        for face in &self.faces {
+            face.push_key(&mut words);
+        }
+        for edge in &self.edges {
+            edge.push_key(&mut words);
+        }
+        ProtoKey {
+            part_name: part_name.to_owned(),
+            words,
         }
     }
 
@@ -410,7 +1022,7 @@ impl LocalPart {
             let slot = prototype.face_table.len() as u32;
             let vertex_begin = prototype.vertices.len() as u32;
             let index_begin = prototype.indices.len() as u32;
-            let flags = vertex_flags(&face.source);
+            let flags = vertex_flags(face.source);
             for (point, normal) in face.points.iter().zip(&face.normals) {
                 prototype.vertices.push(CadVertex {
                     position: sub_anchor(*point, self.anchor),
@@ -430,7 +1042,7 @@ impl LocalPart {
                 prototype.indices.push(absolute);
             }
             prototype.face_table.push(FaceRecord {
-                face_id: face.source.face_id.clone(),
+                face_id: face.local_id.to_owned(),
                 surface_type: face.source.surface_type,
                 exact_interface: face.source.exact_interface,
                 is_exact_analytic: matches!(
@@ -457,7 +1069,7 @@ impl LocalPart {
         for edge in &self.edges {
             let slot = prototype.edge_table.len() as u32;
             let segment_begin = prototype.edges.len() as u32;
-            let style = edge_style(&edge.source);
+            let style = edge_style(edge.source);
             for pair in edge.points.windows(2) {
                 prototype.edges.push(CadEdgeSegment {
                     point_a: sub_anchor(pair[0], self.anchor),
@@ -467,7 +1079,7 @@ impl LocalPart {
                 });
             }
             prototype.edge_table.push(EdgeRecord {
-                edge_id: edge.source.edge_id.clone(),
+                edge_id: edge.local_id.to_owned(),
                 curve_type: edge.source.curve_type,
                 provenance_tags: edge.source.provenance_tags.clone(),
                 ast_span: edge.source.ast_span,
@@ -479,33 +1091,34 @@ impl LocalPart {
     }
 }
 
-impl LocalFace {
-    fn from_world(face: &BRepFace, origin: [f64; 3], rotation: [f64; 3]) -> Self {
+impl<'a> LocalFace<'a> {
+    fn new(
+        face: &'a BRepFace,
+        point: impl Fn([f64; 3]) -> [f64; 3],
+        direction: impl Fn([f64; 3]) -> [f64; 3],
+        component_id: Option<&str>,
+    ) -> Self {
         let count = face.vertices.len() / 3;
         let mut points = Vec::with_capacity(count);
         let mut normals = Vec::with_capacity(count);
         for index in 0..count {
-            points.push(to_local_point(
-                read3(&face.vertices, index),
-                origin,
-                rotation,
-            ));
+            points.push(point(read3(&face.vertices, index)));
             let raw = if index * 3 + 2 < face.normals.len() {
                 read3(&face.normals, index)
             } else {
                 face.normal_hint
             };
-            normals.push(to_local_dir(raw, rotation));
+            normals.push(direction(raw));
         }
-        let center = to_local_point(face.center_hint, origin, rotation);
-        let (axis_origin, axis_dir) =
-            axis_from_loops(face, origin, rotation).unwrap_or((center, [0.0; 3]));
+        let center = point(face.center_hint);
+        let (axis_origin, axis_dir) = axis_from_loops(face, point).unwrap_or((center, [0.0; 3]));
         Self {
-            source: face.clone(),
+            source: face,
+            local_id: local_topology_id(&face.face_id, component_id),
             points,
             normals,
             center,
-            normal: to_local_dir(face.normal_hint, rotation),
+            normal: direction(face.normal_hint),
             axis_origin,
             axis_dir,
         }
@@ -517,6 +1130,8 @@ impl LocalFace {
         words.push(q(self.source.radius_hint.unwrap_or(0.0)));
         push_point(words, self.center);
         push_point(words, self.normal);
+        push_point(words, self.axis_origin);
+        push_point(words, self.axis_dir);
         words.push(self.points.len() as i64);
         for point in &self.points {
             push_point(words, *point);
@@ -529,22 +1144,24 @@ impl LocalFace {
             words.push(*index as i64);
         }
         push_tags(words, &self.source.provenance_tags);
-        push_str(words, &self.source.face_id);
+        push_span(words, self.source.ast_span);
+        push_str(words, self.local_id);
     }
 }
 
-impl LocalEdge {
-    fn from_world(edge: &BRepEdge, origin: [f64; 3], rotation: [f64; 3]) -> Self {
+impl<'a> LocalEdge<'a> {
+    fn new(
+        edge: &'a BRepEdge,
+        point: impl Fn([f64; 3]) -> [f64; 3],
+        component_id: Option<&str>,
+    ) -> Self {
         let mut points = Vec::with_capacity(edge.polyline.len() / 3);
         for index in 0..edge.polyline.len() / 3 {
-            points.push(to_local_point(
-                read3(&edge.polyline, index),
-                origin,
-                rotation,
-            ));
+            points.push(point(read3(&edge.polyline, index)));
         }
         Self {
-            source: edge.clone(),
+            source: edge,
+            local_id: local_topology_id(&edge.edge_id, component_id),
             points,
         }
     }
@@ -556,8 +1173,39 @@ impl LocalEdge {
             push_point(words, *point);
         }
         push_tags(words, &self.source.provenance_tags);
-        push_str(words, &self.source.edge_id);
+        push_span(words, self.source.ast_span);
+        push_str(words, self.local_id);
     }
+}
+
+// CMS2 picking addresses each entity by instance and prototype slot. The table
+// stores the same local ID used for deduplication, shared by all instances.
+fn local_topology_id<'a>(id: &'a str, component_id: Option<&str>) -> &'a str {
+    let Some(component_id) = component_id.filter(|id| !id.is_empty()) else {
+        return id;
+    };
+    if let Some(local) = id
+        .strip_prefix(component_id)
+        .and_then(|suffix| suffix.strip_prefix('_'))
+        .filter(|local| !local.is_empty())
+    {
+        return local;
+    }
+
+    // Graph assembly names the component comp_<index>_<part name> but uses
+    // only comp_<index>_ for its world-space face and edge IDs.
+    if let Some((index, local)) = id.strip_prefix("comp_").and_then(|id| id.split_once('_'))
+        && !index.is_empty()
+        && index.bytes().all(|byte| byte.is_ascii_digit())
+        && !local.is_empty()
+        && component_id
+            .strip_prefix("comp_")
+            .and_then(|id| id.strip_prefix(index))
+            .is_some_and(|suffix| suffix.is_empty() || suffix.starts_with('_'))
+    {
+        return local;
+    }
+    id
 }
 
 fn groups_of(shape: &SolidShape) -> Vec<Group> {
@@ -627,13 +1275,12 @@ fn groups_of(shape: &SolidShape) -> Vec<Group> {
 
 fn axis_from_loops(
     face: &BRepFace,
-    origin: [f64; 3],
-    rotation: [f64; 3],
+    point: impl Fn([f64; 3]) -> [f64; 3],
 ) -> Option<([f64; 3], [f64; 3])> {
     let bottom = centroid(&face.outer_loop)?;
     let top = centroid(face.top_loop.as_deref()?)?;
-    let bottom = to_local_point(bottom, origin, rotation);
-    let top = to_local_point(top, origin, rotation);
+    let bottom = point(bottom);
+    let top = point(top);
     let delta = [top[0] - bottom[0], top[1] - bottom[1], top[2] - bottom[2]];
     let length = (delta[0] * delta[0] + delta[1] * delta[1] + delta[2] * delta[2]).sqrt();
     if length < 1e-12 {
@@ -663,9 +1310,8 @@ fn centroid(points: &[[f64; 3]]) -> Option<[f64; 3]> {
     Some([sum[0] / scale, sum[1] / scale, sum[2] / scale])
 }
 
-fn anchor_from(points: &[[f64; 3]]) -> [f64; 3] {
+fn anchor_from<'a>(points: impl Iterator<Item = &'a [f64; 3]>) -> [f64; 3] {
     let mut finite = points
-        .iter()
         .copied()
         .filter(|point| point.iter().all(|v| v.is_finite()));
     let Some(first) = finite.next() else {
@@ -684,31 +1330,6 @@ fn anchor_from(points: &[[f64; 3]]) -> [f64; 3] {
         0.5 * (min[1] + max[1]),
         0.5 * (min[2] + max[2]),
     ]
-}
-
-fn to_local_point(point: [f64; 3], origin: [f64; 3], rotation: [f64; 3]) -> [f64; 3] {
-    let placed = Mat4::translate(origin[0], origin[1], origin[2]).mul_mat(Mat4::rotate_euler_deg(
-        rotation[0],
-        rotation[1],
-        rotation[2],
-    ));
-    finite3(placed.inverse_rigid().transform_point(finite3(point)))
-}
-
-fn to_local_dir(direction: [f64; 3], rotation: [f64; 3]) -> [f64; 3] {
-    let matrix = Mat4::rotate_euler_deg(rotation[0], rotation[1], rotation[2]);
-    let direction = finite3(direction);
-    normalize([
-        matrix.m[0][0] * direction[0]
-            + matrix.m[1][0] * direction[1]
-            + matrix.m[2][0] * direction[2],
-        matrix.m[0][1] * direction[0]
-            + matrix.m[1][1] * direction[1]
-            + matrix.m[2][1] * direction[2],
-        matrix.m[0][2] * direction[0]
-            + matrix.m[1][2] * direction[1]
-            + matrix.m[2][2] * direction[2],
-    ])
 }
 
 fn vertex_flags(face: &BRepFace) -> u32 {
@@ -791,6 +1412,21 @@ fn push_tags(words: &mut Vec<i64>, tags: &[String]) {
     }
 }
 
+fn push_span(words: &mut Vec<i64>, span: Span) {
+    // A shared slot must still point to the correct source location when picked.
+    words.extend(
+        [
+            span.start_line,
+            span.start_col,
+            span.end_line,
+            span.end_col,
+            span.start_byte,
+            span.end_byte,
+        ]
+        .map(|value| value as i64),
+    );
+}
+
 fn push_str(words: &mut Vec<i64>, text: &str) {
     words.push(text.len() as i64);
     for byte in text.bytes() {
@@ -847,37 +1483,145 @@ struct ProtoMeta {
     edge_table: Vec<EdgeRecord>,
 }
 
+#[derive(Serialize, Deserialize)]
+struct Cms2V2Meta {
+    part_name: String,
+    kind: String,
+    units: String,
+    prototypes: Vec<ProtoMeta>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct SceneMeta {
+    part_name: String,
+    kind: String,
+    units: String,
+}
+
+impl From<&PartPrototype> for ProtoMeta {
+    fn from(prototype: &PartPrototype) -> Self {
+        Self {
+            part_name: prototype.part_name.clone(),
+            anchor_mm: prototype.anchor_mm,
+            face_table: prototype.face_table.clone(),
+            edge_table: prototype.edge_table.clone(),
+        }
+    }
+}
+
+fn wire_u32(value: usize) -> u32 {
+    u32::try_from(value).expect("CMS2 field exceeds u32")
+}
+
+fn write_instance(out: &mut Vec<u8>, strings: &mut Vec<u8>, instance: &SceneInstance) {
+    write_u32(out, instance.prototype_index);
+    if let Some(id) = &instance.component_id {
+        let offset = wire_u32(strings.len());
+        assert_ne!(offset, NO_SOURCE, "CMS2 string offset uses reserved value");
+        write_u32(out, offset);
+        write_u32(out, wire_u32(id.len()));
+        strings.extend_from_slice(id.as_bytes());
+    } else {
+        write_u32(out, NO_SOURCE);
+        write_u32(out, 0);
+    }
+    write_u32(out, 0);
+    for coord in instance.origin_mm.into_iter().chain(instance.rotation_deg) {
+        out.extend_from_slice(&coord.to_le_bytes());
+    }
+}
+
+fn read_instance(
+    record: &[u8],
+    strings: &[u8],
+    prototype_count: usize,
+) -> Result<SceneInstance, String> {
+    let prototype_index = read_u32(record, 0)?;
+    if prototype_index as usize >= prototype_count || read_u32(record, 12)? != 0 {
+        return Err("invalid CMS2 instance prototype or flags".into());
+    }
+    let offset = read_u32(record, 4)?;
+    let len = read_u32(record, 8)? as usize;
+    let component_id = if offset == NO_SOURCE {
+        if len != 0 {
+            return Err("absent CMS2 component ID has a nonzero length".into());
+        }
+        None
+    } else {
+        let offset = offset as usize;
+        let end = range_end(offset, len, 1, strings.len())?;
+        Some(
+            std::str::from_utf8(&strings[offset..end])
+                .map_err(|_| "invalid CMS2 component ID UTF-8")?
+                .to_owned(),
+        )
+    };
+    let mut values = [0.0; 6];
+    for (i, value) in values.iter_mut().enumerate() {
+        *value = f64::from_bits(read_u64(record, 16 + i * 8)?);
+        if !value.is_finite() {
+            return Err("non-finite CMS2 instance transform".into());
+        }
+    }
+    let [x, y, z, rx, ry, rz] = values;
+    Ok(SceneInstance {
+        prototype_index,
+        component_id,
+        origin_mm: [x, y, z],
+        rotation_deg: [rx, ry, rz],
+    })
+}
+
+fn read_u64(bytes: &[u8], offset: usize) -> Result<u64, String> {
+    let slice = bytes.get(offset..offset + 8).ok_or("truncated CMS2")?;
+    Ok(u64::from_le_bytes(slice.try_into().expect("8 bytes")))
+}
+
+fn read_offset(bytes: &[u8], offset: usize) -> Result<usize, String> {
+    usize::try_from(read_u64(bytes, offset)?)
+        .map_err(|_| "CMS2 offset exceeds address space".into())
+}
+
+fn range_end(start: usize, count: usize, stride: usize, limit: usize) -> Result<usize, String> {
+    count
+        .checked_mul(stride)
+        .and_then(|size| start.checked_add(size))
+        .filter(|&end| end <= limit)
+        .ok_or_else(|| "CMS2 binary region is outside its bounds".into())
+}
+
+fn section_end(start: usize, count: usize, stride: usize, limit: usize) -> Result<usize, String> {
+    if !start.is_multiple_of(16) {
+        return Err("CMS2 v2 section is not 16-byte aligned".into());
+    }
+    range_end(start, count, stride, limit)
+}
+
 fn write_u32(out: &mut Vec<u8>, value: u32) {
     out.extend_from_slice(&value.to_le_bytes());
 }
 
-fn write_f32(out: &mut Vec<u8>, value: f32) {
-    out.extend_from_slice(&value.to_le_bytes());
+fn vertex_words(vertex: &CadVertex) -> [u32; 8] {
+    let [x, y, z] = vertex.position.map(f32::to_bits);
+    let [nx, ny, nz] = vertex.normal.map(f32::to_bits);
+    [x, y, z, vertex.face_slot_id, nx, ny, nz, vertex.flags]
+}
+
+fn edge_words(edge: &CadEdgeSegment) -> [u32; 8] {
+    let [ax, ay, az] = edge.point_a.map(f32::to_bits);
+    let [bx, by, bz] = edge.point_b.map(f32::to_bits);
+    [ax, ay, az, edge.edge_slot_id, bx, by, bz, edge.style_flags]
 }
 
 fn write_vertices(out: &mut Vec<u8>, vertices: &[CadVertex]) {
-    for vertex in vertices {
-        for value in vertex.position {
-            write_f32(out, value);
-        }
-        write_u32(out, vertex.face_slot_id);
-        for value in vertex.normal {
-            write_f32(out, value);
-        }
-        write_u32(out, vertex.flags);
+    for word in vertices.iter().flat_map(vertex_words) {
+        write_u32(out, word);
     }
 }
 
 fn write_edges(out: &mut Vec<u8>, edges: &[CadEdgeSegment]) {
-    for edge in edges {
-        for value in edge.point_a {
-            write_f32(out, value);
-        }
-        write_u32(out, edge.edge_slot_id);
-        for value in edge.point_b {
-            write_f32(out, value);
-        }
-        write_u32(out, edge.style_flags);
+    for word in edges.iter().flat_map(edge_words) {
+        write_u32(out, word);
     }
 }
 

@@ -19,6 +19,7 @@ _TO_CANONICAL: dict[tuple[str, str | None], float] = {
     ("length", "in"): 25.4,
     ("length", "um"): 0.001,
     ("length", "cm"): 10.0,
+    ("length", "ft"): 304.8,
     ("angle", "deg"): 1.0,
     ("angle", "rad"): 180.0 / math.pi,
     ("force", "N"): 1.0,

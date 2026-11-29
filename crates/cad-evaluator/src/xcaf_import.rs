@@ -43,6 +43,11 @@ pub fn xcaf_metadata_to_engineering(meta: &XcafStepMetadata) -> EngineeringMetad
             let name_hint = name.to_ascii_lowercase();
             let kind = match kind {
                 "datum" => PmiKind::Datum,
+                "flatness" => PmiKind::Flatness,
+                "perpendicularity" => PmiKind::Perpendicularity,
+                "position" => PmiKind::Position,
+                "roughness" | "surface_finish" => PmiKind::SurfaceFinish,
+                "thread" | "thread_callout" => PmiKind::ThreadCallout,
                 "geometric_tolerance" if name_hint.contains("flatness") => PmiKind::Flatness,
                 "geometric_tolerance" if name_hint.contains("perpendicular") => {
                     PmiKind::Perpendicularity
@@ -50,18 +55,26 @@ pub fn xcaf_metadata_to_engineering(meta: &XcafStepMetadata) -> EngineeringMetad
                 "geometric_tolerance" => PmiKind::Position,
                 _ => PmiKind::ToleranceBand,
             };
-            let mut datum_refs = Vec::new();
-            if kind == PmiKind::Datum {
+            let datum_refs = if kind == PmiKind::Datum {
                 // The bridge puts the datum identification in value_text.
                 let datum = if value_text.is_empty() {
                     name.trim()
                 } else {
                     value_text
                 };
-                if !datum.is_empty() {
-                    datum_refs.push(datum.to_owned());
+                if datum.is_empty() {
+                    Vec::new()
+                } else {
+                    vec![datum.to_owned()]
                 }
-            }
+            } else {
+                item.datum_refs
+                    .iter()
+                    .map(|datum| datum.trim())
+                    .filter(|datum| !datum.is_empty())
+                    .map(str::to_owned)
+                    .collect()
+            };
             PmiAnnotation {
                 target: xcaf_target(id.clone()),
                 id,

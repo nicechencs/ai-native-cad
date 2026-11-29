@@ -19,7 +19,63 @@ from typing import Any
 
 from aicad.curves import decode_spline_blob, encode_spline_blob, sha256_hex
 from aicad.graph import GraphBuilder, ir_quantity
+from aicad.spatial import CoordFrame3D, Mat4
 from aicad.units import Quantity, deg, mm
+
+
+_ORIGIN = (0.0, 0.0, 0.0)
+_Z_AXIS = (0.0, 0.0, 1.0)
+_NEG_Z_AXIS = (0.0, 0.0, -1.0)
+_AXIS_DEFAULTS = {"axis_origin_mm": list(_ORIGIN), "axis_direction": list(_Z_AXIS)}
+_COMMAND_DEFAULTS: dict[str, dict[str, Any]] = {
+    "create_primitive_box": {"origin_mm": list(_ORIGIN)},
+    "create_primitive_cylinder": {"origin_mm": list(_ORIGIN), "axis": list(_Z_AXIS)},
+    "revolve_sketch": _AXIS_DEFAULTS,
+    "create_hole": {"origin_mm": list(_ORIGIN), "axis": list(_NEG_Z_AXIS)},
+    "insert_component": {
+        "translation_mm": list(_ORIGIN),
+        "rotation_deg": list(_ORIGIN),
+        "grounded": False,
+        "placeholder_envelope": False,
+    },
+    "shell_solid": {"inward": True, "open_faces": []},
+    "mirror_feature": {"keep_original": True},
+}
+
+
+def normalize_semantic_command(command: Mapping[str, Any]) -> dict[str, Any]:
+    """Copy a command and apply Rust field aliases and modeling defaults.
+
+    Explicit values and any envelope metadata are preserved. Conflicting Boolean
+    aliases raise ValueError, as they do when Rust deserializes the command.
+    """
+    if not isinstance(command, Mapping) or not isinstance(command.get("args"), Mapping):
+        raise ValueError("expected a SemanticCommand object with an args mapping")
+    name = command.get("command")
+    if not isinstance(name, str):
+        raise ValueError("missing a command name")
+
+    args = dict(command["args"])
+    if name == "boolean_solids":
+        for alias, canonical in (("operation", "op"), ("base", "target"), ("solids", "tools")):
+            if alias in args:
+                if canonical in args:
+                    raise ValueError(f"boolean_solids received both {alias!r} and {canonical!r}")
+                args[canonical] = args.pop(alias)
+
+    definition = args.get("definition")
+    if (
+        name == "pattern_feature"
+        and isinstance(definition, Mapping)
+        and definition.get("pattern") == "polar"
+    ):
+        polar = dict(definition)
+        for key, value in _AXIS_DEFAULTS.items():
+            polar.setdefault(key, value)
+        args["definition"] = polar
+    for key, value in _COMMAND_DEFAULTS.get(name, {}).items():
+        args.setdefault(key, value)
+    return copy.deepcopy({**command, "args": args})
 
 
 def _semantic_command(method: Any) -> Any:
@@ -55,6 +111,14 @@ _FORMULA_WORDS = {
     "sin",
     "cos",
     "tan",
+    "dot",
+    "cross",
+    "norm",
+    "normalize",
+    "dist",
+    "atan2",
+    "rotate_vec",
+    "pi",
 }
 _BODY_OPS = {
     "new_body": "new_body",
@@ -89,6 +153,11 @@ _PLANES = {"xy", "xz", "yz"}
 _ANCHORS = {"point", "start", "end", "center", "midpoint"}
 _FEATURE_COMMANDS = {
     "create_sketch": "sketch",
+    "create_datum_point": "datum_point",
+    "create_datum_frame": "datum_frame",
+    "create_datum_plane": "datum_plane",
+    "create_curve_3d": "curve_3d",
+    "transform_solid": "transform",
     "create_primitive_box": "box",
     "create_primitive_cylinder": "cylinder",
     "extrude_sketch": "extrude",
@@ -108,6 +177,9 @@ _FEATURE_COMMANDS = {
     "add_mate": "mate",
     "tag_topology": "tag",
     "add_design_assertion": "assertion",
+    "create_sheet_metal_base_flange": "sheet_metal_base",
+    "add_sheet_metal_flange": "sheet_metal_flange",
+    "add_sheet_metal_curl": "sheet_metal_curl",
 }
 
 
@@ -219,9 +291,9 @@ def profile_loop(
     loop_id: str,
     entity_ids: Sequence[str],
     *,
-    is_outer: bool = True,
+    is_outer: bool = False,
 ) -> dict[str, Any]:
-    """A profile made from sketch entity ids. ``is_outer`` defaults to true."""
+    """A profile made from sketch entity ids. ``is_outer`` defaults to false."""
     _flag(is_outer, "is_outer")
     if not isinstance(loop_id, str) or not loop_id.strip():
         raise ValueError("profile id cannot be empty")
@@ -264,6 +336,130 @@ def polyline_entities(
     ]
 
 
+def topo_query_all_faces() -> str:
+    """Return a deterministic ``TopoRef::Query`` selector matching all active faces."""
+    return _compact_json(
+        {
+            "Query": {
+                "entity_kind": "Face",
+                "filters": [],
+                "tie_breakers": [],
+                "require_unique": False,
+            }
+        }
+    )
+
+
+def topo_query_edges_in_bbox(
+    min_mm: Sequence[float],
+    max_mm: Sequence[float],
+    *,
+    circle_only: bool = False,
+) -> str:
+    """Return a deterministic ``TopoRef::Query`` selector for edges inside ``[min_mm, max_mm]``."""
+    _flag(circle_only, "circle_only")
+    lo = _vec3(min_mm)
+    hi = _vec3(max_mm)
+    if any(a > b for a, b in zip(lo, hi)):
+        raise ValueError("min_mm must be componentwise <= max_mm")
+    filters: list[dict[str, Any]] = [{"WithinBBox": {"min_mm": lo, "max_mm": hi}}]
+    if circle_only:
+        filters.append({"Curve": "Circle"})
+    return _compact_json(
+        {
+            "Query": {
+                "entity_kind": "Edge",
+                "filters": filters,
+                "tie_breakers": [],
+                "require_unique": False,
+            }
+        }
+    )
+
+
+def _positive_num(value: Any, label: str) -> float:
+    number = _num(value, label)
+    if number <= 0.0:
+        raise ValueError(f"{label} must be positive")
+    return number
+
+
+def _non_negative_num(value: Any, label: str) -> float:
+    number = _num(value, label)
+    if number < 0.0:
+        raise ValueError(f"{label} must be non-negative")
+    return number
+
+
+def _datum_plane(plane: str, offset_mm: float = 0.0) -> str | dict[str, Any]:
+    if offset_mm == 0.0:
+        return plane
+    return {
+        "kind": "datum",
+        "plane": plane,
+        "offset": {
+            "binding": "literal",
+            "dimension": "length",
+            "value": float(offset_mm),
+            "unit": "mm",
+        },
+    }
+
+
+def frame_plane(frame: str, offset: Any = None) -> dict[str, Any]:
+    """Use the XY plane of a datum frame, optionally offset along its local Z axis."""
+    if not isinstance(frame, str) or not frame.strip():
+        raise ValueError("frame must be a non-empty string")
+    plane: dict[str, Any] = {"kind": "frame_ref", "frame": frame}
+    if offset is not None:
+        plane["offset"] = _sketch_dim(offset, "length")
+    return plane
+
+
+def plane_ref(plane: str, offset: Any = None) -> dict[str, Any]:
+    """Reference a ``datum_plane`` node, optionally offset along its local normal."""
+    if not isinstance(plane, str) or not plane.strip():
+        raise ValueError("plane must be a non-empty string")
+    ref: dict[str, Any] = {"kind": "plane_ref", "plane": plane}
+    if offset is not None:
+        ref["offset"] = _sketch_dim(offset, "length")
+    return ref
+
+
+def datum_point_ref(node_id: str) -> dict[str, Any]:
+    """Reference a ``datum_point`` node as a :class:`Point3Input`."""
+    if not isinstance(node_id, str) or not node_id.strip():
+        raise ValueError("node_id must be a non-empty string")
+    return {"source": "datum_point", "node_id": node_id}
+
+
+def point3_literal(position_mm: Sequence[float]) -> dict[str, Any]:
+    """Construct a literal millimeter :class:`Point3Input`."""
+    return {"source": "literal", "position_mm": list(_vec3(position_mm))}
+
+
+def datum_plane_from_frame_def(
+    frame: str,
+    plane: str = "xy",
+    offset: Any = None,
+) -> dict[str, Any]:
+    """Construct a ``from_frame`` definition for :meth:`SemanticModelBuilder.create_datum_plane`."""
+    if not isinstance(frame, str) or not frame.strip():
+        raise ValueError("frame must be a non-empty string")
+    if not isinstance(plane, str) or plane not in _PLANES:
+        raise ValueError("plane must be xy, xz, or yz")
+    definition: dict[str, Any] = {"mode": "from_frame", "frame": frame, "plane": plane}
+    if offset is not None:
+        definition["offset"] = _sketch_dim(offset, "length")
+    return definition
+
+
+def _recipe_prefix(prefix: str) -> str:
+    if not isinstance(prefix, str) or not prefix.strip():
+        raise ValueError("node_id_prefix cannot be empty")
+    return prefix.strip()
+
+
 @dataclass
 class _LiveNode:
     id: str
@@ -288,15 +484,26 @@ class SemanticModelBuilder:
         self.blobs: dict[str, dict[str, Any]] = {}
 
     @_semantic_command
-    def upsert_parameter(self, name: str, value: Any, formula: str | None = None) -> str:
+    def upsert_parameter(
+        self, name: str, value: Any, formula: str | None = None, *, ir_type: str | None = None
+    ) -> str:
         """Add or replace a named parameter. ``name`` is the parameter id.
 
         ``value`` is a :class:`Quantity`, ``int``, ``bool``, or ``str``.
         A bare float is rejected so a length is not stored without a unit.
+        Pass three numeric components with ``ir_type="vec3_length"`` (millimetres)
+        or ``ir_type="vec3_dir"`` (unitless) to define a vector parameter.
         ``formula`` is omitted from the command when it is ``None``.
         """
         parameter_name = _parameter_name(name)
-        ir_type, ir_value, raw_value = _parameter_binding(value)
+        if ir_type in {"vec3_length", "vec3_dir"}:
+            ir_value = _vec3_ir(_vec3(value))
+            raw_value = ir_value
+        else:
+            inferred_type, ir_value, raw_value = _parameter_binding(value)
+            if ir_type is not None and ir_type != inferred_type:
+                raise TypeError(f"parameter type {ir_type!r} does not match {inferred_type!r}")
+            ir_type = inferred_type
         if formula is not None:
             if not isinstance(formula, str) or not formula.strip():
                 raise ValueError("formula must be a non-empty string or None")
@@ -431,6 +638,173 @@ class SemanticModelBuilder:
         return identifier
 
     @_semantic_command
+    def create_datum_point(
+        self,
+        name: str,
+        position_mm: Sequence[float],
+        *,
+        parent_frame: str | None = None,
+        node_id: str | None = None,
+    ) -> str:
+        """Create a point in millimetres in world or parent-frame coordinates."""
+        identifier = self._allocate(name, node_id, "datum_point")
+        args: dict[str, Any] = {
+            "node_id": identifier, "name": _feature_name(name), "position_mm": position_mm
+        }
+        if parent_frame is not None:
+            args["parent_frame"] = parent_frame
+        self._ingest({"command": "create_datum_point", "args": args})
+        return identifier
+
+    @_semantic_command
+    def create_datum_frame(
+        self,
+        name: str,
+        definition: Mapping[str, Any] | CoordFrame3D,
+        *,
+        parent_frame: str | None = None,
+        node_id: str | None = None,
+    ) -> str:
+        """Create a coordinate frame in world or parent-frame coordinates."""
+        identifier = self._allocate(name, node_id, "datum_frame")
+        if isinstance(definition, CoordFrame3D):
+            definition = definition.to_datum_frame_definition()
+        args: dict[str, Any] = {
+            "node_id": identifier, "name": _feature_name(name), "definition": definition
+        }
+        if parent_frame is not None:
+            args["parent_frame"] = parent_frame
+        self._ingest({"command": "create_datum_frame", "args": args})
+        return identifier
+
+    @_semantic_command
+    def create_datum_plane(
+        self,
+        name: str,
+        definition: Mapping[str, Any],
+        *,
+        node_id: str | None = None,
+    ) -> str:
+        """Create a datum plane from a frame, datum offset, three points, or a 3D curve."""
+        identifier = self._allocate(name, node_id, "datum_plane")
+        args: dict[str, Any] = {
+            "node_id": identifier,
+            "name": _feature_name(name),
+            "definition": definition,
+        }
+        self._ingest({"command": "create_datum_plane", "args": args})
+        return identifier
+
+    def create_datum_plane_from_frame(
+        self,
+        name: str,
+        frame: str,
+        *,
+        plane: str = "xy",
+        offset: Any = None,
+        node_id: str | None = None,
+    ) -> str:
+        """Create a datum plane aligned to ``xy``, ``xz``, or ``yz`` of ``frame``."""
+        return self.create_datum_plane(
+            name,
+            datum_plane_from_frame_def(frame, plane=plane, offset=offset),
+            node_id=node_id,
+        )
+
+    @_semantic_command
+    def create_curve_3d(
+        self,
+        name: str,
+        definition: Mapping[str, Any],
+        *,
+        parent_frame: str | None = None,
+        node_id: str | None = None,
+    ) -> str:
+        """Create a parametric 3D curve in world or parent-frame coordinates."""
+        identifier = self._allocate(name, node_id, "curve_3d")
+        args: dict[str, Any] = {
+            "node_id": identifier,
+            "name": _feature_name(name),
+            "definition": definition,
+        }
+        if parent_frame is not None:
+            args["parent_frame"] = parent_frame
+        self._ingest({"command": "create_curve_3d", "args": args})
+        return identifier
+
+    def create_spline_3d(
+        self,
+        name: str,
+        points: Sequence[str | Sequence[float] | Mapping[str, Any]],
+        *,
+        closed: bool = False,
+        parent_frame: str | None = None,
+        start_tangent: Sequence[float] | None = None,
+        end_tangent: Sequence[float] | None = None,
+        samples_per_span: int | None = None,
+        node_id: str | None = None,
+    ) -> str:
+        """Create an interpolating 3D spline from datum point ids, XYZ tuples, or Point3Inputs."""
+        if isinstance(points, (str, bytes)) or not isinstance(points, Sequence):
+            raise TypeError(
+                "points must be a sequence of datum point ids, XYZ sequences, or Point3Input mappings"
+            )
+        point_inputs: list[dict[str, Any]] = []
+        for pt in points:
+            if isinstance(pt, str):
+                self._require_node(pt, "point3")
+                point_inputs.append(datum_point_ref(pt))
+            elif isinstance(pt, Mapping):
+                point_inputs.append(_point3_input(pt))
+            elif isinstance(pt, Sequence) and not isinstance(pt, bytes):
+                point_inputs.append(point3_literal(pt))
+            else:
+                raise TypeError(
+                    "each spline point must be a datum_point node id, a 3-number sequence, or a Point3Input mapping"
+                )
+        definition: dict[str, Any] = {
+            "kind": "spline_interpolate",
+            "points": point_inputs,
+            "closed": closed,
+        }
+        if start_tangent is not None:
+            definition["start_tangent"] = _direction(start_tangent, "start_tangent")
+        if end_tangent is not None:
+            definition["end_tangent"] = _direction(end_tangent, "end_tangent")
+        if samples_per_span is not None:
+            definition["samples_per_span"] = samples_per_span
+        return self.create_curve_3d(
+            name,
+            definition,
+            parent_frame=parent_frame,
+            node_id=node_id,
+        )
+
+    @_semantic_command
+    def transform_solid(
+        self,
+        name: str,
+        solid: str,
+        transform: Mapping[str, Any] | Mat4,
+        *,
+        copy: bool = False,
+        node_id: str | None = None,
+    ) -> str:
+        """Apply a rigid transform to a solid, optionally keeping the original."""
+        identifier = self._allocate(name, node_id, "transform")
+        if isinstance(transform, Mat4):
+            transform = transform.to_matrix_transform_spec()
+        args = {
+            "node_id": identifier,
+            "name": _feature_name(name),
+            "solid": solid,
+            "transform": transform,
+            "copy": copy,
+        }
+        self._ingest({"command": "transform_solid", "args": args})
+        return identifier
+
+    @_semantic_command
     def create_sketch(
         self,
         name: str,
@@ -443,23 +817,17 @@ class SemanticModelBuilder:
     ) -> str:
         """Sketch on ``xy``, ``xz``, ``yz``, or a plane object."""
         identifier = self._allocate(name, node_id, "sketch")
-        normalized_entities = _normalize_entities(entities)
-        normalized_profiles = _normalize_profiles(profiles, normalized_entities)
-        normalized_constraints = _normalize_constraints(constraints, normalized_entities)
-        for entity in normalized_entities:
-            if entity["kind"] == "spline_blob" and entity["blob"] not in self.blobs:
-                raise ValueError(f"blob {entity['blob']!r} was not found")
         args: dict[str, Any] = {
             "node_id": identifier,
             "name": _feature_name(name),
             "plane": _plane(plane),
         }
-        if normalized_entities:
-            args["entities"] = normalized_entities
-        if normalized_profiles:
-            args["profiles"] = normalized_profiles
-        if normalized_constraints:
-            args["constraints"] = normalized_constraints
+        if entities:
+            args["entities"] = entities
+        if profiles:
+            args["profiles"] = profiles
+        if constraints:
+            args["constraints"] = constraints
         self._ingest({"command": "create_sketch", "args": args})
         return identifier
 
@@ -504,6 +872,8 @@ class SemanticModelBuilder:
         node_id: str | None = None,
         axis_origin_mm: Sequence[float] = (0.0, 0.0, 0.0),
         axis_direction: Sequence[float] = (0.0, 0.0, 1.0),
+        axis_frame: str | None = None,
+        axis_point: str | None = None,
         operation: str = "new_body",
         target: str | None = None,
     ) -> str:
@@ -519,6 +889,12 @@ class SemanticModelBuilder:
             "angle": self._dim(angle, "angle"),
             "operation": _body_op(operation),
         }
+        if axis_frame is not None:
+            self._require_node(axis_frame, "frame")
+            args["axis_frame"] = axis_frame
+        if axis_point is not None:
+            self._require_node(axis_point, "point3")
+            args["axis_point"] = axis_point
         if target is not None:
             self._require_node(target, "solid")
             args["target"] = target
@@ -529,27 +905,29 @@ class SemanticModelBuilder:
         self,
         name: str,
         profile: str,
-        path: str | Sequence[Sequence[float]],
+        path: str | Sequence[Sequence[float]] | Mapping[str, Any],
         *,
         node_id: str | None = None,
         keep_normal: bool = False,
+        twist_angle: Any = None,
+        end_scale: float | None = None,
     ) -> str:
-        """Sweep a sketch profile along another sketch or a 3D polyline."""
+        """Sweep a sketch profile along another sketch, a 3D curve, or a 3D polyline."""
         _flag(keep_normal, "keep_normal")
         identifier = self._allocate(name, node_id, "sweep")
         self._require_node(profile, "sketch")
-        self._ingest(
-            {
-                "command": "sweep_profile",
-                "args": {
-                    "node_id": identifier,
-                    "name": _feature_name(name),
-                    "profile": profile,
-                    "path": self._sweep_path(path),
-                    "keep_normal": keep_normal,
-                },
-            }
-        )
+        args: dict[str, Any] = {
+            "node_id": identifier,
+            "name": _feature_name(name),
+            "profile": profile,
+            "path": self._sweep_path(path),
+            "keep_normal": keep_normal,
+        }
+        if twist_angle is not None:
+            args["twist_angle"] = self._dim(twist_angle, "angle")
+        if end_scale is not None:
+            args["end_scale"] = _positive_num(end_scale, "end_scale")
+        self._ingest({"command": "sweep_profile", "args": args})
         return identifier
 
     def loft(
@@ -569,7 +947,7 @@ class SemanticModelBuilder:
         section_ids = self._sketch_ids(sections, "loft section")
         if len(section_ids) < 2:
             raise ValueError("loft requires at least 2 section sketches")
-        guide_ids = self._sketch_ids(guides or [], "loft guide")
+        guide_ids = self._loft_guide_ids([] if guides is None else guides, section_ids)
         args: dict[str, Any] = {
             "node_id": identifier,
             "name": _feature_name(name),
@@ -756,9 +1134,7 @@ class SemanticModelBuilder:
             "name": _feature_name(name),
             "solid": solid,
         }
-        faces = _selectors(open_faces, "face")
-        if faces:
-            args["open_faces"] = faces
+        args["open_faces"] = _selectors(open_faces, "face")
         args["thickness"] = self._dim(thickness, "length")
         args["inward"] = inward
         self._ingest({"command": "shell_solid", "args": args})
@@ -774,6 +1150,7 @@ class SemanticModelBuilder:
         *,
         node_id: str | None = None,
         second_direction: tuple[Sequence[float], Any, Any] | None = None,
+        frame: str | None = None,
     ) -> str:
         """Linear pattern. ``count`` is an int or an int parameter id."""
         definition: dict[str, Any] = {
@@ -789,6 +1166,9 @@ class SemanticModelBuilder:
                 "count": second_count,
                 "spacing": second_spacing,
             }
+        if frame is not None:
+            self._require_node(frame, "frame")
+            definition["frame"] = frame
         return self.pattern_feature(name, solid, definition, node_id=node_id)
 
     def polar_pattern(
@@ -801,20 +1181,28 @@ class SemanticModelBuilder:
         node_id: str | None = None,
         axis_origin_mm: Sequence[float] = (0.0, 0.0, 0.0),
         axis_direction: Sequence[float] = (0.0, 0.0, 1.0),
+        radius: Any = None,
+        start_angle: Any = None,
+        frame: str | None = None,
+        axis_point: str | None = None,
     ) -> str:
         """Polar pattern. A numeric ``total_angle`` is degrees."""
-        return self.pattern_feature(
-            name,
-            solid,
-            {
-                "pattern": "polar",
-                "axis_origin_mm": axis_origin_mm,
-                "axis_direction": axis_direction,
-                "count": count,
-                "total_angle": total_angle,
-            },
-            node_id=node_id,
-        )
+        definition: dict[str, Any] = {
+            "pattern": "polar",
+            "axis_origin_mm": axis_origin_mm,
+            "axis_direction": axis_direction,
+            "count": count,
+            "total_angle": total_angle,
+            "radius": radius,
+            "start_angle": start_angle,
+        }
+        if frame is not None:
+            self._require_node(frame, "frame")
+            definition["frame"] = frame
+        if axis_point is not None:
+            self._require_node(axis_point, "point3")
+            definition["axis_point"] = axis_point
+        return self.pattern_feature(name, solid, definition, node_id=node_id)
 
     def mirror(
         self,
@@ -872,6 +1260,162 @@ class SemanticModelBuilder:
         )
         return identifier
 
+    @_semantic_command
+    def create_sheet_metal_base_flange(
+        self,
+        name: str,
+        sketch: str,
+        thickness: Any,
+        default_bend_radius: Any,
+        *,
+        k_factor: float | None = None,
+        relief: Mapping[str, Any] | None = None,
+        node_id: str | None = None,
+    ) -> str:
+        """Create a sheet-metal base flange solid from a closed 2D sketch."""
+        self._require_node(sketch, "sketch")
+        identifier = self._allocate(name, node_id, "sheet_metal_base")
+        args: dict[str, Any] = {
+            "node_id": identifier,
+            "name": _feature_name(name),
+            "sketch": sketch,
+            "thickness": self._dim(thickness, "length"),
+            "default_bend_radius": self._dim(default_bend_radius, "length"),
+        }
+        if k_factor is not None:
+            k_val = _num(k_factor, "k_factor")
+            if k_val <= 0.0 or k_val >= 1.0:
+                raise ValueError("k_factor must lie strictly within (0, 1)")
+            args["k_factor"] = k_val
+        if relief is not None:
+            args["relief"] = relief
+        self._ingest({"command": "create_sheet_metal_base_flange", "args": args})
+        return identifier
+
+    @_semantic_command
+    def add_sheet_metal_flange(
+        self,
+        name: str,
+        solid: str,
+        bend_line_start_mm: Sequence[float],
+        bend_line_end_mm: Sequence[float],
+        sheet_normal: Sequence[float],
+        outward_dir: Sequence[float],
+        angle: Any,
+        flange_length: Any,
+        *,
+        bend_side: str = "up",
+        bend_position: str = "bend_outside",
+        inner_radius: Any | None = None,
+        k_factor: float | None = None,
+        start_offset: Any | None = None,
+        end_offset: Any | None = None,
+        edge_ref: str | None = None,
+        relief: Mapping[str, Any] | None = None,
+        holes: Sequence[Mapping[str, Any]] = (),
+        profile_2d: Sequence[Sequence[float]] | None = None,
+        node_id: str | None = None,
+    ) -> str:
+        """Add an edge flange with concentric cylindrical bend faces and optional reliefs/holes/profile."""
+        self._require_node(solid, "solid")
+        if bend_position not in {"bend_outside", "material_inside", "material_outside"}:
+            raise ValueError(
+                "bend_position must be one of 'bend_outside', 'material_inside', 'material_outside'"
+            )
+        identifier = self._allocate(name, node_id, "sheet_metal_flange")
+        args: dict[str, Any] = {
+            "node_id": identifier,
+            "name": _feature_name(name),
+            "solid": solid,
+            "bend_line_start_mm": _vec3(bend_line_start_mm),
+            "bend_line_end_mm": _vec3(bend_line_end_mm),
+            "sheet_normal": _vec3(sheet_normal),
+            "outward_dir": _vec3(outward_dir),
+            "bend_side": bend_side,
+            "angle": self._dim(angle, "angle"),
+            "flange_length": self._dim(flange_length, "length"),
+        }
+        if bend_position != "bend_outside":
+            args["bend_position"] = bend_position
+        if edge_ref is not None:
+            args["edge_ref"] = str(edge_ref)
+        if inner_radius is not None:
+            args["inner_radius"] = self._dim(inner_radius, "length")
+        if k_factor is not None:
+            k_val = _num(k_factor, "k_factor")
+            if k_val <= 0.0 or k_val >= 1.0:
+                raise ValueError("k_factor must lie strictly within (0, 1)")
+            args["k_factor"] = k_val
+        if start_offset is not None:
+            args["start_offset"] = self._dim(start_offset, "length")
+        if end_offset is not None:
+            args["end_offset"] = self._dim(end_offset, "length")
+        if relief is not None:
+            args["relief"] = relief
+        if holes:
+            args["holes"] = holes
+        if profile_2d is not None:
+            pts = list(profile_2d)
+            if len(pts) < 3:
+                raise ValueError("profile_2d requires at least 3 [u, v] vertices")
+            validated_pts: list[list[float]] = []
+            for pt in pts:
+                coords = list(pt)
+                if len(coords) != 2:
+                    raise ValueError("each profile_2d point must contain exactly 2 numbers [u, v]")
+                validated_pts.append([_num(coords[0], "profile_2d u"), _num(coords[1], "profile_2d v")])
+            args["profile_2d"] = validated_pts
+        self._ingest({"command": "add_sheet_metal_flange", "args": args})
+        return identifier
+
+    @_semantic_command
+    def add_sheet_metal_curl(
+        self,
+        name: str,
+        solid: str,
+        edge_start_mm: Sequence[float],
+        edge_end_mm: Sequence[float],
+        sheet_normal: Sequence[float],
+        outward_dir: Sequence[float],
+        inner_radius: Any,
+        sweep_angle: Any,
+        *,
+        bend_side: str = "up",
+        lead_in: Any | None = None,
+        symmetric_u_crimp: bool = False,
+        k_factor: float | None = None,
+        relief: Mapping[str, Any] | None = None,
+        node_id: str | None = None,
+    ) -> str:
+        """Add a rolled hem, hinge curl, or symmetric U-crimp wire barrel."""
+        self._require_node(solid, "solid")
+        _flag(symmetric_u_crimp, "symmetric_u_crimp")
+        identifier = self._allocate(name, node_id, "sheet_metal_curl")
+        args: dict[str, Any] = {
+            "node_id": identifier,
+            "name": _feature_name(name),
+            "solid": solid,
+            "edge_start_mm": _vec3(edge_start_mm),
+            "edge_end_mm": _vec3(edge_end_mm),
+            "sheet_normal": _vec3(sheet_normal),
+            "outward_dir": _vec3(outward_dir),
+            "bend_side": bend_side,
+            "inner_radius": self._dim(inner_radius, "length"),
+            "sweep_angle": self._dim(sweep_angle, "angle"),
+            "symmetric_u_crimp": symmetric_u_crimp,
+        }
+        if lead_in is not None:
+            args["lead_in"] = self._dim(lead_in, "length")
+        if k_factor is not None:
+            k_val = _num(k_factor, "k_factor")
+            if k_val <= 0.0 or k_val >= 1.0:
+                raise ValueError("k_factor must lie strictly within (0, 1)")
+            args["k_factor"] = k_val
+        if relief is not None:
+            args["relief"] = relief
+        self._ingest({"command": "add_sheet_metal_curl", "args": args})
+        return identifier
+
     def set_suppressed(self, node_id: str, suppressed: bool = True) -> str:
         """Suppress or restore a node."""
         _flag(suppressed, "suppressed")
@@ -893,18 +1437,13 @@ class SemanticModelBuilder:
         length_mm: float | None = None,
         vector_mm: Sequence[float] | None = None,
     ) -> str:
-        """Update one literal input on an existing ``primitive_box`` or ``hole`` node in place."""
+        """Update a literal input. Pass lengths in mm and bend angles in degrees via length_mm."""
         self._require_node(node_id)
         if not isinstance(input_name, str) or not input_name.strip():
             raise ValueError("set_feature_input requires a non-empty input name")
         args: dict[str, Any] = {"node_id": node_id, "input": input_name.strip()}
         if length_mm is not None:
-            if isinstance(length_mm, bool) or not isinstance(length_mm, (int, float)):
-                raise TypeError("length_mm must be a finite number greater than zero")
-            value = float(length_mm)
-            if not math.isfinite(value) or value <= 0.0:
-                raise ValueError("length_mm must be a finite number greater than zero")
-            args["length_mm"] = value
+            args["length_mm"] = _num(length_mm, "length_mm")
         if vector_mm is not None:
             args["vector_mm"] = _vec3(vector_mm)
         if "length_mm" not in args and "vector_mm" not in args:
@@ -949,23 +1488,30 @@ class SemanticModelBuilder:
         translation_mm: Sequence[float] = (0.0, 0.0, 0.0),
         rotation_deg: Sequence[float] = (0.0, 0.0, 0.0),
         grounded: bool = False,
+        placeholder_envelope: bool = False,
+        placeholder_note: str | None = None,
         node_id: str | None = None,
     ) -> str:
         """Place a solid, surface, or assembly in the assembly as a component."""
         _flag(grounded, "grounded")
+        _flag(placeholder_envelope, "placeholder_envelope")
         identifier = self._allocate(name, node_id, "component")
         source_spec = self._component_source(source)
+        args: dict[str, Any] = {
+            "node_id": identifier,
+            "name": _feature_name(name),
+            "source": source_spec,
+            "translation_mm": _vec3(translation_mm),
+            "rotation_deg": _vec3(rotation_deg),
+            "grounded": grounded,
+            "placeholder_envelope": placeholder_envelope,
+        }
+        if placeholder_note is not None:
+            args["placeholder_note"] = str(placeholder_note)
         self._ingest(
             {
                 "command": "insert_component",
-                "args": {
-                    "node_id": identifier,
-                    "name": _feature_name(name),
-                    "source": source_spec,
-                    "translation_mm": _vec3(translation_mm),
-                    "rotation_deg": _vec3(rotation_deg),
-                    "grounded": grounded,
-                },
+                "args": args,
             }
         )
         return identifier
@@ -1152,6 +1698,8 @@ class SemanticModelBuilder:
         node_id: str | None = None,
         axis_origin_mm: Sequence[float] = (0.0, 0.0, 0.0),
         axis_direction: Sequence[float] = (0.0, 0.0, 1.0),
+        axis_frame: str | None = None,
+        axis_point: str | None = None,
         operation: str = "new_body",
         target: str | None = None,
     ) -> str:
@@ -1163,6 +1711,8 @@ class SemanticModelBuilder:
             node_id=node_id,
             axis_origin_mm=axis_origin_mm,
             axis_direction=axis_direction,
+            axis_frame=axis_frame,
+            axis_point=axis_point,
             operation=operation,
             target=target,
         )
@@ -1172,13 +1722,23 @@ class SemanticModelBuilder:
         self,
         name: str,
         profile: str,
-        path: str | Sequence[Sequence[float]],
+        path: str | Sequence[Sequence[float]] | Mapping[str, Any],
         *,
         node_id: str | None = None,
         keep_normal: bool = False,
+        twist_angle: Any = None,
+        end_scale: float | None = None,
     ) -> str:
         """Sweep a profile. Same command as :meth:`sweep`."""
-        return self.sweep(name, profile, path, node_id=node_id, keep_normal=keep_normal)
+        return self.sweep(
+            name,
+            profile,
+            path,
+            node_id=node_id,
+            keep_normal=keep_normal,
+            twist_angle=twist_angle,
+            end_scale=end_scale,
+        )
 
     @_semantic_command
     def loft_sections(
@@ -1299,7 +1859,7 @@ class SemanticModelBuilder:
         """Linear or polar pattern. ``definition['pattern']`` is ``linear`` or ``polar``."""
         wire = self._normalize_pattern(definition)
         identifier = self._allocate(name, node_id, "pattern")
-        self._require_node(solid, "solid")
+        self._require_node(solid, "solid", "point3", "frame")
         self._ingest(
             {
                 "command": "pattern_feature",
@@ -1443,6 +2003,434 @@ class SemanticModelBuilder:
         self._ingest({"command": "add_design_assertion", "args": ordered})
         return identifier
 
+    def _circle_sketch(
+        self,
+        name: str,
+        plane: str | Mapping[str, Any],
+        center_mm: Sequence[float],
+        radius_mm: float,
+        *,
+        prefix: str,
+        node_id: str,
+    ) -> str:
+        circle = circle_entity(f"{prefix}_circle", center_mm, radius_mm)
+        return self.create_sketch(
+            name,
+            plane,
+            node_id=node_id,
+            entities=[circle],
+            profiles=[profile_loop(f"{prefix}_outer", [circle["id"]], is_outer=True)],
+        )
+
+    def build_iso4161_hex_flange_nut(
+        self,
+        name: str,
+        *,
+        flat_width_s: float,
+        flange_dia: float,
+        nut_height: float,
+        stud_dia: float,
+        stud_height: float,
+        node_id_prefix: str = "nut",
+    ) -> str:
+        """Build an ISO 4161 hex flange nut with crown chamfer and stud-tip chamfer."""
+        p = _recipe_prefix(node_id_prefix)
+        s_mm = _positive_num(flat_width_s, "flat_width_s")
+        flange_d = _positive_num(flange_dia, "flange_dia")
+        nut_h = _positive_num(nut_height, "nut_height")
+        stud_d = _positive_num(stud_dia, "stud_dia")
+        stud_h = _positive_num(stud_height, "stud_height")
+        if flange_d <= s_mm:
+            raise ValueError("flange_dia must exceed flat_width_s")
+        if stud_d >= s_mm:
+            raise ValueError("stud_dia must be smaller than flat_width_s")
+
+        flange_h = max(0.6, min(nut_h * 0.25, flange_d * 0.14))
+        flange = self.create_cylinder(
+            f"{name} flange",
+            flange_d * 0.5,
+            flange_h,
+            origin_mm=(0.0, 0.0, 0.0),
+            node_id=f"{p}_flange",
+        )
+
+        hex_r = s_mm / math.sqrt(3.0)
+        hex_pts = [
+            (hex_r * math.cos(math.radians(60.0 * idx)), hex_r * math.sin(math.radians(60.0 * idx)))
+            for idx in range(6)
+        ]
+        hex_entities = polyline_entities(hex_pts, prefix=f"{p}_hex")
+        hex_sketch = self.create_sketch(
+            f"{name} hex sketch",
+            _datum_plane("xy", flange_h * 0.5),
+            node_id=f"{p}_hex_sketch",
+            entities=hex_entities,
+            profiles=[profile_loop(f"{p}_hex_outer", [item["id"] for item in hex_entities], is_outer=True)],
+        )
+        hex_extrude = self.extrude(
+            f"{name} hex body",
+            hex_sketch,
+            nut_h - flange_h * 0.5,
+            node_id=f"{p}_hex_body",
+        )
+        crown_chamfer = min(nut_h * 0.12, s_mm * 0.08, 1.0)
+        crown_selector = topo_query_edges_in_bbox(
+            (-hex_r - 0.5, -hex_r - 0.5, nut_h - 0.1),
+            (hex_r + 0.5, hex_r + 0.5, nut_h + 0.1),
+        )
+        hex_chamfered = self.chamfer_edges(
+            f"{name} hex crown chamfer",
+            hex_extrude,
+            crown_chamfer,
+            edges=[crown_selector],
+            node_id=f"{p}_hex_chamfer",
+        )
+
+        stud_r = stud_d * 0.5
+        stud_top_z = nut_h + stud_h
+        stud_raw = self.create_cylinder(
+            f"{name} stud",
+            stud_r,
+            stud_top_z,
+            origin_mm=(0.0, 0.0, 0.0),
+            node_id=f"{p}_stud_raw",
+        )
+        stud_chamfer = min(stud_d * 0.12, stud_h * 0.15, 0.8)
+        stud_tip_selector = topo_query_edges_in_bbox(
+            (-stud_r - 0.5, -stud_r - 0.5, stud_top_z - 0.1),
+            (stud_r + 0.5, stud_r + 0.5, stud_top_z + 0.1),
+            circle_only=True,
+        )
+        stud_chamfered = self.chamfer_edges(
+            f"{name} stud tip chamfer",
+            stud_raw,
+            stud_chamfer,
+            edges=[stud_tip_selector],
+            node_id=f"{p}_stud_chamfer",
+        )
+
+        return self.boolean_solids(
+            name,
+            "union",
+            flange,
+            [hex_chamfered, stud_chamfered],
+            node_id=f"{p}_solid",
+        )
+
+    def build_bolted_fuse_body(
+        self,
+        name: str,
+        *,
+        width_x: float,
+        length_y: float,
+        pitch_y: float,
+        blade_thick: float,
+        blade_hole_dia: float,
+        body_len_y: float,
+        body_height_z: float,
+        draft_deg: float = 1.5,
+        fillet_radius: float = 0.9,
+        node_id_prefix: str = "fuse",
+    ) -> str:
+        """Build a bolt-down fuse with rounded blade, two bolt holes, drafted body, and recess."""
+        p = _recipe_prefix(node_id_prefix)
+        wx = _positive_num(width_x, "width_x")
+        ly = _positive_num(length_y, "length_y")
+        py = _positive_num(pitch_y, "pitch_y")
+        bt = _positive_num(blade_thick, "blade_thick")
+        hd = _positive_num(blade_hole_dia, "blade_hole_dia")
+        bly = _positive_num(body_len_y, "body_len_y")
+        bhz = _positive_num(body_height_z, "body_height_z")
+        draft = _non_negative_num(draft_deg, "draft_deg")
+        fillet_r = _positive_num(fillet_radius, "fillet_radius")
+        if py >= ly:
+            raise ValueError("pitch_y must be smaller than length_y")
+        if hd >= wx:
+            raise ValueError("blade_hole_dia must be smaller than width_x")
+        if bly >= ly:
+            raise ValueError("body_len_y must be smaller than length_y")
+        if bhz <= bt:
+            raise ValueError("body_height_z must exceed blade_thick")
+        if draft >= 45.0:
+            raise ValueError("draft_deg must be strictly below 45")
+
+        blade_raw = self.create_box(
+            f"{name} blade raw",
+            wx,
+            ly,
+            bt,
+            origin_mm=(-wx * 0.5, -ly * 0.5, 0.0),
+            node_id=f"{p}_blade_raw",
+        )
+        blade_r = min(wx * 0.25, (ly - py) * 0.35, 2.5)
+        blade_edge_sel = topo_query_edges_in_bbox(
+            (-wx, -ly, bt * 0.2),
+            (wx, ly, bt * 0.8),
+        )
+        blade_rounded = self.fillet_edges(
+            f"{name} blade rounded",
+            blade_raw,
+            blade_r,
+            edges=[blade_edge_sel],
+            node_id=f"{p}_blade_fillet",
+        )
+        hole_neg = self.create_hole(
+            f"{name} bolt hole 1",
+            blade_rounded,
+            hd,
+            origin_mm=(0.0, -py * 0.5, bt),
+            axis=(0.0, 0.0, -1.0),
+            depth="through_all",
+            node_id=f"{p}_blade_hole_1",
+        )
+        blade_ready = self.create_hole(
+            f"{name} bolt hole 2",
+            hole_neg,
+            hd,
+            origin_mm=(0.0, py * 0.5, bt),
+            axis=(0.0, 0.0, -1.0),
+            depth="through_all",
+            node_id=f"{p}_blade_hole_2",
+        )
+
+        body_node = self.create_box(
+            f"{name} body raw",
+            wx,
+            bly,
+            bhz,
+            origin_mm=(-wx * 0.5, -bly * 0.5, 0.0),
+            node_id=f"{p}_body_raw",
+        )
+        if draft > 0.0:
+            body_node = self.draft_faces(
+                f"{name} body draft",
+                body_node,
+                [topo_query_all_faces()],
+                (0.0, 0.0, 1.0),
+                "xy",
+                draft,
+                node_id=f"{p}_body_draft",
+            )
+        clamped_r = min(fillet_r, wx * 0.15, bly * 0.15, bhz * 0.25)
+        body_filleted = self.fillet_edges(
+            f"{name} body fillet",
+            body_node,
+            clamped_r,
+            node_id=f"{p}_body_fillet",
+        )
+        recess_w = wx * 0.45
+        recess_l = bly * 0.35
+        recess_d = min(bhz * 0.25, 2.0)
+        recess_tool = self.create_box(
+            f"{name} recess tool",
+            recess_w,
+            recess_l,
+            recess_d + 0.5,
+            origin_mm=(-recess_w * 0.5, -recess_l * 0.5, bhz - recess_d),
+            node_id=f"{p}_recess_tool",
+        )
+        body_recessed = self.boolean_solids(
+            f"{name} body recessed",
+            "subtract",
+            body_filleted,
+            [recess_tool],
+            node_id=f"{p}_body_recessed",
+        )
+
+        return self.boolean_solids(
+            name,
+            "union",
+            blade_ready,
+            [body_recessed],
+            node_id=f"{p}_solid",
+        )
+
+    def build_ribbed_mounting_bracket(
+        self,
+        name: str,
+        *,
+        width: float,
+        reach: float,
+        hole_center: tuple[float, float],
+        hole_dia: float,
+        horizontal_left: bool = False,
+        draft_deg: float = 1.5,
+        boss_draft_deg: float = 2.0,
+        base_thickness: float | None = None,
+        wall_height: float | None = None,
+        node_id_prefix: str = "brk",
+    ) -> str:
+        """Build a drafted ribbed mounting bracket with lofted conical boss and mouth chamfer."""
+        _flag(horizontal_left, "horizontal_left")
+        p = _recipe_prefix(node_id_prefix)
+        w = _positive_num(width, "width")
+        r = _positive_num(reach, "reach")
+        hd = _positive_num(hole_dia, "hole_dia")
+        hx, hy = _vec2(hole_center)
+        draft = _non_negative_num(draft_deg, "draft_deg")
+        boss_draft = _non_negative_num(boss_draft_deg, "boss_draft_deg")
+        if draft >= 45.0 or boss_draft >= 45.0:
+            raise ValueError("draft angles must be strictly below 45 degrees")
+
+        base_t = (
+            _positive_num(base_thickness, "base_thickness")
+            if base_thickness is not None
+            else max(2.5, min(w, r) * 0.12)
+        )
+        wall_t = base_t
+        wall_h = (
+            _positive_num(wall_height, "wall_height")
+            if wall_height is not None
+            else max(r * 0.65, hd * 2.2)
+        )
+        x_sign = -1.0 if horizontal_left else 1.0
+        base_x0 = -r if horizontal_left else 0.0
+        wall_x0 = -wall_t if horizontal_left else 0.0
+
+        base_box = self.create_box(
+            f"{name} base",
+            r,
+            w,
+            base_t,
+            origin_mm=(base_x0, -w * 0.5, 0.0),
+            node_id=f"{p}_base",
+        )
+        wall_box = self.create_box(
+            f"{name} wall",
+            wall_t,
+            w,
+            wall_h,
+            origin_mm=(wall_x0, -w * 0.5, 0.0),
+            node_id=f"{p}_wall",
+        )
+        if draft > 0.0:
+            base_drafted = self.draft_faces(
+                f"{name} base draft",
+                base_box,
+                [topo_query_all_faces()],
+                (0.0, 0.0, 1.0),
+                "xy",
+                draft,
+                node_id=f"{p}_base_draft",
+            )
+            max_wall_draft = math.degrees(math.atan((0.35 * wall_t) / max(wall_h, 1.0)))
+            wall_draft = min(draft, max_wall_draft)
+            wall_drafted = (
+                self.draft_faces(
+                    f"{name} wall draft",
+                    wall_box,
+                    [topo_query_all_faces()],
+                    (0.0, 0.0, 1.0),
+                    "xy",
+                    wall_draft,
+                    node_id=f"{p}_wall_draft",
+                )
+                if wall_draft > 0.05
+                else wall_box
+            )
+            bracket_body = self.boolean_solids(
+                f"{name} shell draft union",
+                "union",
+                base_drafted,
+                [wall_drafted],
+                node_id=f"{p}_shell_draft",
+            )
+        else:
+            bracket_body = self.boolean_solids(
+                f"{name} shell raw",
+                "union",
+                base_box,
+                [wall_box],
+                node_id=f"{p}_shell_raw",
+            )
+
+        rib_t = max(1.8, min(3.0, w * 0.08))
+        rib_y_offset = w * 0.36
+        # Anchor inside the drafted wall centerline so tilted wall faces never expose the rib tip.
+        rib_x_inner = x_sign * (wall_t * 0.5)
+        rib_x_outer = x_sign * max(wall_t + 2.0, r * 0.6)
+        rib_pts = [
+            (rib_x_inner, base_t - 0.2),
+            (rib_x_outer, base_t - 0.2),
+            (rib_x_inner, wall_h * 0.75),
+        ]
+        ribs: list[str] = []
+        for side, y_pos in (("left", -rib_y_offset - rib_t * 0.5), ("right", rib_y_offset - rib_t * 0.5)):
+            rib_entities = polyline_entities(rib_pts, prefix=f"{p}_rib_{side}")
+            rib_sketch = self.create_sketch(
+                f"{name} rib {side} sketch",
+                _datum_plane("xz", y_pos),
+                node_id=f"{p}_rib_{side}_sketch",
+                entities=rib_entities,
+                profiles=[profile_loop(f"{p}_rib_{side}_outer", [item["id"] for item in rib_entities], is_outer=True)],
+            )
+            ribs.append(
+                self.extrude(
+                    f"{name} rib {side}",
+                    rib_sketch,
+                    rib_t,
+                    node_id=f"{p}_rib_{side}",
+                )
+            )
+
+        boss_base_z = max(0.5, base_t - 0.2)
+        boss_h = max(3.0, min(8.0, hd * 0.7))
+        boss_top_z = base_t + boss_h
+        boss_top_r = hd * 0.85
+        boss_base_r = boss_top_r + boss_h * math.tan(math.radians(boss_draft))
+        boss_bot_sketch = self._circle_sketch(
+            f"{name} boss base",
+            _datum_plane("xy", boss_base_z),
+            (hx, hy),
+            boss_base_r,
+            prefix=f"{p}_boss_bot",
+            node_id=f"{p}_boss_bot_sketch",
+        )
+        boss_top_sketch = self._circle_sketch(
+            f"{name} boss top",
+            _datum_plane("xy", boss_top_z),
+            (hx, hy),
+            boss_top_r,
+            prefix=f"{p}_boss_top",
+            node_id=f"{p}_boss_top_sketch",
+        )
+        boss = self.loft_sections(
+            f"{name} conical boss",
+            [boss_bot_sketch, boss_top_sketch],
+            node_id=f"{p}_boss",
+        )
+
+        merged = self.boolean_solids(
+            f"{name} merged",
+            "union",
+            bracket_body,
+            [*ribs, boss],
+            node_id=f"{p}_merged",
+        )
+        holed = self.create_hole(
+            f"{name} mounting hole",
+            merged,
+            hd,
+            origin_mm=(hx, hy, boss_top_z),
+            axis=(0.0, 0.0, -1.0),
+            depth="through_all",
+            node_id=f"{p}_hole",
+        )
+        margin = hd * 0.55
+        mouth_selector = topo_query_edges_in_bbox(
+            (hx - margin, hy - margin, boss_top_z - 0.2),
+            (hx + margin, hy + margin, boss_top_z + 0.2),
+            circle_only=True,
+        )
+        mouth_chamfer = min(0.6, hd * 0.08, (boss_top_r - hd * 0.5) * 0.45)
+        return self.chamfer_edges(
+            name,
+            holed,
+            mouth_chamfer,
+            edges=[mouth_selector],
+            node_id=f"{p}_solid",
+        )
+
     def to_commands(self) -> list[dict[str, Any]]:
         """Return a deep copy of the command batch."""
         return copy.deepcopy(self.commands)
@@ -1472,7 +2460,7 @@ class SemanticModelBuilder:
             )
         outline: list[str] = []
         contract_present = False
-        sketch_specs: dict[str, dict[str, Any]] = {}
+        patch_nodes: dict[str, _LiveNode] = {}
         for command in self.commands:
             command_name = command["command"]
             args = command["args"]
@@ -1513,15 +2501,15 @@ class SemanticModelBuilder:
                 continue
             if command_name == "set_feature_input":
                 node_id = args["node_id"]
-                live_node = self.nodes.get(node_id)
-                updated_inputs = copy.deepcopy(live_node.inputs) if live_node is not None else None
+                node = patch_nodes[node_id]
+                _apply_feature_input_update(node, args)
                 ops.append(
                     {
                         "op": "update_node",
                         "value": {
                             "id": node_id,
                             "name": None,
-                            "inputs": updated_inputs,
+                            "inputs": copy.deepcopy(node.inputs),
                             "kind": None,
                         },
                     }
@@ -1541,21 +2529,23 @@ class SemanticModelBuilder:
                 )
                 continue
             if command_name == "delete_node":
+                patch_nodes.pop(args["node_id"], None)
                 outline = [node_id for node_id in outline if node_id != args["node_id"]]
                 ops.append({"op": "remove_node", "value": {"id": args["node_id"]}})
                 ops.append({"op": "set_outputs", "value": list(outline)})
                 continue
             if command_name in {"upsert_sketch_entities", "upsert_sketch_constraints"}:
                 node_id = args["node_id"]
-                spec = _next_sketch_spec(sketch_specs[node_id], command)
-                sketch_specs[node_id] = spec
+                node = patch_nodes[node_id]
+                spec = _next_sketch_spec(json.loads(node.inputs["feature_spec"]["value"]), command)
+                node.inputs = _sketch_inputs(spec)
                 ops.append(
                     {
                         "op": "update_node",
                         "value": {
                             "id": node_id,
                             "name": None,
-                            "inputs": _sketch_inputs(spec),
+                            "inputs": copy.deepcopy(node.inputs),
                             "kind": None,
                         },
                     }
@@ -1571,9 +2561,8 @@ class SemanticModelBuilder:
                     outline.insert(outline.index(before), node_id)
                 ops.append({"op": "set_outputs", "value": list(outline)})
                 continue
-            node = _materialize_feature(command)
-            if command_name == "create_sketch":
-                sketch_specs[node.id] = json.loads(node.inputs["feature_spec"]["value"])
+            node = _materialize_feature(command, patch_nodes)
+            patch_nodes[node.id] = node
             outline.append(node.id)
             ops.append({"op": "add_node", "value": _node_dict(node)})
             ops.append({"op": "set_outputs", "value": list(outline)})
@@ -1624,15 +2613,11 @@ class SemanticModelBuilder:
         if not isinstance(commands, Sequence) or isinstance(commands, (str, bytes)):
             raise TypeError("commands must be a list")
         for index, command in enumerate(commands):
-            if not isinstance(command, Mapping) or not isinstance(command.get("args"), Mapping):
-                raise ValueError(f"command {index} is not a SemanticCommand object")
-            name = command.get("command")
-            if not isinstance(name, str):
-                raise ValueError(f"command {index} is missing a command name")
-            self._ingest(
-                {"command": name, "args": copy.deepcopy(dict(command["args"]))},
-                pending_parameter=_pending_parameter(command) if name == "upsert_parameter" else None,
-            )
+            try:
+                normalized = normalize_semantic_command(command)
+            except ValueError as exc:
+                raise ValueError(f"command {index}: {exc}") from exc
+            self._ingest({"command": normalized["command"], "args": normalized["args"]})
 
     def _ingest(
         self,
@@ -1710,7 +2695,64 @@ class SemanticModelBuilder:
             return
         if command_name not in _FEATURE_COMMANDS:
             raise ValueError(f"unknown semantic command {command_name!r}")
-        node = _materialize_feature(command)
+        if command_name in {"create_datum_point", "create_datum_frame", "create_curve_3d"}:
+            parent = args.get("parent_frame")
+            if parent is None:
+                args.pop("parent_frame", None)
+            else:
+                self._require_node(parent, "frame")
+            if command_name == "create_datum_point":
+                args["position_mm"] = _vec3(args.get("position_mm"))
+            elif command_name == "create_datum_frame":
+                defn = _datum_frame_definition(args.get("definition"))
+                self._check_datum_frame_refs(defn)
+                args["definition"] = defn
+            else:
+                defn = self._curve_3d_definition(args.get("definition"))
+                self._check_curve_3d_refs(defn)
+                args["definition"] = defn
+        elif command_name == "create_datum_plane":
+            defn = _datum_plane_definition(args.get("definition"))
+            self._check_datum_plane_refs(defn)
+            args["definition"] = defn
+        elif command_name == "transform_solid":
+            self._require_node(args.get("solid"), "solid")
+            _flag(args.get("copy", False), "copy")
+            args["transform"] = self._transform_spec(args.get("transform"))
+        elif command_name in {"create_sketch", "mirror_feature", "draft_faces"}:
+            key = "neutral_plane" if command_name == "draft_faces" else "plane"
+            plane = args[key]
+            if isinstance(plane, Mapping) and plane.get("kind") in {"frame_ref", "plane_ref"}:
+                plane = _plane(plane)
+                if plane["kind"] == "frame_ref":
+                    self._require_node(plane["frame"], "frame")
+                else:
+                    self._require_node(plane["plane"], "plane")
+                offset = plane.get("offset")
+                if offset is not None and offset["binding"] == "param":
+                    self._require_param(offset["param_id"], "length")
+                args[key] = plane
+            elif isinstance(plane, Mapping) and plane.get("offset") is not None:
+                offset = plane["offset"]
+                if isinstance(offset, Mapping) and offset.get("binding") == "param":
+                    self._require_param(offset["param_id"], "length")
+        if command_name == "create_sketch":
+            entities = _normalize_entities(args.get("entities"))
+            if "entities" in args:
+                args["entities"] = entities
+            if "profiles" in args:
+                args["profiles"] = _normalize_profiles(args["profiles"], entities)
+            if "constraints" in args:
+                args["constraints"] = _normalize_constraints(args["constraints"], entities)
+        if command_name in {"create_sheet_metal_base_flange", "add_sheet_metal_flange", "add_sheet_metal_curl"}:
+            if args.get("relief") is not None:
+                args["relief"] = _normalize_sheet_metal_relief(args["relief"])
+            if command_name == "add_sheet_metal_flange" and "holes" in args:
+                holes = args["holes"]
+                if isinstance(holes, (str, bytes)) or not isinstance(holes, Sequence):
+                    raise TypeError("holes must be a list of flange hole objects")
+                args["holes"] = [_normalize_flange_hole(hole) for hole in holes]
+        node = _materialize_feature(command, self.nodes)
         if node.id in self.nodes or node.id == CONTRACT_NODE_ID:
             raise ValueError(f"node id {node.id!r} already exists")
         self._check_feature_refs(command, node)
@@ -1735,7 +2777,7 @@ class SemanticModelBuilder:
         elif command_name == "insert_component":
             source = args["source"]
             if source.get("kind") == "local_node":
-                self._require_node(source["node_id"], "solid", "surface", "subd", "assembly")
+                self._require_node(source["node_id"], "solid", "surface", "assembly")
         elif command_name == "tag_topology":
             self._require_node(args["solid"], "solid", "surface")
         elif command_name == "add_design_assertion":
@@ -1743,33 +2785,60 @@ class SemanticModelBuilder:
                 self._require_node(args["target"])
             if args["kind"]["rule"] == "boolean_condition":
                 self._require_node(args["kind"]["condition"], "bool")
-        elif command_name in {"extrude_sketch", "revolve_sketch"}:
+        elif command_name in {"extrude_sketch", "revolve_sketch", "create_sheet_metal_base_flange"}:
             self._require_node(args["sketch"], "sketch")
             if "target" in args:
                 self._require_node(args["target"], "solid")
+            if command_name == "revolve_sketch":
+                if args.get("axis_frame") is not None:
+                    self._require_node(args["axis_frame"], "frame")
+                if args.get("axis_point") is not None:
+                    self._require_node(args["axis_point"], "point3")
         elif command_name == "sweep_profile":
             self._require_node(args["profile"], "sketch")
             path = args["path"]
             if path.get("path") == "sketch":
                 self._require_node(path["node_id"], "sketch")
+            elif path.get("path") == "curve_3d":
+                self._require_node(path["node_id"], "curve_3d")
+            if args.get("twist_angle") is not None:
+                self._dim(args["twist_angle"], "angle")
+            if args.get("end_scale") is not None:
+                _positive_num(args["end_scale"], "end_scale")
         elif command_name == "loft_sections":
-            for section in args["sections"]:
+            sections = args["sections"]
+            for section in sections:
                 self._require_node(section, "sketch")
+            section_set = set(sections)
+            seen_guides: set[str] = set()
             for guide in args.get("guides", []):
-                self._require_node(guide, "sketch")
+                self._require_node(guide, "sketch", "curve_3d")
+                if guide in section_set:
+                    raise ValueError(f"loft guide {guide!r} cannot duplicate a section")
+                if guide in seen_guides:
+                    raise ValueError(f"loft guide {guide!r} is duplicated")
+                seen_guides.add(guide)
         elif command_name == "boolean_solids":
             self._require_node(args["target"], "solid")
             for tool in args["tools"]:
                 self._require_node(tool, "solid")
+        elif command_name == "pattern_feature":
+            self._require_node(args["solid"], "solid", "point3", "frame")
+            defn = args["definition"]
+            if defn.get("frame") is not None:
+                self._require_node(defn["frame"], "frame")
+            if defn.get("pattern") == "polar" and defn.get("axis_point") is not None:
+                self._require_node(defn["axis_point"], "point3")
         elif command_name in {
             "create_hole",
             "fillet_edges",
             "chamfer_edges",
             "shell_solid",
             "draft_faces",
-            "pattern_feature",
             "mirror_feature",
             "direct_face_edit",
+            "add_sheet_metal_flange",
+            "add_sheet_metal_curl",
         }:
             self._require_node(args["solid"], "solid")
 
@@ -1819,10 +2888,41 @@ class SemanticModelBuilder:
             return {"source": "param", "param_id": str(value["param_id"])}
         if isinstance(value, Mapping) and value.get("source") == "literal":
             return _literal_dim(value, dimension)
+        if isinstance(value, Mapping) and value.get("source") == "node_output":
+            node_id = value.get("node_id")
+            self._require_node(node_id, dimension)
+            return {"source": "node_output", "node_id": node_id, "port": value.get("port", "out")}
         quantity = _coerce_quantity(value, dimension)
         payload = {"source": "literal"}
         payload.update(quantity.to_json())
         return payload
+
+    def _transform_spec(self, transform: Any) -> dict[str, Any]:
+        if not isinstance(transform, Mapping):
+            raise TypeError("transform must be a mapping or Mat4")
+        mode = transform.get("mode")
+        spec: dict[str, Any] = {"mode": mode}
+        if mode == "translate_rotate":
+            spec.update(_spatial_pose(transform))
+        elif mode == "rotate_axis":
+            spec["axis_origin_mm"] = _vec3(transform.get("axis_origin_mm", (0, 0, 0)))
+            spec["axis_direction"] = _direction(transform.get("axis_direction"), "rotation axis")
+            spec["angle"] = self._dim(transform.get("angle"), "angle")
+        elif mode == "matrix":
+            matrix = Mat4.from_rows(transform.get("matrix", ()))
+            if not matrix.is_rigid(tol=1e-4):
+                raise ValueError("transform matrix must be rigid")
+            spec["matrix"] = matrix.to_rows()
+        elif mode == "frame_to_frame":
+            source = transform.get("from_frame")
+            target = transform.get("to_frame")
+            if source is not None:
+                self._require_node(source, "frame")
+            self._require_node(target, "frame")
+            spec.update(from_frame=source, to_frame=target)
+        else:
+            raise ValueError(f"unknown transform mode {mode!r}")
+        return _checked_spatial_spec(transform, spec)
 
     def _int_input(self, value: Any) -> dict[str, Any]:
         if isinstance(value, str):
@@ -1881,16 +2981,139 @@ class SemanticModelBuilder:
             }
         raise ValueError("profile must be simple, counterbore, or countersink")
 
-    def _sweep_path(self, path: str | Sequence[Sequence[float]]) -> dict[str, Any]:
+    def _sweep_path(
+        self,
+        path: str | Sequence[Sequence[float]] | Mapping[str, Any],
+    ) -> dict[str, Any]:
         if isinstance(path, str):
-            self._require_node(path, "sketch")
-            return {"path": "sketch", "node_id": path}
+            node = self._require_node(path)
+            if node.output_type == "curve_3d":
+                return {"path": "curve_3d", "node_id": path}
+            if node.output_type == "sketch":
+                return {"path": "sketch", "node_id": path}
+            raise ValueError(
+                f"sweep path node {path!r} outputs {node.output_type}, expected sketch or curve_3d"
+            )
+        if isinstance(path, Mapping):
+            kind = path.get("path")
+            if kind == "sketch":
+                node_id = path.get("node_id")
+                if not isinstance(node_id, str) or not node_id.strip():
+                    raise ValueError("sweep sketch path requires a non-empty node_id")
+                self._require_node(node_id, "sketch")
+                return {"path": "sketch", "node_id": node_id}
+            if kind == "curve_3d":
+                node_id = path.get("node_id")
+                if not isinstance(node_id, str) or not node_id.strip():
+                    raise ValueError("sweep curve_3d path requires a non-empty node_id")
+                self._require_node(node_id, "curve_3d")
+                return {"path": "curve_3d", "node_id": node_id}
+            if kind == "polyline":
+                raw_points = path.get("points_mm")
+                if isinstance(raw_points, (str, bytes)) or not isinstance(raw_points, Sequence):
+                    raise TypeError("sweep polyline path points_mm must be a list of 3D points")
+                points = [_vec3(point) for point in raw_points]
+                if len(points) < 2:
+                    raise ValueError("sweep polyline path requires at least 2 points")
+                return {"path": "polyline", "points_mm": points}
+            raise ValueError(f"unknown sweep path kind {kind!r}")
         if isinstance(path, Sequence) and not isinstance(path, (str, bytes)):
             points = [_vec3(point) for point in path]
             if len(points) < 2:
                 raise ValueError("sweep polyline path requires at least 2 points")
             return {"path": "polyline", "points_mm": points}
-        raise TypeError("sweep path must be a sketch id or a list of 3D points")
+        raise TypeError("sweep path must be a sketch or curve_3d id, path mapping, or list of 3D points")
+
+    def _check_point3_refs(self, points: Sequence[Mapping[str, Any]]) -> None:
+        for point in points:
+            if point.get("source") == "datum_point":
+                self._require_node(point["node_id"], "point3")
+
+    def _check_datum_frame_refs(self, definition: Mapping[str, Any]) -> None:
+        mode = definition["mode"]
+        if mode == "three_point_refs":
+            self._check_point3_refs(
+                (definition["origin"], definition["x_point"], definition["xy_point"])
+            )
+        elif mode == "on_curve":
+            self._require_node(definition["curve"], "curve_3d")
+
+    def _check_datum_plane_refs(self, definition: Mapping[str, Any]) -> None:
+        mode = definition["mode"]
+        if mode == "from_frame":
+            self._require_node(definition["frame"], "frame")
+            if (offset := definition.get("offset")) is not None and offset["binding"] == "param":
+                self._require_param(offset["param_id"], "length")
+        elif mode == "offset_datum":
+            offset = definition["offset"]
+            if offset["binding"] == "param":
+                self._require_param(offset["param_id"], "length")
+        elif mode == "through_three_points":
+            self._check_point3_refs(
+                (definition["origin"], definition["x_point"], definition["xy_point"])
+            )
+        elif mode == "normal_to_curve":
+            self._require_node(definition["curve"], "curve_3d")
+
+    def _check_curve_3d_refs(self, definition: Mapping[str, Any]) -> None:
+        if definition["kind"] in {"spline_interpolate", "polyline"}:
+            self._check_point3_refs(definition["points"])
+
+    def _curve_3d_definition(self, definition: Any) -> dict[str, Any]:
+        if not isinstance(definition, Mapping):
+            raise TypeError("curve_3d definition must be a mapping")
+        kind = definition.get("kind")
+        spec: dict[str, Any] = {"kind": kind}
+        if kind in {"spline_interpolate", "polyline"}:
+            closed = definition.get("closed", False)
+            _flag(closed, "closed")
+            raw_points = definition.get("points")
+            if isinstance(raw_points, (str, bytes)) or not isinstance(raw_points, Sequence):
+                raise TypeError("curve_3d points must be a list of Point3Input objects")
+            min_pts = 3 if closed else 2
+            if len(raw_points) < min_pts:
+                raise ValueError(f"curve_3d {kind} requires at least {min_pts} points")
+            spec.update(points=[_point3_input(pt) for pt in raw_points], closed=closed)
+            if kind == "spline_interpolate":
+                start_t = definition.get("start_tangent")
+                end_t = definition.get("end_tangent")
+                samples = definition.get("samples_per_span")
+                spec.update(
+                    start_tangent=_direction(start_t, "start_tangent")
+                    if start_t is not None
+                    else None,
+                    end_tangent=_direction(end_t, "end_tangent")
+                    if end_t is not None
+                    else None,
+                    samples_per_span=_curve_sample_count(samples, "samples_per_span")
+                    if samples is not None
+                    else None,
+                )
+        elif kind == "helix":
+            radius = self._dim(definition.get("radius"), "length")
+            if radius["source"] == "literal" and radius["value"] <= 0.0:
+                raise ValueError("curve_3d helix radius must be positive")
+            pitch = self._dim(definition.get("pitch"), "length")
+            if pitch["source"] == "literal" and pitch["value"] <= 0.0:
+                raise ValueError("curve_3d helix pitch must be positive")
+            turns = _positive_num(definition.get("turns"), "turns")
+            origin = _vec3(definition.get("origin_mm", _ORIGIN))
+            left_handed = definition.get("left_handed", False)
+            _flag(left_handed, "left_handed")
+            samples = definition.get("samples_per_turn")
+            spec.update(
+                radius=radius,
+                pitch=pitch,
+                turns=turns,
+                origin_mm=origin,
+                left_handed=left_handed,
+                samples_per_turn=_curve_sample_count(samples, "samples_per_turn")
+                if samples is not None
+                else None,
+            )
+        else:
+            raise ValueError(f"unknown curve_3d kind {kind!r}")
+        return _checked_curve_spec(definition, spec)
 
     def _sketch_ids(self, values: Sequence[str], label: str) -> list[str]:
         if isinstance(values, (str, bytes)) or not isinstance(values, Sequence):
@@ -1903,9 +3126,27 @@ class SemanticModelBuilder:
             ids.append(value)
         return ids
 
+    def _loft_guide_ids(self, values: Sequence[str], section_ids: Sequence[str]) -> list[str]:
+        if isinstance(values, (str, bytes)) or not isinstance(values, Sequence):
+            raise TypeError("loft guide must be a list of sketch or curve_3d ids")
+        section_set = set(section_ids)
+        seen: set[str] = set()
+        ids: list[str] = []
+        for value in values:
+            if not isinstance(value, str):
+                raise TypeError("loft guide must be a sketch or curve_3d id")
+            self._require_node(value, "sketch", "curve_3d")
+            if value in section_set:
+                raise ValueError(f"loft guide {value!r} cannot duplicate a section")
+            if value in seen:
+                raise ValueError(f"loft guide {value!r} is duplicated")
+            seen.add(value)
+            ids.append(value)
+        return ids
+
     def _component_source(self, source: str | Mapping[str, Any]) -> dict[str, Any]:
         if isinstance(source, str):
-            self._require_node(source, "solid", "surface", "subd", "assembly")
+            self._require_node(source, "solid", "surface", "assembly")
             return {"kind": "local_node", "node_id": source}
         if isinstance(source, Mapping):
             kind = source.get("kind")
@@ -1913,7 +3154,7 @@ class SemanticModelBuilder:
                 node_id = source.get("node_id")
                 if not isinstance(node_id, str):
                     raise TypeError("local component source needs a node id")
-                self._require_node(node_id, "solid", "surface", "subd", "assembly")
+                self._require_node(node_id, "solid", "surface", "assembly")
                 return {"kind": "local_node", "node_id": node_id}
             if kind == "external_ref":
                 ref_id = source.get("ref_id")
@@ -1942,9 +3183,12 @@ class SemanticModelBuilder:
                     "count": self._int_input(second["count"]),
                     "spacing": self._dim(second["spacing"], "length"),
                 }
+            if (frame := definition.get("frame")) is not None:
+                self._require_node(frame, "frame")
+                wire["frame"] = frame
             return wire
         if kind == "polar":
-            return {
+            wire = {
                 "pattern": "polar",
                 "axis_origin_mm": _vec3(definition.get("axis_origin_mm", (0.0, 0.0, 0.0))),
                 "axis_direction": _direction(
@@ -1954,6 +3198,16 @@ class SemanticModelBuilder:
                 "count": self._int_input(definition["count"]),
                 "total_angle": self._dim(definition["total_angle"], "angle"),
             }
+            for field, dimension in (("radius", "length"), ("start_angle", "angle")):
+                if (value := definition.get(field)) is not None:
+                    wire[field] = self._dim(value, dimension)
+            if (frame := definition.get("frame")) is not None:
+                self._require_node(frame, "frame")
+                wire["frame"] = frame
+            if (axis_point := definition.get("axis_point")) is not None:
+                self._require_node(axis_point, "point3")
+                wire["axis_point"] = axis_point
+            return wire
         raise ValueError("pattern must be linear or polar")
 
     def _face_edit(
@@ -2164,26 +3418,90 @@ class EngineeringDocument:
         return document
 
 
-def _materialize_feature(command: Mapping[str, Any]) -> _LiveNode:
+def _materialize_feature(
+    command: Mapping[str, Any],
+    nodes: Mapping[str, _LiveNode] | None = None,
+) -> _LiveNode:
     command_name = str(command["command"])
     args = command["args"]
     node_id = args.get("node_id")
     if not isinstance(node_id, str) or not node_id.strip():
         raise ValueError(f"{command_name} is missing node_id")
     name = str(args["name"])
+    if command_name in {"create_datum_point", "create_datum_frame"}:
+        if command_name == "create_datum_point":
+            kind, output_type, field = "datum_point", "point3", "position_mm"
+        else:
+            kind, output_type, field = "datum_frame", "frame", "definition"
+        spec = {"feature": kind, field: args[field]}
+        inputs: dict[str, Any] = {}
+        if (parent := args.get("parent_frame")) is not None:
+            spec["parent_frame"] = parent
+            inputs["parent_frame"] = _node_ref(parent)
+        if command_name == "create_datum_frame":
+            defn = args["definition"]
+            if defn["mode"] == "three_point_refs":
+                inputs["points"] = _point_refs_ir(
+                    (defn["origin"], defn["x_point"], defn["xy_point"])
+                )
+            elif defn["mode"] == "on_curve":
+                inputs["curve"] = _node_ref(defn["curve"])
+        return _feature_node(node_id, name, kind, output_type, spec, inputs)
+    if command_name == "create_datum_plane":
+        defn = args["definition"]
+        spec = {"feature": "datum_plane", "definition": defn}
+        inputs = {}
+        mode = defn["mode"]
+        if mode == "from_frame":
+            inputs["frame"] = _node_ref(defn["frame"])
+        elif mode == "through_three_points":
+            inputs["points"] = _point_refs_ir((defn["origin"], defn["x_point"], defn["xy_point"]))
+        elif mode == "normal_to_curve":
+            inputs["curve"] = _node_ref(defn["curve"])
+        return _feature_node(node_id, name, "datum_plane", "plane", spec, inputs)
+    if command_name == "create_curve_3d":
+        defn = args["definition"]
+        spec = {"feature": "curve_3d", "definition": defn}
+        inputs = {}
+        if (parent := args.get("parent_frame")) is not None:
+            spec["parent_frame"] = parent
+            inputs["parent_frame"] = _node_ref(parent)
+        kind = defn["kind"]
+        if kind in {"spline_interpolate", "polyline"}:
+            inputs["points"] = _point_refs_ir(defn["points"])
+        elif kind == "helix":
+            inputs["radius"] = _dim_ir(defn["radius"])
+            inputs["pitch"] = _dim_ir(defn["pitch"])
+        return _feature_node(node_id, name, "curve_3d", "curve_3d", spec, inputs)
+    if command_name == "transform_solid":
+        transform = args["transform"]
+        spec = {
+            "feature": "transform",
+            "solid": args["solid"],
+            "transform": transform,
+            "copy": args.get("copy", False),
+        }
+        inputs = {"solid": _node_ref(args["solid"])}
+        if transform["mode"] == "frame_to_frame":
+            if (source := transform.get("from_frame")) is not None:
+                inputs["from_frame"] = _node_ref(source)
+            inputs["to_frame"] = _node_ref(transform["to_frame"])
+        elif transform["mode"] == "rotate_axis":
+            inputs["angle"] = _dim_ir(transform["angle"])
+        return _feature_node(node_id, name, "transform", "solid", spec, inputs)
     if command_name == "create_primitive_box":
         spec = {
             "feature": "primitive_box",
             "width": args["width"],
             "depth": args["depth"],
             "height": args["height"],
-            "origin_mm": args["origin_mm"],
+            "origin_mm": args.get("origin_mm", _ORIGIN),
         }
         inputs = {
             "width": _dim_ir(args["width"]),
             "depth": _dim_ir(args["depth"]),
             "height": _dim_ir(args["height"]),
-            "origin": _vec3_ir(args["origin_mm"]),
+            "origin": _vec3_ir(spec["origin_mm"]),
         }
         return _feature_node(node_id, name, "primitive_box", "solid", spec, inputs)
     if command_name == "create_primitive_cylinder":
@@ -2191,14 +3509,14 @@ def _materialize_feature(command: Mapping[str, Any]) -> _LiveNode:
             "feature": "primitive_cylinder",
             "radius": args["radius"],
             "height": args["height"],
-            "origin_mm": args["origin_mm"],
-            "axis": args["axis"],
+            "origin_mm": args.get("origin_mm", _ORIGIN),
+            "axis": args.get("axis", _Z_AXIS),
         }
         inputs = {
             "radius": _dim_ir(args["radius"]),
             "height": _dim_ir(args["height"]),
-            "origin": _vec3_ir(args["origin_mm"]),
-            "axis": _vec3_ir(args["axis"]),
+            "origin": _vec3_ir(spec["origin_mm"]),
+            "axis": _vec3_ir(spec["axis"]),
         }
         return _feature_node(node_id, name, "primitive_cylinder", "solid", spec, inputs)
     if command_name == "create_sketch":
@@ -2212,14 +3530,7 @@ def _materialize_feature(command: Mapping[str, Any]) -> _LiveNode:
             "profiles": profiles,
             "constraints": constraints,
         }
-        inputs: dict[str, Any] = {}
-        handles = [entity["blob"] for entity in entities if entity.get("kind") == "spline_blob"]
-        if handles:
-            inputs["blobs"] = {
-                "type": "list",
-                "value": [{"type": "blob_ref", "value": handle} for handle in handles],
-            }
-        return _feature_node(node_id, name, "sketch_2d", "sketch", spec, inputs)
+        return _feature_node(node_id, name, "sketch_2d", "sketch", spec, _sketch_ports(spec))
     if command_name == "extrude_sketch":
         spec = {
             "feature": "extrude",
@@ -2242,21 +3553,29 @@ def _materialize_feature(command: Mapping[str, Any]) -> _LiveNode:
         spec = {
             "feature": "revolve",
             "sketch": args["sketch"],
-            "axis_origin_mm": args["axis_origin_mm"],
-            "axis_direction": args["axis_direction"],
+            "axis_origin_mm": args.get("axis_origin_mm", _ORIGIN),
+            "axis_direction": args.get("axis_direction", _Z_AXIS),
             "angle": args["angle"],
             "operation": args.get("operation", "new_body"),
         }
         if "target" in args:
             spec["target"] = args["target"]
+        if args.get("axis_frame") is not None:
+            spec["axis_frame"] = args["axis_frame"]
+        if args.get("axis_point") is not None:
+            spec["axis_point"] = args["axis_point"]
         inputs = {
             "sketch": _node_ref(args["sketch"]),
-            "origin": _vec3_ir(args["axis_origin_mm"]),
-            "axis": _vec3_ir(args["axis_direction"]),
+            "origin": _vec3_ir(spec["axis_origin_mm"]),
+            "axis": _vec3_ir(spec["axis_direction"]),
             "angle": _dim_ir(args["angle"]),
         }
         if "target" in args:
             inputs["target"] = _node_ref(args["target"])
+        if args.get("axis_frame") is not None:
+            inputs["axis_frame"] = _node_ref(args["axis_frame"])
+        if args.get("axis_point") is not None:
+            inputs["axis_point"] = _node_ref(args["axis_point"])
         return _feature_node(node_id, name, "revolve", "solid", spec, inputs)
     if command_name == "sweep_profile":
         path = args["path"]
@@ -2268,14 +3587,20 @@ def _materialize_feature(command: Mapping[str, Any]) -> _LiveNode:
             "path": spec_path,
             "keep_normal": args.get("keep_normal", False),
         }
+        if args.get("twist_angle") is not None:
+            spec["twist_angle"] = args["twist_angle"]
+        if args.get("end_scale") is not None:
+            spec["end_scale"] = args["end_scale"]
         inputs = {"profile": _node_ref(args["profile"])}
-        if path["path"] == "sketch":
+        if path["path"] in {"sketch", "curve_3d"}:
             inputs["path"] = _node_ref(path["node_id"])
         else:
             inputs["path"] = {
                 "type": "list",
                 "value": [_vec3_ir(point) for point in path["points_mm"]],
             }
+        if args.get("twist_angle") is not None:
+            inputs["twist_angle"] = _dim_ir(args["twist_angle"])
         return _feature_node(node_id, name, "sweep", "solid", spec, inputs)
     if command_name == "loft_sections":
         guides = list(args.get("guides", []))
@@ -2346,7 +3671,9 @@ def _materialize_feature(command: Mapping[str, Any]) -> _LiveNode:
         }
         return _feature_node(node_id, name, "shell", "solid", spec, inputs)
     if command_name == "pattern_feature":
-        return _pattern_node(node_id, name, args)
+        source_node = nodes.get(args["solid"]) if nodes is not None else None
+        output_type = source_node.output_type if source_node is not None else "solid"
+        return _pattern_node(node_id, name, args, output_type=output_type)
     if command_name == "mirror_feature":
         spec = {
             "feature": "mirror",
@@ -2354,7 +3681,7 @@ def _materialize_feature(command: Mapping[str, Any]) -> _LiveNode:
             "plane": args["plane"],
             "keep_original": args.get("keep_original", True),
         }
-        inputs = {"solid": _node_ref(args["solid"])}
+        inputs = {"solid": _node_ref(args["solid"]), **_plane_ports(spec["plane"])}
         return _feature_node(node_id, name, "mirror", "solid", spec, inputs)
     if command_name == "boolean_solids":
         kind = {
@@ -2378,10 +3705,14 @@ def _materialize_feature(command: Mapping[str, Any]) -> _LiveNode:
         spec = {
             "feature": "component_instance",
             "source": source,
-            "translation_mm": args["translation_mm"],
-            "rotation_deg": args["rotation_deg"],
+            "translation_mm": args.get("translation_mm", _ORIGIN),
+            "rotation_deg": args.get("rotation_deg", _ORIGIN),
             "grounded": args.get("grounded", False),
         }
+        if args.get("placeholder_envelope"):
+            spec["placeholder_envelope"] = True
+        if args.get("placeholder_note") is not None:
+            spec["placeholder_note"] = args["placeholder_note"]
         inputs = {}
         if source["kind"] == "local_node":
             inputs["geometry"] = _node_ref(source["node_id"])
@@ -2419,6 +3750,7 @@ def _materialize_feature(command: Mapping[str, Any]) -> _LiveNode:
             "faces": _topo_list(args["faces"]),
             "pull_direction": _vec3_ir(args["pull_direction"]),
             "angle": _dim_ir(args["angle"]),
+            **_plane_ports(spec["neutral_plane"]),
         }
         return _feature_node(node_id, name, "draft", "solid", spec, inputs)
     if command_name == "direct_face_edit":
@@ -2475,6 +3807,82 @@ def _materialize_feature(command: Mapping[str, Any]) -> _LiveNode:
         elif kind["rule"] == "boolean_condition":
             inputs["condition"] = _node_ref(kind["condition"])
         return _feature_node(node_id, name, "assert_gate", "bool", spec, inputs)
+    if command_name == "create_sheet_metal_base_flange":
+        spec = {
+            "feature": "sheet_metal_base_flange",
+            "sketch": args["sketch"],
+            "thickness": args["thickness"],
+            "default_bend_radius": args["default_bend_radius"],
+            "relief": args.get("relief", {"kind": "rectangular"}),
+        }
+        if args.get("k_factor") is not None:
+            spec["k_factor"] = args["k_factor"]
+        inputs = {"sketch": _node_ref(args["sketch"])}
+        if (t_ir := _dim_ir(args["thickness"])) is not None:
+            inputs["thickness"] = t_ir
+        if (r_ir := _dim_ir(args["default_bend_radius"])) is not None:
+            inputs["default_bend_radius"] = r_ir
+        return _feature_node(node_id, name, "sheet_metal_base_flange", "solid", spec, inputs)
+    if command_name == "add_sheet_metal_flange":
+        spec = {
+            "feature": "sheet_metal_edge_flange",
+            "solid": args["solid"],
+            "bend_line_start_mm": args["bend_line_start_mm"],
+            "bend_line_end_mm": args["bend_line_end_mm"],
+            "sheet_normal": args["sheet_normal"],
+            "outward_dir": args["outward_dir"],
+            "bend_side": args.get("bend_side", "up"),
+            "bend_position": args.get("bend_position", "bend_outside"),
+            "angle": args["angle"],
+            "flange_length": args["flange_length"],
+        }
+        for opt_key in ("edge_ref", "inner_radius", "k_factor", "start_offset", "end_offset", "relief"):
+            if args.get(opt_key) is not None:
+                spec[opt_key] = args[opt_key]
+        if args.get("holes"):
+            spec["holes"] = list(args["holes"])
+        if args.get("profile_2d") is not None:
+            spec["profile_2d"] = [list(pt) for pt in args["profile_2d"]]
+        inputs = {
+            "solid": _node_ref(args["solid"]),
+            "bend_line_start": _vec3_ir(args["bend_line_start_mm"]),
+            "bend_line_end": _vec3_ir(args["bend_line_end_mm"]),
+            "sheet_normal": _vec3_ir(args["sheet_normal"]),
+            "outward_dir": _vec3_ir(args["outward_dir"]),
+        }
+        for dim_key in ("angle", "flange_length", "inner_radius", "start_offset", "end_offset"):
+            if args.get(dim_key) is not None and (dim_val := _dim_ir(args[dim_key])) is not None:
+                inputs[dim_key] = dim_val
+        if args.get("edge_ref") is not None:
+            inputs["edge_ref"] = {"type": "topo_ref_expr", "value": args["edge_ref"]}
+        return _feature_node(node_id, name, "sheet_metal_edge_flange", "solid", spec, inputs)
+    if command_name == "add_sheet_metal_curl":
+        spec = {
+            "feature": "sheet_metal_curl",
+            "solid": args["solid"],
+            "edge_start_mm": args["edge_start_mm"],
+            "edge_end_mm": args["edge_end_mm"],
+            "sheet_normal": args["sheet_normal"],
+            "outward_dir": args["outward_dir"],
+            "bend_side": args.get("bend_side", "up"),
+            "inner_radius": args["inner_radius"],
+            "sweep_angle": args["sweep_angle"],
+            "symmetric_u_crimp": bool(args.get("symmetric_u_crimp", False)),
+        }
+        for opt_key in ("lead_in", "k_factor", "relief"):
+            if args.get(opt_key) is not None:
+                spec[opt_key] = args[opt_key]
+        inputs = {
+            "solid": _node_ref(args["solid"]),
+            "edge_start": _vec3_ir(args["edge_start_mm"]),
+            "edge_end": _vec3_ir(args["edge_end_mm"]),
+            "sheet_normal": _vec3_ir(args["sheet_normal"]),
+            "outward_dir": _vec3_ir(args["outward_dir"]),
+        }
+        for dim_key in ("inner_radius", "sweep_angle", "lead_in"):
+            if args.get(dim_key) is not None and (dim_val := _dim_ir(args[dim_key])) is not None:
+                inputs[dim_key] = dim_val
+        return _feature_node(node_id, name, "sheet_metal_curl", "solid", spec, inputs)
     raise ValueError(f"unknown semantic command {command_name!r}")
 
 
@@ -2482,8 +3890,8 @@ def _hole_node(node_id: str, name: str, args: Mapping[str, Any]) -> _LiveNode:
     definition = args["definition"]
     common = {
         "solid": args["solid"],
-        "origin_mm": args["origin_mm"],
-        "axis": args["axis"],
+        "origin_mm": args.get("origin_mm", _ORIGIN),
+        "axis": args.get("axis", _NEG_Z_AXIS),
     }
     if "target_face" in args:
         common = {"solid": args["solid"], "target_face": args["target_face"], **{k: common[k] for k in ("origin_mm", "axis")}}
@@ -2491,8 +3899,8 @@ def _hole_node(node_id: str, name: str, args: Mapping[str, Any]) -> _LiveNode:
         spec = {"feature": "hole", **common, "diameter": definition["diameter"], "depth": definition["depth"], "profile": definition["profile"]}
         inputs: dict[str, Any] = {
             "solid": _node_ref(args["solid"]),
-            "origin": _vec3_ir(args["origin_mm"]),
-            "axis": _vec3_ir(args["axis"]),
+            "origin": _vec3_ir(common["origin_mm"]),
+            "axis": _vec3_ir(common["axis"]),
             "diameter": _dim_ir(definition["diameter"]),
         }
         depth = definition["depth"]
@@ -2519,8 +3927,8 @@ def _hole_node(node_id: str, name: str, args: Mapping[str, Any]) -> _LiveNode:
         spec["thread_depth"] = definition["thread_depth"]
     inputs = {
         "solid": _node_ref(args["solid"]),
-        "origin": _vec3_ir(args["origin_mm"]),
-        "axis": _vec3_ir(args["axis"]),
+        "origin": _vec3_ir(common["origin_mm"]),
+        "axis": _vec3_ir(common["axis"]),
     }
     if definition["depth"]["kind"] == "blind":
         inputs["depth"] = _dim_ir(definition["depth"]["depth"])
@@ -2529,7 +3937,13 @@ def _hole_node(node_id: str, name: str, args: Mapping[str, Any]) -> _LiveNode:
     return _feature_node(node_id, name, "std_lib_call", "solid", spec, inputs)
 
 
-def _pattern_node(node_id: str, name: str, args: Mapping[str, Any]) -> _LiveNode:
+def _pattern_node(
+    node_id: str,
+    name: str,
+    args: Mapping[str, Any],
+    *,
+    output_type: str = "solid",
+) -> _LiveNode:
     definition = args["definition"]
     if definition["pattern"] == "linear":
         spec: dict[str, Any] = {
@@ -2551,25 +3965,38 @@ def _pattern_node(node_id: str, name: str, args: Mapping[str, Any]) -> _LiveNode
             inputs["second_direction"] = _vec3_ir(second["direction"])
             inputs["second_count"] = _int_ir(second["count"])
             inputs["second_spacing"] = _dim_ir(second["spacing"])
+        if definition.get("frame") is not None:
+            spec["frame"] = definition["frame"]
+            inputs["frame"] = _node_ref(definition["frame"])
         _drop_none_ports(inputs)
-        return _feature_node(node_id, name, "pattern_linear", "solid", spec, inputs)
+        return _feature_node(node_id, name, "pattern_linear", output_type, spec, inputs)
     spec = {
         "feature": "polar_pattern",
         "solid": args["solid"],
-        "axis_origin_mm": definition["axis_origin_mm"],
-        "axis_direction": definition["axis_direction"],
+        "axis_origin_mm": definition.get("axis_origin_mm", _ORIGIN),
+        "axis_direction": definition.get("axis_direction", _Z_AXIS),
         "count": definition["count"],
         "total_angle": definition["total_angle"],
     }
     inputs = {
         "solid": _node_ref(args["solid"]),
-        "axis_origin": _vec3_ir(definition["axis_origin_mm"]),
-        "axis": _vec3_ir(definition["axis_direction"]),
+        "axis_origin": _vec3_ir(spec["axis_origin_mm"]),
+        "axis": _vec3_ir(spec["axis_direction"]),
         "count": _int_ir(definition["count"]),
         "angle": _dim_ir(definition["total_angle"]),
     }
+    for field in ("radius", "start_angle"):
+        if (value := definition.get(field)) is not None:
+            spec[field] = value
+            inputs[field] = _dim_ir(value)
+    if definition.get("frame") is not None:
+        spec["frame"] = definition["frame"]
+        inputs["frame"] = _node_ref(definition["frame"])
+    if definition.get("axis_point") is not None:
+        spec["axis_point"] = definition["axis_point"]
+        inputs["axis_point"] = _node_ref(definition["axis_point"])
     _drop_none_ports(inputs)
-    return _feature_node(node_id, name, "pattern_polar", "solid", spec, inputs)
+    return _feature_node(node_id, name, "pattern_polar", output_type, spec, inputs)
 
 
 def _feature_node(
@@ -2638,48 +4065,46 @@ def _node_dict_from_contract(contract: Mapping[str, Any]) -> dict[str, Any]:
     }
 
 
+_EDITABLE_FEATURE_INPUTS = {
+    "primitive_box": ("width", "depth", "height", "origin_mm"),
+    "hole": ("diameter", "origin_mm", "axis"),
+    "primitive_cylinder": ("radius", "height", "origin_mm", "axis"),
+    "extrude": ("distance",),
+    "sheet_metal_base_flange": ("thickness", "default_bend_radius"),
+    "sheet_metal_edge_flange": ("angle", "flange_length", "inner_radius", "start_offset", "end_offset"),
+    "sheet_metal_curl": ("inner_radius", "sweep_angle", "lead_in"),
+}
+
+
 def _apply_feature_input_update(node: _LiveNode, args: Mapping[str, Any]) -> None:
     spec_input = node.inputs.get("feature_spec")
-    if not isinstance(spec_input, Mapping) or not isinstance(spec_input.get("value"), str):
-        raise ValueError(
-            f"node {node.id!r} has no editable literal input; set_feature_input supports primitive_box and hole"
-        )
-    spec = json.loads(spec_input["value"])
+    spec = json.loads(spec_input["value"]) if spec_input is not None else {}
     feature = spec.get("feature")
-    field = str(args["input"]).strip()
-    if feature == "primitive_box":
-        if field in {"width", "depth", "height"}:
-            _replace_literal_dim(spec, field, args)
-        elif field == "origin_mm":
-            spec["origin_mm"] = _require_vector_arg(field, args)
-        else:
-            raise ValueError(
-                f"primitive_box {field!r} is not editable; use width, depth, height, or origin_mm"
-            )
-    elif feature == "hole":
-        if field == "diameter":
-            _replace_literal_dim(spec, field, args)
-        elif field == "origin_mm":
-            spec["origin_mm"] = _require_vector_arg(field, args)
-        elif field == "axis":
-            vec = _require_vector_arg(field, args)
-            if math.sqrt(sum(c * c for c in vec)) <= 1e-12:
-                raise ValueError("axis vector must be non-zero")
-            spec["axis"] = vec
-        else:
-            raise ValueError(f"hole {field!r} is not editable; use diameter, origin_mm, or axis")
+    fields = _EDITABLE_FEATURE_INPUTS.get(feature)
+    if fields is None:
+        raise ValueError(f"node {node.id!r} has no editable literal input")
+    field = _text(args["input"], "input").strip()
+    if field not in fields:
+        raise ValueError(f"{feature} {field!r} is not editable; use {', '.join(fields)}")
+    port = "origin" if field == "origin_mm" else field
+    if field in {"origin_mm", "axis"}:
+        vector = _require_vector_arg(field, args)
+        if field == "axis":
+            vector = _direction(vector, field)
+        spec[field] = vector
+        port_value = _vec3_ir(vector)
     else:
-        raise ValueError(
-            f"node {node.id!r} has no editable literal input; set_feature_input supports primitive_box and hole"
-        )
-    node.inputs["feature_spec"] = {
-        "type": "string",
-        "value": json.dumps(spec, separators=(",", ":")),
+        dimension = _replacement_dimension(field, spec.get(field), args)
+        spec[field] = dimension
+        port_value = _dim_ir(dimension)
+    node.inputs = {
+        **node.inputs,
+        port: port_value,
+        "feature_spec": {"type": "string", "value": _compact_json(spec)},
     }
 
 
-def _replace_literal_dim(spec: dict[str, Any], field: str, args: Mapping[str, Any]) -> None:
-    current = spec.get(field)
+def _replacement_dimension(field: str, current: Any, args: Mapping[str, Any]) -> dict[str, Any]:
     if isinstance(current, Mapping):
         if current.get("source") == "param":
             raise ValueError(
@@ -2689,19 +4114,24 @@ def _replace_literal_dim(spec: dict[str, Any], field: str, args: Mapping[str, An
             raise ValueError(
                 f"{field!r} is bound to node {current.get('node_id')!r}; refusing to replace with literal"
             )
-    if "vector_mm" in args:
+    if args.get("vector_mm") is not None:
         raise ValueError(f"{field!r} takes length_mm, not vector_mm")
-    length_mm = args.get("length_mm")
-    if isinstance(length_mm, bool) or not isinstance(length_mm, (int, float)):
+    raw_value = args.get("length_mm")
+    if raw_value is None:
         raise ValueError(f"{field!r} requires length_mm")
-    value = float(length_mm)
-    if not math.isfinite(value) or value <= 0.0:
-        raise ValueError(f"{field!r} length_mm must be a finite number greater than zero")
-    spec[field] = {"source": "literal", "dimension": "length", "value": value, "unit": "mm"}
+    allow_zero = field in {"start_offset", "end_offset", "lead_in"}
+    validate = _non_negative_num if allow_zero else _positive_num
+    value = validate(raw_value, f"{field!r} length_mm")
+    if field == "angle" and value >= 180.0:
+        raise ValueError("sheet_metal_edge_flange angle must be strictly below 180 deg")
+    if field == "sweep_angle" and value > 330.0:
+        raise ValueError("sheet_metal_curl sweep_angle must be at most 330 deg")
+    quantity = deg(value) if field in {"angle", "sweep_angle"} else mm(value)
+    return {"source": "literal", **quantity.to_json()}
 
 
 def _require_vector_arg(field: str, args: Mapping[str, Any]) -> list[float]:
-    if "length_mm" in args:
+    if args.get("length_mm") is not None:
         raise ValueError(f"{field!r} takes vector_mm, not length_mm")
     vec = args.get("vector_mm")
     if vec is None:
@@ -2736,6 +4166,8 @@ def _pending_parameter(command: Mapping[str, Any]) -> dict[str, Any] | None:
         raw = ir_value["value"]
     elif ir_value["type"] == "string":
         raw = ir_value["value"]
+    elif ir_value["type"] == "vec3" and ir_type in {"vec3_length", "vec3_dir"}:
+        raw = _vec3_ir(_vec3(ir_value["value"]))
     else:
         return None
     return {
@@ -2986,9 +4418,240 @@ def _plane(plane: str | Mapping[str, Any]) -> dict[str, Any]:
         if plane not in _PLANES:
             raise ValueError("plane must be xy, xz, yz, or a plane object")
         return {"kind": "datum", "plane": plane}
-    if isinstance(plane, Mapping) and plane.get("kind") in {"datum", "face_ref", "custom"}:
-        return copy.deepcopy(dict(plane))
+    if isinstance(plane, Mapping):
+        kind = plane.get("kind")
+        if kind == "frame_ref":
+            return frame_plane(plane.get("frame"), plane.get("offset"))
+        if kind == "plane_ref":
+            return plane_ref(plane.get("plane"), plane.get("offset"))
+        if kind in {"datum", "face_ref", "custom"}:
+            return copy.deepcopy(dict(plane))
     raise TypeError("plane must be xy, xz, yz, or a plane object")
+
+
+def _plane_ports(plane: Mapping[str, Any]) -> dict[str, Any]:
+    if plane["kind"] == "frame_ref":
+        return {"plane_frame": _node_ref(plane["frame"])}
+    if plane["kind"] == "plane_ref":
+        return {"plane_ref": _node_ref(plane["plane"])}
+    return {}
+
+
+def _spatial_pose(spec: Mapping[str, Any]) -> dict[str, list[float]]:
+    return {
+        key: _vec3(spec.get(key, (0, 0, 0))) for key in ("translation_mm", "rotation_deg")
+    }
+
+
+def _checked_spatial_spec(source: Mapping[str, Any], spec: dict[str, Any]) -> dict[str, Any]:
+    extra = source.keys() - spec.keys()
+    if extra:
+        fields = ", ".join(sorted(map(str, extra)))
+        raise ValueError(f"unexpected fields for mode {spec['mode']!r}: {fields}")
+    return {key: value for key, value in spec.items() if value is not None}
+
+
+def _point3_input(value: Any) -> dict[str, Any]:
+    if not isinstance(value, Mapping):
+        raise TypeError("point3 input must be a mapping")
+    source = value.get("source")
+    if source == "literal":
+        extra = value.keys() - {"source", "position_mm"}
+        if extra:
+            fields = ", ".join(sorted(map(str, extra)))
+            raise ValueError(f"unexpected fields for point3 source 'literal': {fields}")
+        return {"source": "literal", "position_mm": _vec3(value.get("position_mm"))}
+    if source == "datum_point":
+        extra = value.keys() - {"source", "node_id"}
+        if extra:
+            fields = ", ".join(sorted(map(str, extra)))
+            raise ValueError(f"unexpected fields for point3 source 'datum_point': {fields}")
+        node_id = value.get("node_id")
+        if not isinstance(node_id, str) or not node_id.strip():
+            raise ValueError("datum_point node_id cannot be empty")
+        return {"source": "datum_point", "node_id": node_id}
+    raise ValueError(f"unknown point3 source {source!r}")
+
+
+def _point_refs_ir(points: Sequence[Mapping[str, Any]]) -> dict[str, Any] | None:
+    refs = [
+        _node_ref(point["node_id"])
+        for point in points
+        if point.get("source") == "datum_point"
+    ]
+    if not refs:
+        return None
+    return {"type": "list", "value": refs}
+
+
+def _curve_sample_count(value: Any, field: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise TypeError(f"{field} must be an integer")
+    if not 1 <= value <= 2**32 - 1:
+        raise ValueError(f"{field} must be between 1 and 2**32 - 1")
+    return value
+
+
+def _checked_curve_spec(source: Mapping[str, Any], spec: dict[str, Any]) -> dict[str, Any]:
+    extra = source.keys() - spec.keys()
+    if extra:
+        fields = ", ".join(sorted(map(str, extra)))
+        raise ValueError(f"unexpected fields for curve_3d kind {spec['kind']!r}: {fields}")
+    return {key: value for key, value in spec.items() if value is not None}
+
+
+def _datum_plane_definition(definition: Any) -> dict[str, Any]:
+    if not isinstance(definition, Mapping):
+        raise TypeError("datum plane definition must be a mapping")
+    mode = definition.get("mode")
+    spec: dict[str, Any] = {"mode": mode}
+    if mode == "from_frame":
+        frame = definition.get("frame")
+        if not isinstance(frame, str) or not frame.strip():
+            raise ValueError("datum plane from_frame requires a non-empty frame id")
+        plane = definition.get("plane", "xy")
+        if not isinstance(plane, str) or plane not in _PLANES:
+            raise ValueError("datum plane must be xy, xz, or yz")
+        offset = definition.get("offset")
+        spec.update(
+            frame=frame,
+            plane=plane,
+            offset=_sketch_dim(offset, "length") if offset is not None else None,
+        )
+    elif mode == "offset_datum":
+        plane = definition.get("plane")
+        if not isinstance(plane, str) or plane not in _PLANES:
+            raise ValueError("datum plane must be xy, xz, or yz")
+        if "offset" not in definition or definition["offset"] is None:
+            raise ValueError("datum plane offset_datum requires offset")
+        spec.update(
+            plane=plane,
+            offset=_sketch_dim(definition["offset"], "length"),
+        )
+    elif mode == "through_three_points":
+        spec.update(
+            origin=_point3_input(definition.get("origin")),
+            x_point=_point3_input(definition.get("x_point")),
+            xy_point=_point3_input(definition.get("xy_point")),
+        )
+    elif mode == "normal_to_curve":
+        curve = definition.get("curve")
+        if not isinstance(curve, str) or not curve.strip():
+            raise ValueError("datum plane normal_to_curve requires a non-empty curve id")
+        parameter = _num(definition.get("parameter", 0.0), "parameter")
+        if not 0.0 <= parameter <= 1.0:
+            raise ValueError("datum plane normal_to_curve parameter must be in 0.0..=1.0")
+        up_hint = definition.get("up_hint")
+        spec.update(
+            curve=curve,
+            parameter=parameter,
+            up_hint=_direction(up_hint, "up_hint") if up_hint is not None else None,
+        )
+    else:
+        raise ValueError(f"unknown datum plane mode {mode!r}")
+    return _checked_spatial_spec(definition, spec)
+
+
+def _datum_frame_definition(definition: Any) -> dict[str, Any]:
+    if not isinstance(definition, Mapping):
+        raise TypeError("definition must be a mapping or CoordFrame3D")
+    mode = definition.get("mode")
+    spec: dict[str, Any] = {"mode": mode}
+    if mode == "origin_normal_x":
+        origin = _vec3(definition.get("origin_mm"))
+        normal = _vec3(definition.get("normal"))
+        x_axis = definition.get("x_axis")
+        if x_axis is None:
+            CoordFrame3D.from_origin_normal(origin, normal)
+        else:
+            x_axis = _vec3(x_axis)
+            CoordFrame3D.from_origin_z_x(origin, normal, x_axis)
+        spec.update(origin_mm=origin, normal=normal, x_axis=x_axis)
+    elif mode == "origin_xy":
+        origin = _vec3(definition.get("origin_mm"))
+        x_axis = _vec3(definition.get("x_axis"))
+        y_hint = _vec3(definition.get("y_hint"))
+        CoordFrame3D.from_origin_x_y(origin, x_axis, y_hint)
+        spec.update(origin_mm=origin, x_axis=x_axis, y_hint=y_hint)
+    elif mode == "three_points":
+        origin = _vec3(definition.get("origin_mm"))
+        x_point = _vec3(definition.get("x_point_mm"))
+        xy_point = _vec3(definition.get("xy_point_mm"))
+        CoordFrame3D.from_three_points(origin, x_point, xy_point)
+        spec.update(origin_mm=origin, x_point_mm=x_point, xy_point_mm=xy_point)
+    elif mode == "three_point_refs":
+        spec.update(
+            origin=_point3_input(definition.get("origin")),
+            x_point=_point3_input(definition.get("x_point")),
+            xy_point=_point3_input(definition.get("xy_point")),
+        )
+    elif mode == "on_curve":
+        curve = definition.get("curve")
+        if not isinstance(curve, str) or not curve.strip():
+            raise ValueError("datum frame on_curve requires a non-empty curve id")
+        parameter = _num(definition.get("parameter", 0.0), "parameter")
+        if not 0.0 <= parameter <= 1.0:
+            raise ValueError("datum frame on_curve parameter must be in 0.0..=1.0")
+        up_hint = definition.get("up_hint")
+        spec.update(
+            curve=curve,
+            parameter=parameter,
+            up_hint=_direction(up_hint, "up_hint") if up_hint is not None else None,
+        )
+    elif mode == "pose":
+        spec.update(_spatial_pose(definition))
+    elif mode == "from_matrix":
+        matrix = Mat4.from_rows(definition.get("matrix", ()))
+        if not matrix.is_rigid(tol=1e-5):
+            raise ValueError("datum frame matrix must be rigid")
+        spec["matrix"] = matrix.to_rows()
+    else:
+        raise ValueError(f"unknown datum frame mode {mode!r}")
+    return _checked_spatial_spec(definition, spec)
+
+
+def _normalize_sheet_metal_relief(relief: Any) -> dict[str, Any]:
+    if not isinstance(relief, Mapping):
+        raise TypeError("relief must be an object")
+    if relief.keys() - {"kind", "width_mm", "depth_mm"}:
+        raise ValueError("relief accepts only kind, width_mm, and depth_mm")
+    kind = relief.get("kind", "rectangular")
+    if kind not in ("none", "rectangular", "obround"):
+        raise ValueError("relief kind must be none, rectangular, or obround")
+    result: dict[str, Any] = {"kind": kind}
+    for field in ("width_mm", "depth_mm"):
+        if (value := relief.get(field)) is not None:
+            result[field] = _positive_num(value, f"relief.{field}")
+    return result
+
+
+def _normalize_flange_hole(hole: Any) -> dict[str, Any]:
+    if not isinstance(hole, Mapping):
+        raise TypeError("flange hole must be an object")
+    required = {"u_along_edge_mm", "v_from_bend_mm", "diameter_mm"}
+    if missing := required - hole.keys():
+        raise ValueError(f"flange hole is missing {', '.join(sorted(missing))}")
+    if hole.keys() - required - {"slot_length_mm", "slot_axis_along_edge"}:
+        raise ValueError("unknown flange hole field")
+    along_edge = hole.get("slot_axis_along_edge", False)
+    _flag(along_edge, "slot_axis_along_edge")
+    result = {
+        "u_along_edge_mm": _num(hole["u_along_edge_mm"], "u_along_edge_mm"),
+        "v_from_bend_mm": _num(hole["v_from_bend_mm"], "v_from_bend_mm"),
+        "diameter_mm": _positive_num(hole["diameter_mm"], "diameter_mm"),
+        "slot_axis_along_edge": along_edge,
+    }
+    if (value := hole.get("slot_length_mm")) is not None:
+        result["slot_length_mm"] = _positive_num(value, "slot_length_mm")
+    return result
+
+
+def _sketch_segment_count(value: Any, field: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise TypeError(f"{field} must be an integer")
+    if not 0 <= value <= 2**32 - 1:
+        raise ValueError(f"{field} must fit in an unsigned 32-bit integer")
+    return value
 
 
 def _normalize_entities(entities: Sequence[Mapping[str, Any]] | None) -> list[dict[str, Any]]:
@@ -3053,6 +4716,30 @@ def _normalize_entities(entities: Sequence[Mapping[str, Any]] | None) -> list[di
                 closed=bool(entity.get("closed", False)),
                 construction=bool(entity.get("construction", False)),
             )
+        elif kind in {"ellipse", "spline"}:
+            construction = entity.get("construction", False)
+            _flag(construction, "construction")
+            item = {"kind": kind, "id": entity_id, "construction": construction}
+            if kind == "ellipse":
+                item.update(
+                    center_mm=_vec2(entity["center_mm"]),
+                    rx_mm=_positive_num(entity["rx_mm"], "rx_mm"),
+                    ry_mm=_positive_num(entity["ry_mm"], "ry_mm"),
+                )
+                segment_field = "segments"
+            else:
+                closed = entity.get("closed", False)
+                _flag(closed, "closed")
+                points = entity["control_points_mm"]
+                if isinstance(points, (str, bytes)) or not isinstance(points, Sequence):
+                    raise TypeError("control_points_mm must be a list of 2D points")
+                minimum = 3 if closed else 2
+                if len(points) < minimum:
+                    raise ValueError(f"spline requires at least {minimum} control points")
+                item.update(control_points_mm=[_vec2(point) for point in points], closed=closed)
+                segment_field = "segments_per_span"
+            if (segments := entity.get(segment_field)) is not None:
+                item[segment_field] = _sketch_segment_count(segments, segment_field)
         else:
             raise ValueError(f"unknown sketch entity kind {kind!r}")
         normalized.append(item)
@@ -3074,10 +4761,8 @@ def _normalize_profiles(
         item = profile_loop(
             str(profile.get("id", "")),
             list(profile.get("entity_ids", [])),
-            is_outer=bool(profile.get("is_outer", False)) if "is_outer" in profile else True,
+            is_outer=profile.get("is_outer", False),
         )
-        if "is_outer" in profile and not isinstance(profile["is_outer"], bool):
-            raise TypeError("is_outer must be a bool")
         if item["id"] in seen:
             raise ValueError(f"duplicate sketch profile {item['id']!r}")
         seen.add(item["id"])
@@ -3109,12 +4794,13 @@ def _normalize_constraints(
         if kind == "coincident":
             item["a"] = _point_ref(constraint["a"], known)
             item["b"] = _point_ref(constraint["b"], known)
-        elif kind == "point_on_line":
+        elif kind in {"point_on_line", "point_on_circle"}:
             item["point"] = _point_ref(constraint["point"], known)
-            item["line"] = _known_entity(constraint["line"], known)
+            target = "line" if kind == "point_on_line" else "circle"
+            item[target] = _known_entity(constraint[target], known)
         elif kind in {"horizontal", "vertical"}:
             item["entity"] = _known_entity(constraint["entity"], known)
-        elif kind in {"parallel", "perpendicular", "tangent", "concentric", "equal"}:
+        elif kind in {"parallel", "perpendicular", "tangent", "concentric", "equal", "collinear"}:
             item["a"] = _known_entity(constraint["a"], known)
             item["b"] = _known_entity(constraint["b"], known)
         elif kind == "symmetric":
@@ -3134,6 +4820,12 @@ def _normalize_constraints(
             item["value"] = _sketch_dim(constraint["value"], "angle")
         else:
             raise ValueError(f"unknown sketch constraint kind {kind!r}")
+        if "driven" in constraint:
+            if kind not in {"distance", "radius", "diameter", "angle"}:
+                raise ValueError("driven applies only to dimensional constraints")
+            driven = constraint["driven"]
+            _flag(driven, "driven")
+            item["driven"] = driven
         normalized.append(item)
     return normalized
 
@@ -3266,17 +4958,23 @@ def _next_sketch_spec(spec: Mapping[str, Any], command: Mapping[str, Any]) -> di
     }
 
 
-def _sketch_inputs(spec: Mapping[str, Any]) -> dict[str, Any]:
-    entities = list(spec.get("entities", []))
-    inputs: dict[str, Any] = {}
+def _sketch_ports(spec: Mapping[str, Any]) -> dict[str, Any]:
+    entities = spec.get("entities", [])
+    inputs = _plane_ports(spec["plane"])
     handles = [entity["blob"] for entity in entities if entity.get("kind") == "spline_blob"]
     if handles:
         inputs["blobs"] = {
             "type": "list",
             "value": [{"type": "blob_ref", "value": handle} for handle in handles],
         }
-    inputs["feature_spec"] = {"type": "string", "value": _compact_json(dict(spec))}
     return inputs
+
+
+def _sketch_inputs(spec: Mapping[str, Any]) -> dict[str, Any]:
+    return {
+        **_sketch_ports(spec),
+        "feature_spec": {"type": "string", "value": _compact_json(dict(spec))},
+    }
 
 
 def _tree_mentions_param(value: Any, name: str) -> bool:

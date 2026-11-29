@@ -1,41 +1,152 @@
-"""Persistent NDJSON JSON-RPC client for `cad-cli daemon`."""
+"""Agent configuration and RPC helpers for the shared SDK daemon client."""
 
 from __future__ import annotations
 
-import json
-import subprocess
-from collections.abc import Sequence
-from contextlib import suppress
-from itertools import count
+import sys
+from collections.abc import Mapping, Sequence
+from importlib import import_module
 from pathlib import Path
-from threading import RLock
-from typing import Any
+from types import ModuleType
+from typing import Any, Never
 
 from . import observe
 from .compiler_bridge import discover_cad_cli
 
 
-_RETRYABLE_METHODS = frozenset(
-    {"ping", "check_kcl", "eval_project", "dfm_check", "cadpack_tree", "cadpack_digest"}
-)
-_SHUTDOWN_TIMEOUT_SECONDS = 1.0
+def _load_shared_daemon() -> ModuleType | None:
+    try:
+        return import_module("aicad._daemon")
+    except ModuleNotFoundError as exc:
+        if exc.name not in {"aicad", "aicad._daemon"}:
+            raise
+        parents = Path(__file__).resolve().parents
+        if len(parents) < 5:
+            return None
+        sdk_src = parents[4] / "packages" / "python-sdk" / "src"
+        if not (sdk_src / "aicad" / "_daemon.py").is_file():
+            return None
+        if exc.name == "aicad":
+            sys.path.insert(0, str(sdk_src))
+            try:
+                return import_module("aicad._daemon")
+            finally:
+                sys.path.remove(str(sdk_src))
+        # An older installed SDK may own the aicad package name already. Keep
+        # the shared module under that name without replacing the installed SDK.
+        sdk = sys.modules["aicad"]
+        installed_path = sdk.__path__
+        sdk.__path__ = [*installed_path, str(sdk_src / "aicad")]
+        try:
+            return import_module("aicad._daemon")
+        finally:
+            sdk.__path__ = installed_path
 
 
-class CadDaemonError(RuntimeError):
-    """A daemon transport, protocol, or JSON-RPC error."""
+_shared = _load_shared_daemon()
+if _shared is not None:
+    _SharedDaemonClient = _shared.CadDaemonClient
+    _SharedDaemonPool = _shared.PersistentDaemonPool
+    CadDaemonError = _shared.CadDaemonError
+    DaemonMethodUnsupported = _shared.DaemonMethodUnsupported
+    DaemonProtocolError = _shared.DaemonProtocolError
+    DaemonTimeoutError = _shared.DaemonTimeoutError
+    _DaemonDisconnected = _shared._DaemonDisconnected
+else:
+    # The portable Agent can be shipped without the SDK. Retain the legacy
+    # one-shot CLI path rather than importing a second daemon implementation.
+    class CadDaemonError(RuntimeError):
+        def __init__(self, message: str, *, code: int | None = None, data: Any = None) -> None:
+            super().__init__(message)
+            self.code = code
+            self.data = data
 
-    def __init__(self, message: str, *, code: int | None = None, data: Any = None) -> None:
-        super().__init__(message)
-        self.code = code
-        self.data = data
+    class DaemonMethodUnsupported(CadDaemonError):
+        def __init__(
+            self, message: str, *, method: str | None = None,
+            code: int | None = -32601, data: Any = None,
+        ) -> None:
+            super().__init__(message, code=code, data=data)
+            self.method = method
+
+    class DaemonProtocolError(CadDaemonError):
+        pass
+
+    class DaemonTimeoutError(CadDaemonError, TimeoutError):
+        pass
+
+    class _DaemonDisconnected(CadDaemonError):
+        pass
+
+    class _SharedDaemonClient:
+        _proc = None
+
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            pass
+
+        def __enter__(self) -> _SharedDaemonClient:
+            self.start()
+            return self
+
+        def __exit__(self, *exc_info: object) -> None:
+            self.close()
+
+        def start(self) -> Never:
+            raise CadDaemonError("The aicad SDK with daemon support is not available")
+
+        def close(self) -> None:
+            pass
+
+        def call(
+            self,
+            method: str,
+            params: dict[str, Any] | None = None,
+            *,
+            timeout: float | None = None,
+        ) -> dict[str, Any]:
+            del method, params, timeout
+            return self.start()
+
+    class _SharedDaemonPool:
+        def __init__(self, *, client_factory: Any) -> None:
+            self._factory = client_factory
+
+        def get_or_create(self, cli_bin: str | Path, workspace_root: str | Path) -> CadDaemonClient:
+            return self._factory(workspace_root=Path(workspace_root), cad_cli_bin=Path(cli_bin))
+
+        def is_method_unsupported(self, *args: Any) -> bool:
+            return False
+
+        def mark_method_unsupported(self, *args: Any) -> None:
+            pass
+
+        def size(self) -> int:
+            return 0
+
+        def close_all(self) -> None:
+            pass
 
 
-class _DaemonDisconnected(CadDaemonError):
-    """The transport closed before the request completed."""
+def find_cad_cli(
+    explicit_bin: str | Path | None = None, *, workspace_root: Path | None = None
+) -> Path | None:
+    """Preserve Agent workspace discovery, then use the SDK's standard CLI lookup."""
+    found = discover_cad_cli(explicit_bin, workspace_root)
+    if found is None and _shared is not None:
+        return _shared.find_cad_cli(explicit_bin)
+    return found
 
 
-class CadDaemonClient:
-    """Run sequential requests over a persistent CAD daemon subprocess."""
+def _warn_reconnect(method: str, exc: _DaemonDisconnected) -> None:
+    observe.warn(
+        "daemon_client", "reconnect",
+        f"cad-cli daemon disconnected during {method}; restarting and retrying",
+        code=observe.CODE_DAEMON_RECONNECT,
+        error_type=type(exc).__name__,
+    )
+
+
+class CadDaemonClient(_SharedDaemonClient):
+    """Configure the shared transport with Agent CLI discovery and tracing."""
 
     def __init__(
         self,
@@ -43,86 +154,22 @@ class CadDaemonClient:
         workspace_root: Path | None = None,
         cad_cli_bin: Path | None = None,
         auto_restart: bool = True,
+        timeout: float | None = None,
     ) -> None:
-        self._workspace_root = workspace_root
+        super().__init__(
+            cad_cli_bin,
+            workspace_root,
+            auto_restart=auto_restart,
+            on_reconnect=_warn_reconnect,
+            subprocess_env=observe.subprocess_env,
+            trace_id=observe.current_trace_id,
+            timeout=timeout,
+        )
         self._cad_cli_bin = cad_cli_bin
-        self._auto_restart = auto_restart
-        self._proc: subprocess.Popen[bytes] | None = None
-        self._request_ids = count(1)
-        self._lock = RLock()
 
-    def __enter__(self) -> CadDaemonClient:
-        self.start()
-        return self
+    def _resolve_cli(self) -> Path | None:
+        return find_cad_cli(self._cad_cli_bin)
 
-    def __exit__(self, *exc_info: object) -> None:
-        self.close()
-
-    def start(self) -> None:
-        """Start the daemon if there is no live process."""
-        with self._lock:
-            if self._proc is not None:
-                if self._proc.poll() is None:
-                    return
-                self._stop_process(self._proc)
-
-            binary = discover_cad_cli(self._cad_cli_bin)
-            if binary is None:
-                raise CadDaemonError(
-                    "Could not locate `cad-cli`. Build it with `cargo build -p cad-cli` "
-                    "or set CAD_CLI_BIN."
-                )
-            command = [str(binary), "daemon"]
-            if self._workspace_root is not None:
-                command.extend(["--workspace-root", str(self._workspace_root)])
-            try:
-                self._proc = subprocess.Popen(
-                    command,
-                    stdin=subprocess.PIPE,
-                    stdout=subprocess.PIPE,
-                    env=observe.subprocess_env(),
-                )
-            except OSError as exc:
-                raise CadDaemonError(f"Failed to launch cad-cli daemon ({binary}): {exc}") from exc
-
-    def close(self) -> None:
-        """Request shutdown, then terminate the process if it does not exit promptly."""
-        with self._lock:
-            proc = self._proc
-            if proc is None:
-                return
-            try:
-                if proc.poll() is None:
-                    # The shutdown reply fits in the pipe. Wait on the process so a
-                    # daemon that never replies cannot block us reading stdout.
-                    with suppress(_DaemonDisconnected, subprocess.TimeoutExpired):
-                        self._send_request(proc, "shutdown", None)
-                        proc.wait(timeout=_SHUTDOWN_TIMEOUT_SECONDS)
-            finally:
-                self._stop_process(proc)
-
-    def call(self, method: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
-        """Call a daemon method, retrying known idempotent methods once on disconnect."""
-        can_retry = self._auto_restart and method in _RETRYABLE_METHODS
-        with self._lock:
-            while True:
-                if self._proc is None:
-                    self.start()
-                proc = self._proc
-                assert proc is not None
-                try:
-                    return self._exchange(proc, method, params)
-                except _DaemonDisconnected as exc:
-                    self._stop_process(proc)
-                    if not can_retry:
-                        raise
-                    observe.warn(
-                        "daemon_client", "reconnect",
-                        f"cad-cli daemon disconnected during {method}; restarting and retrying",
-                        code=observe.CODE_DAEMON_RECONNECT,
-                        error_type=type(exc).__name__,
-                    )
-                    can_retry = False
 
     def ping(self) -> dict[str, Any]:
         return self.call("ping")
@@ -179,82 +226,111 @@ class CadDaemonClient:
             },
         )
 
-    def _stop_process(self, proc: subprocess.Popen[bytes]) -> None:
-        self._proc = None
-        try:
-            if proc.poll() is None:
-                with suppress(ProcessLookupError):
-                    proc.terminate()
-                try:
-                    proc.wait(timeout=_SHUTDOWN_TIMEOUT_SECONDS)
-                except subprocess.TimeoutExpired:
-                    with suppress(ProcessLookupError):
-                        proc.kill()
-                    proc.wait()
-        finally:
-            assert proc.stdin is not None and proc.stdout is not None
-            with suppress(OSError):
-                proc.stdin.close()
-            proc.stdout.close()
+    def session_status(self, project_path: str | Path) -> dict[str, Any]:
+        """Return V2 session status for ``project_path`` via the persistent daemon."""
+        return self.call("session_status", {"project_path": str(project_path)})
 
-    def _send_request(
-        self, proc: subprocess.Popen[bytes], method: str, params: dict[str, Any] | None
-    ) -> int:
-        if proc.poll() is not None:
-            raise _DaemonDisconnected(
-                f"cad-cli daemon exited with code {proc.returncode} before {method}"
-            )
-
-        request_id = next(self._request_ids)
-        request = {"jsonrpc": "2.0", "id": request_id, "method": method, "params": params or {}}
-        request["trace_id"] = observe.current_trace_id()
-        line = json.dumps(request, ensure_ascii=False, allow_nan=False).encode("utf-8") + b"\n"
-        assert proc.stdin is not None
-        try:
-            proc.stdin.write(line)
-            proc.stdin.flush()
-        except OSError as exc:
-            raise _DaemonDisconnected(f"Could not send {method} to cad-cli daemon: {exc}") from exc
-        return request_id
-
-    def _exchange(
-        self, proc: subprocess.Popen[bytes], method: str, params: dict[str, Any] | None
+    def api_apply(
+        self,
+        project_path: str | Path,
+        commands: Sequence[Mapping[str, Any]],
+        *,
+        expected_revision: int | None = None,
+        branch: str | None = None,
     ) -> dict[str, Any]:
-        request_id = self._send_request(proc, method, params)
-        assert proc.stdout is not None
-        try:
-            line = proc.stdout.readline()
-        except OSError as exc:
-            raise _DaemonDisconnected(
-                f"Could not read {method} reply from cad-cli daemon: {exc}"
-            ) from exc
-        if not line.endswith(b"\n"):
-            raise _DaemonDisconnected(f"cad-cli daemon closed stdout before completing {method}")
-        try:
-            response = json.loads(line.decode("utf-8"))
-        except (UnicodeError, json.JSONDecodeError) as exc:
-            self._stop_process(proc)
-            raise CadDaemonError(f"Invalid JSON from cad-cli daemon for {method}") from exc
-        if (
-            not isinstance(response, dict)
-            or response.get("jsonrpc") != "2.0"
-            or type(response.get("id")) is not int
-            or response["id"] != request_id
-            or ("result" in response) == ("error" in response)
-        ):
-            self._stop_process(proc)
-            raise CadDaemonError(f"Invalid JSON-RPC response from cad-cli daemon for {method}")
+        """Apply a ``SemanticCommand`` batch atomically via the persistent daemon."""
+        params: dict[str, Any] = {
+            "project_path": str(project_path),
+            "commands": [dict(cmd) for cmd in commands],
+        }
+        if expected_revision is not None:
+            params["expected_revision"] = int(expected_revision)
+        if branch is not None and branch.strip():
+            params["branch"] = branch.strip()
+        return self.call("api_apply", params)
 
-        if "error" in response:
-            error = response["error"]
-            if not isinstance(error, dict) or not isinstance(error.get("message"), str):
-                raise CadDaemonError(f"Invalid JSON-RPC error from cad-cli daemon for {method}")
-            code = error.get("code")
-            raise CadDaemonError(
-                error["message"], code=code if type(code) is int else None, data=error.get("data")
-            )
+    def query_summary(self, project_path: str | Path) -> dict[str, Any]:
+        """Return ``query summary`` for ``project_path`` via the persistent daemon."""
+        return self.call("query_summary", {"project_path": str(project_path)})
 
-        result = response["result"]
-        if not isinstance(result, dict):
-            raise CadDaemonError(f"Expected an object from cad-cli daemon for {method}")
-        return result
+    def query_slice(
+        self,
+        project_path: str | Path,
+        focus_nodes: Sequence[str],
+        *,
+        upstream_depth: int = 1,
+        downstream_depth: int = 1,
+    ) -> dict[str, Any]:
+        """Return a closed neighborhood context slice via the persistent daemon."""
+        return self.call(
+            "query_slice",
+            {
+                "project_path": str(project_path),
+                "focus_nodes": [str(node) for node in focus_nodes],
+                "upstream_depth": int(upstream_depth),
+                "downstream_depth": int(downstream_depth),
+            },
+        )
+
+    def query_explain(self, project_path: str | Path, target: str) -> dict[str, Any]:
+        """Return ``query explain`` for ``target`` via the persistent daemon."""
+        return self.call(
+            "query_explain",
+            {"project_path": str(project_path), "target": str(target)},
+        )
+
+    def verify_project(
+        self,
+        project_path: str | Path,
+        *,
+        profile: str | None = None,
+        branch: str | None = None,
+    ) -> dict[str, Any]:
+        """Run L0-L4 verification on ``project_path`` via the persistent daemon."""
+        params: dict[str, Any] = {"project_path": str(project_path)}
+        if profile is not None and profile.strip():
+            params["profile"] = profile.strip()
+        if branch is not None and branch.strip():
+            params["branch"] = branch.strip()
+        return self.call("verify_project", params)
+
+    def branch_op(
+        self,
+        project_path: str | Path,
+        action: str,
+        *,
+        branch_name: str | None = None,
+        from_branch: str | None = None,
+        purpose: str | None = None,
+        to_seq: int | None = None,
+    ) -> dict[str, Any]:
+        """Execute a lightweight SQLite container branch op via the persistent daemon."""
+        params: dict[str, Any] = {
+            "project_path": str(project_path),
+            "action": str(action),
+        }
+        if branch_name is not None:
+            params["branch_name"] = str(branch_name)
+        if from_branch is not None:
+            params["from_branch"] = str(from_branch)
+        if purpose is not None:
+            params["purpose"] = str(purpose)
+        if to_seq is not None:
+            params["to_seq"] = int(to_seq)
+        return self.call("branch_op", params)
+
+    def batch_verify_branches(
+        self,
+        project_path: str | Path,
+        branches: Sequence[str],
+        *,
+        profile: str | None = None,
+    ) -> dict[str, Any]:
+        """Verify multiple candidate branches in parallel inside the persistent daemon."""
+        params: dict[str, Any] = {
+            "project_path": str(project_path),
+            "branches": [str(branch) for branch in branches],
+        }
+        if profile is not None and profile.strip():
+            params["profile"] = profile.strip()
+        return self.call("batch_verify_branches", params)

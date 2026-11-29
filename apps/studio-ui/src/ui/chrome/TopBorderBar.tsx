@@ -81,8 +81,8 @@ export function TopBorderBar({
 
         <div className="tbb-divider" aria-hidden="true" />
 
-        <label className="tbb-intent-wrap" title="NX 选择意图规则 (Selection Intent)">
-          <span className="tbb-intent-label">意图</span>
+        <label className="tbb-intent-wrap" title="选择点击后的自动连选范围（如单选、相切边或整圈边）">
+          <span className="tbb-intent-label">连选</span>
           <select
             className="tbb-intent-select"
             aria-label="选择意图规则"
@@ -127,23 +127,22 @@ export function TopBorderBar({
         <button
           type="button"
           className={`tbb-ai-pill${selectedCount > 0 ? " is-context" : ""}`}
-          title="在视口内联唤起 AI Point-and-Prompt（自动挂载选中拓扑） (Alt+A)"
+          title="在画面上快速让 AI 修改模型（选中面或边时会自动带上选区） (Alt+A)"
           onClick={onTriggerInlineAi}
         >
           <CadIcon name="sparkles" size={12} />
-          <span>{selectedCount > 0 ? "AI 修改选区" : "AI 快捷指令"}</span>
-          <kbd className="shortcut-kbd">Alt+A</kbd>
+          <span>{selectedCount > 0 ? "AI 修改选区" : "AI 快捷修改"}</span>
         </button>
 
         {hasPreview && (
           <button
             type="button"
             className="tbb-preview-pill"
-            title="存在待审阅的候选分支预览"
+            title="有待确认的 AI 修改效果，点击查看详情"
             onClick={onFocusPreview}
           >
             <CadIcon name="sparkles" size={12} />
-            <span>预览分支: {previewBranch ?? "preview"}</span>
+            <span>待确认修改: {previewBranch ?? "preview"}</span>
           </button>
         )}
       </div>

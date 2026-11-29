@@ -29,10 +29,13 @@ export interface LiveAttachBranchDiff {
 }
 
 export interface LiveAttachPendingReview {
+  readonly project_path?: string;
   readonly branch: string;
   readonly revision: number;
   readonly diff: LiveAttachBranchDiff;
   readonly plan_summary?: string;
+  readonly candidate_kcl?: string;
+  readonly live_sync?: boolean;
 }
 
 export interface LiveAttachEvent {
@@ -67,11 +70,20 @@ export function parseLiveAttachPendingReview(payload: unknown): LiveAttachPendin
   const diff = parseDiff(payload.diff);
   if (!branch || revision === null || !diff) return null;
   const planSummary = readText(payload.plan_summary) ?? readText(payload.explanation);
+  const projectPath = readText(payload.project_path);
+  const candidateKcl =
+    typeof payload.candidate_kcl === "string" && payload.candidate_kcl.trim().length > 0
+      ? payload.candidate_kcl
+      : null;
+  const liveSync = typeof payload.live_sync === "boolean" ? payload.live_sync : undefined;
   return {
+    ...(projectPath ? { project_path: projectPath } : {}),
     branch,
     revision,
     diff,
     ...(planSummary ? { plan_summary: planSummary } : {}),
+    ...(candidateKcl ? { candidate_kcl: candidateKcl } : {}),
+    ...(liveSync !== undefined ? { live_sync: liveSync } : {}),
   };
 }
 
@@ -79,9 +91,14 @@ export function parseLiveAttachPendingReview(payload: unknown): LiveAttachPendin
 export function changePreviewFromPendingReview(review: LiveAttachPendingReview): ChangePreviewInput {
   const diff = review.diff;
   const base = diff.base || "main";
+  const defaultSummary = review.live_sync === true
+    ? `外部 AI 实时同步预览 ${review.branch}（修订 ${review.revision}）`
+    : `相对 ${base} 审阅 ${review.branch}（修订 ${review.revision}）`;
   return {
     previewBranch: review.branch,
-    planSummary: review.plan_summary ?? `相对 ${base} 审阅 ${review.branch}（修订 ${review.revision}）`,
+    ...(review.project_path ? { projectPath: review.project_path } : {}),
+    ...(review.candidate_kcl ? { candidateSource: review.candidate_kcl } : {}),
+    planSummary: review.plan_summary ?? defaultSummary,
     parameterDiffs: parameterDiffsOf(diff),
     featureDiffs: featureDiffsOf(diff),
     volumeDeltaMm3: diff.volume_mm3.after - diff.volume_mm3.before,

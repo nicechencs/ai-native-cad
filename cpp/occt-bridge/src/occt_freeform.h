@@ -14,7 +14,7 @@ namespace occt_freeform {
 template <typename Build>
 uint64_t run(const BridgeError& error, Build build) {
     try {
-        std::lock_guard<std::mutex> lock(g_occt_mutex);
+        ActiveOcctOpGuard op_guard;
         const auto result = build();
         if (g_last_error.status_code != OCCT_OK) return result;
         return error.handle_result(result, "OCCT did not produce a valid shape");
@@ -23,7 +23,9 @@ uint64_t run(const BridgeError& error, Build build) {
     }
 }
 
-inline uint64_t store_result(const TopoDS_Shape& shape, bool require_solid) {
+inline uint64_t store_result(const TopoDS_Shape& shape, bool require_solid,
+                             const ShapeRecord* parent = nullptr,
+                             const Handle(BRepTools_History)& history = {}) {
     if (shape.IsNull()) {
         return 0;
     }
@@ -35,7 +37,7 @@ inline uint64_t store_result(const TopoDS_Shape& shape, bool require_solid) {
     } else if (!BRepCheck_Analyzer(shape).IsValid()) {
         return 0;
     }
-    return store_shape(shape);
+    return parent ? store_with_history(*parent, shape, history) : store_shape(shape);
 }
 
 } // namespace occt_freeform

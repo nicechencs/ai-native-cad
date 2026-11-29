@@ -2,7 +2,7 @@
 
 use std::fmt::Write;
 
-use crate::{ContourLoop, SliceLayer, SliceStack, SlicerError};
+use crate::{ContourLoop, SliceConfig, SliceLayer, SliceStack, SlicerError};
 
 const VERSION: u32 = 200;
 
@@ -19,14 +19,14 @@ pub struct CliSummary {
     pub layer_polyline_counts: Vec<usize>,
 }
 
-/// Exports a contour stack as CLI v2.0 ASCII. Geometry coordinates are
-/// expressed in units of `units_mm`, and the bounding box is in millimeters.
-pub fn export_cli_ascii(stack: &SliceStack, units_mm: f64) -> Result<String, SlicerError> {
+pub(crate) fn validate_cli_bounds(
+    config: &SliceConfig,
+    units_mm: f64,
+) -> Result<(String, Vec<String>, f64), SlicerError> {
     let (units, scale) = decimal(units_mm)
         .filter(|(_, scale)| *scale > 0.0)
         .ok_or(SlicerError::InvalidUnits)?;
 
-    let config = &stack.config;
     let mut dimensions = Vec::with_capacity(6);
     let mut bounds = [0.0; 6];
     for (index, value) in config
@@ -46,6 +46,13 @@ pub fn export_cli_ascii(stack: &SliceStack, units_mm: f64) -> Result<String, Sli
             "CLI bounding box must have positive extents",
         ));
     }
+    Ok((units, dimensions, scale))
+}
+
+/// Exports a contour stack as CLI v2.0 ASCII. Geometry coordinates are
+/// expressed in units of `units_mm`, and the bounding box is in millimeters.
+pub fn export_cli_ascii(stack: &SliceStack, units_mm: f64) -> Result<String, SlicerError> {
+    let (units, dimensions, scale) = validate_cli_bounds(&stack.config, units_mm)?;
     let layer_count = i32::try_from(stack.layers.len())
         .map_err(|_| SlicerError::InvalidConfig("too many CLI layers"))?;
 

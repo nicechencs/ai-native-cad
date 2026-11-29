@@ -25,44 +25,32 @@
  */
 import { applyAicadGraphPatch, type ProjectPatchResult } from "./projectClient.ts";
 import type { GraphPatch } from "../types/graphIr.ts";
+import type {
+  HlodLevel,
+  PrototypeChunkMap,
+  PrototypeHlodChunkIds,
+  TreePageSlice,
+  VirtualTreeNode,
+} from "../../../../packages/workbench-shared/src/projectTypes.ts";
+import {
+  HLOD_LEVELS,
+  HLOD_SECTION_KIND,
+} from "../../../../packages/workbench-shared/src/projectTypes.ts";
 import { TRACE_HEADER, createTraceId, readTraceId, withTraceHeader } from "../utils/trace.ts";
 
-export type { GraphPatch, ProjectPatchResult };
-
-/** Mesh detail stored in a `.cadpack` HLOD section. `hlod2` is the coarse first paint. */
-export type HlodLevel = "hlod0" | "hlod1" | "hlod2";
-
-export const HLOD_LEVELS: readonly HlodLevel[] = ["hlod0", "hlod1", "hlod2"];
-
-/** Section directory names from the `.cadpack` layout. */
-export const HLOD_SECTION_KIND: Readonly<Record<HlodLevel, string>> = {
-  hlod0: "SEC_MESH_HLOD0",
-  hlod1: "SEC_MESH_HLOD1",
-  hlod2: "SEC_MESH_HLOD2",
+export { HLOD_LEVELS, HLOD_SECTION_KIND };
+export type {
+  GraphPatch,
+  HlodLevel,
+  ProjectPatchResult,
+  PrototypeChunkMap,
+  PrototypeHlodChunkIds,
+  TreePageSlice,
+  VirtualTreeNode,
 };
 
 export function isHlodLevel(value: string): value is HlodLevel {
   return HLOD_LEVELS.some((level) => level === value);
-}
-
-/** One row of the virtual assembly tree. The full tree stays on the host. */
-export interface VirtualTreeNode {
-  readonly instance_id: number;
-  readonly parent_id: number | null;
-  readonly prototype_id: number;
-  readonly name: string;
-  readonly part_number: string;
-  readonly bbox_min_mm: readonly [number, number, number];
-  readonly bbox_max_mm: readonly [number, number, number];
-  readonly frozen_lightweight: boolean;
-}
-
-/** A window of tree rows. `total_count` is the whole tree, not this page. */
-export interface TreePageSlice {
-  readonly offset: number;
-  readonly limit: number;
-  readonly total_count: number;
-  readonly nodes: readonly VirtualTreeNode[];
 }
 
 /**
@@ -555,16 +543,44 @@ function requirePatch(patch: GraphPatch): GraphPatch {
   return patch;
 }
 
+function parsePrototypeChunksMap(
+  raw: unknown,
+  status: number,
+  payload: unknown,
+): PrototypeChunkMap | undefined {
+  if (raw === undefined || raw === null) return undefined;
+  const record = requireRecord(raw, "prototype_chunks", status);
+  const out: Record<string, PrototypeHlodChunkIds> = {};
+  for (const [protoKey, value] of Object.entries(record)) {
+    if (!/^(?:0|[1-9]\d{0,15})$/.test(protoKey)) {
+      throw new CadSessionTransportError(`Invalid prototype_chunks key '${protoKey}'`, status, payload);
+    }
+    const entry = requireRecord(value, `prototype_chunks[${protoKey}]`, status);
+    const normalized: { hlod0?: number; hlod1?: number; hlod2?: number } = {};
+    for (const level of HLOD_LEVELS) {
+      if (entry[level] !== undefined && entry[level] !== null) {
+        normalized[level] = requireCount(entry, level, status, payload);
+      }
+    }
+    if (Object.keys(normalized).length > 0) {
+      out[protoKey] = normalized;
+    }
+  }
+  return Object.keys(out).length > 0 ? out : undefined;
+}
+
 function parseTreePageSlice(payload: unknown, status: number): TreePageSlice {
   const record = requireRecord(payload, "Tree page", status);
   const nodes = record.nodes;
   if (!Array.isArray(nodes)) {
     throw new CadSessionTransportError("Tree page is missing nodes", status, payload);
   }
+  const prototypeChunks = parsePrototypeChunksMap(record.prototype_chunks, status, payload);
   return {
     offset: requireCount(record, "offset", status, payload),
     limit: requireCount(record, "limit", status, payload),
     total_count: requireCount(record, "total_count", status, payload),
+    ...(prototypeChunks ? { prototype_chunks: prototypeChunks } : {}),
     nodes: nodes.map((node) => parseTreeNode(node, status, payload)),
   };
 }
@@ -580,6 +596,16 @@ function parseTreeNode(payload: unknown, status: number, page: unknown): Virtual
     bbox_min_mm: parseVec3(record.bbox_min_mm, "bbox_min_mm", status, page),
     bbox_max_mm: parseVec3(record.bbox_max_mm, "bbox_max_mm", status, page),
     frozen_lightweight: requireBoolean(record, "frozen_lightweight", status, page),
+    ...(record.origin_mm !== undefined ? { origin_mm: parseVec3(record.origin_mm, "origin_mm", status, page) } : {}),
+    ...(record.rotation_deg !== undefined
+      ? { rotation_deg: parseVec3(record.rotation_deg, "rotation_deg", status, page) }
+      : {}),
+    ...(typeof record.placeholder_envelope === "boolean"
+      ? { placeholder_envelope: record.placeholder_envelope }
+      : {}),
+    ...(typeof record.placeholder_note === "string" && record.placeholder_note.trim() !== ""
+      ? { placeholder_note: record.placeholder_note }
+      : {}),
   };
 }
 

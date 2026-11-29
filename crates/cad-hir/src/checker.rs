@@ -835,14 +835,14 @@ impl Checker {
         let selector_is_piped = piped_input.is_some() && selector_receiver.is_some();
         let mut checked_args = self.lower_call_args(args, selector_is_piped);
 
-        // Check Phase 2 graceful degradation
+        // Check experimental operator graceful degradation
         let mut is_phase2_fallback = false;
         if callee_name == "implicit::smooth_union" {
             is_phase2_fallback = true;
             self.emit(
                 "I_PHASE2_IMPLICIT_FALLBACK",
                 Severity::Info,
-                "Phase 2 operator `implicit::smooth_union` lowered to MVP exact B-Rep `boolean::union` fallback",
+                "Operator `implicit::smooth_union` lowered to exact B-Rep `boolean::union` fallback",
                 span,
             );
         } else if callee_name == "field::stress_driven" {
@@ -850,7 +850,7 @@ impl Checker {
             self.emit(
                 "I_PHASE2_FIELD_FALLBACK",
                 Severity::Info,
-                "Phase 2 operator `field::stress_driven` lowered to nominal scalar blend radius",
+                "Operator `field::stress_driven` lowered to nominal scalar blend radius",
                 span,
             );
         }

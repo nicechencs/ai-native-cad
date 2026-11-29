@@ -98,14 +98,17 @@ export function classifyStepImport(source: string): PlainStepImport {
   return { kind: "plain", partName: match[1], assetPath };
 }
 
+export const BROWSER_STEP_MODELING_BLOCKED_MESSAGE =
+  "工作台服务未连接。浏览器不会把原始 STEP 显示成已经做过孔编辑或其他建模的结果。";
+
 export function browserStepBlockedMessage(source: string): string | null {
   const parsed = classifyStepImport(source);
   if (parsed.kind === "none") return null;
   if (parsed.kind === "unsupported") {
-    return "工作台服务未连接。浏览器不会把原始 STEP 显示成已经做过孔编辑或其他建模的结果。";
+    return BROWSER_STEP_MODELING_BLOCKED_MESSAGE;
   }
   if (!browserStepFile(parsed.assetPath)) {
-    return "工作台服务未连接，而且这个页面里没有该 STEP 文件。请在资产页重新选择文件。";
+    return "工作台服务未连接，而且这个页面里没有该 STEP 文件。请在「导入 3D 模型」弹窗中重新选择文件。";
   }
   return null;
 }

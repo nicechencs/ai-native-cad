@@ -8,6 +8,7 @@ license.workspace = true
 wgpu-compute = ["dep:wgpu", "dep:bytemuck", "dep:pollster"]
 
 [dependencies]
+cad-math.workspace = true
 cad-observe.workspace = true
 serde.workspace = true
 serde_json.workspace = true

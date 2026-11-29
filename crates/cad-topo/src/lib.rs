@@ -17,8 +17,8 @@ pub mod resolver;
 pub mod spatial_query;
 
 pub use evolution::{
-    EvolutionOptions, EvolutionTolerances, FreshSlotStyle, LineageParent, TopologySample,
-    propagate_lineage,
+    EvolutionOptions, EvolutionTolerances, FreshSlotStyle, KernelHistoryMapping, LineageParent,
+    ParentEntityRef, TopologySample, propagate_lineage, propagate_lineage_with_history,
 };
 pub use fingerprint::{
     CurveClass, EntityKind, GeometricFingerprint, MatchTolerances, SurfaceClass,

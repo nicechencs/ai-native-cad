@@ -3,7 +3,12 @@
 //! `rotation_deg` is `[rx, ry, rz]` in degrees. The rotation matrix is the
 //! ZYX Tait-Bryan product `Rz(rz) * Ry(ry) * Rx(rx)`.
 
+use cad_math::{Mat3, Mat4, norm_sq3};
 use serde::{Deserialize, Serialize};
+
+pub(crate) use cad_math::{
+    add3 as add, cross3 as cross, dot3 as dot, finite3, scale3 as scale, sub3 as sub,
+};
 
 /// Rigid transform of one assembly component, in millimetres and degrees.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -23,34 +28,34 @@ impl RigidPose {
         }
     }
 
+    /// Construct a pose from a row-major, proper orthonormal rotation matrix.
+    /// At gimbal lock, the equivalent Euler representation uses zero roll.
+    pub fn from_matrix(translation_mm: [f64; 3], rot: [[f64; 3]; 3]) -> Self {
+        Self {
+            translation_mm,
+            rotation_deg: mat3_to_zyx_deg(rot),
+        }
+    }
+
     /// `Rz(rz) * Ry(ry) * Rx(rx)`, row-major.
     ///
     /// Column `i` is the image of the corresponding local basis vector.
     pub fn rotation_matrix(&self) -> [[f64; 3]; 3] {
-        let (sx, cx) = self.rotation_deg[0].to_radians().sin_cos();
-        let (sy, cy) = self.rotation_deg[1].to_radians().sin_cos();
-        let (sz, cz) = self.rotation_deg[2].to_radians().sin_cos();
-        [
-            [cz * cy, cz * sy * sx - sz * cx, cz * sy * cx + sz * sx],
-            [sz * cy, sz * sy * sx + cz * cx, sz * sy * cx - cz * sx],
-            [-sy, cy * sx, cy * cx],
-        ]
+        Mat3::from_euler_zyx_deg(self.rotation_deg).m
     }
 
     /// Map a point from the component frame into the assembly frame.
     pub fn transform_point(&self, local: [f64; 3]) -> [f64; 3] {
-        let rotated = self.transform_dir(local);
-        add(rotated, self.translation_mm)
+        Mat4::from_rotation_translation(
+            Mat3::from_rows(self.rotation_matrix()),
+            self.translation_mm,
+        )
+        .transform_point(local)
     }
 
     /// Map a free vector by the rotation only. Length is preserved.
     pub fn transform_dir(&self, local: [f64; 3]) -> [f64; 3] {
-        let r = self.rotation_matrix();
-        [
-            r[0][0] * local[0] + r[0][1] * local[1] + r[0][2] * local[2],
-            r[1][0] * local[0] + r[1][1] * local[1] + r[1][2] * local[2],
-            r[2][0] * local[0] + r[2][1] * local[1] + r[2][2] * local[2],
-        ]
+        Mat3::from_rows(self.rotation_matrix()).mul_vec(local)
     }
 }
 
@@ -72,32 +77,34 @@ pub struct AssemblyComponent {
     pub grounded: bool,
 }
 
-pub(crate) fn add(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
-    [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
+/// Rodrigues' formula for an assembly-frame rotation vector in radians.
+pub(crate) fn so3_exp(omega_rad: [f64; 3]) -> [[f64; 3]; 3] {
+    Mat3::so3_exp(omega_rad).m
 }
 
-pub(crate) fn sub(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
-    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+pub(crate) fn mat3_mul(a: [[f64; 3]; 3], b: [[f64; 3]; 3]) -> [[f64; 3]; 3] {
+    Mat3::from_rows(a).mul_mat(Mat3::from_rows(b)).m
 }
 
-pub(crate) fn scale(a: [f64; 3], s: f64) -> [f64; 3] {
-    [a[0] * s, a[1] * s, a[2] * s]
+/// Correct roundoff in a near-rotation using its first two columns.
+pub(crate) fn orthonormalize_mat3(m: [[f64; 3]; 3]) -> [[f64; 3]; 3] {
+    let mat = Mat3::from_rows(m);
+    if let Ok(rot) = mat.orthonormalize() {
+        return rot.m;
+    }
+    // Preserve the solver's near-zero fallback for degenerate inputs.
+    let [x, y, _] = mat.transpose().m;
+    let x = unit(x);
+    let z = unit(cross(x, y));
+    Mat3::from_cols([x, cross(z, x), z]).m
 }
 
-pub(crate) fn dot(a: [f64; 3], b: [f64; 3]) -> f64 {
-    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
-}
-
-pub(crate) fn cross(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
-    [
-        a[1] * b[2] - a[2] * b[1],
-        a[2] * b[0] - a[0] * b[2],
-        a[0] * b[1] - a[1] * b[0],
-    ]
+pub(crate) fn mat3_to_zyx_deg(r: [[f64; 3]; 3]) -> [f64; 3] {
+    Mat3::from_rows(r).to_euler_zyx_deg()
 }
 
 pub(crate) fn length(a: [f64; 3]) -> f64 {
-    dot(a, a).sqrt()
+    norm_sq3(a).sqrt()
 }
 
 /// Unit vector. A near-zero input returns zero so callers can detect it.
@@ -108,8 +115,4 @@ pub(crate) fn unit(a: [f64; 3]) -> [f64; 3] {
     } else {
         scale(a, 1.0 / len)
     }
-}
-
-pub(crate) fn finite3(a: [f64; 3]) -> bool {
-    a.iter().all(|v| v.is_finite())
 }

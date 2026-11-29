@@ -1,13 +1,17 @@
 //! Node-level deterministic Merkle hashing for geometry cache keys and branch reuse.
 
-use std::{collections::BTreeMap, fmt::Write};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fmt::Write,
+};
 
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 
 use crate::{
-    BlobKind, CanonicalGraph, ExternalRefDef, ExternalRefId, FEATURE_SPEC_PORT, IrError, IrType,
-    IrValue, NodeId, NodeKind, PayloadPolicy, Quantity, UnitSystem, validate_graph, wire,
+    BlobKind, CanonicalGraph, ExternalRefDef, ExternalRefId, FEATURE_SPEC_PORT, IrError, IrNode,
+    IrType, IrValue, NodeId, NodeKind, PayloadPolicy, Quantity, UnitSystem,
+    formula::collect_formula_dependencies, validate_graph, wire,
 };
 
 const NODE_MERKLE_DOMAIN: &str = "cad-ir:node-merkle:v1";
@@ -21,68 +25,242 @@ pub fn compute_node_merkle_hashes(
     let mut hashes = BTreeMap::new();
 
     for node_id in order {
-        let node = &graph.nodes[&node_id.0];
-        let parameter = match &node.kind {
-            NodeKind::ParameterRef { param_id } => {
-                let def = &graph.parameters[&param_id.0];
-                Some(ParameterMerklePayload {
-                    ir_type: def.ir_type,
-                    value: MerkleValue::from_ir_value(graph, &def.value, &hashes),
-                    formula: def.formula.as_deref(),
-                })
-            }
-            _ => None,
-        };
+        let hash = compute_node_hash(graph, &graph.nodes[&node_id.0], &hashes)?;
+        hashes.insert(node_id, hash);
+    }
+    Ok(hashes)
+}
 
-        let mut bound_parameters = BTreeMap::new();
-        if node.inputs.contains_key(FEATURE_SPEC_PORT) {
-            let spec = node.try_feature_spec()?;
-            for param_id in spec.referenced_params() {
-                if let Some(def) = graph.parameters.get(&param_id.0) {
-                    bound_parameters.insert(
-                        param_id.0,
-                        ParameterMerklePayload {
-                            ir_type: def.ir_type,
-                            value: MerkleValue::from_ir_value(graph, &def.value, &hashes),
-                            formula: def.formula.as_deref(),
-                        },
-                    );
-                }
-            }
+/// Reuse previous hashes for clean nodes and recompute the downstream closure of
+/// dirty seeds and nodes with missing hashes. Seeds may name nodes, parameters,
+/// blob handles, or external references. A seeded parameter-ref node also marks
+/// its parameter dirty so formula and feature consumers are reached.
+///
+/// The caller must seed all changed inputs. Evaluate parameter formulas before
+/// calling if the graph should use updated formula values, just as for full hashing.
+pub fn compute_dirty_node_merkle_hashes(
+    graph: &CanonicalGraph,
+    previous_hashes: &BTreeMap<NodeId, String>,
+    dirty_seeds: &BTreeSet<NodeId>,
+) -> Result<(BTreeMap<NodeId, String>, BTreeSet<NodeId>), IrError> {
+    use Dependency::{Blob, External, Node, Parameter};
+
+    let order = validate_graph(graph)?;
+    let mut downstream = BTreeMap::<Dependency<'_>, Vec<Dependency<'_>>>::new();
+    let mut pending = Vec::new();
+    for seed in dirty_seeds {
+        let id = seed.0.as_str();
+        pending.extend([Node(id), Parameter(id), Blob(id), External(id)]);
+        if let Some(node) = graph.nodes.get(id)
+            && let NodeKind::ParameterRef { param_id } = &node.kind
+        {
+            pending.push(Parameter(&param_id.0));
         }
-
-        let inputs: BTreeMap<&str, MerkleValue<'_>> = node
-            .inputs
-            .iter()
-            .map(|(port, value)| {
-                (
-                    port.as_str(),
-                    MerkleValue::from_ir_value(graph, value, &hashes),
-                )
-            })
-            .collect();
-
-        let payload = NodeMerklePayload {
-            domain: NODE_MERKLE_DOMAIN,
-            units: &graph.units,
-            kind: &node.kind,
-            output_type: node.output_type,
-            kernel_op_version: &node.kernel_op_version,
-            parameter,
-            bound_parameters,
-            inputs,
-        };
-
-        let bytes = serde_json::to_vec(&payload)?;
-        let digest = Sha256::digest(&bytes);
-        let mut hex = String::with_capacity(64);
-        for byte in digest {
-            let _ = write!(&mut hex, "{byte:02x}");
-        }
-        hashes.insert(node_id, hex);
     }
 
-    Ok(hashes)
+    for def in graph.external_refs.values() {
+        for value in def.overrides.values() {
+            add_value_edges(&mut downstream, value, External(&def.ref_id.0));
+        }
+    }
+    for def in graph.parameters.values() {
+        let consumer = Parameter(&def.name.0);
+        add_value_edges(&mut downstream, &def.value, consumer);
+        if let Some(formula) = &def.formula {
+            for dep in collect_formula_dependencies(&def.name, formula)? {
+                let name = &graph.parameters[&dep.0].name.0;
+                downstream
+                    .entry(Parameter(name))
+                    .or_default()
+                    .push(consumer);
+            }
+        }
+    }
+    for node in graph.nodes.values() {
+        let consumer = Node(&node.id.0);
+        if !previous_hashes.contains_key(&node.id) {
+            pending.push(consumer);
+        }
+        if let NodeKind::ParameterRef { param_id } = &node.kind {
+            downstream
+                .entry(Parameter(&param_id.0))
+                .or_default()
+                .push(consumer);
+        }
+        for value in node.inputs.values() {
+            add_value_edges(&mut downstream, value, consumer);
+        }
+        if node.inputs.contains_key(FEATURE_SPEC_PORT) {
+            let spec = node.try_feature_spec()?;
+            for id in spec.referenced_params() {
+                let name = &graph.parameters[&id.0].name.0;
+                downstream
+                    .entry(Parameter(name))
+                    .or_default()
+                    .push(consumer);
+            }
+            // Typed specs can retain references even when their canonical ports were edited.
+            let canonical = IrNode::from_feature_spec(node.id.clone(), &node.name, spec)?;
+            for value in canonical.inputs.values() {
+                add_spec_edges(graph, &mut downstream, value, consumer);
+            }
+        }
+    }
+
+    let mut dirty = BTreeSet::new();
+    while let Some(dependency) = pending.pop() {
+        if dirty.insert(dependency)
+            && let Some(consumers) = downstream.get(&dependency)
+        {
+            pending.extend(consumers.iter().copied());
+        }
+    }
+
+    let mut hashes = BTreeMap::new();
+    let mut recomputed = BTreeSet::new();
+    for id in order {
+        let hash = if dirty.contains(&Node(&id.0)) {
+            let hash = compute_node_hash(graph, &graph.nodes[&id.0], &hashes)?;
+            recomputed.insert(id.clone());
+            hash
+        } else {
+            previous_hashes[&id].clone()
+        };
+        hashes.insert(id, hash);
+    }
+    Ok((hashes, recomputed))
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Dependency<'a> {
+    Node(&'a str),
+    Parameter(&'a str),
+    Blob(&'a str),
+    External(&'a str),
+}
+
+fn visit_value_dependencies<'a>(value: &'a IrValue, visit: &mut impl FnMut(Dependency<'a>)) {
+    match value {
+        IrValue::NodeRef { node_id, .. } => visit(Dependency::Node(&node_id.0)),
+        IrValue::BlobRef(handle) => visit(Dependency::Blob(&handle.0)),
+        IrValue::ExternalRef(id) => visit(Dependency::External(&id.0)),
+        IrValue::List(items) => {
+            for item in items {
+                visit_value_dependencies(item, visit);
+            }
+        }
+        IrValue::Map(entries) => {
+            for item in entries.values() {
+                visit_value_dependencies(item, visit);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn add_value_edges<'a>(
+    downstream: &mut BTreeMap<Dependency<'a>, Vec<Dependency<'a>>>,
+    value: &'a IrValue,
+    consumer: Dependency<'a>,
+) {
+    visit_value_dependencies(value, &mut |dep| {
+        downstream.entry(dep).or_default().push(consumer)
+    });
+}
+
+fn add_spec_edges<'a>(
+    graph: &'a CanonicalGraph,
+    downstream: &mut BTreeMap<Dependency<'a>, Vec<Dependency<'a>>>,
+    value: &IrValue,
+    consumer: Dependency<'a>,
+) {
+    visit_value_dependencies(value, &mut |dep| {
+        let source = match dep {
+            Dependency::Node(id) => graph
+                .nodes
+                .get_key_value(id)
+                .map(|(key, _)| Dependency::Node(key)),
+            Dependency::Blob(id) => graph
+                .blobs
+                .get_key_value(id)
+                .map(|(key, _)| Dependency::Blob(key)),
+            Dependency::External(id) => graph
+                .external_refs
+                .get_key_value(id)
+                .map(|(key, _)| Dependency::External(key)),
+            Dependency::Parameter(_) => {
+                unreachable!("IR values do not contain parameter references")
+            }
+        };
+        if let Some(source) = source {
+            downstream.entry(source).or_default().push(consumer);
+        }
+    });
+}
+
+fn compute_node_hash(
+    graph: &CanonicalGraph,
+    node: &IrNode,
+    hashes: &BTreeMap<NodeId, String>,
+) -> Result<String, IrError> {
+    let parameter = match &node.kind {
+        NodeKind::ParameterRef { param_id } => {
+            let def = &graph.parameters[&param_id.0];
+            Some(ParameterMerklePayload {
+                ir_type: def.ir_type,
+                value: MerkleValue::from_ir_value(graph, &def.value, hashes),
+                formula: def.formula.as_deref(),
+            })
+        }
+        _ => None,
+    };
+
+    let mut bound_parameters = BTreeMap::new();
+    if node.inputs.contains_key(FEATURE_SPEC_PORT) {
+        let spec = node.try_feature_spec()?;
+        for param_id in spec.referenced_params() {
+            if let Some(def) = graph.parameters.get(&param_id.0) {
+                bound_parameters.insert(
+                    param_id.0,
+                    ParameterMerklePayload {
+                        ir_type: def.ir_type,
+                        value: MerkleValue::from_ir_value(graph, &def.value, hashes),
+                        formula: def.formula.as_deref(),
+                    },
+                );
+            }
+        }
+    }
+
+    let inputs: BTreeMap<&str, MerkleValue<'_>> = node
+        .inputs
+        .iter()
+        .map(|(port, value)| {
+            (
+                port.as_str(),
+                MerkleValue::from_ir_value(graph, value, hashes),
+            )
+        })
+        .collect();
+
+    let payload = NodeMerklePayload {
+        domain: NODE_MERKLE_DOMAIN,
+        units: &graph.units,
+        kind: &node.kind,
+        output_type: node.output_type,
+        kernel_op_version: &node.kernel_op_version,
+        parameter,
+        bound_parameters,
+        inputs,
+    };
+
+    let bytes = serde_json::to_vec(&payload)?;
+    let digest = Sha256::digest(&bytes);
+    let mut hex = String::with_capacity(64);
+    for byte in digest {
+        let _ = write!(&mut hex, "{byte:02x}");
+    }
+    Ok(hex)
 }
 
 #[derive(Serialize)]

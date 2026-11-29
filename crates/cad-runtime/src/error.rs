@@ -34,9 +34,13 @@ pub enum RuntimeError {
     #[error("E_NOTHING_TO_UNDO")]
     NothingToUndo,
 
-    /// A new edit, or a fresh session, cleared the redo stack.
+    /// The branch has no persisted redo entry to re-apply.
     #[error("E_NOTHING_TO_REDO")]
     NothingToRedo,
+
+    /// Caller lacks host authorization for the requested live-attached mutation.
+    #[error("E403_UNAUTHORIZED: {0}")]
+    Unauthorized(String),
 
     /// The branch name is not in the container.
     #[error("E_UNKNOWN_BRANCH: {0}")]
@@ -105,6 +109,7 @@ impl RuntimeError {
             Self::Cancelled => "E_CANCELLED",
             Self::NothingToUndo => "E_NOTHING_TO_UNDO",
             Self::NothingToRedo => "E_NOTHING_TO_REDO",
+            Self::Unauthorized(_) => "E403_UNAUTHORIZED",
             Self::UnknownBranch(_) => "E_UNKNOWN_BRANCH",
             Self::BranchExists(_) => "E_BRANCH_EXISTS",
             Self::ProtectedBranch(_) => "E_PROTECTED_BRANCH",
@@ -128,7 +133,128 @@ impl From<ContainerError> for RuntimeError {
             ContainerError::UnknownBranch(name) => Self::UnknownBranch(name),
             ContainerError::DuplicateBranch(name) => Self::BranchExists(name),
             ContainerError::CannotDeleteActiveBranch(name) => Self::ProtectedBranch(name),
+            ContainerError::RevisionConflict { expected, actual } => Self::RevisionConflict {
+                expected,
+                actual,
+                latest_summary: format!("revision {actual}"),
+            },
+            ContainerError::NothingToUndo(_) => Self::NothingToUndo,
+            ContainerError::NothingToRedo(_) => Self::NothingToRedo,
             other => Self::Container(other),
         }
+    }
+}
+
+pub(crate) fn log_runtime_error(
+    component: &'static str,
+    operation: &'static str,
+    path: Option<&std::path::Path>,
+    duration_ms: u64,
+    err: &RuntimeError,
+) {
+    let diagnostic_code = err.code();
+    let error_type = match err {
+        RuntimeError::RevisionConflict { .. } => "RevisionConflict",
+        RuntimeError::PathEscape { .. } => "PathEscape",
+        RuntimeError::Cancelled => "Cancelled",
+        RuntimeError::NothingToUndo => "NothingToUndo",
+        RuntimeError::NothingToRedo => "NothingToRedo",
+        RuntimeError::Unauthorized(_) => "Unauthorized",
+        RuntimeError::UnknownBranch(_) => "UnknownBranch",
+        RuntimeError::BranchExists(_) => "BranchExists",
+        RuntimeError::ProtectedBranch(_) => "ProtectedBranch",
+        RuntimeError::PreviewDiverged { .. } => "PreviewDiverged",
+        RuntimeError::PersistMismatch => "PersistMismatch",
+        RuntimeError::Invalid(_) => "InvalidArgument",
+        RuntimeError::ValidationFailed(_) => "ValidationFailed",
+        RuntimeError::Semantic(_) => "SemanticError",
+        RuntimeError::Kcl(_) => "KclParseError",
+        RuntimeError::Container(_) => "ContainerError",
+        RuntimeError::Eval(_) => "EvalError",
+        RuntimeError::Discovery(_) => "DiscoveryError",
+        RuntimeError::Io(_) => "IoError",
+    };
+    let is_io = matches!(
+        err,
+        RuntimeError::Io(_)
+            | RuntimeError::Discovery(_)
+            | RuntimeError::Container(ContainerError::Io(_) | ContainerError::Sqlite(_))
+    );
+    let is_warn = matches!(
+        err,
+        RuntimeError::RevisionConflict { .. }
+            | RuntimeError::PathEscape { .. }
+            | RuntimeError::Cancelled
+            | RuntimeError::NothingToUndo
+            | RuntimeError::NothingToRedo
+            | RuntimeError::Unauthorized(_)
+            | RuntimeError::UnknownBranch(_)
+            | RuntimeError::BranchExists(_)
+            | RuntimeError::ProtectedBranch(_)
+            | RuntimeError::PreviewDiverged { .. }
+            | RuntimeError::Invalid(_)
+            | RuntimeError::ValidationFailed(_)
+            | RuntimeError::Semantic(_)
+            | RuntimeError::Kcl(_)
+    );
+    let safe_msg = cad_observe::sanitize_message(&err.to_string());
+    let safe_path = path
+        .map(|p| p.display().to_string())
+        .unwrap_or_default();
+
+    match (is_warn, is_io, path.is_some()) {
+        (true, _, true) => cad_observe::tracing::warn!(
+            component,
+            operation,
+            diagnostic_code,
+            error_type,
+            path = %safe_path,
+            duration_ms,
+            "{safe_msg}"
+        ),
+        (true, _, false) => cad_observe::tracing::warn!(
+            component,
+            operation,
+            diagnostic_code,
+            error_type,
+            duration_ms,
+            "{safe_msg}"
+        ),
+        (false, true, true) => cad_observe::tracing::error!(
+            component,
+            operation,
+            code = cad_observe::codes::R016_IO_ERROR,
+            diagnostic_code,
+            error_type,
+            path = %safe_path,
+            duration_ms,
+            "{safe_msg}"
+        ),
+        (false, true, false) => cad_observe::tracing::error!(
+            component,
+            operation,
+            code = cad_observe::codes::R016_IO_ERROR,
+            diagnostic_code,
+            error_type,
+            duration_ms,
+            "{safe_msg}"
+        ),
+        (false, false, true) => cad_observe::tracing::error!(
+            component,
+            operation,
+            diagnostic_code,
+            error_type,
+            path = %safe_path,
+            duration_ms,
+            "{safe_msg}"
+        ),
+        (false, false, false) => cad_observe::tracing::error!(
+            component,
+            operation,
+            diagnostic_code,
+            error_type,
+            duration_ms,
+            "{safe_msg}"
+        ),
     }
 }

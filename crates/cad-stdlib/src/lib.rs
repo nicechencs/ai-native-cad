@@ -7,17 +7,28 @@
 #![forbid(unsafe_code)]
 
 pub mod bearings;
+pub mod electromech;
 pub mod fasteners;
 pub mod materials;
+pub mod profiles;
 pub mod sheet_metal;
 pub mod tolerances;
 
 pub use bearings::{BearingSpec, lookup_bearing};
+pub use electromech::{
+    ElectromechCategory, ElectromechPartSpec, component_step_color_rgba, list_electromech_parts,
+    lookup_electromech_part, material_default_color_rgba, search_electromech_parts,
+};
 pub use fasteners::{
     ClearanceClass, CounterboreSpec, CountersinkSpec, lookup_iso4762_cbore, lookup_iso10642_csink,
     lookup_metric_tap_drill,
 };
-pub use materials::{MaterialSpec, lookup_material, mass_kg};
+pub use materials::{MaterialSpec, list_materials, lookup_material, mass_kg};
+pub use profiles::{
+    ExtrusionCrossSection2D, ExtrusionProfileSpec, ProfileEntity2D, ProfileLoopSpec2D,
+    ProfileSeries, build_extrusion_cross_section, list_extrusion_profiles,
+    lookup_extrusion_profile,
+};
 pub use sheet_metal::{BendAllowanceResult, compute_bend_allowance, default_k_factor};
 pub use tolerances::{ToleranceDeviation, lookup_iso286};
 
@@ -44,6 +55,14 @@ pub enum StdLibError {
     /// Material id is not in the catalog.
     #[error("unknown material `{0}`")]
     UnknownMaterial(String),
+
+    /// Extrusion profile designation is not in the standard catalog.
+    #[error("unknown extrusion profile `{0}`")]
+    UnknownProfile(String),
+
+    /// Electromechanical catalog part code is not in the standard catalog.
+    #[error("unknown electromechanical part `{0}`")]
+    UnknownElectromechPart(String),
 
     /// Thickness, radius, angle, or K-factor cannot form a bend allowance.
     #[error("invalid sheet-metal bend: {0}")]

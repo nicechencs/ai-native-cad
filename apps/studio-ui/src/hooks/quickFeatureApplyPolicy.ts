@@ -25,6 +25,8 @@ const PENDING_REASON =
   "当前源码尚未完成编译，不能用上一份几何的选择改写当前源码。";
 const TRANSPORT_REASON =
   "工作台传输失败，不能把上一份几何的选择写进当前源码。";
+export const MISSING_TARGET_REASON =
+  "请先选中目标实体的边或面。多体 return [...] 工程不会在未选中时静默改写源码。";
 
 export function canApplyQuickFeature(input: QuickFeatureApplyInput): QuickFeatureApplyDecision {
   if (input.transportError) {
@@ -42,6 +44,51 @@ export function canApplyQuickFeature(input: QuickFeatureApplyInput): QuickFeatur
     return { ok: false, reason: PENDING_REASON };
   }
   return { ok: true };
+}
+
+export function isKclDressupDashboardKind(kind: string): kind is "hole" | "fillet" | "chamfer" {
+  return kind === "hole" || kind === "fillet" || kind === "chamfer";
+}
+
+export interface DashboardDressupCommitInput {
+  readonly kind: string;
+  readonly references: readonly string[];
+  readonly isIrSchema: boolean;
+  readonly kclSource: string;
+  readonly nextKclSource: string | null;
+  readonly planSummary: string;
+  readonly applyInput: QuickFeatureApplyInput;
+}
+
+export function evaluateDashboardDressupCommit(
+  input: DashboardDressupCommitInput,
+): QuickFeatureApplyDecision {
+  if (!isKclDressupDashboardKind(input.kind)) {
+    return { ok: true };
+  }
+  const gate = canApplyQuickFeature(input.applyInput);
+  if (!gate.ok) {
+    return gate;
+  }
+  if (
+    (input.isIrSchema && input.references.length === 0)
+    || input.nextKclSource === input.kclSource
+    || input.planSummary === "无法应用该特征"
+  ) {
+    return { ok: false, reason: MISSING_TARGET_REASON };
+  }
+  return { ok: true };
+}
+
+export function clearRefsOnSourceRevision<T extends { readonly references: readonly string[] }>(
+  draft: T | null,
+  prevRevision: number,
+  nextRevision: number,
+): T | null {
+  if (prevRevision === nextRevision || !draft || draft.references.length === 0) {
+    return draft;
+  }
+  return { ...draft, references: [] };
 }
 
 export type QuickFeatureSelection =

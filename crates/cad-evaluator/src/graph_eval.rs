@@ -7,83 +7,104 @@
 
 use std::{
     borrow::Cow,
-    cell::Cell,
     collections::{BTreeMap, BTreeSet, HashMap},
     fmt,
     path::{Path, PathBuf},
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
     time::Instant,
 };
-#[cfg(feature = "implicit")]
-use std::sync::Arc;
 
 use cad_assembly_solver::{
     AssemblyComponent, AssemblyMate, AssemblyMateKind, AssemblySystem, MateAnchor, RigidPose,
     SolveConfig, SolveReport,
 };
+#[cfg(feature = "container")]
 use cad_container::{
-    AicadProject, ContainerError, KernelFingerprint, LazyProjectReader, SqliteContainer,
-    StorageKind, detect_storage_kind,
+    AicadProject, ContainerError, SqliteContainer, StorageKind, detect_storage_kind,
 };
 use cad_hir::{Diagnostic, Severity};
+use cad_math::CoordFrame3D;
 #[cfg(feature = "implicit")]
 use cad_implicit::{
     BoxSdf, ConstantField, CylinderSdf, FieldRamp, ImplicitMesh, LatticeInfillSdf, ScalarField,
     StressDrivenThicknessField, TpmsField, TpmsSheetField, decode_voxel_field_blob,
 };
-use cad_ir::{
-    BlobKind, BlobManifestEntry, CanonicalGraph, IrError, IrNode, IrType, IrValue, NodeErrorDetail,
-    NodeId, NodeKind, NodeState, PayloadPolicy, compute_node_merkle_hashes,
-};
 #[cfg(feature = "implicit")]
 use cad_ir::TpmsFamily;
+use cad_ir::{
+    BlobKind, BlobManifestEntry, CanonicalGraph, DatumRefSpec, ExternalRefId, FeatureBodyOp,
+    FeatureSpec, GdtCharacteristic, IrError, IrNode, IrType, IrValue, KernelFingerprint,
+    MateKindSpec, NodeErrorDetail, NodeId, NodeKind, NodeState, PayloadPolicy, PmiAnchor3D,
+    PmiAnnotation3D, PmiDimKind, PmiDocument, PmiPayload, RoughnessSpec, ToleranceSpec, WeldSpec,
+    compute_node_merkle_hashes,
+};
+use cad_kcl_bridge::eval_bridge::PmiOperation;
+#[cfg(feature = "implicit")]
+use cad_kernel_occt::CsgNode;
 use cad_kernel_occt::{
-    BBox3, BRepEdge, BRepFace, CheckReport, ComponentMeta, CsgNode, CurveType, GeometryKernel,
-    InterferenceViolation, KernelError, KernelOperationError, KernelPayload, PmiRecord, SolidShape,
-    SurfaceType,
+    BBox3, CheckReport, CurveType, GeometryKernel, InterferenceViolation, KernelError,
+    KernelOperationError, KernelPayload, PmiRecord, SolidShape, SurfaceType,
 };
 #[cfg(feature = "subd")]
-use cad_kernel_occt::{QuadGridSurfaceSpec, quad_grid_to_bspline_solid};
+use cad_kernel_occt::QuadGridSurfaceSpec;
 use cad_mesh_io::LengthUnit;
-use cad_scene_mesh::build_scene_mesh;
+pub use cad_scene_mesh::build_scene_mesh_with_pmi;
 #[cfg(feature = "subd")]
-use cad_subd::{SubDMesh, decode_subd_blob, subdivide, to_triangle_mesh};
+use cad_subd::{SubDCage, SubDMesh, decode_subd_blob, subdivide, to_triangle_mesh};
 use cad_syntax::Span;
+use cad_topo::evolution::{KernelHistoryMapping, ParentEntityRef, propagate_lineage_with_history};
 use cad_topo::{
-    CurveClass, EntityKind, EvolutionOptions, EvolutionTolerances, FreshSlotStyle,
-    GeometricFingerprint, LineageParent, RecoveryHint, SurfaceClass, TopoRef, TopoSnapshot,
-    TopologySample, propagate_lineage,
+    EvolutionOptions, EvolutionTolerances, FreshSlotStyle, LineageParent, MatchTolerances,
+    RecoveryHint, ResolveResult, TopoRef, TopoSnapshot, resolve_topo_ref,
 };
 use sha2::{Digest, Sha256};
 
 use crate::{
-    EvaluationOutput,
     asset_resolver::{AssetResolveError, AssetResolver, NoopAssetResolver},
     eval_diagnostics::{DFM_MAX_BLOCKED_AREA_RATIO, DfmAccessibility, dfm_tool_accessibility},
     extref_eval::{
-        DeferredComponentSummary, ExternalRefContext, ResolvedExtRefPayload,
+        DeferredComponentSummary, ExternalRefContext, ProjectEvalInput, ResolvedExtRefPayload,
         evaluate_external_ref_component, transform_bbox,
     },
-    handles::hole_offset_handles,
+    graph_eval_output::source_node_span,
+    graph_eval_topo::{
+        BOOLEAN_BASE_PORTS, BOOLEAN_TOOL_PORTS, SOLID_PORTS, edge_samples, face_samples,
+        primary_node_value,
+    },
     import_geometry::{
         ImportFormat, ImportOptions, evaluate_import_for_family, evaluate_import_with_kernel,
         operation_diagnostic,
     },
-    is_imported_preview,
+    instanced_pattern::{EvaluatedDatumArray, EvaluatedInstancedPattern},
     merkle_cache::MerkleEvalCache,
     placement,
+    scene_graph::{
+        EvaluatedInstance, EvaluatedPrototype, EvaluatedScene, PrototypeHash, fingerprint,
+    },
 };
 
 #[path = "graph_mech_features.rs"]
 mod graph_mech_features;
+#[path = "graph_sheet_metal.rs"]
+mod graph_sheet_metal;
 #[path = "graph_sketch_form.rs"]
 mod graph_sketch_form;
+#[path = "graph_spatial.rs"]
+mod graph_spatial;
 
-const SOLID_PORTS: &[&str] = &["solid", "base", "target", "body"];
-const BOOLEAN_BASE_PORTS: &[&str] = &["base", "target", "left", "a"];
-const BOOLEAN_TOOL_PORTS: &[&str] = &["tool", "right", "b"];
-const TAG_GEOMETRY_PORTS: &[&str] = &["solid", "surface", "geometry"];
-
+pub use crate::graph_eval_output::graph_report_to_evaluation_output;
+pub use crate::graph_eval_topo::{
+    collect_consumed_node_ids, consumed_solid_ids, select_terminal_solid_and_pattern_ids,
+    select_terminal_solid_ids, snapshot_topology_from_solid, terminal_descendant_solid_ids,
+};
+pub use graph_sheet_metal::{
+    FlangeWallFrame3D, RecordedFlangeHole, RecordedSheetMetalBend, SheetMetalBodyState,
+};
 pub use graph_sketch_form::SketchEvalSummary;
+pub use graph_spatial::EvaluatedCurve3D;
 
 /// Graph validation and serialization errors. Feature failures go in the report.
 pub type GraphEvalError = IrError;
@@ -95,6 +116,7 @@ pub struct NodeSnapshot {
     /// Geometry available to downstream nodes, including rollback geometry.
     pub solid: Option<SolidShape>,
     pub topo_snapshot: Option<TopoSnapshot>,
+    pub sheet_metal: Option<SheetMetalBodyState>,
     pub diagnostic: Option<String>,
     /// Native diagnostic from this node, not from its rollback geometry.
     pub detail: Option<NodeErrorDetail>,
@@ -158,12 +180,16 @@ pub struct GraphEvalReport {
     pub deferred_components: BTreeMap<NodeId, DeferredComponentSummary>,
     /// PMI annotations collected during graph evaluation.
     pub pmi_records: Vec<PmiRecord>,
+    /// Typed annotations from the extended PMI operators, including their topology selectors.
+    pub pmi_3d: Vec<PmiAnnotation3D>,
     /// Non-fatal warnings emitted per node (e.g. `W_DFM_UNDERCUT_FACES`, `W_PHYSICS_UNVERIFIED`).
     pub warnings: BTreeMap<NodeId, Vec<NodeErrorDetail>>,
     #[cfg(feature = "implicit")]
     pub output_implicit_meshes: BTreeMap<NodeId, ImplicitEvalOutput>,
     #[cfg(feature = "subd")]
     pub output_subd_meshes: BTreeMap<NodeId, SubDMesh>,
+    pub output_instanced_patterns: BTreeMap<NodeId, EvaluatedInstancedPattern>,
+    pub output_datum_arrays: BTreeMap<NodeId, EvaluatedDatumArray>,
     /// Deterministic 64-char hex Merkle hashes computed for every node in topological order.
     pub node_merkle_hashes: BTreeMap<NodeId, String>,
     /// Assembly poses and mate diagnostics keyed by node ID.
@@ -174,9 +200,217 @@ pub struct GraphEvalReport {
     pub recomputed_nodes: usize,
     /// Sketch solve status for every evaluated `Sketch2D` node, including failures.
     pub sketch_reports: BTreeMap<NodeId, SketchEvalSummary>,
+    /// Evaluated datum geometry in world coordinates.
+    pub datum_points: BTreeMap<NodeId, [f64; 3]>,
+    pub datum_frames: BTreeMap<NodeId, CoordFrame3D>,
+    pub datum_planes: BTreeMap<NodeId, CoordFrame3D>,
+    pub curves_3d: BTreeMap<NodeId, EvaluatedCurve3D>,
+    /// Sheet-metal body states keyed by evaluated node ID (including downstream modifying features).
+    pub sheet_metal_states: BTreeMap<NodeId, SheetMetalBodyState>,
 }
 
 impl GraphEvalReport {
+    /// Return unconsumed terminal solid IDs and instanced-pattern IDs together
+    /// so instanced patterns properly suppress their consumed seed solids and
+    /// intermediate chained patterns.
+    pub fn terminal_solid_and_pattern_ids(&self, graph: &CanonicalGraph) -> (Vec<NodeId>, Vec<NodeId>) {
+        let pattern_ids: BTreeSet<NodeId> =
+            self.output_instanced_patterns.keys().cloned().collect();
+        select_terminal_solid_and_pattern_ids(graph, &self.output_solids, &pattern_ids)
+    }
+
+    /// Build an instanced scene from local solids and solved placements.
+    pub fn to_evaluated_scene(
+        &self,
+        graph: &CanonicalGraph,
+        kernel: &dyn GeometryKernel,
+    ) -> EvaluatedScene {
+        self.to_evaluated_scene_with_instance_limit(graph, kernel, 1_000_000)
+    }
+
+    /// Build an instanced scene from local solids, instanced patterns, and solved placements,
+    /// enforcing an upper bound of `max_instances` total instances.
+    /// When an output exceeds `max_instances`, it is omitted and a `W_SCENE_INSTANCE_LIMIT`
+    /// warning is recorded in [`EvaluatedScene::diagnostics`].
+    pub fn to_evaluated_scene_with_instance_limit(
+        &self,
+        graph: &CanonicalGraph,
+        kernel: &dyn GeometryKernel,
+        max_instances: usize,
+    ) -> EvaluatedScene {
+        let (terminal_solid_vec, terminal_pattern_vec) =
+            self.terminal_solid_and_pattern_ids(graph);
+        let terminal_solids: BTreeSet<NodeId> = terminal_solid_vec.into_iter().collect();
+        let terminal_patterns: BTreeSet<NodeId> = terminal_pattern_vec.into_iter().collect();
+
+        let mut scene = EvaluatedScene {
+            part_name: graph.graph_id.clone(),
+            is_assembly: false,
+            prototypes: BTreeMap::new(),
+            instances: Vec::with_capacity(graph.outputs.len()),
+            total_bbox_mm: BBox3::empty(),
+            diagnostics: Vec::new(),
+        };
+        for id in &graph.outputs {
+            if let Some(pat) = self.output_instanced_patterns.get(id) {
+                if !terminal_patterns.contains(id) {
+                    continue;
+                }
+                let remaining = max_instances.saturating_sub(scene.instances.len());
+                match pat.expand_into_evaluated_scene(remaining) {
+                    Ok(expanded) => {
+                        scene.is_assembly |= expanded.is_assembly;
+                        for (hash, proto) in expanded.prototypes {
+                            scene.prototypes.entry(hash).or_insert(proto);
+                        }
+                        scene.instances.extend(expanded.instances);
+                        scene.total_bbox_mm = scene.total_bbox_mm.union(expanded.total_bbox_mm);
+                    }
+                    Err(reason) => {
+                        tracing::warn!(
+                            component = "cad-evaluator",
+                            operation = "to_evaluated_scene",
+                            node_id = %id.0,
+                            max_instances,
+                            total_instances = pat.total_instances,
+                            "{reason}"
+                        );
+                        scene.diagnostics.push(Diagnostic {
+                            code: "W_SCENE_INSTANCE_LIMIT".to_owned(),
+                            severity: Severity::Warning,
+                            message: format!(
+                                "node `{}` ({} instances) omitted: {reason}",
+                                id.0, pat.total_instances
+                            ),
+                            span: graph
+                                .nodes
+                                .get(&id.0)
+                                .and_then(source_node_span)
+                                .unwrap_or_default(),
+                        });
+                    }
+                }
+                continue;
+            }
+            let is_component = graph
+                .nodes
+                .get(&id.0)
+                .is_some_and(|node| node.kind == NodeKind::AssemblyComponent);
+            let (solid, origin, rotation, check) = if is_component {
+                if let Some(report) = self.node_reports.get(id)
+                    && matches!(report.status, NodeState::FailedWithRollback { .. })
+                {
+                    continue;
+                }
+                let Some(solid) = self.local_component_solids.get(id) else {
+                    continue;
+                };
+                let (origin, rotation) = self.component_poses.get(id).copied().unwrap_or_default();
+                (solid, origin, rotation, None)
+            } else {
+                if !terminal_solids.contains(id) {
+                    continue;
+                }
+                let Some(solid) = self.output_solids.get(id) else {
+                    continue;
+                };
+                (solid, [0.0; 3], [0.0; 3], self.output_checks.get(id))
+            };
+            if scene.instances.len() >= max_instances {
+                tracing::warn!(
+                    component = "cad-evaluator",
+                    operation = "to_evaluated_scene",
+                    node_id = %id.0,
+                    max_instances,
+                    "scene instance limit reached; omitting output node"
+                );
+                scene.diagnostics.push(Diagnostic {
+                    code: "W_SCENE_INSTANCE_LIMIT".to_owned(),
+                    severity: Severity::Warning,
+                    message: format!(
+                        "node `{}` omitted: scene instance limit ({max_instances}) reached",
+                        id.0
+                    ),
+                    span: graph
+                        .nodes
+                        .get(&id.0)
+                        .and_then(source_node_span)
+                        .unwrap_or_default(),
+                });
+                continue;
+            }
+            scene.is_assembly |= is_component;
+            let part_name = self
+                .component_part_names
+                .get(id)
+                .map(String::as_str)
+                .filter(|name| !name.is_empty())
+                .or_else(|| (!solid.part_name.is_empty()).then_some(solid.part_name.as_str()))
+                .unwrap_or(id.0.as_str());
+            let mut hash = if part_name == solid.part_name {
+                compute_prototype_hash(solid)
+            } else {
+                fingerprint(solid, part_name)
+            };
+            // Native shapes without tessellation may expose identical metrics.
+            if solid.faces.is_empty()
+                && let KernelPayload::Occt(local) = &solid.payload
+            {
+                while let Some(existing) = scene.prototypes.get(&hash) {
+                    if matches!(&existing.solid.payload, KernelPayload::Occt(native) if Arc::ptr_eq(native, local))
+                    {
+                        break;
+                    }
+                    hash.0 = hash.0.wrapping_add(1);
+                }
+            }
+            let prototype = scene.prototypes.entry(hash).or_insert_with(|| {
+                let check = check.cloned().unwrap_or_else(|| kernel.check_solid(solid));
+                let mut local = solid.clone();
+                local.part_name = part_name.to_owned();
+                Arc::new(EvaluatedPrototype {
+                    hash,
+                    part_name: part_name.to_owned(),
+                    solid: Arc::new(local),
+                    local_bbox_mm: check.bbox_mm,
+                    check,
+                })
+            });
+            let world_bbox_mm =
+                transform_bbox(prototype.local_bbox_mm, placement(origin, rotation));
+            scene.total_bbox_mm = scene.total_bbox_mm.union(world_bbox_mm);
+            scene.instances.push(EvaluatedInstance {
+                instance_id: id.0.clone(),
+                component_id: is_component.then(|| id.0.clone()),
+                part_name: part_name.to_owned(),
+                prototype_hash: hash,
+                origin_mm: origin,
+                rotation_deg: rotation,
+                world_bbox_mm,
+            });
+        }
+        scene
+    }
+
+    /// Build an instanced scene up to `max_instances`, returning `Err` if any
+    /// output exceeded the limit instead of emitting a truncated scene.
+    pub fn try_to_evaluated_scene_with_instance_limit(
+        &self,
+        graph: &CanonicalGraph,
+        kernel: &dyn GeometryKernel,
+        max_instances: usize,
+    ) -> Result<EvaluatedScene, String> {
+        let scene = self.to_evaluated_scene_with_instance_limit(graph, kernel, max_instances);
+        if let Some(diag) = scene
+            .diagnostics
+            .iter()
+            .find(|diag| diag.code == "W_SCENE_INSTANCE_LIMIT")
+        {
+            return Err(diag.message.clone());
+        }
+        Ok(scene)
+    }
+
     /// Returns `true` when any experimental track (implicit field or SubD) produced outputs.
     pub fn has_experimental_outputs(&self) -> bool {
         #[cfg(feature = "implicit")]
@@ -189,6 +423,31 @@ impl GraphEvalReport {
         }
         false
     }
+
+    /// Summarize implicit outputs `(count, total_estimated_volume_mm3, bbox_mm)`
+    /// across both materialized and lazy TPMS fields, independent of feature flags
+    /// on downstream crates.
+    pub fn implicit_output_summary(&self) -> (usize, f64, BBox3) {
+        #[cfg(feature = "implicit")]
+        {
+            let mut count = 0usize;
+            let mut volume = 0.0;
+            let mut bbox = BBox3::empty();
+            for imp in self.output_implicit_meshes.values() {
+                count += 1;
+                volume += imp.estimated_volume_mm3;
+                let imp_bbox = imp.clamped_bbox_mm();
+                if imp_bbox.is_valid() {
+                    bbox = bbox.union(imp_bbox);
+                }
+            }
+            (count, volume, bbox)
+        }
+        #[cfg(not(feature = "implicit"))]
+        {
+            (0, 0.0, BBox3::empty())
+        }
+    }
 }
 
 #[cfg(feature = "implicit")]
@@ -198,6 +457,35 @@ pub struct ImplicitEvalOutput {
     pub estimated_volume_mm3: f64,
     /// Estimated material volume divided by the volume of the clipping domain.
     pub relative_density: f64,
+    pub lazy_spec: Option<cad_implicit::TpmsArraySpec>,
+    pub domain_bbox_mm: BBox3,
+    pub cell_counts: [u64; 3],
+    pub total_cells: u64,
+    pub materialized: bool,
+}
+
+#[cfg(feature = "implicit")]
+impl ImplicitEvalOutput {
+    /// Returns the TPMS lattice bounding box clamped to the clipping domain's bounds.
+    pub fn clamped_bbox_mm(&self) -> BBox3 {
+        let domain = self.domain_bbox_mm;
+        if let Some(spec) = &self.lazy_spec {
+            let (min, max) = spec.bbox_mm();
+            let spec_bbox = BBox3 { min, max };
+            if domain.is_valid() {
+                let intersected = BBox3 {
+                    min: std::array::from_fn(|i| spec_bbox.min[i].max(domain.min[i])),
+                    max: std::array::from_fn(|i| spec_bbox.max[i].min(domain.max[i])),
+                };
+                if intersected.is_valid() {
+                    return intersected;
+                }
+                return domain;
+            }
+            return spec_bbox;
+        }
+        domain
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -211,17 +499,23 @@ struct PlacementMateCheck {
 }
 
 enum CachedOutput {
+    Point3([f64; 3]),
+    Frame(CoordFrame3D),
+    Plane(CoordFrame3D),
+    Curve3D(Box<EvaluatedCurve3D>),
+    InstancedPattern(EvaluatedInstancedPattern),
+    DatumArray(EvaluatedDatumArray),
     #[cfg(feature = "implicit")]
     Scalar(Arc<dyn ScalarField>),
     #[cfg(feature = "implicit")]
     Tpms {
         base: TpmsField,
-        thickness: Arc<dyn ScalarField>,
+        thickness: Option<Arc<dyn ScalarField>>,
     },
     #[cfg(feature = "subd")]
     SubD {
         mesh: SubDMesh,
-        faces: Vec<Vec<u32>>,
+        cage: SubDCage,
     },
     #[cfg(feature = "implicit")]
     Implicit(ImplicitEvalOutput),
@@ -237,6 +531,7 @@ enum CachedOutput {
     Pmi {
         target_solid: Option<NodeId>,
         record: PmiRecord,
+        annotations: Vec<PmiAnnotation3D>,
     },
 }
 
@@ -250,14 +545,20 @@ impl ScalarField for HalfField {
     }
 }
 
+/// Fingerprint the local geometry, topology and part name of a solid.
+pub fn compute_prototype_hash(solid: &SolidShape) -> PrototypeHash {
+    fingerprint(solid, &solid.part_name)
+}
+
 pub struct GraphEvaluator<'kernel> {
     kernel: &'kernel dyn GeometryKernel,
     resolver: &'kernel dyn AssetResolver,
-    next_import_instance: Cell<usize>,
+    next_import_instance: AtomicUsize,
     cache: GraphEvalCache,
     merkle_cache: MerkleEvalCache,
     explicit_kernel_fingerprint: Option<KernelFingerprint>,
     ext_ref_ctx: ExternalRefContext,
+    brep_only_intermediates: bool,
     kernel_identity: Option<(&'static str, usize)>,
 }
 
@@ -274,11 +575,12 @@ impl<'kernel> GraphEvaluator<'kernel> {
         Self {
             kernel,
             resolver,
-            next_import_instance: Cell::new(0),
+            next_import_instance: AtomicUsize::new(0),
             cache: GraphEvalCache::default(),
             merkle_cache: MerkleEvalCache::new(),
             explicit_kernel_fingerprint: None,
             ext_ref_ctx: ExternalRefContext::default(),
+            brep_only_intermediates: false,
             kernel_identity: None,
         }
     }
@@ -291,13 +593,20 @@ impl<'kernel> GraphEvaluator<'kernel> {
         Self {
             kernel,
             resolver: &NoopAssetResolver,
-            next_import_instance: Cell::new(0),
+            next_import_instance: AtomicUsize::new(0),
             cache: GraphEvalCache::default(),
             merkle_cache,
             explicit_kernel_fingerprint: None,
             ext_ref_ctx: ExternalRefContext::default(),
+            brep_only_intermediates: false,
             kernel_identity: None,
         }
+    }
+
+    /// Skip preview tessellation for exact imports used as intermediates.
+    pub fn with_brep_only_intermediates(mut self, brep_only: bool) -> Self {
+        self.brep_only_intermediates = brep_only;
+        self
     }
 
     /// Replace the `AssetResolver` used for filesystem `ImportAsset` nodes.
@@ -317,10 +626,6 @@ impl<'kernel> GraphEvaluator<'kernel> {
     /// Mutably access the node-level Merkle geometry snapshot cache.
     pub fn merkle_cache_mut(&mut self) -> &mut MerkleEvalCache {
         &mut self.merkle_cache
-    }
-
-    pub(crate) fn take_merkle_cache(&mut self) -> MerkleEvalCache {
-        std::mem::take(&mut self.merkle_cache)
     }
 
     /// Override the `(kernel_id, kernel_version)` fingerprint used for Merkle cache keys.
@@ -354,16 +659,35 @@ impl<'kernel> GraphEvaluator<'kernel> {
     }
 
     /// Pre-register an in-memory `AicadProject` for `ExternalRef` resolution (by `ref_id` or `container_path`).
+    #[cfg(feature = "container")]
     pub fn register_external_project(&mut self, key: impl Into<String>, project: AicadProject) {
-        self.ext_ref_ctx.registered_projects.insert(key.into(), project);
+        self.ext_ref_ctx
+            .registered_projects
+            .insert(key.into(), std::sync::Arc::new(project.into()));
     }
 
     pub(crate) fn set_external_ref_context(&mut self, ctx: ExternalRefContext) {
         self.ext_ref_ctx = ctx;
     }
 
-    /// Evaluate the active branch of a `SqliteContainer`, hydrating from and persisting back to `node_brep_cache`,
-    /// while resolving any inline `bundled_refs` and workspace-relative `ExternalRef`s.
+    /// Evaluate a project using its supplied blobs, paths and preloaded external references.
+    pub fn evaluate_project_input(
+        &mut self,
+        input: &ProjectEvalInput<'_>,
+    ) -> Result<GraphEvalReport, GraphEvalError> {
+        let previous = self.ext_ref_ctx.clone();
+        self.set_external_ref_roots(
+            input.parent_container.map(Path::to_path_buf),
+            input.workspace_root.map(Path::to_path_buf),
+        );
+        self.ext_ref_ctx.preloaded = input.external_refs.cloned().unwrap_or_default();
+        let result = self.evaluate_graph_with_blobs(input.graph, input.blobs, self.kernel);
+        self.ext_ref_ctx = previous;
+        result
+    }
+
+    /// Evaluate the active branch, synchronizing the persistent BRep cache.
+    #[cfg(feature = "container")]
     pub fn evaluate_sqlite_container(
         &mut self,
         container: &mut SqliteContainer,
@@ -371,46 +695,42 @@ impl<'kernel> GraphEvaluator<'kernel> {
         self.evaluate_sqlite_branch(container, None)
     }
 
-    /// Evaluate a named (or active) branch of a `SqliteContainer` with persistent `node_brep_cache` sync.
+    /// Evaluate a named (or active) SQLite branch, synchronizing the persistent BRep cache.
+    #[cfg(feature = "container")]
     pub fn evaluate_sqlite_branch(
         &mut self,
         container: &mut SqliteContainer,
         branch_opt: Option<&str>,
     ) -> Result<GraphEvalReport, ContainerError> {
-        let active_branch = container.active_branch()?;
-        let target_branch = branch_opt.unwrap_or(active_branch.as_str());
-        let graph = container.load_branch_graph(target_branch)?;
+        let workspace_root = self.ext_ref_ctx.workspace_root.clone();
+        self.evaluate_sqlite_branch_in_workspace(container, branch_opt, workspace_root.as_deref())
+    }
 
-        let mut blobs = BTreeMap::new();
-        if !graph.blobs.is_empty() {
-            if target_branch == active_branch {
-                let reader = LazyProjectReader::open(container.path())?;
-                for entry in graph.blobs.values() {
-                    let bytes = reader.read_blob(&entry.relative_path)?;
-                    blobs.insert(entry.relative_path.clone(), bytes);
-                }
-            } else {
-                let project = container.load_project()?;
-                blobs = project.blobs;
-            }
-        }
-
-        let eager_needed = graph
-            .external_refs
-            .values()
-            .any(|def| def.payload_policy == PayloadPolicy::Eager);
-        let prev_ctx = self.ext_ref_ctx.clone();
-        self.ext_ref_ctx
-            .preload_from_sqlite(container, eager_needed)?;
-
+    #[cfg(feature = "container")]
+    fn evaluate_sqlite_branch_in_workspace(
+        &mut self,
+        container: &mut SqliteContainer,
+        branch_opt: Option<&str>,
+        workspace_root: Option<&Path>,
+    ) -> Result<GraphEvalReport, ContainerError> {
+        let graph = match branch_opt {
+            Some(branch) => container.load_branch_graph(branch)?,
+            None => container.load_active_graph()?,
+        };
+        let blobs = container.load_graph_blobs(&graph)?;
+        let ext_refs = crate::PreloadedExternalRefs::preload_from_sqlite(container, &graph)?;
+        let input = ProjectEvalInput {
+            graph: &graph,
+            blobs: &blobs,
+            parent_container: Some(container.path()),
+            workspace_root,
+            external_refs: Some(&ext_refs),
+        };
         let kernel_fp = self.effective_kernel_fingerprint(self.kernel);
         let hashes = compute_node_merkle_hashes(&graph)?;
         self.merkle_cache
-            .load_hashes_from_sqlite(container, &hashes, &kernel_fp)?;
-
-        let eval_res = self.evaluate_graph_with_blobs(&graph, &blobs, self.kernel);
-        self.ext_ref_ctx = prev_ctx;
-        let report = eval_res?;
+            .load_hashes_from_persistent_cache(container, &hashes, &kernel_fp)?;
+        let report = self.evaluate_project_input(&input)?;
 
         let mut nominal_persistable_hashes = BTreeMap::new();
         for (node_id, hash) in &hashes {
@@ -423,7 +743,7 @@ impl<'kernel> GraphEvaluator<'kernel> {
             }
         }
         let pinned_outputs: BTreeSet<&NodeId> = graph.outputs.iter().collect();
-        self.merkle_cache.flush_hashes_to_sqlite(
+        self.merkle_cache.flush_hashes_to_persistent_cache(
             container,
             &nominal_persistable_hashes,
             &pinned_outputs,
@@ -433,45 +753,50 @@ impl<'kernel> GraphEvaluator<'kernel> {
         Ok(report)
     }
 
-    /// Evaluate any `.aicad` container at `container_path` (SQLite, sharded dir, single dir, or ZIP archive).
+    /// Evaluate an SQLite or unpacked `.aicad` project at `container_path`.
+    #[cfg(feature = "container")]
     pub fn evaluate_project_at_path(
         &mut self,
         container_path: &Path,
         workspace_root: Option<&Path>,
     ) -> Result<GraphEvalReport, ContainerError> {
-        let prev_ws = self.ext_ref_ctx.workspace_root.clone();
-        if let Some(ws) = workspace_root {
-            self.ext_ref_ctx.workspace_root = Some(ws.to_path_buf());
-        }
-        let result = match detect_storage_kind(container_path)? {
+        let configured_workspace = self.ext_ref_ctx.workspace_root.clone();
+        let workspace_root = workspace_root.or(configured_workspace.as_deref());
+        match detect_storage_kind(container_path)? {
             StorageKind::SqliteContainer => {
                 let mut sqlite = SqliteContainer::open(container_path)?;
-                self.evaluate_sqlite_container(&mut sqlite)
+                self.evaluate_sqlite_branch_in_workspace(&mut sqlite, None, workspace_root)
             }
             _ => {
                 let project = AicadProject::load_any(container_path)?;
-                let prev_ctx = self.ext_ref_ctx.clone();
-                self.set_external_ref_roots(
-                    Some(container_path.to_path_buf()),
-                    self.ext_ref_ctx.workspace_root.clone(),
-                );
-                let report = self.evaluate_graph_with_blobs(
-                    &project.graph,
-                    &project.blobs,
-                    self.kernel,
-                );
-                self.ext_ref_ctx = prev_ctx;
-                report.map_err(ContainerError::from)
+                let input = ProjectEvalInput {
+                    graph: &project.graph,
+                    blobs: &project.blobs,
+                    parent_container: Some(container_path),
+                    workspace_root,
+                    external_refs: None,
+                };
+                Ok(self.evaluate_project_input(&input)?)
             }
-        };
-        self.ext_ref_ctx.workspace_root = prev_ws;
-        result
+        }
     }
 
     /// Validate the graph, then evaluate every branch in dependency order.
     /// A feature failure is represented in its node report.
     pub fn evaluate(&mut self, graph: &CanonicalGraph) -> Result<GraphEvalReport, IrError> {
         self.evaluate_graph_with_blobs(graph, &BTreeMap::new(), self.kernel)
+    }
+
+    /// Evaluate a scene without placing assembly meshes in world space.
+    pub fn evaluate_scene(&mut self, graph: &CanonicalGraph) -> Result<EvaluatedScene, IrError> {
+        let report = self.evaluate_graph_with_blobs_inner(
+            graph,
+            &BTreeMap::new(),
+            self.kernel,
+            None,
+            false,
+        )?;
+        Ok(report.to_evaluated_scene(graph, self.kernel))
     }
 
     /// Evaluate with an explicit kernel and an empty blob map.
@@ -489,6 +814,27 @@ impl<'kernel> GraphEvaluator<'kernel> {
         graph: &CanonicalGraph,
         blobs: &BTreeMap<String, Vec<u8>>,
         kernel: &dyn GeometryKernel,
+    ) -> Result<GraphEvalReport, GraphEvalError> {
+        self.evaluate_graph_with_blobs_inner(graph, blobs, kernel, None, true)
+    }
+
+    pub(crate) fn evaluate_graph_with_blobs_and_shared_merkle(
+        &mut self,
+        graph: &CanonicalGraph,
+        blobs: &BTreeMap<String, Vec<u8>>,
+        kernel: &dyn GeometryKernel,
+        shared_merkle: &MerkleEvalCache,
+    ) -> Result<GraphEvalReport, GraphEvalError> {
+        self.evaluate_graph_with_blobs_inner(graph, blobs, kernel, Some(shared_merkle), true)
+    }
+
+    fn evaluate_graph_with_blobs_inner(
+        &mut self,
+        graph: &CanonicalGraph,
+        blobs: &BTreeMap<String, Vec<u8>>,
+        kernel: &dyn GeometryKernel,
+        shared_merkle: Option<&MerkleEvalCache>,
+        place_component_meshes: bool,
     ) -> Result<GraphEvalReport, GraphEvalError> {
         let eval_t0 = Instant::now();
         let graph_span = tracing::info_span!(
@@ -535,7 +881,7 @@ impl<'kernel> GraphEvaluator<'kernel> {
         );
         if self.kernel_identity.is_some_and(|old| old != identity) {
             self.cache = GraphEvalCache::default();
-            if self.explicit_kernel_fingerprint.is_none() {
+            if shared_merkle.is_none() && self.explicit_kernel_fingerprint.is_none() {
                 self.merkle_cache = MerkleEvalCache::new();
             }
         }
@@ -543,6 +889,7 @@ impl<'kernel> GraphEvaluator<'kernel> {
 
         let kernel_fp = self.effective_kernel_fingerprint(kernel);
         let merkle_hashes = compute_merkle_hashes_for_eval(graph, &order)?;
+        let active_merkle = shared_merkle.unwrap_or(&self.merkle_cache);
         let mut nominal_clean = BTreeSet::<NodeId>::new();
 
         let mut report = GraphEvalReport {
@@ -550,72 +897,57 @@ impl<'kernel> GraphEvaluator<'kernel> {
             ..GraphEvalReport::default()
         };
 
-        for id in &order {
-            let node_t0 = Instant::now();
-            let node = &graph.nodes[&id.0];
-            let upstream_nominal = all_upstream_nominal_clean(graph, node, &nominal_clean);
-            let merkle_brep_eligible = node.state != NodeState::Suppressed
-                && upstream_nominal
-                && is_brep_merkle_cacheable_kind(&node.kind)
-                && !(node.kind == NodeKind::ImportAsset && !node.inputs.contains_key("blob"));
+        let wavefronts = partition_wavefronts(graph, &order);
+        let max_workers = std::thread::available_parallelism()
+            .map(usize::from)
+            .unwrap_or(4)
+            .max(1);
 
-            let input_hash = {
-                let mut inputs = NodeInputs {
-                    graph,
-                    node,
-                    cache: &self.cache,
-                    blobs,
-                    blob: None,
-                    resolver: self.resolver,
-                    next_import_instance: &self.next_import_instance,
-                };
-                inputs.blob = inputs.resolve_blob();
-                inputs.input_hash(&self.ext_ref_ctx)?
-            };
+        enum WaveItemState {
+            DirectHit { duration_ms: f64 },
+            MerkleHit { duration_ms: f64 },
+            Scheduled { task_idx: usize },
+            Deferred {
+                id: NodeId,
+                input_hash: String,
+                merkle_brep_eligible: bool,
+                node_t0: Instant,
+            },
+        }
 
-            let direct_cache_hit = self
-                .cache
-                .get(id)
-                .is_some_and(|snapshot| snapshot.input_hash == input_hash);
+        struct WaveTask {
+            id: NodeId,
+            input_hash: String,
+            merkle_brep_eligible: bool,
+            needs_import_slot: bool,
+            import_instance_override: Option<usize>,
+            node_t0: Instant,
+        }
 
-            let from_cache = if direct_cache_hit {
-                if merkle_brep_eligible
-                    && self
-                        .cache
-                        .get(id)
-                        .is_some_and(|snap| snap.state == NodeState::Valid && snap.solid.is_some())
-                {
-                    self.merkle_cache.record_hit();
-                }
-                report.cache_hits += 1;
-                true
-            } else if merkle_brep_eligible
-                && let Some(merkle_hash) = merkle_hashes.get(id)
-                && let Some((solid, topo_snapshot)) = self.merkle_cache.get(
-                    merkle_hash,
-                    &kernel_fp,
-                    id,
-                    node.kind == NodeKind::TagFaces,
-                )
-            {
-                self.cache.snapshots.insert(
-                    id.clone(),
-                    NodeSnapshot {
-                        input_hash,
-                        state: NodeState::Valid,
-                        solid: Some(solid),
-                        topo_snapshot: Some(topo_snapshot),
-                        diagnostic: None,
-                        detail: None,
-                        warnings: Vec::new(),
-                        recovery_hint: None,
-                    },
-                );
-                self.cache.outputs.remove(id);
-                report.cache_hits += 1;
-                true
-            } else {
-                let (snapshot, output) = {
+        struct LevelPrepared {
+            id: NodeId,
+            upstream_nominal: bool,
+            state: WaveItemState,
+        }
+
+        for level in wavefronts {
+            let mut prepared = Vec::with_capacity(level.len());
+            let mut tasks = Vec::<WaveTask>::new();
+            let mut planned_merkle_misses = BTreeSet::<String>::new();
+            let mut planned_ext_refs = BTreeSet::<ExternalRefId>::new();
+
+            for id in level {
+                let node_t0 = Instant::now();
+                let node = &graph.nodes[&id.0];
+                let upstream_nominal = all_upstream_nominal_clean(graph, node, &nominal_clean);
+                let merkle_brep_eligible = !self.brep_only_intermediates
+                    && node.state != NodeState::Suppressed
+                    && upstream_nominal
+                    && is_brep_merkle_cacheable_kind(&node.kind)
+                    && !has_upstream_sheet_metal(graph, node, &self.cache)
+                    && !(node.kind == NodeKind::ImportAsset && !node.inputs.contains_key("blob"));
+
+                let input_hash = {
                     let mut inputs = NodeInputs {
                         graph,
                         node,
@@ -624,107 +956,404 @@ impl<'kernel> GraphEvaluator<'kernel> {
                         blob: None,
                         resolver: self.resolver,
                         next_import_instance: &self.next_import_instance,
+                        brep_only_intermediates: self.brep_only_intermediates,
+                        import_instance_override: None,
                     };
                     inputs.blob = inputs.resolve_blob();
-                    inputs.evaluate(
-                        kernel,
-                        input_hash,
-                        &self.ext_ref_ctx,
-                        &mut self.merkle_cache,
-                    )
+                    inputs.input_hash(&self.ext_ref_ctx)?
                 };
-                if merkle_brep_eligible
-                    && snapshot.state == NodeState::Valid
-                    && let (Some(merkle_hash), Some(solid), Some(topo)) = (
-                        merkle_hashes.get(id),
-                        snapshot.solid.as_ref(),
-                        snapshot.topo_snapshot.as_ref(),
+
+                let direct_cache_hit = self
+                    .cache
+                    .get(&id)
+                    .is_some_and(|snapshot| snapshot.input_hash == input_hash);
+
+                if direct_cache_hit {
+                    if merkle_brep_eligible
+                        && self
+                            .cache
+                            .get(&id)
+                            .is_some_and(|snap| snap.state == NodeState::Valid && snap.solid.is_some())
+                    {
+                        active_merkle.record_hit_shared();
+                    }
+                    report.cache_hits += 1;
+                    prepared.push(LevelPrepared {
+                        id,
+                        upstream_nominal,
+                        state: WaveItemState::DirectHit {
+                            duration_ms: node_t0.elapsed().as_secs_f64() * 1000.0,
+                        },
+                    });
+                    continue;
+                }
+
+                let merkle_hash = merkle_hashes.get(&id);
+                let merkle_already_planned = merkle_brep_eligible
+                    && merkle_hash.is_some_and(|mh| planned_merkle_misses.contains(mh));
+
+                if !merkle_already_planned
+                    && merkle_brep_eligible
+                    && let Some(merkle_hash) = merkle_hash
+                    && let Some((solid, topo_snapshot)) = active_merkle.get_shared(
+                        merkle_hash,
+                        &kernel_fp,
+                        &id,
+                        node.kind == NodeKind::TagFaces,
                     )
                 {
-                    self.merkle_cache.insert(
-                        merkle_hash.clone(),
-                        &kernel_fp,
-                        id,
-                        solid.clone(),
-                        topo.clone(),
+                    self.cache.snapshots.insert(
+                        id.clone(),
+                        NodeSnapshot {
+                            input_hash,
+                            state: NodeState::Valid,
+                            solid: Some(solid),
+                            topo_snapshot: Some(topo_snapshot),
+                            sheet_metal: None,
+                            diagnostic: None,
+                            detail: None,
+                            warnings: Vec::new(),
+                            recovery_hint: None,
+                        },
                     );
+                    self.cache.outputs.remove(&id);
+                    report.cache_hits += 1;
+                    prepared.push(LevelPrepared {
+                        id,
+                        upstream_nominal,
+                        state: WaveItemState::MerkleHit {
+                            duration_ms: node_t0.elapsed().as_secs_f64() * 1000.0,
+                        },
+                    });
+                    continue;
                 }
-                self.cache.snapshots.insert(id.clone(), snapshot);
-                if let Some(output) = output {
-                    self.cache.outputs.insert(id.clone(), output);
-                } else {
-                    self.cache.outputs.remove(id);
-                }
-                report.recomputed_nodes += 1;
-                report.cache_misses += 1;
-                false
-            };
 
-            let snapshot = &self.cache.snapshots[id];
-            if upstream_nominal && snapshot.state == NodeState::Valid {
-                nominal_clean.insert(id.clone());
+                let ext_ref_duplicate = if node.kind == NodeKind::AssemblyComponent
+                    && node.state != NodeState::Suppressed
+                    && let Some(IrValue::ExternalRef(ref_id)) = node.inputs.get("external_ref")
+                    && graph
+                        .external_refs
+                        .get(&ref_id.0)
+                        .is_some_and(|def| def.payload_policy == PayloadPolicy::Eager)
+                {
+                    !planned_ext_refs.insert(ref_id.clone())
+                } else {
+                    false
+                };
+
+                if merkle_already_planned || ext_ref_duplicate {
+                    prepared.push(LevelPrepared {
+                        id: id.clone(),
+                        upstream_nominal,
+                        state: WaveItemState::Deferred {
+                            id,
+                            input_hash,
+                            merkle_brep_eligible,
+                            node_t0,
+                        },
+                    });
+                    continue;
+                }
+
+                if merkle_brep_eligible && let Some(mh) = merkle_hash {
+                    planned_merkle_misses.insert(mh.clone());
+                }
+
+                let needs_import_slot = node.kind == NodeKind::ImportAsset
+                    && node.state != NodeState::Suppressed
+                    && !node.inputs.contains_key("blob");
+                let task_idx = tasks.len();
+                tasks.push(WaveTask {
+                    id: id.clone(),
+                    input_hash,
+                    merkle_brep_eligible,
+                    needs_import_slot,
+                    import_instance_override: None,
+                    node_t0,
+                });
+                prepared.push(LevelPrepared {
+                    id,
+                    upstream_nominal,
+                    state: WaveItemState::Scheduled { task_idx },
+                });
             }
 
-            let node_duration_ms = node_t0.elapsed().as_secs_f64() * 1000.0;
-            match &snapshot.state {
-                NodeState::Valid => {
-                    tracing::debug!(
-                        component = "cad-evaluator",
-                        operation = "evaluate_node",
-                        node_id = %id.0,
-                        duration_ms = node_duration_ms,
-                        from_cache,
-                        "node evaluated"
-                    );
-                }
-                NodeState::FailedWithRollback { reason, .. } => {
-                    if let Some(detail) = snapshot.detail.as_ref() {
-                        let msg = cad_observe::sanitize_message(&detail.message);
-                        tracing::error!(
-                            component = "cad-evaluator",
-                            operation = detail.operation.as_deref().unwrap_or("evaluate_node"),
-                            node_id = %id.0,
-                            code = detail.code.as_str(),
-                            native_status = detail.native_status,
-                            duration_ms = node_duration_ms,
-                            "{msg}"
+            let mut computed: Vec<Option<(NodeSnapshot, Option<CachedOutput>, f64)>> =
+                (0..tasks.len()).map(|_| None).collect();
+
+            if !tasks.is_empty() {
+                if tasks.len() >= 2
+                    && let (Some(sync_kernel), Some(sync_resolver)) =
+                        (kernel.as_sync_kernel(), self.resolver.as_sync_resolver())
+                {
+                    for task in &mut tasks {
+                        if task.needs_import_slot {
+                            task.import_instance_override =
+                                Some(self.next_import_instance.fetch_add(1, Ordering::Relaxed));
+                        }
+                    }
+                    let worker_count = tasks.len().min(max_workers);
+                    let next_idx = AtomicUsize::new(0);
+                    let dispatch = tracing::dispatcher::get_default(|d| d.clone());
+                    let worker_outputs = std::thread::scope(|scope| {
+                        let mut handles = Vec::with_capacity(worker_count);
+                        for _ in 0..worker_count {
+                            handles.push(scope.spawn(|| {
+                                tracing::dispatcher::with_default(&dispatch, || {
+                                    let mut local = Vec::new();
+                                    loop {
+                                        let idx = next_idx.fetch_add(1, Ordering::Relaxed);
+                                        if idx >= tasks.len() {
+                                            break;
+                                        }
+                                        let task = &tasks[idx];
+                                        let node = &graph.nodes[&task.id.0];
+                                        let mut inputs = NodeInputs {
+                                            graph,
+                                            node,
+                                            cache: &self.cache,
+                                            blobs,
+                                            blob: None,
+                                            resolver: sync_resolver,
+                                            next_import_instance: &self.next_import_instance,
+                                            brep_only_intermediates: self.brep_only_intermediates,
+                                            import_instance_override: task.import_instance_override,
+                                        };
+                                        inputs.blob = inputs.resolve_blob();
+                                        let (snapshot, output) = inputs.evaluate(
+                                            sync_kernel,
+                                            task.input_hash.clone(),
+                                            &self.ext_ref_ctx,
+                                            active_merkle,
+                                        );
+                                        let elapsed_ms =
+                                            task.node_t0.elapsed().as_secs_f64() * 1000.0;
+                                        local.push((idx, (snapshot, output, elapsed_ms)));
+                                    }
+                                    local
+                                })
+                            }));
+                        }
+                        let mut all = Vec::with_capacity(tasks.len());
+                        for handle in handles {
+                            if let Ok(chunk) = handle.join() {
+                                all.extend(chunk);
+                            }
+                        }
+                        all
+                    });
+                    for (idx, result) in worker_outputs {
+                        computed[idx] = Some(result);
+                    }
+                } else {
+                    for (idx, task) in tasks.iter().enumerate() {
+                        let node = &graph.nodes[&task.id.0];
+                        let mut inputs = NodeInputs {
+                            graph,
+                            node,
+                            cache: &self.cache,
+                            blobs,
+                            blob: None,
+                            resolver: self.resolver,
+                            next_import_instance: &self.next_import_instance,
+                            brep_only_intermediates: self.brep_only_intermediates,
+                            import_instance_override: None,
+                        };
+                        inputs.blob = inputs.resolve_blob();
+                        let (snapshot, output) = inputs.evaluate(
+                            kernel,
+                            task.input_hash.clone(),
+                            &self.ext_ref_ctx,
+                            active_merkle,
                         );
-                    } else {
-                        let msg = cad_observe::sanitize_message(reason);
-                        tracing::error!(
+                        let elapsed_ms = task.node_t0.elapsed().as_secs_f64() * 1000.0;
+                        computed[idx] = Some((snapshot, output, elapsed_ms));
+                    }
+                }
+            }
+
+            for item in prepared {
+                let id = item.id;
+                let upstream_nominal = item.upstream_nominal;
+                let (from_cache, node_duration_ms) = match item.state {
+                    WaveItemState::DirectHit { duration_ms }
+                    | WaveItemState::MerkleHit { duration_ms } => (true, duration_ms),
+                    WaveItemState::Scheduled { task_idx } => {
+                        let task = &tasks[task_idx];
+                        let (snapshot, output, duration_ms) =
+                            computed[task_idx].take().expect("scheduled task completed");
+                        if task.merkle_brep_eligible
+                            && snapshot.state == NodeState::Valid
+                            && let (Some(merkle_hash), Some(solid), Some(topo)) = (
+                                merkle_hashes.get(&id),
+                                snapshot.solid.as_ref(),
+                                snapshot.topo_snapshot.as_ref(),
+                            )
+                        {
+                            active_merkle.insert_shared(
+                                merkle_hash.clone(),
+                                &kernel_fp,
+                                &id,
+                                solid.clone(),
+                                topo.clone(),
+                            );
+                        }
+                        self.cache.snapshots.insert(id.clone(), snapshot);
+                        if let Some(output) = output {
+                            self.cache.outputs.insert(id.clone(), output);
+                        } else {
+                            self.cache.outputs.remove(&id);
+                        }
+                        report.recomputed_nodes += 1;
+                        report.cache_misses += 1;
+                        (false, duration_ms)
+                    }
+                    WaveItemState::Deferred {
+                        id: def_id,
+                        input_hash,
+                        merkle_brep_eligible,
+                        node_t0,
+                    } => {
+                        let node = &graph.nodes[&def_id.0];
+                        if merkle_brep_eligible
+                            && let Some(merkle_hash) = merkle_hashes.get(&def_id)
+                            && let Some((solid, topo_snapshot)) = active_merkle.get_shared(
+                                merkle_hash,
+                                &kernel_fp,
+                                &def_id,
+                                node.kind == NodeKind::TagFaces,
+                            )
+                        {
+                            self.cache.snapshots.insert(
+                                def_id.clone(),
+                                NodeSnapshot {
+                                    input_hash,
+                                    state: NodeState::Valid,
+                                    solid: Some(solid),
+                                    topo_snapshot: Some(topo_snapshot),
+                                    sheet_metal: None,
+                                    diagnostic: None,
+                                    detail: None,
+                                    warnings: Vec::new(),
+                                    recovery_hint: None,
+                                },
+                            );
+                            self.cache.outputs.remove(&def_id);
+                            report.cache_hits += 1;
+                            (true, node_t0.elapsed().as_secs_f64() * 1000.0)
+                        } else {
+                            let mut inputs = NodeInputs {
+                                graph,
+                                node,
+                                cache: &self.cache,
+                                blobs,
+                                blob: None,
+                                resolver: self.resolver,
+                                next_import_instance: &self.next_import_instance,
+                                brep_only_intermediates: self.brep_only_intermediates,
+                                import_instance_override: None,
+                            };
+                            inputs.blob = inputs.resolve_blob();
+                            let (snapshot, output) = inputs.evaluate(
+                                kernel,
+                                input_hash,
+                                &self.ext_ref_ctx,
+                                active_merkle,
+                            );
+                            if merkle_brep_eligible
+                                && snapshot.state == NodeState::Valid
+                                && let (Some(merkle_hash), Some(solid), Some(topo)) = (
+                                    merkle_hashes.get(&def_id),
+                                    snapshot.solid.as_ref(),
+                                    snapshot.topo_snapshot.as_ref(),
+                                )
+                            {
+                                active_merkle.insert_shared(
+                                    merkle_hash.clone(),
+                                    &kernel_fp,
+                                    &def_id,
+                                    solid.clone(),
+                                    topo.clone(),
+                                );
+                            }
+                            self.cache.snapshots.insert(def_id.clone(), snapshot);
+                            if let Some(output) = output {
+                                self.cache.outputs.insert(def_id.clone(), output);
+                            } else {
+                                self.cache.outputs.remove(&def_id);
+                            }
+                            report.recomputed_nodes += 1;
+                            report.cache_misses += 1;
+                            (false, node_t0.elapsed().as_secs_f64() * 1000.0)
+                        }
+                    }
+                };
+
+                let snapshot = &self.cache.snapshots[&id];
+                if upstream_nominal && snapshot.state == NodeState::Valid {
+                    nominal_clean.insert(id.clone());
+                }
+
+                match &snapshot.state {
+                    NodeState::Valid => {
+                        tracing::debug!(
                             component = "cad-evaluator",
                             operation = "evaluate_node",
                             node_id = %id.0,
-                            error_type = "NodeRollback",
                             duration_ms = node_duration_ms,
-                            "{msg}"
+                            from_cache,
+                            "node evaluated"
                         );
                     }
+                    NodeState::FailedWithRollback { reason, .. } => {
+                        if let Some(detail) = snapshot.detail.as_ref() {
+                            let msg = cad_observe::sanitize_message(&detail.message);
+                            tracing::error!(
+                                component = "cad-evaluator",
+                                operation = detail.operation.as_deref().unwrap_or("evaluate_node"),
+                                node_id = %id.0,
+                                code = detail.code.as_str(),
+                                native_status = detail.native_status,
+                                duration_ms = node_duration_ms,
+                                "{msg}"
+                            );
+                        } else {
+                            let msg = cad_observe::sanitize_message(reason);
+                            tracing::error!(
+                                component = "cad-evaluator",
+                                operation = "evaluate_node",
+                                node_id = %id.0,
+                                error_type = "NodeRollback",
+                                duration_ms = node_duration_ms,
+                                "{msg}"
+                            );
+                        }
+                    }
+                    NodeState::Suppressed | NodeState::Stale => {}
                 }
-                NodeState::Suppressed | NodeState::Stale => {}
-            }
 
-            if !snapshot.warnings.is_empty() {
-                report.warnings.insert(id.clone(), snapshot.warnings.clone());
-            }
+                if !snapshot.warnings.is_empty() {
+                    report.warnings.insert(id.clone(), snapshot.warnings.clone());
+                }
 
-            let failed_topo_refs = match &snapshot.state {
-                NodeState::FailedWithRollback {
-                    failed_topo_refs, ..
-                } => failed_topo_refs.clone(),
-                _ => Vec::new(),
-            };
-            report.node_reports.insert(
-                id.clone(),
-                NodeEvalReport {
-                    status: snapshot.state.clone(),
-                    from_cache,
-                    failed_topo_refs,
-                    error: snapshot.diagnostic.clone(),
-                    detail: snapshot.detail.clone(),
-                    recovery_hint: snapshot.recovery_hint.clone(),
-                },
-            );
+                let failed_topo_refs = match &snapshot.state {
+                    NodeState::FailedWithRollback {
+                        failed_topo_refs, ..
+                    } => failed_topo_refs.clone(),
+                    _ => Vec::new(),
+                };
+                report.node_reports.insert(
+                    id,
+                    NodeEvalReport {
+                        status: snapshot.state.clone(),
+                        from_cache,
+                        failed_topo_refs,
+                        error: snapshot.diagnostic.clone(),
+                        detail: snapshot.detail.clone(),
+                        recovery_hint: snapshot.recovery_hint.clone(),
+                    },
+                );
+            }
         }
         self.cache
             .snapshots
@@ -740,26 +1369,79 @@ impl<'kernel> GraphEvaluator<'kernel> {
         {
             self.solve_assembly(&mut report);
         }
-        self.populate_component_payloads(graph, kernel, &mut report);
+        self.populate_component_payloads(graph, kernel, &mut report, place_component_meshes);
 
         for (id, output) in &self.cache.outputs {
-            if let CachedOutput::Sketch(solved) = output {
-                report
-                    .sketch_reports
-                    .insert(id.clone(), solved.summary.clone());
+            match output {
+                CachedOutput::Sketch(solved) => {
+                    report
+                        .sketch_reports
+                        .insert(id.clone(), solved.summary.clone());
+                }
+                CachedOutput::Point3(point) => {
+                    report.datum_points.insert(id.clone(), *point);
+                }
+                CachedOutput::Frame(frame) => {
+                    report.datum_frames.insert(id.clone(), *frame);
+                }
+                CachedOutput::Plane(plane) => {
+                    report.datum_planes.insert(id.clone(), *plane);
+                }
+                CachedOutput::Curve3D(curve) => {
+                    report.curves_3d.insert(id.clone(), (**curve).clone());
+                }
+                _ => {}
+            }
+        }
+        for id in &order {
+            if let Some(snap) = self.cache.snapshots.get(id)
+                && matches!(snap.state, NodeState::Valid | NodeState::Suppressed)
+                && let Some(sm) = snap.sheet_metal.as_ref()
+            {
+                report.sheet_metal_states.insert(id.clone(), sm.clone());
             }
         }
 
+        let is_assembly = graph.outputs.iter().any(|id| {
+            graph
+                .nodes
+                .get(&id.0)
+                .is_some_and(|node| node.kind == NodeKind::AssemblyComponent)
+        });
+        let occurrences = pmi_occurrences(graph, &report, place_component_meshes);
         let mut pmi_entries: Vec<(Option<NodeId>, PmiRecord)> = Vec::new();
         for id in &order {
             if let Some(CachedOutput::Pmi {
                 target_solid,
                 record,
+                annotations,
             }) = self.cache.outputs.get(id)
             {
                 pmi_entries.push((target_solid.clone(), record.clone()));
+                let part_owner = graph.nodes[&id.0]
+                    .metadata
+                    .get("dsl.pmi_owner")
+                    .map(|id| NodeId(id.clone()));
+                if let Some(target) = target_solid
+                    .as_ref()
+                    .or(part_owner.as_ref())
+                    .filter(|_| is_assembly)
+                {
+                    for occurrence in occurrences_of_pmi_target(graph, &occurrences, target) {
+                        for annotation in annotations {
+                            let mut placed = annotation.clone();
+                            placed.id = format!("{}::{}", occurrence.id, annotation.id);
+                            placed.anchor.component_id = Some(occurrence.id.clone());
+                            transform_pmi_anchor(&mut placed.anchor, occurrence.transform);
+                            report.pmi_3d.push(placed);
+                        }
+                    }
+                } else {
+                    report.pmi_3d.extend(annotations.iter().cloned());
+                }
             }
         }
+        merge_pmi_document_blob(graph, blobs, &mut report);
         // Also collect thread PMI from evaluated solid nodes (e.g. standalone tapped-hole tools)
         // so thread annotations survive downstream boolean subtractions.
         let mut thread_pmi_records: Vec<PmiRecord> = Vec::new();
@@ -786,7 +1468,8 @@ impl<'kernel> GraphEvaluator<'kernel> {
             }
         }
 
-        for id in &graph.outputs {
+        let mut prepared_solids: Vec<(usize, NodeId, SolidShape)> = Vec::new();
+        for (out_idx, id) in graph.outputs.iter().enumerate() {
             if let Some(solid) = self.cache.snapshots[id].solid.as_ref() {
                 let mut out_solid = solid.clone();
                 if graph.outputs.len() == 1 {
@@ -802,42 +1485,19 @@ impl<'kernel> GraphEvaluator<'kernel> {
                         }
                     }
                 }
-                let check = kernel.check_solid(&out_solid);
-                let node = &graph.nodes[&id.0];
-                let allow_open_shell = node.kind == NodeKind::ImportAsset
-                    && node
-                        .inputs
-                        .get("allow_open_shell")
-                        .and_then(|value| match value {
-                            IrValue::Bool(flag) => Some(*flag),
-                            _ => None,
-                        })
-                        .unwrap_or(false);
-                if !allow_open_shell
-                    && !crate::is_imported_preview(&out_solid)
-                    && let Err(reason) = validate_l1_report(&out_solid, &check)
-                    && let Some(node_report) = report.node_reports.get_mut(id)
-                    && node_report.status == NodeState::Valid
-                {
-                    node_report.status = NodeState::FailedWithRollback {
-                        reason: reason.clone(),
-                        failed_topo_refs: Vec::new(),
-                    };
-                    node_report.error = Some(reason.clone());
-                    node_report.detail = Some(NodeErrorDetail {
-                        code: "E301_NON_WATERTIGHT".to_owned(),
-                        operation: Some("l1_watertight_gate".to_owned()),
-                        native_status: None,
-                        message: reason,
-                    });
-                }
-                report.output_checks.insert(id.clone(), check);
-                report.output_solids.insert(id.clone(), out_solid);
+                prepared_solids.push((out_idx, id.clone(), out_solid));
             } else if let Some(placed) = report.component_solids.get(id) {
                 report.output_solids.insert(id.clone(), placed.clone());
             }
-            #[cfg(any(feature = "implicit", feature = "subd"))]
             match self.cache.outputs.get(id) {
+                Some(CachedOutput::InstancedPattern(pattern)) => {
+                    report
+                        .output_instanced_patterns
+                        .insert(id.clone(), pattern.clone());
+                }
+                Some(CachedOutput::DatumArray(array)) => {
+                    report.output_datum_arrays.insert(id.clone(), array.clone());
+                }
                 #[cfg(feature = "implicit")]
                 Some(CachedOutput::Implicit(output)) => {
                     report
@@ -850,6 +1510,82 @@ impl<'kernel> GraphEvaluator<'kernel> {
                 }
                 _ => {}
             }
+        }
+
+        let mut checks: Vec<Option<CheckReport>> = (0..prepared_solids.len()).map(|_| None).collect();
+        if prepared_solids.len() >= 2
+            && let Some(sync_kernel) = kernel.as_sync_kernel()
+        {
+            let worker_count = prepared_solids.len().min(max_workers);
+            let next_idx = AtomicUsize::new(0);
+            let dispatch = tracing::dispatcher::get_default(|d| d.clone());
+            let results = std::thread::scope(|scope| {
+                let mut handles = Vec::with_capacity(worker_count);
+                for _ in 0..worker_count {
+                    handles.push(scope.spawn(|| {
+                        tracing::dispatcher::with_default(&dispatch, || {
+                            let mut local = Vec::new();
+                            loop {
+                                let idx = next_idx.fetch_add(1, Ordering::Relaxed);
+                                if idx >= prepared_solids.len() {
+                                    break;
+                                }
+                                let (_, _, ref solid) = prepared_solids[idx];
+                                local.push((idx, sync_kernel.check_solid(solid)));
+                            }
+                            local
+                        })
+                    }));
+                }
+                let mut all = Vec::with_capacity(prepared_solids.len());
+                for handle in handles {
+                    if let Ok(chunk) = handle.join() {
+                        all.extend(chunk);
+                    }
+                }
+                all
+            });
+            for (idx, chk) in results {
+                checks[idx] = Some(chk);
+            }
+        } else {
+            for (idx, (_, _, solid)) in prepared_solids.iter().enumerate() {
+                checks[idx] = Some(kernel.check_solid(solid));
+            }
+        }
+
+        for (idx, (_, id, out_solid)) in prepared_solids.into_iter().enumerate() {
+            let check = checks[idx].take().expect("output check evaluated");
+            let node = &graph.nodes[&id.0];
+            let allow_open_shell = node.kind == NodeKind::ImportAsset
+                && node
+                    .inputs
+                    .get("allow_open_shell")
+                    .and_then(|value| match value {
+                        IrValue::Bool(flag) => Some(*flag),
+                        _ => None,
+                    })
+                    .unwrap_or(false);
+            if !allow_open_shell
+                && !crate::is_imported_preview(&out_solid)
+                && let Err(reason) = validate_l1_report(&out_solid, &check)
+                && let Some(node_report) = report.node_reports.get_mut(&id)
+                && node_report.status == NodeState::Valid
+            {
+                node_report.status = NodeState::FailedWithRollback {
+                    reason: reason.clone(),
+                    failed_topo_refs: Vec::new(),
+                };
+                node_report.error = Some(reason.clone());
+                node_report.detail = Some(NodeErrorDetail {
+                    code: "E301_NON_WATERTIGHT".to_owned(),
+                    operation: Some("l1_watertight_gate".to_owned()),
+                    native_status: None,
+                    message: reason,
+                });
+            }
+            report.output_checks.insert(id.clone(), check);
+            report.output_solids.insert(id, out_solid);
         }
         let total_nodes = report.node_reports.len();
         let failed_nodes = report
@@ -874,6 +1610,7 @@ impl<'kernel> GraphEvaluator<'kernel> {
         graph: &CanonicalGraph,
         kernel: &dyn GeometryKernel,
         report: &mut GraphEvalReport,
+        place_component_meshes: bool,
     ) {
         for (id, output) in &self.cache.outputs {
             let CachedOutput::AssemblyComponent {
@@ -905,57 +1642,60 @@ impl<'kernel> GraphEvaluator<'kernel> {
                 .component_part_names
                 .insert(id.clone(), part_name.clone());
             let world_mat = placement(origin, rotation);
-
-            if let Some(payload) = extref_payload {
-                match payload {
-                    ResolvedExtRefPayload::EagerSolid(eager_solid) => {
-                        let mut local = (**eager_solid).clone();
-                        if !part_name.is_empty() {
-                            local.part_name = part_name.clone();
-                        }
-                        report.local_component_solids.insert(id.clone(), local.clone());
-                        let placed_res = if origin == [0.0; 3] && rotation == [0.0; 3] {
-                            Ok(local)
-                        } else {
-                            kernel.transform(&local, world_mat)
-                        };
-                        match placed_res {
-                            Ok(mut placed) => {
-                                for face in &mut placed.faces {
-                                    face.component_id.get_or_insert_with(|| id.0.clone());
-                                }
-                                for edge in &mut placed.edges {
-                                    edge.component_id.get_or_insert_with(|| id.0.clone());
-                                }
-                                report.component_solids.insert(id.clone(), placed);
-                            }
-                            Err(err) => {
-                                if let Some(nr) = report.node_reports.get_mut(id) {
-                                    let reason = err.to_string();
-                                    nr.status = NodeState::FailedWithRollback {
-                                        reason: reason.clone(),
-                                        failed_topo_refs: Vec::new(),
-                                    };
-                                    nr.error = Some(reason);
-                                }
-                            }
-                        }
-                    }
-                    ResolvedExtRefPayload::DeferredProxy(summary) => {
-                        let mut placed_summary = (**summary).clone();
-                        placed_summary.proxy_bbox_mm =
-                            transform_bbox(summary.proxy_bbox_mm, world_mat);
-                        report
-                            .deferred_components
-                            .insert(id.clone(), placed_summary);
-                    }
+            let source = match extref_payload {
+                Some(ResolvedExtRefPayload::EagerSolid(solid)) => solid.as_ref(),
+                Some(ResolvedExtRefPayload::DeferredProxy(summary)) => {
+                    let mut placed_summary = (**summary).clone();
+                    placed_summary.proxy_bbox_mm = transform_bbox(summary.proxy_bbox_mm, world_mat);
+                    report.deferred_components.insert(id.clone(), placed_summary);
+                    continue;
                 }
-            } else if let Some(local_solid) = local_solid {
-                let mut local = local_solid.clone();
-                if !part_name.is_empty() {
-                    local.part_name = part_name.clone();
+                None => {
+                    let Some(solid) = local_solid else { continue };
+                    solid
                 }
+            };
+            let mut local = source.clone();
+            if !part_name.is_empty() {
+                local.part_name = part_name.clone();
+            }
+            if !place_component_meshes {
                 report.local_component_solids.insert(id.clone(), local);
+                continue;
+            }
+            let placed = if origin == [0.0; 3] && rotation == [0.0; 3] {
+                Ok(local.clone())
+            } else {
+                kernel.transform(&local, world_mat)
+            };
+            report.local_component_solids.insert(id.clone(), local);
+            match placed {
+                Ok(mut placed) => {
+                    for face in &mut placed.faces {
+                        face.component_id.get_or_insert_with(|| id.0.clone());
+                    }
+                    for edge in &mut placed.edges {
+                        edge.component_id.get_or_insert_with(|| id.0.clone());
+                    }
+                    report.component_solids.insert(id.clone(), placed);
+                }
+                Err(err) => {
+                    if let Some(nr) = report.node_reports.get_mut(id) {
+                        let diagnostic = operation_diagnostic(err, Span::default());
+                        let reason = diagnostic.message;
+                        nr.status = NodeState::FailedWithRollback {
+                            reason: reason.clone(),
+                            failed_topo_refs: Vec::new(),
+                        };
+                        nr.error = Some(reason.clone());
+                        nr.detail = Some(NodeErrorDetail {
+                            code: diagnostic.code,
+                            operation: Some("assembly_placement".to_owned()),
+                            native_status: None,
+                            message: reason,
+                        });
+                    }
+                }
             }
         }
     }
@@ -1143,6 +1883,328 @@ fn verify_placement_mate(
     Ok(())
 }
 
+fn mate_topology_geometry(
+    topology: &TopoSnapshot,
+    solid: &SolidShape,
+    reference: &str,
+) -> FeatureResult<([f64; 3], [f64; 3])> {
+    let reference = reference.trim();
+    if reference.is_empty() {
+        return Err("mate topology reference is empty".into());
+    }
+    let index = if reference.starts_with('{') {
+        let topo_ref = serde_json::from_str::<TopoRef>(reference)
+            .map_err(|error| format!("invalid mate topology reference `{reference}`: {error}"))?;
+        let entity = match resolve_topo_ref(&topo_ref, topology, &MatchTolerances::default()) {
+            Ok(ResolveResult::Unique(entity)) => entity,
+            Ok(ResolveResult::Multiple(_)) => {
+                return Err(format!(
+                    "mate topology reference `{reference}` is ambiguous"
+                ));
+            }
+            Err(error) => return Err(format!("mate topology reference `{reference}`: {error}")),
+        };
+        topology
+            .candidates
+            .iter()
+            .position(|candidate| candidate.entity_id == entity)
+            .ok_or_else(|| format!("no match for mate topology reference `{reference}`"))?
+    } else {
+        let mut matches = solid
+            .faces
+            .iter()
+            .map(|face| (&face.face_id, &face.provenance_tags))
+            .chain(
+                solid
+                    .edges
+                    .iter()
+                    .map(|edge| (&edge.edge_id, &edge.provenance_tags)),
+            )
+            .enumerate()
+            .filter(|(index, (id, tags))| {
+                id.as_str() == reference
+                    || tags.iter().any(|tag| tag == reference)
+                    || topology.candidates.get(*index).is_some_and(|candidate| {
+                        candidate.entity_id.0 == reference
+                            || candidate.local_output_slot == reference
+                    })
+            });
+        let first = matches.next().map(|(index, _)| index);
+        if matches.next().is_some() {
+            return Err(format!(
+                "mate topology reference `{reference}` is ambiguous"
+            ));
+        }
+        let Some(index) = first else {
+            return Ok(mate_alias_geometry(solid, reference).unwrap_or(([0.0; 3], Z_AXIS)));
+        };
+        index
+    };
+
+    let geometry = if let Some(face) = solid.faces.get(index) {
+        match face.surface_type {
+            SurfaceType::Plane | SurfaceType::Torus => Some((face.center_hint, face.normal_hint)),
+            SurfaceType::Cylinder | SurfaceType::Cone => match &solid.payload {
+                KernelPayload::Occt(_) => Some((face.center_hint, face.normal_hint)),
+                _ => mate_circle_geometry(&face.outer_loop).map(|(origin, mut axis)| {
+                    // The analytic face normal can be radial. Orient the rim axis
+                    // toward the other rim when the face has two boundaries.
+                    if let Some(other) = face.top_loop.as_ref().and_then(|rim| rim.first())
+                        && mate_dot(mate_sub(*other, origin), axis) < 0.0
+                    {
+                        axis = axis.map(|value| -value);
+                    }
+                    (origin, axis)
+                }),
+            },
+            _ => None,
+        }
+    } else {
+        solid.edges.get(index - solid.faces.len()).and_then(|edge| {
+            let points = edge.polyline.as_chunks::<3>().0;
+            match edge.curve_type {
+                CurveType::Line => points.first().zip(points.last()).map(|(&start, &end)| {
+                    let midpoint = std::array::from_fn(|i| 0.5 * start[i] + 0.5 * end[i]);
+                    (midpoint, mate_sub(end, start))
+                }),
+                CurveType::Circle | CurveType::Arc => mate_circle_geometry(points),
+                _ => None,
+            }
+        })
+    };
+    let (origin, axis) = geometry.ok_or_else(|| {
+        format!("mate topology reference `{reference}` has no supported point and axis")
+    })?;
+    let axis_length = mate_dot(axis, axis).sqrt();
+    if !origin.into_iter().all(f64::is_finite) || !axis_length.is_finite() || axis_length < 1e-12 {
+        return Err(format!(
+            "mate topology reference `{reference}` has invalid anchor geometry"
+        ));
+    }
+    Ok((origin, axis))
+}
+
+fn mate_alias_geometry(solid: &SolidShape, reference: &str) -> Option<([f64; 3], [f64; 3])> {
+    let reference = reference.to_ascii_lowercase();
+    let name = reference.strip_prefix("face:").unwrap_or(&reference);
+    let (coordinate, sign) = match name {
+        "right" | "+x" => (0, 1.0),
+        "left" | "-x" => (0, -1.0),
+        "back" | "+y" => (1, 1.0),
+        "front" | "-y" => (1, -1.0),
+        "top" | "+z" => (2, 1.0),
+        "bottom" | "-z" => (2, -1.0),
+        _ => return None,
+    };
+    let mut axis = [0.0; 3];
+    axis[coordinate] = sign;
+    if let Some(face) = solid
+        .faces
+        .iter()
+        .filter(|face| {
+            face.surface_type == SurfaceType::Plane
+                && face.center_hint.into_iter().all(f64::is_finite)
+                && mate_dot(face.normal_hint, axis) >= 1.0 - 1e-8
+        })
+        .max_by(|a, b| {
+            (sign * a.center_hint[coordinate]).total_cmp(&(sign * b.center_hint[coordinate]))
+        })
+    {
+        return Some((face.center_hint, face.normal_hint));
+    }
+    let bbox = solid.csg.bbox();
+    if !valid_bbox(bbox) {
+        return None;
+    }
+    let mut origin = std::array::from_fn(|i| 0.5 * bbox.min[i] + 0.5 * bbox.max[i]);
+    origin[coordinate] = if sign > 0.0 {
+        bbox.max[coordinate]
+    } else {
+        bbox.min[coordinate]
+    };
+    Some((origin, axis))
+}
+
+fn mate_circle_geometry(points: &[[f64; 3]]) -> Option<([f64; 3], [f64; 3])> {
+    if points.len() < 3 {
+        return None;
+    }
+    let cross = |a: [f64; 3], b: [f64; 3]| {
+        [
+            a[1] * b[2] - a[2] * b[1],
+            a[2] * b[0] - a[0] * b[2],
+            a[0] * b[1] - a[1] * b[0],
+        ]
+    };
+    let first = points[0];
+    let u = mate_sub(points[points.len() / 3], first);
+    let v = mate_sub(points[2 * points.len() / 3], first);
+    let normal = cross(u, v);
+    let normal_squared = mate_dot(normal, normal);
+    let u_squared = mate_dot(u, u);
+    let v_squared = mate_dot(v, v);
+    if !normal_squared.is_finite() || normal_squared <= f64::EPSILON * u_squared * v_squared {
+        return None;
+    }
+    // The circumcenter stays on the circle axis even when the samples cover only an arc.
+    let v_cross_normal = cross(v, normal);
+    let normal_cross_u = cross(normal, u);
+    let origin = std::array::from_fn(|i| {
+        first[i]
+            + (u_squared * v_cross_normal[i] + v_squared * normal_cross_u[i])
+                / (2.0 * normal_squared)
+    });
+    Some((origin, normal.map(|value| value / normal_squared.sqrt())))
+}
+
+fn mate_dot(a: [f64; 3], b: [f64; 3]) -> f64 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+fn mate_sub(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+
+struct PmiOccurrence {
+    id: String,
+    transform: cad_kernel_occt::Mat4,
+}
+
+fn pmi_occurrences(
+    graph: &CanonicalGraph,
+    report: &GraphEvalReport,
+    place_component_meshes: bool,
+) -> BTreeMap<NodeId, Vec<PmiOccurrence>> {
+    let mut by_target = BTreeMap::<NodeId, Vec<PmiOccurrence>>::new();
+    for (index, output) in graph.outputs.iter().enumerate() {
+        let (Some(solid), Some(&(origin, rotation))) = (
+            report.local_component_solids.get(output),
+            report.component_poses.get(output),
+        ) else {
+            continue;
+        };
+        if place_component_meshes && !report.component_solids.contains_key(output) {
+            continue;
+        }
+        let part_name = report
+            .component_part_names
+            .get(output)
+            .map(String::as_str)
+            .filter(|name| !name.is_empty())
+            .or_else(|| (!solid.part_name.is_empty()).then_some(solid.part_name.as_str()))
+            .unwrap_or(&output.0);
+        // Match the occurrence identifier assigned to the scene component.
+        let id = format!("comp_{index}_{part_name}");
+        let transform = placement(origin, rotation);
+        let mut pending = BTreeSet::from([output.clone()]);
+        let mut visited = BTreeSet::new();
+        while let Some(target) = pending.pop_first() {
+            if visited.insert(target.clone()) {
+                collect_consumed_node_ids(&graph.nodes[&target.0], &mut pending);
+                by_target.entry(target).or_default().push(PmiOccurrence {
+                    id: id.clone(),
+                    transform,
+                });
+            }
+        }
+    }
+    by_target
+}
+
+fn occurrences_of_pmi_target<'a>(
+    graph: &'a CanonicalGraph,
+    occurrences: &'a BTreeMap<NodeId, Vec<PmiOccurrence>>,
+    mut target: &'a NodeId,
+) -> &'a [PmiOccurrence] {
+    loop {
+        if let Some(owners) = occurrences.get(target) {
+            return owners;
+        }
+        // `faces() |> tag::faces(...)` lowers to a tag-only side branch.
+        // It selects unchanged geometry, even if the part returns the untagged solid.
+        let Some(node) = graph
+            .nodes
+            .get(&target.0)
+            .filter(|node| node.kind == NodeKind::TagFaces)
+        else {
+            return &[];
+        };
+        let Some(IrValue::NodeRef { node_id, .. }) = crate::graph_eval_topo::primary_node_value(node) else {
+            return &[];
+        };
+        target = node_id;
+    }
+}
+
+/// Convert an assembly occurrence's world coordinates back to its part coordinates.
+pub fn component_world_to_local(
+    component: &cad_kernel_occt::ComponentMeta,
+) -> cad_kernel_occt::Mat4 {
+    placement(component.origin_mm, component.rotation_deg).inverse_rigid()
+}
+
+/// Transform annotation placement between coordinate systems.
+/// The topology reference stays in the source part's topology snapshot.
+pub fn transform_pmi_anchor(anchor: &mut PmiAnchor3D, transform: cad_kernel_occt::Mat4) {
+    let transform = cad_math::Mat4::from(transform);
+    anchor.point_mm = transform.transform_point(anchor.point_mm);
+    anchor.secondary_point_mm = anchor
+        .secondary_point_mm
+        .map(|point| transform.transform_point(point));
+    anchor.normal = transform.transform_vector(anchor.normal);
+    anchor.display_plane_x = transform.transform_vector(anchor.display_plane_x);
+    anchor.display_plane_y = transform.transform_vector(anchor.display_plane_y);
+    anchor.text_offset_mm = transform.transform_vector(anchor.text_offset_mm);
+}
+
+fn legacy_roughness(text: &str) -> PmiPayload {
+    let text = text.trim();
+    let parsed = ["Ra", "Rz", "Rt", "Rq"].into_iter().find_map(|parameter| {
+        let value = text.strip_prefix(parameter)?.trim().parse::<f64>().ok()?;
+        (value.is_finite() && value >= 0.0).then_some((parameter, value))
+    });
+    PmiPayload::Roughness(RoughnessSpec {
+        process: cad_ir::RoughnessProcess::Machined,
+        parameter: parsed.map_or("Ra", |(parameter, _)| parameter).to_owned(),
+        value_um: parsed.map(|(_, value)| value),
+        extra_note: parsed.is_none().then(|| text.to_owned()),
+    })
+}
+
+fn pmi_query(map: &BTreeMap<String, IrValue>) -> Option<(&NodeId, &String)> {
+    let query = match map.get("dsl_topo_query")? {
+        IrValue::Bool(true) => map,
+        IrValue::Map(query) => query,
+        _ => return None,
+    };
+    match (query.get("root")?, query.get("expr")?) {
+        (IrValue::NodeRef { node_id, .. }, IrValue::TopoRefExpr(expr) | IrValue::String(expr)) => {
+            Some((node_id, expr))
+        }
+        _ => None,
+    }
+}
+
+fn pmi_number(key: &str, value: &IrValue, ty: IrType, quantity_scale: f64) -> FeatureResult<f64> {
+    let number = match value {
+        IrValue::Quantity(quantity) if quantity.ir_type() == ty => {
+            quantity.canonical_value() * quantity_scale
+        }
+        IrValue::Scalar(value) => *value,
+        IrValue::Int(value) => *value as f64,
+        _ => return Err(format!("`{key}`: expected a {ty:?} value")),
+    };
+    if !number.is_finite() || number < 0.0 {
+        return Err(format!("`{key}` must be finite and nonnegative"));
+    }
+    Ok(number)
+}
+
+fn pmi_enum<T: serde::de::DeserializeOwned>(key: &str, value: &str) -> FeatureResult<T> {
+    serde_json::from_value(serde_json::Value::String(value.to_owned()))
+        .map_err(|error| format!("`{key}`: {error}"))
+}
+
 fn pmi_contains(records: &[PmiRecord], candidate: &PmiRecord) -> bool {
     records.iter().any(|existing| {
         existing.kind == candidate.kind
@@ -1153,11 +2215,81 @@ fn pmi_contains(records: &[PmiRecord], candidate: &PmiRecord) -> bool {
     })
 }
 
+const PMI_DOCUMENT_BLOB_HANDLE: &str = "pmi:document";
+
+fn merge_pmi_annotations_by_id(
+    base: &mut Vec<PmiAnnotation3D>,
+    incoming: impl IntoIterator<Item = PmiAnnotation3D>,
+) {
+    let mut index: HashMap<String, usize> = base
+        .iter()
+        .enumerate()
+        .map(|(i, annotation)| (annotation.id.clone(), i))
+        .collect();
+    for annotation in incoming {
+        if let Some(&position) = index.get(&annotation.id) {
+            base[position] = annotation;
+        } else {
+            index.insert(annotation.id.clone(), base.len());
+            base.push(annotation);
+        }
+    }
+}
+
+fn merge_pmi_document_blob(
+    graph: &CanonicalGraph,
+    blobs: &BTreeMap<String, Vec<u8>>,
+    report: &mut GraphEvalReport,
+) {
+    let Some(entry) = graph.blobs.get(PMI_DOCUMENT_BLOB_HANDLE).or_else(|| {
+        graph
+            .blobs
+            .values()
+            .find(|entry| entry.handle.0 == PMI_DOCUMENT_BLOB_HANDLE)
+    }) else {
+        return;
+    };
+    let Some(bytes) = blobs
+        .get(&entry.relative_path)
+        .or_else(|| blobs.get(&entry.handle.0))
+        .or_else(|| blobs.get(&entry.sha256))
+    else {
+        return;
+    };
+    match serde_json::from_slice::<PmiDocument>(bytes) {
+        Ok(document) => merge_pmi_annotations_by_id(&mut report.pmi_3d, document.annotations),
+        Err(err) => {
+            let message = format!("failed to parse `{PMI_DOCUMENT_BLOB_HANDLE}` blob: {err}");
+            tracing::warn!(
+                component = "cad-evaluator",
+                operation = "evaluate_graph",
+                blob = PMI_DOCUMENT_BLOB_HANDLE,
+                "{}",
+                cad_observe::sanitize_message(&message)
+            );
+            report
+                .warnings
+                .entry(NodeId::from(PMI_DOCUMENT_BLOB_HANDLE))
+                .or_default()
+                .push(NodeErrorDetail {
+                    code: "W_PMI_DOCUMENT_INVALID".to_owned(),
+                    operation: Some("pmi_document".to_owned()),
+                    native_status: None,
+                    message,
+                });
+        }
+    }
+}
+
 fn is_brep_merkle_cacheable_kind(kind: &NodeKind) -> bool {
     !matches!(
         kind,
         NodeKind::ParameterRef { .. }
             | NodeKind::Sketch2D
+            | NodeKind::DatumPoint
+            | NodeKind::DatumFrame
+            | NodeKind::DatumPlane
+            | NodeKind::Curve3D
             | NodeKind::SubDFromBlob
             | NodeKind::SubDToNurbs
             | NodeKind::FieldSdf
@@ -1169,7 +2301,28 @@ fn is_brep_merkle_cacheable_kind(kind: &NodeKind) -> bool {
             | NodeKind::AssemblyMate
             | NodeKind::AssertGate
             | NodeKind::StdLibCall
+            | NodeKind::SheetMetalBaseFlange
+            | NodeKind::SheetMetalEdgeFlange
+            | NodeKind::SheetMetalCurl
     )
+}
+
+fn has_upstream_sheet_metal(
+    graph: &CanonicalGraph,
+    node: &IrNode,
+    cache: &GraphEvalCache,
+) -> bool {
+    let mut found = false;
+    for input in node.inputs.values() {
+        visit_values_with_ext_refs(graph, input, &mut |value| {
+            if let IrValue::NodeRef { node_id, .. } = value
+                && cache.get(node_id).is_some_and(|snap| snap.sheet_metal.is_some())
+            {
+                found = true;
+            }
+        });
+    }
+    found
 }
 
 fn all_upstream_nominal_clean(
@@ -1280,6 +2433,45 @@ fn execution_order(graph: &CanonicalGraph) -> Result<Vec<NodeId>, IrError> {
     cad_ir::validate_graph(&validation_graph)
 }
 
+fn partition_wavefronts(graph: &CanonicalGraph, order: &[NodeId]) -> Vec<Vec<NodeId>> {
+    if order.is_empty() {
+        return Vec::new();
+    }
+    let mut node_level: HashMap<&str, usize> = HashMap::with_capacity(order.len());
+    let mut levels: Vec<Vec<NodeId>> = Vec::new();
+    for id in order {
+        let mut depth = 0usize;
+        if let Some(node) = graph.nodes.get(&id.0) {
+            for input in node.inputs.values() {
+                visit_values_with_ext_refs(graph, input, &mut |value| {
+                    if let IrValue::NodeRef { node_id, .. } = value
+                        && let Some(&pred_depth) = node_level.get(node_id.0.as_str())
+                    {
+                        depth = depth.max(pred_depth + 1);
+                    }
+                });
+            }
+            if node.kind == NodeKind::AssertGate
+                && let Some(IrValue::String(raw_spec)) = node.inputs.get(cad_ir::FEATURE_SPEC_PORT)
+                && let Ok(cad_ir::FeatureSpec::DesignAssertion {
+                    target: Some(ref_node),
+                    ..
+                }) = serde_json::from_str::<cad_ir::FeatureSpec>(raw_spec)
+                && let Some(&pred_depth) = node_level.get(ref_node.0.as_str())
+            {
+                depth = depth.max(pred_depth + 1);
+            }
+        }
+        node_level.insert(id.0.as_str(), depth);
+        if depth >= levels.len() {
+            levels.resize_with(depth + 1, Vec::new);
+        }
+        levels[depth].push(id.clone());
+    }
+    levels.retain(|level| !level.is_empty());
+    levels
+}
+
 fn extra_input_types(kind: &NodeKind, port: &str) -> Option<&'static [IrType]> {
     use IrType::{
         Angle, Bool, Component, Int, Length, Scalar, ScalarField, Solid, String, Vec3Dir,
@@ -1292,6 +2484,8 @@ fn extra_input_types(kind: &NodeKind, port: &str) -> Option<&'static [IrType]> {
 
     Some(match (kind, port) {
         (AssertGate, "solid") | (ImplicitLatticeInfill, "domain") => &[Solid],
+        (AssertGate, "material") => &[String],
+        (AssertGate, "min_safety_factor") => &[Scalar, Int],
         (
             FieldRamp,
             "start_mm" | "start" | "end_mm" | "end" | "min_val" | "min_value" | "min" | "max_val"
@@ -1390,7 +2584,7 @@ impl From<KernelOperationError> for FeatureError {
                     message: reason.clone(),
                 })
             }
-            KernelOperationError::Kernel(_) => None,
+            KernelOperationError::Kernel(_) | KernelOperationError::Unsupported(_) => None,
         };
         Self {
             reason,
@@ -1406,14 +2600,16 @@ struct ResolvedBlob<'a> {
     payload: Option<(&'a [u8], String)>,
 }
 
-struct NodeInputs<'a> {
-    graph: &'a CanonicalGraph,
-    node: &'a IrNode,
-    cache: &'a GraphEvalCache,
+pub(super) struct NodeInputs<'a> {
+    pub(super) graph: &'a CanonicalGraph,
+    pub(super) node: &'a IrNode,
+    pub(super) cache: &'a GraphEvalCache,
     blobs: &'a BTreeMap<String, Vec<u8>>,
     blob: Option<ResolvedBlob<'a>>,
     resolver: &'a dyn AssetResolver,
-    next_import_instance: &'a Cell<usize>,
+    next_import_instance: &'a AtomicUsize,
+    brep_only_intermediates: bool,
+    import_instance_override: Option<usize>,
 }
 
 impl<'a> NodeInputs<'a> {
@@ -1434,6 +2630,15 @@ impl<'a> NodeInputs<'a> {
             .or_else(|| self.blobs.get(&handle.0))
             .map(|bytes| (bytes.as_slice(), format!("{:x}", Sha256::digest(bytes))));
         Some(ResolvedBlob { entry, payload })
+    }
+
+    fn skip_import_tessellation(&self) -> bool {
+        self.brep_only_intermediates
+            && !self.graph.outputs.contains(&self.node.id)
+            && !self.graph.nodes.values().any(|node| {
+                node.kind == NodeKind::AssemblyComponent
+                    && matches!(node.inputs.get("geometry"), Some(IrValue::NodeRef { node_id, .. }) if node_id == &self.node.id)
+            })
     }
 
     fn input_hash(&self, ext_ref_ctx: &ExternalRefContext) -> Result<String, IrError> {
@@ -1465,9 +2670,10 @@ impl<'a> NodeInputs<'a> {
                 &ext_ref_ctx.workspace_root,
                 ext_ref_ctx.registered_projects.keys().collect::<Vec<_>>(),
                 ext_ref_ctx
+                    .preloaded
                     .bundled_refs
                     .iter()
-                    .map(|(k, v)| (k, &v.entry.container_sha256, v.project.is_some()))
+                    .map(|(k, v)| (k, &v.container_sha256, v.project.is_some()))
                     .collect::<Vec<_>>(),
             )
         });
@@ -1488,6 +2694,12 @@ impl<'a> NodeInputs<'a> {
         ))?;
         let mut hash = Sha256::new();
         hash.update(serialized);
+        if self.node.kind == NodeKind::ImportAsset && self.skip_import_tessellation() {
+            hash.update(b"brep-only import");
+        }
+        if let Some(dependencies) = crate::physics_assert::cache_dependencies(self) {
+            hash.update(serde_json::to_vec(&dependencies)?);
+        }
         if let Some(blob) = &self.blob {
             let digest = blob.payload.as_ref().map(|(_, digest)| digest);
             hash.update(serde_json::to_vec(&(blob.entry, digest))?);
@@ -1500,46 +2712,107 @@ impl<'a> NodeInputs<'a> {
         kernel: &dyn GeometryKernel,
         input_hash: String,
         ext_ref_ctx: &ExternalRefContext,
-        merkle_cache: &mut MerkleEvalCache,
+        merkle_cache: &MerkleEvalCache,
     ) -> (NodeSnapshot, Option<CachedOutput>) {
         let mut snapshot = NodeSnapshot {
             input_hash,
             state: NodeState::Valid,
             solid: None,
             topo_snapshot: None,
+            sheet_metal: None,
             diagnostic: None,
             detail: None,
             warnings: Vec::new(),
             recovery_hint: None,
         };
 
-        let mut pass_through = |state, diagnostic| {
+        let pass_through = |state, diagnostic, snapshot: &mut NodeSnapshot| {
             snapshot.state = state;
             snapshot.diagnostic = diagnostic;
             if let Some(upstream) = self.primary().filter(|upstream| upstream.solid.is_some()) {
                 snapshot.solid.clone_from(&upstream.solid);
                 snapshot.topo_snapshot.clone_from(&upstream.topo_snapshot);
+                snapshot.sheet_metal.clone_from(&upstream.sheet_metal);
             }
+        };
+        let pass_through_track = |snapshot: &NodeSnapshot| -> Option<CachedOutput> {
+            if snapshot.solid.is_some() {
+                return None;
+            }
+            let Some(IrValue::NodeRef { node_id, .. }) =
+                super::graph_eval_topo::primary_node_value(self.node)
+            else {
+                return None;
+            };
+            self.cache.outputs.get(node_id).and_then(|out| match out {
+                CachedOutput::InstancedPattern(pat) => {
+                    Some(CachedOutput::InstancedPattern(pat.clone()))
+                }
+                CachedOutput::DatumArray(arr) => Some(CachedOutput::DatumArray(arr.clone())),
+                CachedOutput::Point3(pt) => Some(CachedOutput::Point3(*pt)),
+                CachedOutput::Frame(fr) => Some(CachedOutput::Frame(*fr)),
+                CachedOutput::Plane(pl) => Some(CachedOutput::Plane(*pl)),
+                CachedOutput::Curve3D(c) => Some(CachedOutput::Curve3D(c.clone())),
+                #[cfg(feature = "implicit")]
+                CachedOutput::Implicit(imp) => Some(CachedOutput::Implicit(imp.clone())),
+                #[cfg(feature = "subd")]
+                CachedOutput::SubD { mesh, cage } => Some(CachedOutput::SubD {
+                    mesh: mesh.clone(),
+                    cage: cage.clone(),
+                }),
+                _ => None,
+            })
         };
 
         if self.node.state == NodeState::Suppressed {
-            pass_through(NodeState::Suppressed, None);
-            return (snapshot, None);
+            pass_through(NodeState::Suppressed, None, &mut snapshot);
+            let forwarded = pass_through_track(&snapshot);
+            return (snapshot, forwarded);
         }
 
         let eval_result = self.execute(kernel, ext_ref_ctx, merkle_cache);
 
         match eval_result {
-            Ok(Evaluated::PassThrough) => pass_through(NodeState::Valid, None),
+            Ok(Evaluated::PassThrough) => {
+                pass_through(NodeState::Valid, None, &mut snapshot);
+                let forwarded = pass_through_track(&snapshot);
+                return (snapshot, forwarded);
+            }
             Ok(Evaluated::PassThroughWithWarnings(warnings)) => {
-                pass_through(NodeState::Valid, None);
+                pass_through(NodeState::Valid, None, &mut snapshot);
                 snapshot.warnings = warnings;
+                let forwarded = pass_through_track(&snapshot);
+                return (snapshot, forwarded);
             }
             Ok(Evaluated::Solid(solid, topo_snapshot)) => {
-                self.finalize_solid_snapshot(solid, topo_snapshot, Vec::new(), &mut snapshot);
+                self.finalize_solid_snapshot(
+                    kernel,
+                    solid,
+                    topo_snapshot,
+                    None,
+                    Vec::new(),
+                    &mut snapshot,
+                );
             }
             Ok(Evaluated::SolidWithWarnings(solid, topo_snapshot, warnings)) => {
-                self.finalize_solid_snapshot(solid, topo_snapshot, warnings, &mut snapshot);
+                self.finalize_solid_snapshot(
+                    kernel,
+                    solid,
+                    topo_snapshot,
+                    None,
+                    warnings,
+                    &mut snapshot,
+                );
+            }
+            Ok(Evaluated::SheetMetal(solid, topo_snapshot, state)) => {
+                self.finalize_solid_snapshot(
+                    kernel,
+                    solid,
+                    topo_snapshot,
+                    Some(state),
+                    Vec::new(),
+                    &mut snapshot,
+                );
             }
             Ok(Evaluated::Track(output)) => return (snapshot, Some(output)),
             Err(FeatureError {
@@ -1554,10 +2827,13 @@ impl<'a> NodeInputs<'a> {
                         failed_topo_refs: self.failed_topo_refs(),
                     },
                     Some(reason),
+                    &mut snapshot,
                 );
                 snapshot.detail = detail;
                 snapshot.recovery_hint = recovery_hint;
-                let output = sketch.map(CachedOutput::Sketch);
+                let output = sketch
+                    .map(CachedOutput::Sketch)
+                    .or_else(|| pass_through_track(&snapshot));
                 return (snapshot, output);
             }
         }
@@ -1566,8 +2842,10 @@ impl<'a> NodeInputs<'a> {
 
     fn finalize_solid_snapshot(
         &self,
+        kernel: &dyn GeometryKernel,
         mut solid: SolidShape,
         topo_snapshot: Option<TopoSnapshot>,
+        explicit_sheet_metal: Option<SheetMetalBodyState>,
         warnings: Vec<NodeErrorDetail>,
         snapshot: &mut NodeSnapshot,
     ) {
@@ -1597,9 +2875,76 @@ impl<'a> NodeInputs<'a> {
             }
         }
         snapshot.topo_snapshot =
-            Some(topo_snapshot.unwrap_or_else(|| self.propagate_output_topology(&solid)));
+            Some(topo_snapshot.unwrap_or_else(|| self.propagate_output_topology(kernel, &solid)));
+        snapshot.sheet_metal = explicit_sheet_metal.or_else(|| self.propagate_sheet_metal_state());
         snapshot.solid = Some(solid);
         snapshot.warnings = warnings;
+    }
+
+    fn propagate_sheet_metal_state(&self) -> Option<SheetMetalBodyState> {
+        let mut state = self.primary()?.sheet_metal.clone()?;
+        match self.node.kind {
+            NodeKind::TagFaces | NodeKind::Fillet | NodeKind::Chamfer => Some(state),
+            NodeKind::BooleanUnion | NodeKind::BooleanSubtract => {
+                if let Ok(cad_ir::FeatureSpec::Boolean { op, .. }) = self.node.try_feature_spec()
+                    && !matches!(
+                        op,
+                        cad_ir::BooleanOpKind::Union | cad_ir::BooleanOpKind::Subtract
+                    )
+                {
+                    return None;
+                }
+                Some(state)
+            }
+            NodeKind::Hole => {
+                if let Ok(cad_ir::FeatureSpec::Hole {
+                    origin_mm,
+                    axis,
+                    diameter,
+                    ..
+                }) = self.node.try_feature_spec()
+                    && let Ok(dia_mm) =
+                        graph_sketch_form::resolve_dim(self, &diameter, IrType::Length)
+                    && dia_mm.is_finite()
+                    && dia_mm > 0.0
+                {
+                    graph_sheet_metal::try_record_base_hole(
+                        &mut state,
+                        &self.node.id.0,
+                        origin_mm,
+                        axis,
+                        dia_mm,
+                    );
+                }
+                Some(state)
+            }
+            NodeKind::StdLibCall => {
+                if let Ok(cad_ir::FeatureSpec::StdFastenerHole {
+                    origin_mm,
+                    axis,
+                    standard,
+                    designation,
+                    clearance_class,
+                    ..
+                }) = self.node.try_feature_spec()
+                    && let Some(dia_mm) = std_fastener_through_diameter(
+                        &standard,
+                        &designation,
+                        clearance_class.as_deref(),
+                    )
+                {
+                    graph_sheet_metal::try_record_base_hole(
+                        &mut state,
+                        &self.node.id.0,
+                        origin_mm,
+                        axis,
+                        dia_mm,
+                    );
+                }
+                Some(state)
+            }
+            _ => None,
+        }
     }
 
     /// Parameter values named by a feature spec, plus sketch blob bytes.
@@ -1654,7 +2999,7 @@ impl<'a> NodeInputs<'a> {
         &self,
         kernel: &dyn GeometryKernel,
         ext_ref_ctx: &ExternalRefContext,
-        merkle_cache: &mut MerkleEvalCache,
+        merkle_cache: &MerkleEvalCache,
     ) -> Result<Evaluated, FeatureError> {
         let span = Span::default();
         if self.raw(&[cad_ir::FEATURE_SPEC_PORT]).is_some()
@@ -1680,6 +3025,11 @@ impl<'a> NodeInputs<'a> {
             NodeKind::TagFaces => self.tag_faces(),
             NodeKind::PrimitiveBox => graph_sketch_form::eval_spec_box(self, kernel),
             NodeKind::PrimitiveCylinder => graph_sketch_form::eval_spec_cylinder(self, kernel),
+            NodeKind::DatumPoint => graph_spatial::eval_datum_point(self),
+            NodeKind::DatumFrame => graph_spatial::eval_datum_frame(self),
+            NodeKind::DatumPlane => graph_spatial::eval_datum_plane(self),
+            NodeKind::Curve3D => graph_spatial::eval_curve_3d(self),
+            NodeKind::Transform => graph_spatial::eval_transform(self, kernel),
             NodeKind::Sketch2D => graph_sketch_form::eval_sketch(self),
             NodeKind::Extrude => graph_sketch_form::eval_extrude(self, kernel),
             NodeKind::Revolve => graph_sketch_form::eval_revolve(self, kernel),
@@ -1698,6 +3048,13 @@ impl<'a> NodeInputs<'a> {
             NodeKind::Mirror => graph_mech_features::eval_mirror(self, kernel),
             NodeKind::Draft => graph_mech_features::eval_draft(self, kernel),
             NodeKind::DirectFaceEdit => graph_mech_features::eval_direct_face_edit(self, kernel),
+            NodeKind::SheetMetalBaseFlange => {
+                graph_sheet_metal::eval_sheet_metal_base_flange(self, kernel)
+            }
+            NodeKind::SheetMetalEdgeFlange => {
+                graph_sheet_metal::eval_sheet_metal_edge_flange(self, kernel)
+            }
+            NodeKind::SheetMetalCurl => graph_sheet_metal::eval_sheet_metal_curl(self, kernel),
             NodeKind::FieldRamp => {
                 #[cfg(feature = "implicit")]
                 return self.field_ramp().map_err(Into::into);
@@ -1733,7 +3090,7 @@ impl<'a> NodeInputs<'a> {
             }
             NodeKind::SubDToNurbs => {
                 #[cfg(feature = "subd")]
-                return self.subd_to_nurbs(span).map_err(Into::into);
+                return self.subd_to_nurbs(kernel, span).map_err(Into::into);
                 #[cfg(not(feature = "subd"))]
                 return Err(feature_disabled_error("SubDToNurbs", "subd"));
             }
@@ -1769,6 +3126,11 @@ impl<'a> NodeInputs<'a> {
         Some(match self.node.kind {
             NodeKind::PrimitiveBox => graph_sketch_form::eval_spec_box(self, kernel),
             NodeKind::PrimitiveCylinder => graph_sketch_form::eval_spec_cylinder(self, kernel),
+            NodeKind::DatumPoint => graph_spatial::eval_datum_point(self),
+            NodeKind::DatumFrame => graph_spatial::eval_datum_frame(self),
+            NodeKind::DatumPlane => graph_spatial::eval_datum_plane(self),
+            NodeKind::Curve3D => graph_spatial::eval_curve_3d(self),
+            NodeKind::Transform => graph_spatial::eval_transform(self, kernel),
             NodeKind::Sketch2D => graph_sketch_form::eval_sketch(self),
             NodeKind::Extrude => graph_sketch_form::eval_extrude(self, kernel),
             NodeKind::Revolve => graph_sketch_form::eval_revolve(self, kernel),
@@ -1786,7 +3148,15 @@ impl<'a> NodeInputs<'a> {
             NodeKind::Mirror => graph_mech_features::eval_mirror(self, kernel),
             NodeKind::Draft => graph_mech_features::eval_draft(self, kernel),
             NodeKind::DirectFaceEdit => graph_mech_features::eval_direct_face_edit(self, kernel),
+            NodeKind::SheetMetalBaseFlange => {
+                graph_sheet_metal::eval_sheet_metal_base_flange(self, kernel)
+            }
+            NodeKind::SheetMetalEdgeFlange => {
+                graph_sheet_metal::eval_sheet_metal_edge_flange(self, kernel)
+            }
+            NodeKind::SheetMetalCurl => graph_sheet_metal::eval_sheet_metal_curl(self, kernel),
             NodeKind::StdLibCall => graph_mech_features::eval_std_fastener_hole(self, kernel),
+            NodeKind::AssemblyMate => return self.eval_typed_assembly_mate(),
             _ => return None,
         })
     }
@@ -1795,7 +3165,7 @@ impl<'a> NodeInputs<'a> {
         &self,
         kernel: &dyn GeometryKernel,
         ext_ref_ctx: &ExternalRefContext,
-        merkle_cache: &mut MerkleEvalCache,
+        merkle_cache: &MerkleEvalCache,
     ) -> FeatureResult<Evaluated> {
         let ext_ref_val = self.input(&["external_ref"]);
         let spec_pose = self
@@ -1894,14 +3264,137 @@ impl<'a> NodeInputs<'a> {
         }))
     }
 
-    fn assembly_mate(&self) -> FeatureResult<Evaluated> {
-        if self
-            .node
+    fn eval_typed_assembly_mate(&self) -> Option<Result<Evaluated, FeatureError>> {
+        if self.is_placement_mate() {
+            return None;
+        }
+        let FeatureSpec::MateConstraint {
+            left,
+            right,
+            left_ref,
+            right_ref,
+            mate_kind,
+            flip,
+        } = self.node.try_feature_spec().ok()?
+        else {
+            return None;
+        };
+        Some(self.build_typed_mate(&left, &right, &left_ref, &right_ref, mate_kind, flip))
+    }
+
+    fn build_typed_mate(
+        &self,
+        left: &NodeId,
+        right: &NodeId,
+        left_ref: &str,
+        right_ref: &str,
+        mate_kind: MateKindSpec,
+        flip: bool,
+    ) -> Result<Evaluated, FeatureError> {
+        const GEAR_ERROR: &str = "gear mate kind is not supported by static mate solver";
+        if matches!(mate_kind, MateKindSpec::Gear { .. }) {
+            return Err(GEAR_ERROR.into());
+        }
+        if left == right {
+            return Err("mate endpoints must be different components".into());
+        }
+
+        let a = self.typed_mate_anchor(left, left_ref, "left")?;
+        let mut b = self.typed_mate_anchor(right, right_ref, "right")?;
+        if flip && matches!(mate_kind, MateKindSpec::Concentric | MateKindSpec::Parallel) {
+            b.axis_local = b.axis_local.map(|value| -value);
+        }
+        let kind = match mate_kind {
+            MateKindSpec::Coincident => AssemblyMateKind::Coincident {
+                a,
+                b,
+                offset_mm: 0.0,
+                anti_aligned: !flip,
+            },
+            MateKindSpec::Concentric => AssemblyMateKind::Coaxial { a, b },
+            MateKindSpec::Distance { value } => {
+                let target_mm = graph_sketch_form::resolve_dim(self, &value, IrType::Length)?;
+                AssemblyMateKind::Distance { a, b, target_mm }
+            }
+            MateKindSpec::Angle { value } => {
+                let target_deg = graph_sketch_form::resolve_dim(self, &value, IrType::Angle)?;
+                AssemblyMateKind::Angle { a, b, target_deg }
+            }
+            MateKindSpec::Parallel => AssemblyMateKind::Parallel { a, b },
+            MateKindSpec::Perpendicular => AssemblyMateKind::Angle {
+                a,
+                b,
+                target_deg: 90.0,
+            },
+            MateKindSpec::Gear { .. } => return Err(GEAR_ERROR.into()),
+        };
+        Ok(self.solver_mate(kind, 1.0))
+    }
+
+    fn typed_mate_anchor(
+        &self,
+        id: &NodeId,
+        reference: &str,
+        side: &str,
+    ) -> FeatureResult<MateAnchor> {
+        let Some(CachedOutput::AssemblyComponent {
+            local_solid,
+            extref_payload,
+            ..
+        }) = self.cache.outputs.get(id)
+        else {
+            return Err(format!(
+                "`{side}` requires an available assembly component `{id}`"
+            ));
+        };
+        let (solid, source_topology) = match extref_payload {
+            Some(ResolvedExtRefPayload::EagerSolid(solid)) => (solid.as_ref(), None),
+            Some(ResolvedExtRefPayload::DeferredProxy(_)) => {
+                return Err(format!(
+                    "`{side}` assembly component `{id}` has deferred geometry"
+                ));
+            }
+            None => {
+                let solid = local_solid.as_ref().ok_or_else(|| {
+                    format!("`{side}` assembly component `{id}` has no local solid")
+                })?;
+                let topology = self
+                    .graph
+                    .nodes
+                    .get(&id.0)
+                    .and_then(|node| node.inputs.get("geometry"))
+                    .and_then(|value| self.upstream(value))
+                    .and_then(|snapshot| snapshot.topo_snapshot.as_ref());
+                (solid, topology)
+            }
+        };
+        let topology = source_topology.map_or_else(
+            || {
+                Cow::Owned(crate::graph_eval_topo::snapshot_topology_from_solid(
+                    id, solid,
+                ))
+            },
+            Cow::Borrowed,
+        );
+        let (origin_local_mm, axis_local) = mate_topology_geometry(&topology, solid, reference)
+            .map_err(|error| format!("`{side}` assembly component `{id}`: {error}"))?;
+        Ok(MateAnchor {
+            component_id: id.0.clone(),
+            origin_local_mm,
+            axis_local,
+        })
+    }
+
+    fn is_placement_mate(&self) -> bool {
+        self.node
             .metadata
             .get("dsl.placement_mate")
             .map(String::as_str)
             == Some("true")
-        {
+    }
+
+    fn assembly_mate(&self) -> FeatureResult<Evaluated> {
+        if self.is_placement_mate() {
             let mate_kind = self.string(&["mate_kind", "mate"])?;
             let comp_a = self.component_id(&["a", "left"])?;
             let comp_b = self.component_id(&["b", "right"])?;
@@ -1945,145 +3438,361 @@ impl<'a> NodeInputs<'a> {
             },
             other => return Err(format!("unsupported assembly mate kind `{other}`")),
         };
-        Ok(Evaluated::Track(CachedOutput::AssemblyMate(AssemblyMate {
+        Ok(self.solver_mate(
+            kind,
+            self.optional_number(&["weight"], IrType::Scalar, 1.0)?,
+        ))
+    }
+
+    fn solver_mate(&self, kind: AssemblyMateKind, weight: f64) -> Evaluated {
+        Evaluated::Track(CachedOutput::AssemblyMate(AssemblyMate {
             id: self.node.id.0.clone(),
             kind,
-            weight: self.optional_number(&["weight"], IrType::Scalar, 1.0)?,
-        })))
+            weight,
+        }))
     }
 
     fn eval_stdlib_call(&self) -> Result<Evaluated, FeatureError> {
         if let Some(func) = self.optional_string(&["function"])? {
             return match func {
                 "force::distributed" | "field::stress_driven" => Ok(Evaluated::PassThrough),
-                "pmi::datum"
-                | "pmi::perpendicularity"
-                | "pmi::flatness"
-                | "pmi::tolerance"
-                | "pmi::thread" => self.eval_pmi_call(func),
-                other => Err(format!("unsupported StdLibCall `{other}`").into()),
+                _ => match PmiOperation::parse(func) {
+                    Some(operation) => self.eval_pmi_call(func, operation),
+                    None => Err(format!("unsupported StdLibCall `{func}`").into()),
+                },
             };
         }
         Err("unsupported StdLibCall".into())
     }
 
-    fn eval_pmi_call(&self, func: &str) -> Result<Evaluated, FeatureError> {
-        let empty = BTreeMap::new();
+    fn eval_pmi_call(
+        &self,
+        func: &str,
+        operation: PmiOperation,
+    ) -> Result<Evaluated, FeatureError> {
         let args = match self.raw(&["arguments"]) {
-            Some(IrValue::Map(map)) => map,
-            _ => &empty,
+            Some(IrValue::Map(map)) => Some(map),
+            _ => None,
         };
-        let get_str = |keys: &[&str]| -> Option<String> {
-            for key in keys {
-                if let Some(val) = args.get(*key)
-                    && let IrValue::String(s) = self.literal(val)
-                {
-                    return Some(s.clone());
-                }
-            }
-            None
-        };
-        let get_num = |keys: &[&str]| -> Option<f64> {
-            for key in keys {
-                if let Some(val) = args.get(*key) {
-                    match self.literal(val) {
-                        IrValue::Quantity(q) => return Some(q.canonical_value()),
-                        IrValue::Scalar(x) => return Some(*x),
-                        IrValue::Int(x) => return Some(*x as f64),
-                        _ => {}
-                    }
-                }
-            }
-            None
-        };
+        use GdtCharacteristic::*;
 
-        let label = get_str(&["0", "label", "spec", "datum"]).unwrap_or_else(|| "PMI".to_owned());
-        let tolerance_mm = get_num(&["flatness", "tol", "tolerance"]);
-        let datum = get_str(&["datum"]);
-
-        let mut target_solid: Option<NodeId> = None;
-        let mut target_tags: Vec<String> = Vec::new();
-        if let Some(receiver) = args.get("receiver") {
-            match receiver {
-                IrValue::Map(map) => {
-                    let query_pair = if map.get("dsl_topo_query") == Some(&IrValue::Bool(true)) {
-                        match (map.get("root"), map.get("expr")) {
-                            (
-                                Some(IrValue::NodeRef { node_id, .. }),
-                                Some(IrValue::TopoRefExpr(expr) | IrValue::String(expr)),
-                            ) => Some((node_id, expr)),
-                            _ => None,
-                        }
-                    } else if let Some(IrValue::Map(query_map)) = map.get("dsl_topo_query") {
-                        match (query_map.get("root"), query_map.get("expr")) {
-                            (
-                                Some(IrValue::NodeRef { node_id, .. }),
-                                Some(IrValue::TopoRefExpr(expr) | IrValue::String(expr)),
-                            ) => Some((node_id, expr)),
-                            _ => None,
-                        }
-                    } else {
-                        None
+        // Older canonical graphs stored legacy positional arguments under numeric keys.
+        let get = |key: &str| {
+            let args = args?;
+            let positional = match (func, key) {
+                ("pmi::datum" | "pmi::tolerance", "label")
+                | ("pmi::flatness", "tol")
+                | ("pmi::perpendicularity", "datum")
+                | ("pmi::thread", "spec") => "0",
+                ("pmi::datum", "flatness")
+                | ("pmi::perpendicularity", "tol")
+                | ("pmi::tolerance", "roughness") => "1",
+                _ => "",
+            };
+            args.get(key)
+                .or_else(|| args.get(positional))
+                .map(|value| self.literal(value))
+        };
+        let text = |key| {
+            get(key)
+                .map(|value| string(value).map_err(|error| format!("`{key}`: {error}")))
+                .transpose()
+        };
+        let required_text = |key| text(key)?.ok_or_else(|| format!("missing `{key}`"));
+        let number = |keys: &[&str], ty, quantity_scale| {
+            keys.iter()
+                .find_map(|key| get(*key).map(|value| (*key, value)))
+                .map(|(key, value)| pmi_number(key, value, ty, quantity_scale))
+                .transpose()
+        };
+        let flag = |key, default| match get(key) {
+            Some(IrValue::Bool(value)) => Ok(*value),
+            None => Ok(default),
+            _ => Err(format!("`{key}`: expected a boolean")),
+        };
+        let operation = match func {
+            "pmi::flatness" => PmiOperation::Gdt(Flatness),
+            "pmi::perpendicularity" => PmiOperation::Gdt(Perpendicularity),
+            _ => operation,
+        };
+        let mut extra_payload = None;
+        let (payload, label, tolerance_mm, datum) = match operation {
+            PmiOperation::Legacy => match func {
+                "pmi::datum" => {
+                    let label = required_text("label")?.to_owned();
+                    let flatness_mm =
+                        number(&["flatness", "tol", "tolerance"], IrType::Length, 1.0)?;
+                    (
+                        PmiPayload::Datum {
+                            label: label.clone(),
+                            flatness_mm,
+                        },
+                        label,
+                        flatness_mm,
+                        None,
+                    )
+                }
+                "pmi::tolerance" => {
+                    let label = required_text("label")?.to_owned();
+                    extra_payload = text("roughness")?.map(legacy_roughness);
+                    let payload = PmiPayload::Dimension {
+                        dim_kind: PmiDimKind::Linear,
+                        nominal: 0.0,
+                        unit: "mm".to_owned(),
+                        prefix: None,
+                        suffix: None,
+                        tolerance: ToleranceSpec::IsoFit {
+                            code: label.clone(),
+                            upper_mm: None,
+                            lower_mm: None,
+                        },
+                        display_text: Some(String::new()),
                     };
-                    if let Some((node_id, expr)) = query_pair {
-                        target_solid = Some(node_id.clone());
-                        if let Some(snap) = self.cache.get(node_id)
-                            && let (Some(solid), Some(topo)) =
-                                (snap.solid.as_ref(), snap.topo_snapshot.as_ref())
-                        {
-                            let disambiguated = match serde_json::from_str::<TopoRef>(expr) {
-                                Ok(TopoRef::Query(q)) => {
-                                    !q.tie_breakers.is_empty() || q.require_unique
-                                }
-                                _ => true,
-                            };
-                            if let Ok(indices) = graph_mech_features::face_indices_for(
-                                topo,
-                                solid,
-                                std::slice::from_ref(expr),
-                                false,
-                            ) {
-                                if func == "pmi::datum" && indices.len() > 1 && !disambiguated {
-                                    let message = "pmi::datum requires a disambiguated single face (use .max_by/.min_by)".to_owned();
-                                    return Err(FeatureError {
-                                        reason: message.clone(),
-                                        detail: Some(NodeErrorDetail {
-                                            code: "E201_AMBIGUOUS_TOPOLOGY".to_owned(),
-                                            operation: Some("pmi::datum".to_owned()),
-                                            native_status: None,
-                                            message,
-                                        }),
-                                        sketch: None,
-                                        recovery_hint: None,
-                                    });
-                                }
-                                for idx in indices {
-                                    if let Some(face) = solid.faces.get(idx) {
-                                        target_tags.extend(face.provenance_tags.iter().cloned());
-                                    }
-                                }
-                            }
-                        }
+                    (
+                        payload,
+                        label,
+                        number(&["tol", "tolerance"], IrType::Length, 1.0)?,
+                        None,
+                    )
+                }
+                "pmi::thread" => {
+                    let label = required_text("spec")?.to_owned();
+                    let payload = PmiPayload::Dimension {
+                        dim_kind: PmiDimKind::Thread,
+                        nominal: 0.0,
+                        unit: "mm".to_owned(),
+                        prefix: None,
+                        suffix: None,
+                        tolerance: ToleranceSpec::None,
+                        display_text: Some(label.clone()),
+                    };
+                    (payload, label, None, None)
+                }
+                _ => unreachable!("unknown legacy PMI operation"),
+            },
+            PmiOperation::Roughness => {
+                let parameter = text("parameter")?.unwrap_or("Ra").to_owned();
+                // Length quantities are canonicalised in mm. Bare roughness values are in µm.
+                let value_um = number(&["value"], IrType::Length, 1000.0)?;
+                let label = value_um.map_or_else(
+                    || parameter.clone(),
+                    |value| format!("{parameter} {value} um"),
+                );
+                let spec = RoughnessSpec {
+                    process: pmi_enum("process", text("process")?.unwrap_or("machined"))?,
+                    parameter,
+                    value_um,
+                    extra_note: text("extra_note")?.map(str::to_owned),
+                };
+                (PmiPayload::Roughness(spec), label, None, None)
+            }
+            PmiOperation::Weld => {
+                let weld_type = required_text("weld_type")?;
+                let spec = WeldSpec {
+                    weld_type: pmi_enum("weld_type", weld_type)?,
+                    leg_size_mm: number(&["leg_size"], IrType::Length, 1.0)?,
+                    pitch_mm: number(&["pitch"], IrType::Length, 1.0)?,
+                    angle_deg: number(&["angle"], IrType::Angle, 1.0)?,
+                    root_gap_mm: number(&["root_gap"], IrType::Length, 1.0)?,
+                    arrow_side: flag("arrow_side", true)?,
+                    both_sides: flag("both_sides", false)?,
+                    all_around: flag("all_around", false)?,
+                    field_weld: flag("field_weld", false)?,
+                    tail_note: text("tail_note")?.map(str::to_owned),
+                };
+                let label = spec.leg_size_mm.map_or_else(
+                    || weld_type.to_owned(),
+                    |size| format!("{weld_type} {size} mm"),
+                );
+                (PmiPayload::Weld(spec), label, None, None)
+            }
+            PmiOperation::Note => {
+                let label = required_text("text")?.to_owned();
+                (
+                    PmiPayload::Note {
+                        text: label.clone(),
+                    },
+                    label,
+                    None,
+                    None,
+                )
+            }
+            PmiOperation::Gdt(_) | PmiOperation::Runout | PmiOperation::Profile => {
+                let characteristic = match operation {
+                    PmiOperation::Gdt(characteristic) => characteristic,
+                    PmiOperation::Runout => match text("kind")?.unwrap_or("circular") {
+                        "circular" => CircularRunout,
+                        "total" => TotalRunout,
+                        _ => return Err("`kind`: expected circular or total runout".into()),
+                    },
+                    PmiOperation::Profile => match text("kind")?.unwrap_or("surface") {
+                        "surface" => ProfileOfSurface,
+                        "line" => ProfileOfLine,
+                        _ => return Err("`kind`: expected surface or line profile".into()),
+                    },
+                    _ => unreachable!(),
+                };
+                let tolerance_mm =
+                    number(&["tol", "tolerance"], IrType::Length, 1.0)?.ok_or("missing `tol`")?;
+                let mut labels = Vec::new();
+                if let Some(label) = text("datum")? {
+                    labels.push(label);
+                }
+                if let Some(value) = get("datums") {
+                    if !labels.is_empty() {
+                        return Err("use either `datum` or `datums`".into());
+                    }
+                    let IrValue::List(values) = value else {
+                        return Err("`datums`: expected a list of strings".into());
+                    };
+                    for value in values {
+                        labels.push(string(self.literal(value))?);
                     }
                 }
-                IrValue::NodeRef { node_id, .. } => {
-                    target_solid = Some(node_id.clone());
-                }
-                _ => {}
+                let datum = (!labels.is_empty()).then(|| labels.join("|"));
+                let payload = PmiPayload::Gdt {
+                    characteristic,
+                    tolerance_mm,
+                    diameter_zone: flag("diameter_zone", false)?,
+                    modifier: text("modifier")?
+                        .map(|value| pmi_enum("modifier", value))
+                        .transpose()?,
+                    datums: labels
+                        .into_iter()
+                        .map(|label| DatumRefSpec {
+                            label: label.to_owned(),
+                            modifier: None,
+                        })
+                        .collect(),
+                };
+                (
+                    payload,
+                    if characteristic == Perpendicularity {
+                        datum
+                            .clone()
+                            .unwrap_or_else(|| characteristic.code().to_owned())
+                    } else {
+                        characteristic.code().to_owned()
+                    },
+                    Some(tolerance_mm),
+                    datum,
+                )
             }
-        }
+        };
 
+        let (target_solid, anchor) = self.pmi_anchor(
+            args.and_then(|args| args.get("receiver")),
+            func == "pmi::datum",
+        )?;
+        let record = PmiRecord {
+            kind: func.to_owned(),
+            label,
+            tolerance_mm,
+            datum,
+            target_tags: anchor.target_tags.clone(),
+            span: self.node_span(),
+        };
+        let mut annotations = vec![PmiAnnotation3D {
+            id: self.node.id.0.clone(),
+            view_capture: None,
+            anchor: anchor.clone(),
+            payload,
+        }];
+        if let Some(payload) = extra_payload {
+            annotations.push(PmiAnnotation3D {
+                id: format!("{}::roughness", self.node.id.0),
+                view_capture: None,
+                anchor,
+                payload,
+            });
+        }
         Ok(Evaluated::Track(CachedOutput::Pmi {
             target_solid,
-            record: PmiRecord {
-                kind: func.to_owned(),
-                label,
-                tolerance_mm,
-                datum,
-                target_tags,
-                span: Span::default(),
-            },
+            record,
+            annotations,
         }))
+    }
+
+    fn pmi_anchor(
+        &self,
+        receiver: Option<&IrValue>,
+        single_face: bool,
+    ) -> Result<(Option<NodeId>, PmiAnchor3D), FeatureError> {
+        let mut anchor = PmiAnchor3D::default();
+        let Some(receiver) = receiver else {
+            return Ok((None, anchor));
+        };
+        if let IrValue::NodeRef { node_id, .. } = receiver {
+            return Ok((Some(node_id.clone()), anchor));
+        }
+        let (node_id, expr) = match receiver {
+            IrValue::Map(map) => pmi_query(map),
+            _ => None,
+        }
+        .ok_or("PMI receiver must be a solid or a topology selection")?;
+        let reference: TopoRef = serde_json::from_str(expr)
+            .map_err(|error| format!("invalid PMI topology selection: {error}"))?;
+        let topo = self
+            .cache
+            .get(node_id)
+            .and_then(|snapshot| snapshot.topo_snapshot.as_ref())
+            .ok_or_else(|| format!("PMI target `{node_id}` has no topology"))?;
+        let resolved = resolve_topo_ref(&reference, topo, &MatchTolerances::default());
+        let ambiguous_datum = || {
+            let message =
+                "pmi::datum requires a disambiguated single face (use .max_by/.min_by)".to_owned();
+            FeatureError {
+                reason: message.clone(),
+                detail: Some(NodeErrorDetail {
+                    code: "E201_AMBIGUOUS_TOPOLOGY".to_owned(),
+                    operation: Some("pmi::datum".to_owned()),
+                    native_status: None,
+                    message,
+                }),
+                sketch: None,
+                recovery_hint: None,
+            }
+        };
+        let disambiguated = match &reference {
+            TopoRef::Query(query) => !query.tie_breakers.is_empty() || query.require_unique,
+            _ => true,
+        };
+        let ids = match resolved {
+            Ok(ResolveResult::Unique(id)) => vec![id],
+            Ok(ResolveResult::Multiple(ids))
+            | Err(cad_topo::TopoError::AmbiguousMatch {
+                candidates: ids, ..
+            }) => {
+                if single_face && ids.len() > 1 && !disambiguated {
+                    return Err(ambiguous_datum());
+                }
+                ids
+            }
+            Err(error) => return Err(format!("PMI topology selection: {error}").into()),
+        };
+        let mut tags = BTreeSet::new();
+        let mut centroid_sum = [0.0_f64; 3];
+        let mut centroid_count = 0_usize;
+        for candidate in &topo.candidates {
+            if ids.contains(&candidate.entity_id) {
+                tags.extend(candidate.provenance_tags.iter().cloned());
+                for (acc, value) in centroid_sum.iter_mut().zip(candidate.fingerprint.centroid_mm) {
+                    *acc += value;
+                }
+                centroid_count += 1;
+            }
+        }
+        if centroid_count > 0 {
+            let inv = 1.0 / centroid_count as f64;
+            anchor.point_mm = [
+                centroid_sum[0] * inv,
+                centroid_sum[1] * inv,
+                centroid_sum[2] * inv,
+            ];
+        }
+        anchor.topo_ref = Some(reference);
+        anchor.target_tags = tags.into_iter().collect();
+        Ok((Some(node_id.clone()), anchor))
     }
 
     fn mate_anchor(
@@ -2214,6 +3923,7 @@ impl<'a> NodeInputs<'a> {
                 component: self.optional_string(&["component"])?.map(ToOwned::to_owned),
                 allow_open_shell: self.optional_bool("allow_open_shell")?,
                 heal: self.optional_bool("heal")?,
+                skip_tessellation: self.skip_import_tessellation(),
                 ..ImportOptions::default()
             };
 
@@ -2241,7 +3951,9 @@ impl<'a> NodeInputs<'a> {
                         recovery_hint: None,
                     })?;
             let solid = evaluated.solid;
-            if solid.faces.is_empty() || !valid_bbox(solid.csg.bbox()) {
+            if !import_has_faces(&solid, kernel, options.skip_tessellation)
+                || !valid_bbox(solid.csg.bbox())
+            {
                 return Err("kernel returned an empty solid or invalid bounding box".into());
             }
             return Ok(Evaluated::Solid(solid, None));
@@ -2307,6 +4019,7 @@ impl<'a> NodeInputs<'a> {
             allow_open_shell: self.optional_bool("allow_open_shell")?,
             heal: self.optional_bool("heal")?,
             sewing_tol_mm,
+            skip_tessellation: self.skip_import_tessellation(),
         };
         let import_span = if span.end_byte > span.start_byte {
             span
@@ -2333,8 +4046,9 @@ impl<'a> NodeInputs<'a> {
                     recovery_hint: None,
                 })?;
 
-        let index = self.next_import_instance.get();
-        self.next_import_instance.set(index + 1);
+        let index = self
+            .import_instance_override
+            .unwrap_or_else(|| self.next_import_instance.fetch_add(1, Ordering::Relaxed));
         let prefix = if imported.diagnostics.is_empty() {
             "import"
         } else {
@@ -2367,7 +4081,7 @@ impl<'a> NodeInputs<'a> {
         } else {
             valid_bbox(bbox)
         };
-        if imported.solid.faces.is_empty() || !bbox_ok {
+        if !import_has_faces(&imported.solid, kernel, options.skip_tessellation) || !bbox_ok {
             return Err("kernel returned an empty solid or invalid bounding box".into());
         }
         if warnings.is_empty() {
@@ -2436,15 +4150,16 @@ impl<'a> NodeInputs<'a> {
                 return Err("TPMS period is too small".into());
             }
         }
-        let thickness = self
-            .input(TPMS_THICKNESS_PORTS)
-            .ok_or("missing `thickness_mm`")?;
-        let thickness: Arc<dyn ScalarField> = match thickness {
-            IrValue::NodeRef { node_id, .. } => match self.cache.outputs.get(node_id) {
-                Some(CachedOutput::Scalar(field)) => Arc::clone(field),
+        let thickness: Option<Arc<dyn ScalarField>> = match self.input(TPMS_THICKNESS_PORTS) {
+            None => None,
+            Some(IrValue::NodeRef { node_id, .. }) => match self.cache.outputs.get(node_id) {
+                Some(CachedOutput::Scalar(field)) => Some(Arc::clone(field)),
                 _ => return Err("TPMS thickness requires an available scalar field".into()),
             },
-            value => Arc::new(ConstantField(positive(length(value)?, "TPMS thickness")?)),
+            Some(value) => Some(Arc::new(ConstantField(positive(
+                length(value)?,
+                "TPMS thickness",
+            )?))),
         };
         Ok(Evaluated::Track(CachedOutput::Tpms {
             base: TpmsField::new(family, period_mm),
@@ -2526,7 +4241,11 @@ impl<'a> NodeInputs<'a> {
         }
         let half_extents = std::array::from_fn(|axis| (bbox.max[axis] - bbox.min[axis]) * 0.5);
         let center = std::array::from_fn(|axis| bbox.min[axis] + half_extents[axis]);
-        let (domain_field, domain_volume): (Box<dyn ScalarField>, f64) = match &domain.csg {
+        let (domain_field, domain_volume, domain_kind): (
+            Box<dyn ScalarField>,
+            f64,
+            cad_implicit::TpmsDomainKind,
+        ) = match &domain.csg {
             CsgNode::Cylinder {
                 axis,
                 radius,
@@ -2535,6 +4254,7 @@ impl<'a> NodeInputs<'a> {
             } if axis[0] == 0.0 && axis[1] == 0.0 && axis[2].abs() == 1.0 => (
                 Box::new(CylinderSdf::new(center, *radius, height * 0.5)),
                 std::f64::consts::PI * radius * radius * height,
+                cad_implicit::TpmsDomainKind::CylinderZ,
             ),
             // Other solids use their axis-aligned bounding box as the clipping domain.
             _ => (
@@ -2544,20 +4264,86 @@ impl<'a> NodeInputs<'a> {
                     .zip(bbox.max)
                     .map(|(min, max)| max - min)
                     .product(),
+                cad_implicit::TpmsDomainKind::Box,
             ),
         };
         let domain_volume = positive(domain_volume, "implicit lattice domain volume")?;
-        let sheet = TpmsSheetField::new(*base, Box::new(HalfField(Arc::clone(thickness))));
-        let mut lattice = LatticeInfillSdf::new(domain_field, sheet);
-        if let Some(value) = self.input(&["skin_thickness_mm", "wall_thickness"]) {
-            let skin = length(value)?;
-            if !skin.is_finite() || skin < 0.0 {
-                return Err("skin thickness must be finite and nonnegative".into());
+        let wall_thickness = match self.input(&["wall_thickness"]) {
+            Some(value) => Some(positive(length(value)?, "TPMS wall thickness")?),
+            None => None,
+        };
+        let explicit_skin = match self.input(&["skin_thickness_mm"]) {
+            Some(value) => {
+                let skin = length(value)?;
+                if !skin.is_finite() || skin < 0.0 {
+                    return Err("skin thickness must be finite and nonnegative".into());
+                }
+                Some(skin)
             }
-            lattice = lattice.with_skin(skin);
+            None => None,
+        };
+        let has_field_thickness = thickness.is_some();
+        let sheet_thickness: Arc<dyn ScalarField> = match thickness {
+            Some(field_thickness) => Arc::clone(field_thickness),
+            None => Arc::new(ConstantField(wall_thickness.unwrap_or(0.5))),
+        };
+        let skin_mm = explicit_skin
+            .or_else(|| has_field_thickness.then_some(wall_thickness).flatten())
+            .unwrap_or(0.0);
+        let sheet = TpmsSheetField::new(*base, Box::new(HalfField(Arc::clone(&sheet_thickness))));
+        let mut lattice = LatticeInfillSdf::new(domain_field, sheet);
+        if skin_mm > 0.0 {
+            lattice = lattice.with_skin(skin_mm);
         }
 
-        let resolution = self.resolution()?;
+        let cell_counts = base.cell_counts_in_bbox(bbox.min, bbox.max);
+        let total_cells = base.total_cells_in_bbox(bbox.min, bbox.max);
+        let wall_thickness_estimate = sheet_thickness.eval(center);
+        let lazy_spec = cad_implicit::TpmsArraySpec::from_bbox_and_period(
+            base.family(),
+            bbox.min,
+            bbox.max,
+            base.period_mm(),
+            wall_thickness_estimate,
+            skin_mm,
+            domain_kind,
+        )
+        .ok();
+
+        let (has_explicit_res, resolution, has_zero, exceeds_max) =
+            self.parse_lattice_resolution()?;
+        let enter_lazy = has_zero || (total_cells > 1_000 && (!has_explicit_res || exceeds_max));
+        if !enter_lazy && exceeds_max {
+            return Err(format!(
+                "implicit lattice resolution exceeds {MAX_LATTICE_CELLS} cells"
+            ));
+        }
+
+        if enter_lazy {
+            let (estimated_volume_mm3, _) = cad_implicit::estimate_volume_parallel_mc(
+                &lattice,
+                bbox.min,
+                bbox.max,
+                65_536,
+                0x5450_4d53,
+            );
+            if !estimated_volume_mm3.is_finite() {
+                return Err("implicit lattice volume estimate is non-finite".into());
+            }
+            return Ok(Evaluated::Track(CachedOutput::Implicit(
+                ImplicitEvalOutput {
+                    mesh: ImplicitMesh::default(),
+                    estimated_volume_mm3,
+                    relative_density: (estimated_volume_mm3 / domain_volume).clamp(0.0, 1.0),
+                    lazy_spec,
+                    domain_bbox_mm: bbox,
+                    cell_counts,
+                    total_cells,
+                    materialized: false,
+                },
+            )));
+        }
+
         let mesh = cad_implicit::extract_isosurface(&lattice, bbox.min, bbox.max, resolution);
         if mesh.indices.is_empty() {
             return Err(
@@ -2574,6 +4360,11 @@ impl<'a> NodeInputs<'a> {
                 mesh,
                 estimated_volume_mm3,
                 relative_density: (estimated_volume_mm3 / domain_volume).clamp(0.0, 1.0),
+                lazy_spec,
+                domain_bbox_mm: bbox,
+                cell_counts,
+                total_cells,
+                materialized: true,
             },
         )))
     }
@@ -2620,47 +4411,79 @@ impl<'a> NodeInputs<'a> {
         }
         let cage = subdivide(&cage, levels).map_err(|error| error.to_string())?;
         let mesh = to_triangle_mesh(&cage);
-        Ok(Evaluated::Track(CachedOutput::SubD {
-            mesh,
-            faces: cage.faces,
-        }))
+        Ok(Evaluated::Track(CachedOutput::SubD { mesh, cage }))
     }
 
     #[cfg(feature = "subd")]
-    fn subd_to_nurbs(&self, span: Span) -> FeatureResult<Evaluated> {
+    fn subd_to_nurbs(&self, kernel: &dyn GeometryKernel, span: Span) -> FeatureResult<Evaluated> {
         let IrValue::NodeRef { node_id, .. } = self.raw(&["subd"]).ok_or("missing SubD input")?
         else {
             return Err("SubD input must reference a node".into());
         };
-        let Some(CachedOutput::SubD { mesh, faces }) = self.cache.outputs.get(node_id) else {
+        let Some(CachedOutput::SubD { mesh, cage }) = self.cache.outputs.get(node_id) else {
             return Err("SubD input has no available mesh".into());
         };
-        // Surface outputs default to a zero-thickness face. Solid outputs
-        // default to a one-millimeter extrusion for the native solid contract.
-        let default_thickness = match self.node.output_type {
-            IrType::Surface => 0.0,
-            IrType::Solid => 1.0,
+        let make_solid = match self.node.output_type {
+            IrType::Solid => true,
+            IrType::Surface => false,
             _ => return Err("SubD-to-NURBS output must be a surface or solid".into()),
         };
-        let thickness = self.optional_number(
-            &["thickness_mm", "thickness"],
-            IrType::Length,
-            default_thickness,
-        )?;
+        let thickness_ports = &["thickness_mm", "thickness"];
+        let thickness = self.optional_number(thickness_ports, IrType::Length, 0.0)?;
         if !thickness.is_finite() || thickness < 0.0 {
             return Err("SubD-to-NURBS thickness must be finite and nonnegative".into());
         }
-        match (self.node.output_type, thickness) {
-            (IrType::Surface, value) if value > 0.0 => {
-                return Err("surface SubD-to-NURBS output requires zero thickness".into());
-            }
-            (IrType::Solid, value) if value <= 0.0 => {
-                return Err("solid SubD-to-NURBS output requires positive thickness".into());
-            }
-            _ => {}
+        if !make_solid && thickness > 0.0 {
+            return Err("surface SubD-to-NURBS output requires zero thickness".into());
         }
-        let spec = quad_grid_surface_spec(mesh, faces, thickness)?;
-        let solid = quad_grid_to_bspline_solid(&spec, span).map_err(|error| error.to_string())?;
+
+        let patch_set = cad_subd::to_nurbs_patch_set_with_options(cage, Default::default());
+        let grid = quad_grid_surface_spec(mesh, &cage.faces, thickness);
+        let closed = patch_set
+            .as_ref()
+            .is_ok_and(|patches| patches.is_closed_shell);
+        let explicit_thickness = self.raw(thickness_ports).is_some();
+        let extrude_grid = make_solid && !closed && (thickness > 0.0 || !explicit_thickness);
+        let solid = match (grid, patch_set) {
+            (Ok(mut spec), _) if extrude_grid => {
+                // Preserve the one-millimetre default for an open rectangular grid.
+                spec.thickness_mm = if explicit_thickness { thickness } else { 1.0 };
+                kernel
+                    .try_quad_grid_to_bspline(&spec, span)
+                    .map_err(|error| error.to_string())
+            }
+            (Ok(spec), _) if !make_solid && !closed => kernel
+                .try_quad_grid_to_bspline(&spec, span)
+                .map_err(|error| error.to_string()),
+            (_, Ok(patches)) => {
+                if thickness > 0.0 {
+                    return Err("SubD-to-NURBS thickness requires an open single grid".into());
+                }
+                let tolerances = cad_subd::ContinuityTolerances::default();
+                let continuity = cad_subd::verify_patch_set_continuity(&patches, tolerances);
+                if make_solid && !continuity.watertight {
+                    return Err("SubD-to-NURBS solid requires a watertight patch set or a single grid with positive thickness".into());
+                }
+                if continuity.max_g0_gap_mm > tolerances.max_g0_gap_mm {
+                    return Err("SubD-to-NURBS patch boundaries do not meet".into());
+                }
+                // Sample each bicubic patch on the same parameter grid so shared edges agree.
+                let specs: Vec<_> = patches
+                    .to_quad_grids(4)
+                    .into_iter()
+                    .map(|grid| QuadGridSurfaceSpec {
+                        nu: grid.nu,
+                        nv: grid.nv,
+                        xyz_grid: grid.points,
+                        thickness_mm: 0.0,
+                    })
+                    .collect();
+                kernel
+                    .try_sew_bspline_patches(&specs, 0.01, make_solid, span)
+                    .map_err(|error| error.to_string())
+            }
+            (_, Err(error)) => Err(error.to_string()),
+        }?;
         if solid.faces.is_empty() {
             return Err("NURBS conversion returned an empty shape".into());
         }
@@ -2845,12 +4668,15 @@ impl<'a> NodeInputs<'a> {
                         };
                     }
                     "assert::physics" => {
-                        return Ok(vec![NodeErrorDetail {
-                            code: "W_PHYSICS_UNVERIFIED".to_owned(),
-                            operation: Some("assert::physics".to_owned()),
-                            native_status: None,
-                            message: "`assert::physics` structural FEA is not yet implemented and was not executed; the physics constraints are unverified".to_owned(),
-                        }]);
+                        return crate::physics_assert::evaluate_physics_assertion(
+                            self,
+                            kernel,
+                            target.as_ref(),
+                            params,
+                        )
+                        .map_err(|detail| {
+                            coded_err(&detail.code, "assert::physics", detail.message)
+                        });
                     }
                     _ => {}
                 }
@@ -3041,6 +4867,16 @@ impl<'a> NodeInputs<'a> {
         Ok(Evaluated::Solid(tagged, Some(topology)))
     }
 
+    pub(super) fn physics_face_indices(
+        &self,
+        snapshot: &TopoSnapshot,
+        solid: &SolidShape,
+        expr: &str,
+    ) -> Result<BTreeSet<usize>, String> {
+        graph_mech_features::face_indices_for(snapshot, solid, &[expr.to_owned()], false)
+            .map_err(|error| error.reason)
+    }
+
     fn face_indices(
         &self,
         port: &str,
@@ -3101,11 +4937,11 @@ impl<'a> NodeInputs<'a> {
         refs.into_iter().collect()
     }
 
-    fn raw(&self, ports: &[&str]) -> Option<&'a IrValue> {
+    pub(super) fn raw(&self, ports: &[&str]) -> Option<&'a IrValue> {
         ports.iter().find_map(|port| self.node.inputs.get(*port))
     }
 
-    fn literal(&self, value: &'a IrValue) -> &'a IrValue {
+    pub(super) fn literal(&self, value: &'a IrValue) -> &'a IrValue {
         if let IrValue::NodeRef { node_id, .. } = value {
             let node = &self.graph.nodes[&node_id.0];
             if let NodeKind::ParameterRef { param_id } = &node.kind
@@ -3117,7 +4953,7 @@ impl<'a> NodeInputs<'a> {
         value
     }
 
-    fn input(&self, ports: &[&str]) -> Option<&'a IrValue> {
+    pub(super) fn input(&self, ports: &[&str]) -> Option<&'a IrValue> {
         self.raw(ports).map(|value| self.literal(value))
     }
 
@@ -3129,9 +4965,9 @@ impl<'a> NodeInputs<'a> {
     }
 
     #[cfg(feature = "implicit")]
-    fn resolution(&self) -> FeatureResult<[usize; 3]> {
+    fn parse_lattice_resolution(&self) -> FeatureResult<(bool, [usize; 3], bool, bool)> {
         let Some(value) = self.input(&["resolution"]) else {
-            return Ok([24; 3]);
+            return Ok((false, [24; 3], false, false));
         };
         let invalid =
             || "resolution must be a positive integer or three positive integers".to_owned();
@@ -3148,16 +4984,12 @@ impl<'a> NodeInputs<'a> {
             }
             value => [whole_number(value).ok_or_else(invalid)? as usize; 3],
         };
-        if resolution.contains(&0) {
-            return Err(invalid());
-        }
-        let cells = resolution.into_iter().try_fold(1_usize, usize::checked_mul);
-        if !cells.is_some_and(|cells| cells <= MAX_LATTICE_CELLS) {
-            return Err(format!(
-                "implicit lattice resolution exceeds {MAX_LATTICE_CELLS} cells"
-            ));
-        }
-        Ok(resolution)
+        let has_zero = resolution.contains(&0);
+        let exceeds_max = resolution
+            .into_iter()
+            .try_fold(1_usize, usize::checked_mul)
+            .is_none_or(|cells| cells > MAX_LATTICE_CELLS);
+        Ok((true, resolution, has_zero, exceeds_max))
     }
 
     fn string(&self, ports: &[&str]) -> FeatureResult<&'a str> {
@@ -3168,22 +5000,7 @@ impl<'a> NodeInputs<'a> {
     }
 
     pub(super) fn node_span(&self) -> Span {
-        let Some(raw) = self.node.metadata.get("dsl.ast_span") else {
-            return Span::default();
-        };
-        let parts: Vec<usize> = raw.split(':').filter_map(|p| p.parse().ok()).collect();
-        if let [start_line, start_col, end_line, end_col, start_byte, end_byte] = parts.as_slice() {
-            Span {
-                start_line: *start_line,
-                start_col: *start_col,
-                end_line: *end_line,
-                end_col: *end_col,
-                start_byte: *start_byte,
-                end_byte: *end_byte,
-            }
-        } else {
-            Span::default()
-        }
+        source_node_span(self.node).unwrap_or_default()
     }
 
     pub(super) fn origin(&self) -> FeatureResult<[f64; 3]> {
@@ -3209,29 +5026,8 @@ impl<'a> NodeInputs<'a> {
         }
     }
 
-    fn primary_value(&self) -> Option<&'a IrValue> {
-        let list_head = |port| match self.raw(&[port]) {
-            Some(IrValue::List(values)) => values.first(),
-            _ => None,
-        };
-        let boolean_base = || self.raw(BOOLEAN_BASE_PORTS).or_else(|| list_head("solids"));
-        match self.node.kind {
-            NodeKind::BooleanUnion | NodeKind::ImplicitSmoothBlend => boolean_base()
-                .or_else(|| list_head("tools"))
-                .or_else(|| self.raw(BOOLEAN_TOOL_PORTS)),
-            NodeKind::BooleanSubtract | NodeKind::BooleanIntersect => boolean_base(),
-            NodeKind::TagFaces => self.raw(TAG_GEOMETRY_PORTS),
-            NodeKind::AssertGate => self.raw(&["solid"]),
-            NodeKind::ImplicitLatticeInfill => {
-                self.raw(&["domain"]).or_else(|| self.raw(SOLID_PORTS))
-            }
-            _ => self.raw(SOLID_PORTS).or_else(|| self.raw(&["geometry"])),
-        }
-    }
-
     fn primary(&self) -> Option<&'a NodeSnapshot> {
-        self.primary_value()
-            .and_then(|value| self.upstream(value))
+        primary_node_value(self.node).and_then(|value| self.upstream(value))
     }
 
     fn boolean_operand_values(&self) -> Vec<&'a IrValue> {
@@ -3261,7 +5057,13 @@ impl<'a> NodeInputs<'a> {
                 .into_iter()
                 .filter_map(|value| self.lineage_parent(value))
                 .collect(),
+            NodeKind::Extrude | NodeKind::Revolve => self
+                .sketch_body_target()
+                .and_then(|id| self.lineage_parent_for_node(&id))
+                .into_iter()
+                .collect(),
             NodeKind::BooleanSubtract
+            | NodeKind::Transform
             | NodeKind::Fillet
             | NodeKind::Chamfer
             | NodeKind::Shell
@@ -3271,26 +5073,43 @@ impl<'a> NodeInputs<'a> {
             | NodeKind::Mirror
             | NodeKind::Draft
             | NodeKind::DirectFaceEdit
-            | NodeKind::StdLibCall => self.primary_lineage_parent().into_iter().collect(),
+            | NodeKind::StdLibCall
+            | NodeKind::SheetMetalEdgeFlange
+            | NodeKind::SheetMetalCurl => self.primary_lineage_parent().into_iter().collect(),
             _ => Vec::new(),
         }
     }
 
+    fn sketch_body_target(&self) -> Option<NodeId> {
+        let (operation, target) = match self.node.try_feature_spec().ok()? {
+            FeatureSpec::Extrude { operation, target, .. }
+            | FeatureSpec::Revolve { operation, target, .. } => (operation, target),
+            _ => return None,
+        };
+        match operation {
+            FeatureBodyOp::Join | FeatureBodyOp::Cut | FeatureBodyOp::Intersect => target,
+            FeatureBodyOp::NewBody => None,
+        }
+    }
+
     fn primary_lineage_parent(&self) -> Option<LineageParent> {
-        self.primary_value()
-            .and_then(|value| self.lineage_parent(value))
+        primary_node_value(self.node).and_then(|value| self.lineage_parent(value))
     }
 
     fn lineage_parent(&self, value: &IrValue) -> Option<LineageParent> {
         let IrValue::NodeRef { node_id, .. } = value else {
             return None;
         };
-        let snap = self.upstream(value)?;
+        self.lineage_parent_for_node(node_id)
+    }
+
+    fn lineage_parent_for_node(&self, node_id: &NodeId) -> Option<LineageParent> {
+        let snap = self.cache.get(node_id)?;
         let solid = snap.solid.as_ref()?;
         let snapshot = snap
             .topo_snapshot
             .clone()
-            .unwrap_or_else(|| snapshot_topology(node_id, solid));
+            .unwrap_or_else(|| snapshot_topology_from_solid(node_id, solid));
         Some(LineageParent {
             snapshot,
             faces: face_samples(&solid.faces),
@@ -3298,14 +5117,19 @@ impl<'a> NodeInputs<'a> {
         })
     }
 
-    fn propagate_output_topology(&self, solid: &SolidShape) -> TopoSnapshot {
+    fn propagate_output_topology(
+        &self,
+        kernel: &dyn GeometryKernel,
+        solid: &SolidShape,
+    ) -> TopoSnapshot {
         let parents = self.lineage_parents();
         let fresh_slots = if parents.is_empty() {
             FreshSlotStyle::KernelOrder
         } else {
             FreshSlotStyle::Geometric
         };
-        propagate_lineage(
+        let history = self.output_face_history(kernel, solid, &parents);
+        propagate_lineage_with_history(
             &self.node.id.0,
             &parents,
             &face_samples(&solid.faces),
@@ -3314,7 +5138,70 @@ impl<'a> NodeInputs<'a> {
                 tolerances: EvolutionTolerances::default(),
                 fresh_slots,
             },
+            history.as_ref(),
         )
+    }
+
+    fn output_face_history(
+        &self,
+        kernel: &dyn GeometryKernel,
+        solid: &SolidShape,
+        parents: &[LineageParent],
+    ) -> Option<KernelHistoryMapping> {
+        // Folded Boolean operations can report history for an intermediate accumulator.
+        if matches!(
+            self.node.kind,
+            NodeKind::BooleanUnion | NodeKind::BooleanIntersect | NodeKind::ImplicitSmoothBlend
+        ) && parents.len() != 2
+        {
+            return None;
+        }
+        let base_count = parents.first()?.faces.len();
+        let base = match self.node.kind {
+            NodeKind::Extrude | NodeKind::Revolve => self.cache.get(&self.sketch_body_target()?),
+            _ => self.primary(),
+        }?
+        .solid
+        .as_ref()?;
+        if let (KernelPayload::Occt(base), KernelPayload::Occt(output)) =
+            (&base.payload, &solid.payload)
+            && std::sync::Arc::ptr_eq(base, output)
+        {
+            // A no-op can return the input shape and its earlier history unchanged.
+            return None;
+        }
+        let raw = kernel.last_operation_history(solid)?;
+        if raw.parent_face_count != base_count || raw.child_face_count != solid.faces.len() {
+            return None;
+        }
+        // The bridge reports only the first operand. Tool faces never enter this map.
+        let parent = |entity_index| {
+            (entity_index < base_count).then_some(ParentEntityRef {
+                parent_index: 0,
+                entity_index,
+            })
+        };
+        let descendants = |links: Vec<(usize, Vec<usize>)>| {
+            links
+                .into_iter()
+                .filter_map(|(from, mut children)| {
+                    children.retain(|&child| child < raw.child_face_count);
+                    Some((parent(from)?, children)).filter(|(_, children)| !children.is_empty())
+                })
+                .collect()
+        };
+        Some(KernelHistoryMapping {
+            parent_face_counts: parents.iter().map(|parent| parent.faces.len()).collect(),
+            child_face_count: raw.child_face_count,
+            survived: raw
+                .survived
+                .into_iter()
+                .filter_map(|(from, to)| (to < raw.child_face_count).then_some((parent(from)?, to)))
+                .collect(),
+            modified: descendants(raw.modified),
+            generated: descendants(raw.generated),
+            deleted: raw.deleted.into_iter().filter_map(parent).collect(),
+        })
     }
 
     fn primary_solid(&self) -> FeatureResult<&'a SolidShape> {
@@ -3330,7 +5217,46 @@ enum Evaluated {
     PassThroughWithWarnings(Vec<NodeErrorDetail>),
     Solid(SolidShape, Option<TopoSnapshot>),
     SolidWithWarnings(SolidShape, Option<TopoSnapshot>, Vec<NodeErrorDetail>),
+    SheetMetal(SolidShape, Option<TopoSnapshot>, SheetMetalBodyState),
     Track(CachedOutput),
+}
+
+fn std_fastener_through_diameter(
+    standard: &cad_ir::FastenerHoleStandard,
+    designation: &str,
+    clearance_class: Option<&str>,
+) -> Option<f64> {
+    let class = match clearance_class
+        .unwrap_or("normal")
+        .trim()
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "" | "normal" | "medium" | "h13" => cad_stdlib::ClearanceClass::Normal,
+        "close" | "fine" | "h12" => cad_stdlib::ClearanceClass::Close,
+        "loose" | "coarse" | "h14" => cad_stdlib::ClearanceClass::Loose,
+        _ => return None,
+    };
+    match standard {
+        cad_ir::FastenerHoleStandard::Iso4762Counterbore
+        | cad_ir::FastenerHoleStandard::MetricClearance => cad_stdlib::lookup_iso4762_cbore(designation)
+            .ok()
+            .map(|row| row.clearance_mm(class)),
+        cad_ir::FastenerHoleStandard::Iso10642Countersink => {
+            if clearance_class.is_some() {
+                cad_stdlib::lookup_iso4762_cbore(designation)
+                    .ok()
+                    .map(|row| row.clearance_mm(class))
+            } else {
+                cad_stdlib::lookup_iso10642_csink(designation)
+                    .ok()
+                    .map(|row| row.clearance_normal_mm)
+            }
+        }
+        cad_ir::FastenerHoleStandard::MetricTapDrill => {
+            cad_stdlib::lookup_metric_tap_drill(designation).ok()
+        }
+    }
 }
 
 #[cfg(any(feature = "implicit", feature = "subd"))]
@@ -3586,6 +5512,17 @@ fn positive(value: f64, label: &str) -> FeatureResult<f64> {
     }
 }
 
+fn import_has_faces(
+    solid: &SolidShape,
+    kernel: &dyn GeometryKernel,
+    skip_tessellation: bool,
+) -> bool {
+    !solid.faces.is_empty()
+        || (skip_tessellation
+            && matches!(solid.payload, KernelPayload::Occt(_))
+            && kernel.check_solid(solid).face_count != 0)
+}
+
 fn valid_bbox(bounds: BBox3) -> bool {
     bounds.min.into_iter().zip(bounds.max).all(|(min, max)| {
         min.is_finite() && max.is_finite() && (max - min).is_finite() && max > min
@@ -3593,7 +5530,9 @@ fn valid_bbox(bounds: BBox3) -> bool {
 }
 
 fn validate_l1_report(solid: &SolidShape, check: &CheckReport) -> Result<(), String> {
-    if solid.faces.is_empty() {
+    if solid.faces.is_empty()
+        && !(matches!(solid.payload, KernelPayload::Occt(_)) && check.face_count > 0)
+    {
         return Err("solid has zero B-Rep faces".to_owned());
     }
     if !valid_bbox(check.bbox_mm) {
@@ -3613,118 +5552,13 @@ fn validate_l1_report(solid: &SolidShape, check: &CheckReport) -> Result<(), Str
     Ok(())
 }
 
-fn check_watertight(kernel: &dyn GeometryKernel, solid: &SolidShape) -> FeatureResult<CheckReport> {
-    if solid.faces.is_empty() {
-        return Err("solid has zero B-Rep faces".into());
-    }
+pub(super) fn check_watertight(
+    kernel: &dyn GeometryKernel,
+    solid: &SolidShape,
+) -> FeatureResult<CheckReport> {
     let check = kernel.check_solid(solid);
     validate_l1_report(solid, &check)?;
     Ok(check)
-}
-
-fn face_samples(faces: &[BRepFace]) -> Vec<TopologySample> {
-    faces.iter().map(face_sample).collect()
-}
-
-fn edge_samples(edges: &[BRepEdge]) -> Vec<TopologySample> {
-    edges.iter().map(edge_sample).collect()
-}
-
-fn face_sample(face: &BRepFace) -> TopologySample {
-    TopologySample {
-        fingerprint: face_fingerprint(face),
-        provenance_tags: face.provenance_tags.clone(),
-        inner_loop_count: u32::try_from(face.inner_loops.len()).unwrap_or(u32::MAX),
-        outer_loop: face.outer_loop.clone(),
-        secondary_loop: face.top_loop.clone().unwrap_or_default(),
-    }
-}
-
-fn edge_sample(edge: &BRepEdge) -> TopologySample {
-    TopologySample {
-        fingerprint: edge_fingerprint(edge),
-        provenance_tags: edge.provenance_tags.clone(),
-        inner_loop_count: 0,
-        outer_loop: edge
-            .polyline
-            .chunks_exact(3)
-            .map(|point| [point[0], point[1], point[2]])
-            .collect(),
-        secondary_loop: Vec::new(),
-    }
-}
-
-fn snapshot_topology(node: &NodeId, solid: &SolidShape) -> TopoSnapshot {
-    propagate_lineage(
-        &node.0,
-        &[],
-        &face_samples(&solid.faces),
-        &edge_samples(&solid.edges),
-        &EvolutionOptions::default(),
-    )
-}
-
-fn face_fingerprint(face: &BRepFace) -> GeometricFingerprint {
-    GeometricFingerprint {
-        entity_kind: EntityKind::Face,
-        surface_class: Some(match face.surface_type {
-            SurfaceType::Plane => SurfaceClass::Plane,
-            SurfaceType::Cylinder => SurfaceClass::Cylinder,
-            SurfaceType::Cone => SurfaceClass::Cone,
-            SurfaceType::Sphere => SurfaceClass::Sphere,
-            SurfaceType::Torus => SurfaceClass::Torus,
-            SurfaceType::Bspline => SurfaceClass::BSpline,
-            SurfaceType::Mesh => SurfaceClass::Other,
-        }),
-        curve_class: None,
-        centroid_mm: face.center_hint,
-        normal_or_axis: Some(face.normal_hint),
-        area_or_length_mm: face.area_mm2,
-        radius_mm: face.radius_hint,
-        min_curvature: None,
-        max_curvature: None,
-        adjacent_signature: Vec::new(),
-    }
-}
-
-fn edge_fingerprint(edge: &BRepEdge) -> GeometricFingerprint {
-    let points = edge.polyline.as_chunks::<3>().0;
-    let point_count = points.len().max(1) as f64;
-    let mut centroid = [0.0; 3];
-    let mut length = 0.0;
-    let mut previous: Option<&[f64; 3]> = None;
-    for point in points {
-        for (center, coordinate) in centroid.iter_mut().zip(point) {
-            *center += coordinate / point_count;
-        }
-        if let Some(previous) = previous {
-            length += previous
-                .iter()
-                .zip(point)
-                .map(|(a, b)| (a - b).powi(2))
-                .sum::<f64>()
-                .sqrt();
-        }
-        previous = Some(point);
-    }
-    GeometricFingerprint {
-        entity_kind: EntityKind::Edge,
-        surface_class: None,
-        curve_class: Some(match edge.curve_type {
-            CurveType::Line => CurveClass::Line,
-            CurveType::Circle | CurveType::Arc => CurveClass::Circle,
-            CurveType::Ellipse => CurveClass::Ellipse,
-            CurveType::Bspline => CurveClass::BSpline,
-            CurveType::Polyline => CurveClass::Other,
-        }),
-        centroid_mm: centroid,
-        normal_or_axis: None,
-        area_or_length_mm: length,
-        radius_mm: None,
-        min_curvature: None,
-        max_curvature: None,
-        adjacent_signature: Vec::new(),
-    }
 }
 
 fn resolve_import_asset_format(
@@ -3759,512 +5593,4 @@ fn resolve_import_asset_format(
         return Ok(ImportFormat::ThreeMf);
     }
     Err("cannot determine import asset format; specify `format` or `source_file`".into())
-}
-
-/// Convert a `GraphEvaluator` evaluation report into the standard `EvaluationOutput`
-/// shared by `cad-cli` and the Tauri desktop host.
-
-/// Collect node ids referenced by an IR value (including nested lists/maps).
-fn collect_graph_node_refs(value: &IrValue, out: &mut BTreeSet<NodeId>) {
-    match value {
-        IrValue::NodeRef { node_id, .. } => {
-            out.insert(node_id.clone());
-        }
-        IrValue::List(items) => {
-            for item in items {
-                collect_graph_node_refs(item, out);
-            }
-        }
-        IrValue::Map(entries) => {
-            for item in entries.values() {
-                collect_graph_node_refs(item, out);
-            }
-        }
-        _ => {}
-    }
-}
-
-/// Solids consumed as inputs of any non-suppressed downstream node.
-fn consumed_finished_solid_ids(graph: &CanonicalGraph) -> BTreeSet<NodeId> {
-    let mut consumed = BTreeSet::new();
-    for node in graph.nodes.values() {
-        if matches!(node.state, NodeState::Suppressed) {
-            continue;
-        }
-        for value in node.inputs.values() {
-            collect_graph_node_refs(value, &mut consumed);
-        }
-    }
-    consumed
-}
-
-/// Finished (leaf) output ids in `graph.outputs` order.
-///
-/// Intermediate solids that appear in the feature outline but are consumed by a
-/// later feature (for example an uncut `block` consumed by `hole`) are omitted.
-/// If every listed output is consumed or the walk degenerates, fall back to every
-/// `graph.outputs` entry that produced a solid so evaluation still has a body.
-fn terminal_finished_output_ids<'a>(
-    graph: &'a CanonicalGraph,
-    report: &'a GraphEvalReport,
-) -> Vec<&'a NodeId> {
-    let consumed = consumed_finished_solid_ids(graph);
-    let terminals: Vec<&NodeId> = graph
-        .outputs
-        .iter()
-        .filter(|id| report.output_solids.contains_key(*id) && !consumed.contains(*id))
-        .collect();
-    if !terminals.is_empty() {
-        return terminals;
-    }
-    graph
-        .outputs
-        .iter()
-        .filter(|id| report.output_solids.contains_key(*id))
-        .collect()
-}
-
-fn kernel_backend_for_finished_solids(
-    solids: &[&SolidShape],
-    kernel: &dyn GeometryKernel,
-) -> String {
-    let mut has_occt = false;
-    let mut has_analytic = false;
-    let mut has_mesh = false;
-    for solid in solids {
-        match &solid.payload {
-            KernelPayload::Occt(_) => has_occt = true,
-            KernelPayload::Analytic => has_analytic = true,
-            KernelPayload::TriMesh => has_mesh = true,
-        }
-    }
-    let distinct = usize::from(has_occt) + usize::from(has_analytic) + usize::from(has_mesh);
-    if distinct > 1 {
-        "mixed-multibody".to_owned()
-    } else if has_occt {
-        "occt-ffi".to_owned()
-    } else {
-        kernel.backend_name().to_owned()
-    }
-}
-
-fn evaluation_output_from_finished_solids(
-    graph: &CanonicalGraph,
-    report: &GraphEvalReport,
-    terminal_ids: &[&NodeId],
-    diagnostics: Vec<Diagnostic>,
-    kernel: &dyn GeometryKernel,
-    compile_time_ms: f64,
-) -> EvaluationOutput {
-    let mut diagnostics = diagnostics;
-    let mut group_solid = SolidShape::empty(&graph.graph_id);
-    let mut csg_items = Vec::with_capacity(terminal_ids.len());
-    let mut component_solids = HashMap::new();
-    let mut grouped = CheckReport {
-        watertight: !terminal_ids.is_empty(),
-        volume_mm3: 0.0,
-        surface_area_mm2: 0.0,
-        bbox_mm: BBox3::empty(),
-        face_count: 0,
-        edge_count: 0,
-        open_edge_count: 0,
-        issues: Vec::new(),
-    };
-    let mut member_refs: Vec<&SolidShape> = Vec::with_capacity(terminal_ids.len());
-
-    for out_id in terminal_ids {
-        let Some(source) = report.output_solids.get(*out_id) else {
-            continue;
-        };
-        member_refs.push(source);
-        let mut placed = source.clone();
-        let part_name = graph
-            .nodes
-            .get(&out_id.0)
-            .map(|node| node.name.clone())
-            .filter(|name| !name.is_empty())
-            .or_else(|| (!source.part_name.is_empty()).then(|| source.part_name.clone()))
-            .unwrap_or_else(|| out_id.0.clone());
-        placed.part_name = part_name.clone();
-        let cid = out_id.0.clone();
-        for face in &mut placed.faces {
-            face.component_id = Some(cid.clone());
-            face.face_id = format!("{cid}_{}", face.face_id);
-        }
-        for edge in &mut placed.edges {
-            edge.component_id = Some(cid.clone());
-            edge.edge_id = format!("{cid}_{}", edge.edge_id);
-        }
-        let chk = report
-            .output_checks
-            .get(*out_id)
-            .cloned()
-            .unwrap_or_else(|| kernel.check_solid(&placed));
-        grouped.watertight &= chk.watertight;
-        grouped.volume_mm3 += chk.volume_mm3;
-        grouped.surface_area_mm2 += chk.surface_area_mm2;
-        grouped.bbox_mm = grouped.bbox_mm.union(chk.bbox_mm);
-        grouped.face_count += chk.face_count;
-        grouped.edge_count += chk.edge_count;
-        grouped.open_edge_count += chk.open_edge_count;
-        grouped
-            .issues
-            .extend(chk.issues.iter().map(|issue| format!("{cid}: {issue}")));
-        if !chk.watertight && !is_imported_preview(source) {
-            diagnostics.push(Diagnostic {
-                code: "E301_NON_WATERTIGHT".to_owned(),
-                severity: Severity::Error,
-                message: format!(
-                    "solid `{cid}` failed watertight check: {:?}",
-                    chk.issues
-                ),
-                span: Span::default(),
-            });
-        }
-        group_solid.components.push(ComponentMeta {
-            component_id: cid.clone(),
-            part_name,
-            origin_mm: [0.0; 3],
-            rotation_deg: [0.0; 3],
-            volume_mm3: chk.volume_mm3,
-            bbox_mm: chk.bbox_mm,
-        });
-        component_solids.insert(cid, source.clone());
-        group_solid.exact_brep &= placed.exact_brep;
-        csg_items.push(placed.csg);
-        group_solid.faces.extend(placed.faces);
-        group_solid.edges.extend(placed.edges);
-        group_solid.pmi.extend(placed.pmi);
-    }
-    group_solid.csg = CsgNode::Union(csg_items);
-    group_solid.payload = KernelPayload::Analytic;
-    group_solid.part_name = graph.graph_id.clone();
-
-    let preview_only = !grouped.watertight
-        && member_refs.iter().all(|solid| is_imported_preview(solid));
-    if !grouped.watertight && !preview_only && !diagnostics.iter().any(|d| d.code == "E301_NON_WATERTIGHT")
-    {
-        diagnostics.push(Diagnostic {
-            code: "E301_NON_WATERTIGHT".to_owned(),
-            severity: Severity::Error,
-            message: format!(
-                "solid `{}` failed watertight check: {:?}",
-                graph.graph_id, grouped.issues
-            ),
-            span: Span::default(),
-        });
-    }
-    let status_ok = !diagnostics.iter().any(|d| d.severity == Severity::Error);
-    let scene_mesh = build_scene_mesh(&group_solid, Vec::new());
-    let kernel_backend = kernel_backend_for_finished_solids(&member_refs, kernel);
-    EvaluationOutput {
-        status_ok,
-        part_name: graph.graph_id.clone(),
-        is_assembly: true,
-        diagnostics,
-        check_report: grouped,
-        solid: group_solid,
-        component_solids,
-        scene_mesh,
-        compile_time_ms,
-        kernel_backend,
-    }
-}
-
-pub fn graph_report_to_evaluation_output(
-    graph: &CanonicalGraph,
-    report: GraphEvalReport,
-    kernel: &dyn GeometryKernel,
-    compile_time_ms: f64,
-) -> EvaluationOutput {
-    let mut diagnostics = Vec::new();
-    for (node_id, nr) in &report.node_reports {
-        if let NodeState::FailedWithRollback { reason, .. } = &nr.status {
-            let code = nr
-                .detail
-                .as_ref()
-                .map(|d| d.code.clone())
-                .unwrap_or_else(|| "E207_INVALID_FEATURE".to_owned());
-            let detail = nr.error.clone().unwrap_or_else(|| reason.clone());
-            diagnostics.push(Diagnostic {
-                code,
-                severity: Severity::Error,
-                message: format!("node `{}`: {detail}", node_id.0),
-                span: Span::default(),
-            });
-        }
-    }
-    for warnings in report.warnings.values() {
-        for warn in warnings {
-            diagnostics.push(Diagnostic {
-                code: warn.code.clone(),
-                severity: Severity::Warning,
-                message: warn.message.clone(),
-                span: Span::default(),
-            });
-        }
-    }
-
-    let is_assembly = graph.outputs.iter().any(|id| {
-        graph
-            .nodes
-            .get(&id.0)
-            .is_some_and(|node| node.kind == NodeKind::AssemblyComponent)
-    });
-
-    if is_assembly {
-        let mut asm_solid = SolidShape::empty(&graph.graph_id);
-        let mut csg_items = Vec::with_capacity(graph.outputs.len());
-        let mut component_solids = HashMap::new();
-        let mut has_imported = false;
-        let mut has_preview = false;
-        let mut has_other_failure = false;
-        let mut grouped = CheckReport {
-            watertight: !graph.outputs.is_empty(),
-            volume_mm3: 0.0,
-            surface_area_mm2: 0.0,
-            bbox_mm: BBox3::empty(),
-            face_count: 0,
-            edge_count: 0,
-            open_edge_count: 0,
-            issues: Vec::new(),
-        };
-
-        for (idx, out_id) in graph.outputs.iter().enumerate() {
-            let Some(mut local_solid) = report.local_component_solids.get(out_id).cloned() else {
-                has_other_failure = true;
-                grouped.watertight = false;
-                continue;
-            };
-            let part_name = report
-                .component_part_names
-                .get(out_id)
-                .filter(|name| !name.is_empty())
-                .cloned()
-                .or_else(|| {
-                    (!local_solid.part_name.is_empty()).then(|| local_solid.part_name.clone())
-                })
-                .unwrap_or_else(|| out_id.0.clone());
-            let (origin, rotation_deg) = report
-                .component_poses
-                .get(out_id)
-                .copied()
-                .unwrap_or(([0.0; 3], [0.0; 3]));
-            local_solid.part_name = part_name.clone();
-            let cid = format!("comp_{idx}_{part_name}");
-            let mat = placement(origin, rotation_deg);
-            let mut placed = match kernel.transform(&local_solid, mat) {
-                Ok(placed) => placed,
-                Err(err) => {
-                    diagnostics.push(operation_diagnostic(err, Span::default()));
-                    has_other_failure = true;
-                    grouped.watertight = false;
-                    continue;
-                }
-            };
-            let preview = is_imported_preview(&local_solid);
-            has_imported |= !matches!(local_solid.payload, KernelPayload::Analytic);
-            has_preview |= preview;
-            component_solids.insert(cid.clone(), local_solid);
-            for f in &mut placed.faces {
-                f.component_id = Some(cid.clone());
-            }
-            for e in &mut placed.edges {
-                e.component_id = Some(cid.clone());
-            }
-            let mut chk = kernel.check_solid(&placed);
-            if matches!(placed.payload, KernelPayload::TriMesh) {
-                let mut bounds = BBox3::empty();
-                for point in placed
-                    .faces
-                    .iter()
-                    .flat_map(|f| f.vertices.as_chunks::<3>().0)
-                {
-                    bounds.expand_point(*point);
-                }
-                chk.bbox_mm = bounds;
-            }
-            grouped.watertight &= chk.watertight;
-            grouped.volume_mm3 += chk.volume_mm3;
-            grouped.surface_area_mm2 += chk.surface_area_mm2;
-            grouped.bbox_mm = grouped.bbox_mm.union(chk.bbox_mm);
-            grouped.face_count += chk.face_count;
-            grouped.edge_count += chk.edge_count;
-            grouped.open_edge_count += chk.open_edge_count;
-            grouped
-                .issues
-                .extend(chk.issues.iter().map(|issue| format!("{cid}: {issue}")));
-            if !chk.watertight && !preview {
-                has_other_failure = true;
-                diagnostics.push(Diagnostic {
-                    code: "E301_NON_WATERTIGHT".to_owned(),
-                    severity: Severity::Error,
-                    message: format!(
-                        "component `{cid}` failed watertight check: {:?}",
-                        chk.issues
-                    ),
-                    span: Span::default(),
-                });
-            }
-            asm_solid.components.push(ComponentMeta {
-                component_id: cid,
-                part_name,
-                origin_mm: origin,
-                rotation_deg,
-                volume_mm3: chk.volume_mm3,
-                bbox_mm: chk.bbox_mm,
-            });
-            for f in &mut placed.faces {
-                f.face_id = format!("comp_{idx}_{}", f.face_id);
-            }
-            for e in &mut placed.edges {
-                e.edge_id = format!("comp_{idx}_{}", e.edge_id);
-            }
-            csg_items.push(placed.csg);
-            asm_solid.faces.extend(placed.faces);
-            asm_solid.edges.extend(placed.edges);
-            asm_solid.pmi.extend(placed.pmi);
-            asm_solid.exact_brep &= placed.exact_brep;
-        }
-        asm_solid.csg = CsgNode::Union(csg_items);
-        if has_imported {
-            asm_solid.exact_brep = false;
-        }
-        let (check_report, preview_only) = if has_imported {
-            (grouped, has_preview && !has_other_failure)
-        } else {
-            let chk = kernel.check_solid(&asm_solid);
-            (chk, false)
-        };
-        if !check_report.watertight && !preview_only {
-            diagnostics.push(Diagnostic {
-                code: "E301_NON_WATERTIGHT".to_owned(),
-                severity: Severity::Error,
-                message: format!(
-                    "solid `{}` failed watertight check: {:?}",
-                    graph.graph_id, check_report.issues
-                ),
-                span: Span::default(),
-            });
-        }
-        let status_ok = !diagnostics.iter().any(|d| d.severity == Severity::Error);
-        let scene_mesh = build_scene_mesh(&asm_solid, Vec::new());
-        let kernel_backend = if component_solids
-            .values()
-            .any(|s| !matches!(s.payload, KernelPayload::Analytic))
-        {
-            "mixed-assembly"
-        } else {
-            kernel.backend_name()
-        };
-        return EvaluationOutput {
-            status_ok,
-            part_name: graph.graph_id.clone(),
-            is_assembly: true,
-            diagnostics,
-            check_report,
-            solid: asm_solid,
-            component_solids,
-            scene_mesh,
-            compile_time_ms,
-            kernel_backend: kernel_backend.to_owned(),
-        };
-    }
-
-    let terminal_ids = terminal_finished_output_ids(graph, &report);
-    if terminal_ids.len() > 1 {
-        return evaluation_output_from_finished_solids(
-            graph,
-            &report,
-            &terminal_ids,
-            diagnostics,
-            kernel,
-            compile_time_ms,
-        );
-    }
-
-    let Some((out_id, mut solid)) = terminal_ids
-        .first()
-        .and_then(|id| report.output_solids.get(*id).map(|s| (*id, s.clone())))
-    else {
-        if !diagnostics.iter().any(|d| d.severity == Severity::Error) {
-            diagnostics.push(Diagnostic {
-                code: "E207_INVALID_FEATURE".to_owned(),
-                severity: Severity::Error,
-                message: format!(
-                    "graph `{}` evaluation produced no output solid",
-                    graph.graph_id
-                ),
-                span: Span::default(),
-            });
-        }
-        let empty = SolidShape::empty(&graph.graph_id);
-        let chk = kernel.check_solid(&empty);
-        let scene_mesh = build_scene_mesh(&empty, Vec::new());
-        return EvaluationOutput {
-            status_ok: false,
-            part_name: graph.graph_id.clone(),
-            is_assembly: false,
-            diagnostics,
-            check_report: CheckReport {
-                watertight: false,
-                volume_mm3: 0.0,
-                surface_area_mm2: 0.0,
-                bbox_mm: BBox3::default(),
-                face_count: 0,
-                edge_count: 0,
-                open_edge_count: 0,
-                issues: chk.issues,
-            },
-            solid: empty,
-            component_solids: HashMap::new(),
-            scene_mesh,
-            compile_time_ms,
-            kernel_backend: kernel.backend_name().to_owned(),
-        };
-    };
-
-    solid.part_name = graph.graph_id.clone();
-    let check_report = report
-        .output_checks
-        .get(out_id)
-        .cloned()
-        .unwrap_or_else(|| kernel.check_solid(&solid));
-    let preview_only = !check_report.watertight && is_imported_preview(&solid);
-    if !check_report.watertight
-        && !preview_only
-        && !diagnostics.iter().any(|d| d.code == "E301_NON_WATERTIGHT")
-    {
-        diagnostics.push(Diagnostic {
-            code: "E301_NON_WATERTIGHT".to_owned(),
-            severity: Severity::Error,
-            message: format!(
-                "solid `{}` failed watertight check: {:?}",
-                graph.graph_id, check_report.issues
-            ),
-            span: Span::default(),
-        });
-    }
-    let status_ok = !diagnostics.iter().any(|d| d.severity == Severity::Error);
-    let mut scene_mesh = build_scene_mesh(&solid, Vec::new());
-    if status_ok && check_report.watertight {
-        scene_mesh.hole_offsets = hole_offset_handles(kernel, &solid, Span::default());
-    }
-    let kernel_backend = match &solid.payload {
-        KernelPayload::Occt(_) => "occt-ffi",
-        KernelPayload::TriMesh => "triangle-mesh",
-        KernelPayload::Analytic => kernel.backend_name(),
-    };
-    EvaluationOutput {
-        status_ok,
-        part_name: graph.graph_id.clone(),
-        is_assembly: false,
-        diagnostics,
-        check_report,
-        solid,
-        component_solids: HashMap::new(),
-        scene_mesh,
-        compile_time_ms,
-        kernel_backend: kernel_backend.to_owned(),
-    }
 }

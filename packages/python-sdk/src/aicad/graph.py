@@ -15,77 +15,12 @@ import unicodedata
 from collections.abc import Mapping, Sequence
 from typing import Any
 
-from aicad._schema_constants import IR_SCHEMA_VERSION
+from aicad._schema_constants import IR_SCHEMA_VERSION, IR_TYPES, UNIT_NODE_KINDS
 from aicad.curves import encode_spline_blob, sha256_hex
 from aicad.subd import SubDCage, encode_subd_blob
 from aicad.units import Quantity, mm
 
-IR_TYPES = {
-    "scalar",
-    "int",
-    "bool",
-    "string",
-    "length",
-    "angle",
-    "force",
-    "pressure",
-    "mass",
-    "density",
-    "vec2_length",
-    "vec3_length",
-    "vec3_dir",
-    "solid",
-    "surface",
-    "subd",
-    "scalar_field",
-    "vector_field",
-    "sketch",
-    "assembly",
-    "component",
-    "topo_ref",
-    "blob_ref",
-    "external_ref",
-}
-
 PAYLOAD_POLICIES = {"eager", "deferred_payload"}
-
-UNIT_NODE_KINDS = {
-    "sketch_2d",
-    "primitive_box",
-    "primitive_cylinder",
-    "extrude",
-    "revolve",
-    "sweep",
-    "loft_guided",
-    "shell",
-    "fillet",
-    "chamfer",
-    "draft",
-    "mirror",
-    "pattern_linear",
-    "pattern_polar",
-    "boolean_union",
-    "boolean_subtract",
-    "boolean_intersect",
-    "hole",
-    "direct_face_edit",
-    "surface_boundary",
-    "surface_trim",
-    "surface_knit_to_solid",
-    "subd_from_blob",
-    "subd_to_nurbs",
-    "field_sdf",
-    "field_ramp",
-    "field_from_fea_blob",
-    "implicit_smooth_blend",
-    "implicit_lattice_infill",
-    "std_lib_call",
-    "import_asset",
-    "assembly_component",
-    "assembly_mate",
-    "tag_faces",
-    "assert_gate",
-}
 
 TPMS_FAMILIES = {"gyroid", "schwarz_p", "diamond", "lidinoid"}
 
@@ -318,13 +253,15 @@ class GraphBuilder:
         family: str = "gyroid",
         period_mm: float = 6.0,
         thickness_mm: float = 1.2,
+        skin_thickness_mm: float | None = None,
     ) -> dict[str, Any]:
         """Add a TPMS scalar field and the lattice solid that fills ``domain_node_id``.
 
         ``node_id`` is the ``implicit_lattice_infill`` solid. The field node
         is ``{node_id}_field`` and uses ``field_tpms``. ``period_mm`` connects
         to the field ``period`` port. ``thickness_mm`` connects to the lattice
-        ``wall_thickness`` port. Both lengths are millimetres.
+        ``wall_thickness`` port, and optional ``skin_thickness_mm`` connects to
+        ``skin_thickness_mm`` when provided. All lengths are millimetres.
         """
         lattice_id = _identifier("node id", node_id)
         domain_id = _identifier("domain node id", domain_node_id)
@@ -341,7 +278,16 @@ class GraphBuilder:
         if domain["output_type"] != "solid":
             raise ValueError(f"domain node {domain_id!r} must output a solid")
         period = mm(period_mm)
+        if period.value <= 0.0:
+            raise ValueError("period_mm must be > 0")
         thickness = mm(thickness_mm)
+        if thickness.value <= 0.0:
+            raise ValueError("thickness_mm must be > 0")
+        skin: Quantity | None = None
+        if skin_thickness_mm is not None:
+            skin = mm(skin_thickness_mm)
+            if skin.value < 0.0:
+                raise ValueError("skin_thickness_mm must be >= 0")
         label = family.replace("_", " ")
         field = self.add_node(
             field_id,
@@ -350,15 +296,18 @@ class GraphBuilder:
             {"period": period},
             "scalar_field",
         )
+        lattice_inputs: dict[str, Any] = {
+            "solid": ir_node_ref(domain_id),
+            "field": ir_node_ref(field_id),
+            "wall_thickness": thickness,
+        }
+        if skin is not None:
+            lattice_inputs["skin_thickness_mm"] = skin
         lattice = self.add_node(
             lattice_id,
             f"{label} lattice",
             "implicit_lattice_infill",
-            {
-                "solid": ir_node_ref(domain_id),
-                "field": ir_node_ref(field_id),
-                "wall_thickness": thickness,
-            },
+            lattice_inputs,
             "solid",
         )
         return {"field": field, "lattice": lattice}

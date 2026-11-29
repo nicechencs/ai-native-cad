@@ -5,7 +5,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::{Deserialize, Serialize};
 
 use crate::backend::GpuComputeBackend;
-use crate::dfm_raybeam::{DfmConfig, DfmReport, DfmViolationKind, evaluate_raybeam_dfm};
+use crate::dfm_raybeam::{
+    DfmConfig, DfmReport, DfmViolationKind, evaluate_raybeam_dfm, evaluate_rolling_sphere_dfm,
+};
 use crate::interference::InterferenceReport;
 use crate::keepout::{KeepOutReport, KeepOutZone};
 use crate::lbvh::{Aabb3, TriRef};
@@ -140,6 +142,14 @@ pub fn run_dfm_gate_with_backend(
     backend: &GpuComputeBackend,
     request: &DfmAnalysisRequest,
 ) -> DfmGateSummary {
+    run_gate(backend, request, false)
+}
+
+pub(crate) fn run_gate(
+    backend: &GpuComputeBackend,
+    request: &DfmAnalysisRequest,
+    two_mold_halves: bool,
+) -> DfmGateSummary {
     let zone_aabbs: Vec<Aabb3> = request
         .keep_out_zones
         .iter()
@@ -147,14 +157,25 @@ pub fn run_dfm_gate_with_backend(
         .collect();
     let anchor = RoiAnchor::from_triangles_and_aabbs(&request.triangles, &zone_aabbs);
 
-    let (dfm_report, active_backend) =
-        match backend.analyze_dfm_raybeams(&request.triangles, &request.config) {
-            Ok(report) => (report, backend.backend_name().to_owned()),
-            Err(_) => (
-                evaluate_raybeam_dfm(&request.triangles, &request.config),
+    let result = if two_mold_halves {
+        backend.analyze_rolling_sphere_dfm(&request.triangles, &request.config)
+    } else {
+        backend.analyze_dfm_raybeams(&request.triangles, &request.config)
+    };
+    let (dfm_report, active_backend) = match result {
+        Ok(report) => (report, backend.backend_name().to_owned()),
+        Err(_) => {
+            let cpu = if two_mold_halves {
+                evaluate_rolling_sphere_dfm
+            } else {
+                evaluate_raybeam_dfm
+            };
+            (
+                cpu(&request.triangles, &request.config),
                 "cpu-lbvh".to_owned(),
-            ),
-        };
+            )
+        }
+    };
 
     let keepout_report = if request.keep_out_zones.is_empty() {
         KeepOutReport::default()
@@ -198,7 +219,12 @@ pub fn run_dfm_gate_with_backend(
     let mut repair_hints = Vec::new();
 
     for face in &dfm_report.faces {
-        if let Some(thickness) = face.min_thickness_mm {
+        let wall_thickness = if two_mold_halves {
+            face.rolling_sphere_min_thickness_mm
+        } else {
+            face.min_thickness_mm
+        };
+        if let Some(thickness) = wall_thickness {
             min_measured_wall_mm =
                 Some(min_measured_wall_mm.map_or(thickness, |cur| cur.min(thickness)));
         }
@@ -214,7 +240,7 @@ pub fn run_dfm_gate_with_backend(
             match violation {
                 DfmViolationKind::ThinWall => {
                     thin_wall_face_count += 1;
-                    let measured = face.min_thickness_mm;
+                    let measured = wall_thickness;
                     let required = request.config.min_wall_thickness_mm;
                     let delta = measured.map(|m| (required - m).max(0.0));
                     repair_hints.push(DfmRepairHint {

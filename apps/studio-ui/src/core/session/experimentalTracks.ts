@@ -31,6 +31,23 @@ export function experimentalTracksEnabled(): boolean {
   return readExperimentalTracksFlag({ storageValue, search });
 }
 
+export function setExperimentalTracksEnabled(
+  enabled: boolean,
+  storage?: Pick<Storage, "setItem" | "removeItem"> | null,
+): void {
+  const target = storage ?? (typeof globalThis !== "undefined" ? globalThis.localStorage : null);
+  if (!target) return;
+  try {
+    if (enabled) {
+      target.setItem(EXPERIMENTAL_TRACKS_STORAGE_KEY, "1");
+    } else {
+      target.removeItem(EXPERIMENTAL_TRACKS_STORAGE_KEY);
+    }
+  } catch {
+    // Ignore storage quota or private-mode errors.
+  }
+}
+
 /** SubD cages, TPMS fields, and implicit-field nodes are not part of the mechanical default. */
 export function isExperimentalFeatureNode(node: IrNode): boolean {
   const kind = node.kind.kind;

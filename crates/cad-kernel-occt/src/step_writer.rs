@@ -33,7 +33,32 @@ pub fn export_step_ap242(shape: &SolidShape) -> Result<String, String> {
     try_export_step_ap242(shape).map_err(|error| error.to_string())
 }
 
-/// Exports STEP AP242 strictly requiring an authoritative native OCCT B-Rep payload.
+#[cfg(feature = "occt-ffi")]
+fn try_export_native_ap242(
+    shape: &SolidShape,
+) -> Result<Option<StepExportOutput>, crate::KernelOperationError> {
+    let content = match &shape.payload {
+        crate::KernelPayload::Occt(handle) => {
+            if !shape.exact_brep || !handle.is_watertight() {
+                return Err(crate::KernelError::OperationFailed(
+                    "native STEP export requires watertight exact B-Rep geometry".into(),
+                )
+                .into());
+            }
+            handle.export_step(&shape.part_name)?
+        }
+        crate::KernelPayload::Analytic if crate::occt_ffi::is_native_group(&shape.csg) => {
+            crate::occt_ffi::export_native_group_step(shape)?
+        }
+        _ => return Ok(None),
+    };
+    Ok(Some(StepExportOutput {
+        content,
+        authority: StepExportAuthority::AuthoritativeOcctBRep,
+    }))
+}
+
+/// Exports STEP AP242 strictly requiring authoritative native OCCT B-Rep geometry.
 ///
 /// Analytic preview solids and builds without `occt-ffi` are rejected with an
 /// [`AUTHORITATIVE_KERNEL_REQUIRED_CODE`] diagnostic so approximate geometry can never
@@ -42,12 +67,8 @@ pub fn try_export_authoritative_step_ap242(
     shape: &SolidShape,
 ) -> Result<StepExportOutput, crate::KernelOperationError> {
     #[cfg(feature = "occt-ffi")]
-    if let crate::KernelPayload::Occt(handle) = &shape.payload {
-        let content = handle.export_step(&shape.part_name)?;
-        return Ok(StepExportOutput {
-            content,
-            authority: StepExportAuthority::AuthoritativeOcctBRep,
-        });
+    if let Some(output) = try_export_native_ap242(shape)? {
+        return Ok(output);
     }
     #[cfg(not(feature = "occt-ffi"))]
     let _ = shape;
@@ -62,12 +83,8 @@ pub fn try_export_step_ap242_with_authority(
     shape: &SolidShape,
 ) -> Result<StepExportOutput, crate::KernelOperationError> {
     #[cfg(feature = "occt-ffi")]
-    if let crate::KernelPayload::Occt(handle) = &shape.payload {
-        let content = handle.export_step(&shape.part_name)?;
-        return Ok(StepExportOutput {
-            content,
-            authority: StepExportAuthority::AuthoritativeOcctBRep,
-        });
+    if let Some(output) = try_export_native_ap242(shape)? {
+        return Ok(output);
     }
     let content = export_analytic_step(shape)
         .map_err(crate::KernelError::OperationFailed)?;

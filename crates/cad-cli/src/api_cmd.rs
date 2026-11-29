@@ -90,7 +90,7 @@ fn apply(
         Ok(commands) => commands,
         Err(err) => return fail(json, &err),
     };
-    if let Some(live) = runtime_host::try_live_client(&workspace, headless) {
+    if let Some(live) = runtime_host::try_live_client(&workspace, project.as_deref(), headless) {
         return match apply_live(&live, commands, expected_revision, branch.as_deref()) {
             Ok(outcome) => print_outcome(&outcome, json),
             Err(err) => fail(json, &err),
@@ -104,7 +104,13 @@ fn apply(
         Ok(session) => session,
         Err(err) => return fail(json, &err),
     };
-    match apply_batch(&mut session, commands, expected_revision, branch.as_deref()) {
+    match apply_batch(
+        &mut session,
+        commands,
+        expected_revision,
+        branch.as_deref(),
+        None,
+    ) {
         Ok(outcome) => print_outcome(&outcome, json),
         Err(err) => fail(json, &HostError::from_runtime(err)),
     }
@@ -180,16 +186,17 @@ fn apply_live(
     })
 }
 
-fn apply_batch(
+pub(crate) fn apply_batch(
     session: &mut DocumentSession,
     commands: Vec<SemanticCommand>,
     expected_revision: Option<u64>,
     branch: Option<&str>,
+    actor: Option<Actor>,
 ) -> Result<ExecOutcome, cad_runtime::RuntimeError> {
-    let actor = Actor::ExternalAgent {
+    let actor = actor.unwrap_or_else(|| Actor::ExternalAgent {
         client: "cad-cli".to_owned(),
         session_id: "api-apply".to_owned(),
-    };
+    });
     let mut created_branch: Option<String> = None;
     let target = match branch.map(str::trim).filter(|name| !name.is_empty()) {
         None => BranchTarget::Active,
@@ -247,12 +254,16 @@ fn load_commands(spec: &str) -> Result<Vec<SemanticCommand>, HostError> {
     } else {
         spec.to_owned()
     };
-    let value: Value = serde_json::from_str(text.trim()).map_err(|err| {
+    let value: Value = serde_json::from_str(text.trim_start_matches('\u{feff}').trim()).map_err(|err| {
         HostError::new(
             "E400_INVALID_COMMAND",
             format!("commands are not JSON: {err}"),
         )
     })?;
+    parse_commands_value(value)
+}
+
+pub(crate) fn parse_commands_value(value: Value) -> Result<Vec<SemanticCommand>, HostError> {
     let list = if value.is_array() {
         value
     } else if value.is_object() {
@@ -313,6 +324,19 @@ fn print_value(value: &impl Serialize) -> ExitCode {
 }
 
 fn fail(json: bool, err: &HostError) -> ExitCode {
+    let runtime_code = if err.code == "E_IO" {
+        cad_observe::codes::R016_IO_ERROR
+    } else {
+        cad_observe::codes::R011_IPC_FAILED
+    };
+    tracing::error!(
+        component = "cad-cli",
+        operation = "api",
+        code = runtime_code,
+        error_type = %err.code,
+        "{}",
+        cad_observe::sanitize_message(&err.message)
+    );
     if json {
         println!(
             "{}",

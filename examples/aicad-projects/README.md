@@ -1,10 +1,10 @@
-# V2 `.aicad` Sample Projects / V2 `.aicad` 示例工程
+# `.aicad` Sample Projects / `.aicad` 示例工程
 
 **English** | **简体中文** | [All Examples / 示例总览](../README.md)
 
-These unpacked Git-friendly `.aicad` directory containers demonstrate the V2 `Canonical Graph IR`, `DesignContract`, parametric dimensions, standard metric fastener holes (`iso4762_counterbore`), boolean unions, and `.kcl 2.0` projection.
+These unpacked Git-friendly `.aicad` directory containers demonstrate the `Canonical Graph IR`, `DesignContract`, parametric dimensions, standard metric fastener holes (`iso4762_counterbore`), boolean unions, and `.kcl 2.0` projection.
 
-本目录提供 Git 友好的目录态 `.aicad` 示例工程，展示 V2 `Canonical Graph IR`、`DesignContract`、参数驱动、ISO 4762 标准沉头孔、布尔并集与 `.kcl 2.0` 双向投影。
+本目录提供 Git 友好的目录态 `.aicad` 示例工程，展示 `Canonical Graph IR`、`DesignContract`、参数驱动、ISO 4762 标准沉头孔、布尔并集与 `.kcl 2.0` 双向投影。
 
 ---
 

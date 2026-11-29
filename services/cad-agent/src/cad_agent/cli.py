@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import re
 import sys
@@ -32,12 +33,21 @@ from .contracts import (
 )
 from .llm import LLMConfig, LLMConfigError, LLMRequestError, create_llm_client
 from .llm_semantic_planner import LLMSemanticPlanner
+from .multiview_orchestrator import MultiViewReconstructionOrchestrator
 from .prompt_support import UnsupportedFeaturesError
-from .runtime_client import RuntimeToolClient, RuntimeToolError, SubprocessCliTransport
+from .reference_images import ReferenceImage, load_reference_images
+from .branch_explorer import BranchExplorationError, BranchPatchExplorer, SemanticRolloutConfig
+from .runtime_client import (
+    DaemonBackedCliTransport,
+    RuntimeToolClient,
+    RuntimeToolError,
+    SubprocessCliTransport,
+)
 from .semantic_agent import (
     EngineeringSemanticAgent,
     HeuristicSemanticPlanner,
     SemanticCommandError,
+    _design_contract_command,
     unknown_external_interference,
 )
 from .v2_context_adapter import ContextAssetRecord, V2ContextAdapter, V2ContextAdapterError
@@ -85,11 +95,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument(
         "--provider",
-        choices=["auto", "template", "openai", "gemini", "deterministic"],
+        choices=["auto", "template", "openai", "gemini", "anthropic", "deterministic"],
         default="auto",
         help=(
-            "LLM provider. The V2 semantic runtime uses OpenAI or Gemini when a key is "
-            "configured. 'deterministic' selects the offline heuristic planner. Default: auto"
+            "LLM provider for CAD generation and editing. 'deterministic' selects the "
+            "offline V2 heuristic planner. Default: auto"
         ),
     )
     parser.add_argument(
@@ -102,13 +112,13 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--base-url",
         type=str,
         default=None,
-        help="Override OpenAI-compatible API base URL",
+        help="Override the selected provider's API base URL",
     )
     parser.add_argument(
         "--api-key",
         type=str,
         default=None,
-        help="Optional API key (prefer OPENAI_API_KEY / GEMINI_API_KEY environment variables)",
+        help="Optional API key (prefer the selected provider's API key environment variable)",
     )
     parser.add_argument(
         "--mode",
@@ -230,10 +240,51 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Extra FAIL repair rounds for --semantic-v2 (default: 3). UNKNOWN does not spend a round",
     )
     v2_group.add_argument(
+        "--candidates",
+        type=int,
+        default=1,
+        help="Number of parallel AI branches for --semantic-v2 Best-of-N exploration via BranchPatchExplorer (default: 1)",
+    )
+    v2_group.add_argument(
         "--session-id",
         type=str,
         default=None,
         help="Session id used to name the V2 preview branch",
+    )
+    parser.add_argument(
+        "--image",
+        dest="images",
+        action="append",
+        default=[],
+        help="Path to a reference image or 2D engineering drawing (PNG/JPEG/WebP/PDF, repeatable, max 4)",
+    )
+    drawing_group = parser.add_argument_group("Multi-view PDF reconstruction")
+    drawing_group.add_argument(
+        "--workflow",
+        choices=["multiview"],
+        help="Prepare a staged plan from one PDF supplied via --image or --multiview-pdf",
+    )
+    drawing_group.add_argument(
+        "--multiview-pdf",
+        type=Path,
+        help="Vector PDF drawing path. Selects the multiview workflow automatically",
+    )
+    drawing_group.add_argument("--drawing-scale", type=float, help="PDF drawing scale factor (default: 1)")
+    drawing_group.add_argument(
+        "--hlr-svg",
+        action="append",
+        default=[],
+        metavar="VIEW=PATH",
+        help="Audit a hidden-line-removal SVG projection against the PDF (repeatable)",
+    )
+    drawing_group.add_argument("--step", type=Path, help="STEP artifact to audit")
+    drawing_group.add_argument(
+        "--expected-bbox-mm", type=float, nargs=3, metavar=("WIDTH", "DEPTH", "HEIGHT"),
+        help="Expected STEP bounding-box dimensions in mm",
+    )
+    drawing_group.add_argument(
+        "--expected-hole-diameter-mm", type=float, action="append", default=[],
+        help="Expected STEP hole diameter in mm (repeatable)",
     )
     return parser.parse_args(argv)
 
@@ -337,6 +388,7 @@ def _progress_secrets(args: argparse.Namespace, llm_client: Any) -> tuple[str | 
         args.api_key,
         os.environ.get("OPENAI_API_KEY"),
         os.environ.get("GEMINI_API_KEY"),
+        os.environ.get("ANTHROPIC_API_KEY"),
         getattr(llm_client, "api_key", None) if llm_client is not None else None,
     )
 
@@ -383,6 +435,17 @@ def main(
     offscreen_renderer: Callable[..., Any] | None = None,
 ) -> int:
     args = parse_args(argv)
+    if (
+        args.workflow == "multiview"
+        or args.multiview_pdf is not None
+        or args.drawing_scale is not None
+        or args.hlr_svg
+        or args.step is not None
+        or args.expected_bbox_mm
+        or args.expected_hole_diameter_mm
+    ):
+        with observe.trace_span("cad-agent", "cli.multiview"):
+            return _run_multiview(args)
     try:
         runtime_path = resolve_runtime_path(args)
     except ValueError as exc:
@@ -410,6 +473,90 @@ def main(
     op = f"cli.{args.mode}"
     with observe.trace_span("cad-agent", op):
         return _run_main(args, op)
+
+
+def _run_multiview(args: argparse.Namespace) -> int:
+    audit_requested = bool(
+        args.hlr_svg or args.step is not None or args.expected_bbox_mm or args.expected_hole_diameter_mm
+    )
+    payload: dict[str, Any] = {
+        "passed": False,
+        "trace_id": observe.current_trace_id(),
+        "runtime_path": "multiview",
+        "workflow": "multiview",
+        "mode": "audit" if audit_requested else "prepare",
+        "used_llm": False,
+        "stage_plan": None,
+        "audit": None,
+    }
+    try:
+        if (
+            args.mode == "edit" or args.target or args.project or args.semantic_v2
+            or args.runtime != RUNTIME_AUTO
+        ):
+            raise ValueError("The multiview workflow requires PDF input without CAD runtime or edit options")
+        pdf_paths = [Path(image) for image in args.images]
+        if args.multiview_pdf is not None:
+            pdf_paths.append(args.multiview_pdf)
+        if len(pdf_paths) != 1 or pdf_paths[0].suffix.lower() != ".pdf":
+            raise ValueError("The multiview workflow requires exactly one PDF via --multiview-pdf or --image")
+        pdf_path = pdf_paths[0]
+        if not pdf_path.is_file():
+            raise ValueError(f"Multi-view PDF file not found: {pdf_path}")
+
+        scale = args.drawing_scale if args.drawing_scale is not None else 1.0
+        bbox = tuple(args.expected_bbox_mm) if args.expected_bbox_mm else None
+        holes = args.expected_hole_diameter_mm
+        if any(not math.isfinite(value) or value <= 0 for value in (scale, *(bbox or ()), *holes)):
+            raise ValueError("Drawing scale and expected dimensions must be finite positive numbers")
+
+        hlr_by_view: dict[str, Path] = {}
+        for projection in args.hlr_svg:
+            view, sep, filename = projection.partition("=")
+            view = view.strip().lower()
+            if not sep or not view or not filename.strip() or view in hlr_by_view:
+                raise ValueError("Each --hlr-svg must have a unique VIEW=PATH")
+            svg = Path(filename)
+            if not svg.is_file():
+                raise ValueError(f"HLR SVG file not found: {svg}")
+            hlr_by_view[view] = svg
+        if args.step is not None and not args.step.is_file():
+            raise ValueError(f"STEP file not found: {args.step}")
+
+        progress = _stderr_progress_callback(args, None)
+        orchestrator = MultiViewReconstructionOrchestrator()
+        _emit_cli_progress(progress, "prepare", "Preparing multi-view PDF reconstruction plan")
+        plan = orchestrator.prepare_from_pdf(pdf_path, drawing_scale=scale, part_name=pdf_path.stem)
+        payload["stage_plan"] = plan.to_dict()
+        if audit_requested:
+            _emit_cli_progress(progress, "audit", "Auditing supplied CAD artifacts")
+            audit = orchestrator.audit_iteration(
+                plan,
+                hlr_svg_by_view=hlr_by_view,
+                step_path=args.step,
+                expected_bbox_mm=bbox,
+                expected_hole_diameters_mm=holes,
+            )
+            payload["audit"] = audit.to_dict()
+            payload["passed"] = audit.passed
+            payload["overall_status"] = audit.diff_bundle["overall_status"]
+        else:
+            payload["passed"] = True
+            payload["overall_status"] = "PREPARED"
+    except (ValueError, OSError, RuntimeError) as exc:
+        payload["error"] = _sanitize_error_message(str(exc), _progress_secrets(args, None))
+        payload["overall_status"] = "ERROR"
+
+    if args.json:
+        print(json.dumps(payload, indent=2, ensure_ascii=False))
+    elif "error" in payload:
+        print(f"[cad-agent] Error: {payload['error']}", file=sys.stderr)
+    else:
+        print(f"[cad-agent] multiview mode={payload['mode']} status={payload['overall_status']}")
+        if payload["audit"] is not None:
+            for prompt in payload["audit"]["repair_prompts"]:
+                print(f"  - {prompt}", file=sys.stderr)
+    return 0 if payload["passed"] else 1
 
 
 def _run_main(args: argparse.Namespace, op: str) -> int:
@@ -468,7 +615,7 @@ def _run_main(args: argparse.Namespace, op: str) -> int:
             if llm_client is None:
                 raise LLMConfigError(
                     "Incremental KCL editing (--mode=edit) requires a configured real LLM provider "
-                    "(e.g. OpenAI or Gemini). Set OPENAI_API_KEY or GEMINI_API_KEY instead of template mode."
+                    "(OpenAI, Gemini, or Anthropic). Set the selected provider's API key."
                 )
             if args.contract_json:
                 contract = _load_contract_json(args.contract_json)
@@ -532,13 +679,7 @@ def _run_main(args: argparse.Namespace, op: str) -> int:
         urllib.error.URLError,
         TimeoutError,
     ) as exc:
-        secrets_to_scrub = (
-            args.api_key,
-            os.environ.get("OPENAI_API_KEY"),
-            os.environ.get("GEMINI_API_KEY"),
-            getattr(llm_client, "api_key", None),
-        )
-        safe_error = _sanitize_error_message(str(exc), secrets_to_scrub)
+        safe_error = _sanitize_error_message(str(exc), _progress_secrets(args, llm_client))
         observe.log(
             "error",
             "cad-agent",
@@ -629,9 +770,9 @@ def _run_main(args: argparse.Namespace, op: str) -> int:
     return 0 if result.passed else 1
 
 
-_V2_MODEL_PROVIDERS = frozenset({"openai", "gemini"})
+_V2_MODEL_PROVIDERS = frozenset({"openai", "gemini", "anthropic"})
 _V2_KEY_REQUIRED = (
-    "V2 semantic runtime requires a configured OpenAI or Gemini API key. "
+    "V2 semantic runtime requires a configured OpenAI, Gemini, or Anthropic provider. "
     "Refusing to generate a template model. "
     "Pass --provider deterministic for offline regression."
 )
@@ -651,11 +792,13 @@ _SOLID_EXPORT_SUFFIXES = {".step", ".stp", ".brep", ".iges", ".igs", ".kcl"}
 
 def _resolve_v2_planner(
     args: argparse.Namespace,
+    *,
+    reference_images: tuple[ReferenceImage, ...] = (),
 ) -> tuple[Any, Any, dict[str, Any]]:
     """Build the V2 planner. Only ``--provider deterministic`` skips the model."""
     if args.provider == "deterministic":
         return (
-            HeuristicSemanticPlanner(),
+            HeuristicSemanticPlanner(reference_images=reference_images),
             None,
             {
                 "provider": "deterministic",
@@ -675,25 +818,34 @@ def _resolve_v2_planner(
     provider = str(info.get("provider") or "")
     if client is None or not info.get("used_llm") or provider not in _V2_MODEL_PROVIDERS:
         raise LLMConfigError(_V2_KEY_REQUIRED)
-    return LLMSemanticPlanner(client), client, info
+    return LLMSemanticPlanner(client, reference_images=reference_images), client, info
 
 
-def _load_v2_contract(args: argparse.Namespace, llm_client: Any) -> DesignContract:
-    """Load a create contract from JSON, or from ``--prompt`` through the spec parser."""
+def _load_v2_contract(
+    args: argparse.Namespace,
+    llm_client: Any,
+    *,
+    reference_images: tuple[ReferenceImage, ...] = (),
+) -> DesignContract:
+    """Load a create contract from JSON, or from ``--prompt``/``--image`` through the spec parser."""
+    effective_prompt = (args.prompt or "").strip()
     if args.contract_json:
         try:
             contract = _load_contract_json(args.contract_json)
         except (json.JSONDecodeError, KeyError, TypeError) as exc:
             raise ValueError(f"invalid --contract-json: {exc}") from exc
-    elif args.prompt and str(args.prompt).strip():
+    elif effective_prompt or reference_images:
         if args.provider != "deterministic" and llm_client is None:
             raise LLMConfigError(_V2_KEY_REQUIRED)
         parser = SpecParserAgent(
             llm_client=None if args.provider == "deterministic" else llm_client,
         )
-        contract = parser.parse(str(args.prompt))
+        prompt_text = effective_prompt or (
+            "Model the 3D CAD part or aluminum extrusion profile shown in the attached reference image(s)."
+        )
+        contract = parser.parse(prompt_text, reference_images=reference_images)
     else:
-        raise ValueError("--semantic-v2 create requires --prompt or --contract-json")
+        raise ValueError("--semantic-v2 create requires --prompt, --contract-json, or --image")
     if args.material:
         contract.material = args.material
     if args.manufacturing_method:
@@ -748,7 +900,10 @@ def _build_interference_checker(
             if (
                 source is None
                 and client is not None
-                and isinstance(getattr(client, "transport", None), SubprocessCliTransport)
+                and isinstance(
+                    getattr(client, "transport", None),
+                    (SubprocessCliTransport, DaemonBackedCliTransport),
+                )
             ):
                 # A stable name such as preview.kcl is also an export lookup name, so
                 # the next repair would reuse the previous attempt.
@@ -824,6 +979,7 @@ def _run_semantic_v2(
         "used_llm": False,
     }
     record: ContextAssetRecord | None = None
+    ref_images: tuple[ReferenceImage, ...] = ()
     try:
         if args.workspace_root is None or not args.project:
             raise ValueError("--semantic-v2 requires --workspace-root and --project")
@@ -831,22 +987,24 @@ def _run_semantic_v2(
             raise ValueError("--context-source-unit requires --context-asset")
         if args.context_asset is not None and args.workspace_root is None:
             raise ValueError("--context-asset requires an explicit --workspace-root")
+        ref_images = load_reference_images(getattr(args, "images", ()))
         editing = args.mode == "edit" or bool(args.target)
+        effective_prompt = (args.prompt or "").strip()
         if editing:
             if not args.target:
                 raise ValueError("--semantic-v2 --mode edit requires --target")
-            if not args.prompt or not str(args.prompt).strip():
-                raise ValueError("--semantic-v2 edit requires --prompt")
-        elif not args.contract_json and not (args.prompt and str(args.prompt).strip()):
-            raise ValueError("--semantic-v2 create requires --prompt or --contract-json")
+            if not effective_prompt and not ref_images:
+                raise ValueError("--semantic-v2 edit requires --prompt or --image")
+        elif not args.contract_json and not effective_prompt and not ref_images:
+            raise ValueError("--semantic-v2 create requires --prompt, --contract-json, or --image")
 
         planner = None
         if agent_factory is None:
-            planner, llm_client, llm_info = _resolve_v2_planner(args)
+            planner, llm_client, llm_info = _resolve_v2_planner(args, reference_images=ref_images)
 
         contract: DesignContract | None = None
         if not editing:
-            contract = _load_v2_contract(args, llm_client)
+            contract = _load_v2_contract(args, llm_client, reference_images=ref_images)
 
         adapter: V2ContextAdapter | None = None
         if args.context_asset is not None:
@@ -905,34 +1063,87 @@ def _run_semantic_v2(
             args.project,
             cli_bin=args.cli_bin,
         )
-        if agent_factory is not None:
-            agent = agent_factory(client, args)
+        if getattr(args, "candidates", 1) < 1:
+            raise ValueError("--candidates must be >= 1")
+        best_of_n_result = None
+        if args.candidates > 1:
+            if agent_factory is not None:
+                raise ValueError("--candidates > 1 cannot be combined with an injected agent_factory")
+            if not client.project_path.exists():
+                if editing:
+                    raise RuntimeToolError(
+                        f"project `{client.project_path}` does not exist",
+                        code="E_IO",
+                    )
+                seed_contract = contract if contract is not None else DesignContract(part_name="Part")
+                summary_text = effective_prompt or seed_contract.summary or "Part"
+                client.apply_commands(
+                    [_design_contract_command(seed_contract, summary_override=summary_text)],
+                    expected_revision=None,
+                    branch="main",
+                )
+            session_label = args.session_id or "session"
+            explorer = BranchPatchExplorer(cli_bin=client.cli_bin)
+            assert planner is not None
+            if editing:
+                edit_text = effective_prompt or "Modify the target using the attached reference image(s)."
+                best_of_n_result = explorer.explore_semantic_candidates(
+                    client.project_path,
+                    planner,
+                    workspace_root=args.workspace_root,
+                    target=args.target,
+                    instruction=edit_text,
+                    config=SemanticRolloutConfig(
+                        num_candidates=args.candidates,
+                        branch_prefix=f"ai/{session_label}/cand",
+                    ),
+                )
+            else:
+                assert contract is not None
+                create_text = effective_prompt or "Model the geometry shown in the attached reference image(s)."
+                best_of_n_result = explorer.explore_semantic_candidates(
+                    client.project_path,
+                    planner,
+                    workspace_root=args.workspace_root,
+                    contract=contract,
+                    intent=create_text,
+                    config=SemanticRolloutConfig(
+                        num_candidates=args.candidates,
+                        branch_prefix=f"ai/{session_label}/cand",
+                    ),
+                )
         else:
-            agent = EngineeringSemanticAgent(
-                client,
-                planner=planner,
-                max_repairs=args.max_repairs,
-                session_id=args.session_id or "session",
-                preview_branch=args.preview_branch,
-                progress_callback=progress,
-                context_record=record,
-                interference_checker=_build_interference_checker(args, adapter, record, client),
-                visual_reviewer=_build_visual_reviewer(
-                    args,
-                    llm_client,
-                    contract,
-                    offscreen_renderer,
-                ),
-            )
-        if editing:
-            result = agent.edit_local(args.target, args.prompt)
-        else:
-            assert contract is not None
-            result = agent.create_part(contract, args.prompt or "")
+            if agent_factory is not None:
+                agent = agent_factory(client, args)
+            else:
+                agent = EngineeringSemanticAgent(
+                    client,
+                    planner=planner,
+                    max_repairs=args.max_repairs,
+                    session_id=args.session_id or "session",
+                    preview_branch=args.preview_branch,
+                    progress_callback=progress,
+                    context_record=record,
+                    interference_checker=_build_interference_checker(args, adapter, record, client),
+                    visual_reviewer=_build_visual_reviewer(
+                        args,
+                        llm_client,
+                        contract,
+                        offscreen_renderer,
+                    ),
+                )
+            if editing:
+                edit_text = effective_prompt or "Modify the target using the attached reference image(s)."
+                result = agent.edit_local(args.target, edit_text)
+            else:
+                assert contract is not None
+                create_text = effective_prompt or "Model the geometry shown in the attached reference image(s)."
+                result = agent.create_part(contract, create_text)
     except (
         ValueError,
         json.JSONDecodeError,
         RuntimeToolError,
+        BranchExplorationError,
         LLMRequestError,
         V2ContextAdapterError,
         urllib.error.URLError,
@@ -942,6 +1153,8 @@ def _run_semantic_v2(
         code = getattr(exc, "code", None)
         if isinstance(exc, ContractValidationError):
             code = "E400_INVALID_CONTRACT"
+        elif isinstance(exc, BranchExplorationError):
+            code = "branch_exploration_error"
         elif isinstance(exc, LLMConfigError):
             code = "llm_config_error"
         elif isinstance(exc, (LLMRequestError, urllib.error.URLError, TimeoutError)):
@@ -968,6 +1181,7 @@ def _run_semantic_v2(
             "llm_model": llm_info.get("model"),
             "used_llm": bool(llm_info.get("used_llm")),
             "vlm_enabled": bool(args.enable_vlm and llm_client is not None),
+            "reference_image_count": len(ref_images),
             "error": safe_error,
             "error_code": code,
         }
@@ -979,7 +1193,21 @@ def _run_semantic_v2(
             print(f"[cad-agent] Error: {safe_error}", file=sys.stderr)
         return 1
 
-    payload = result.to_dict()
+    if best_of_n_result is not None:
+        winner = next(
+            (o for o in best_of_n_result.outcomes if o.candidate_id == best_of_n_result.winner_candidate_id),
+            None,
+        )
+        passed = best_of_n_result.winner_candidate_id is not None
+        payload = best_of_n_result.to_dict()
+        payload["passed"] = passed
+        payload["overall_status"] = winner.overall_status if winner is not None else "FAIL"
+        payload["mode"] = "local_edit" if editing else "create"
+        payload["branch"] = best_of_n_result.active_branch
+        payload["candidates_count"] = len(best_of_n_result.outcomes)
+    else:
+        payload = result.to_dict()
+        passed = bool(result.passed)
     payload["trace_id"] = observe.current_trace_id()
     payload["runtime_path"] = "semantic_v2"
     payload["evaluator"] = "graph_evaluator"
@@ -987,6 +1215,7 @@ def _run_semantic_v2(
     payload["llm_model"] = llm_info.get("model")
     payload["used_llm"] = bool(llm_info.get("used_llm"))
     payload["vlm_enabled"] = bool(args.enable_vlm and llm_client is not None)
+    payload["reference_image_count"] = len(ref_images)
     payload["planner"] = "injected" if agent_factory is not None else (
         "llm" if llm_info.get("used_llm") else "deterministic"
     )
@@ -1006,7 +1235,7 @@ def _run_semantic_v2(
             f"[cad-agent] semantic-v2 mode={payload['mode']} status={status} "
             f"passed={payload['passed']} branch={payload.get('branch')}"
         )
-    return 0 if result.passed else 1
+    return 0 if passed else 1
 
 
 if __name__ == "__main__":

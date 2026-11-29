@@ -83,6 +83,11 @@ fn spec_from(row: &MaterialCatalogEntry) -> MaterialSpec {
     }
 }
 
+/// List all catalog materials from `schemas/materials.json`.
+pub fn list_materials() -> Vec<MaterialSpec> {
+    material_catalog().iter().map(spec_from).collect()
+}
+
 /// Look up a material by its canonical id or any registered alias in `schemas/materials.json`.
 pub fn lookup_material(id: &str) -> Result<MaterialSpec, StdLibError> {
     let key = id.trim();

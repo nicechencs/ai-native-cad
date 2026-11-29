@@ -85,6 +85,46 @@ class MultimodalImageBlock:
 
 
 @dataclass(slots=True)
+class CrossSectionDrawingSpec:
+    """Structured cross-section parameters extracted from a drawing image or prompt."""
+
+    profile_code: str | None = None
+    width_mm: float | None = None
+    height_mm: float | None = None
+    extrude_mm: float | None = None
+    wall_thickness_mm: float | None = None
+    hole_diameters_mm: list[float] = field(default_factory=list)
+    outer_fillet_radius_mm: float | None = None
+    linear_mass_kg_per_m: float | None = None
+    crop_box_norm: list[float] | None = None
+    side_hole_pitch_mm: float | None = None
+    confidence: float = 0.0
+
+    def crop_box_px(
+        self,
+        image_width: int,
+        image_height: int,
+    ) -> tuple[int, int, int, int] | None:
+        """Convert `crop_box_norm` (`[x1, y1, x2, y2]`) into `(x0, y0, x1, y1)` pixels."""
+        return crop_box_norm_to_px_dims(self.crop_box_norm, image_width, image_height)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "profile_code": self.profile_code,
+            "width_mm": self.width_mm,
+            "height_mm": self.height_mm,
+            "extrude_mm": self.extrude_mm,
+            "wall_thickness_mm": self.wall_thickness_mm,
+            "hole_diameters_mm": list(self.hole_diameters_mm),
+            "outer_fillet_radius_mm": self.outer_fillet_radius_mm,
+            "linear_mass_kg_per_m": self.linear_mass_kg_per_m,
+            "crop_box_norm": list(self.crop_box_norm) if self.crop_box_norm is not None else None,
+            "side_hole_pitch_mm": self.side_hole_pitch_mm,
+            "confidence": self.confidence,
+        }
+
+
+@dataclass(slots=True)
 class ViewProjectionSummary:
     """Compact structural & geometric summary extracted from a single SVG view."""
 
@@ -1887,6 +1927,389 @@ def _offscreen_views(
     return [(name, found[name]) for name in ORTHOGONAL_VIEW_NAMES if name in found]
 
 
+_DRAWING_SPEC_SYSTEM_PROMPT = (
+    "You are an engineering CAD drawing specification extractor. "
+    "Inspect the attached cross-section engineering drawing image(s) and optional prompt, "
+    "then return ONLY a strict JSON object with keys: "
+    '"profile_code" (string or null), '
+    '"width_mm" (number or null), '
+    '"height_mm" (number or null), '
+    '"extrude_mm" (number or null), '
+    '"wall_thickness_mm" (number or null), '
+    '"hole_diameters_mm" (array of positive numbers, [] if none), '
+    '"outer_fillet_radius_mm" (number or null), '
+    '"linear_mass_kg_per_m" (number or null), '
+    '"crop_box_norm" ([x1, y1, x2, y2] in [0, 1] tightly enclosing ONLY the 2D cross-section, or null), '
+    '"side_hole_pitch_mm" (number or null), '
+    '"confidence" (number in [0, 1]). '
+    "Return ONLY valid JSON with no markdown prose."
+)
+
+
+def _guess_image_mime_type(raw: bytes, suffix: str = "") -> str:
+    if raw.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "image/png"
+    if raw.startswith(b"\xff\xd8\xff"):
+        return "image/jpeg"
+    if len(raw) >= 12 and raw[:4] == b"RIFF" and raw[8:12] == b"WEBP":
+        return "image/webp"
+    ext = suffix.lower()
+    if ext in {".jpg", ".jpeg"}:
+        return "image/jpeg"
+    if ext == ".webp":
+        return "image/webp"
+    return "image/png"
+
+
+def crop_box_norm_to_px_dims(
+    crop_box_norm: Sequence[float] | None,
+    image_width: int,
+    image_height: int,
+) -> tuple[int, int, int, int] | None:
+    """Convert `[x1, y1, x2, y2]` in `[0, 1]` to `(x0, y0, x1, y1)` pixel bounds."""
+    if crop_box_norm is None or image_width < 8 or image_height < 8:
+        return None
+    coerced = _coerce_norm_bbox(crop_box_norm)
+    if coerced is None:
+        return None
+    nx1, ny1, nx2, ny2 = coerced
+    x0 = max(0, min(image_width - 1, int(round(nx1 * image_width))))
+    y0 = max(0, min(image_height - 1, int(round(ny1 * image_height))))
+    x1 = max(x0, min(image_width, int(round(nx2 * image_width))))
+    y1 = max(y0, min(image_height, int(round(ny2 * image_height))))
+    if x1 - x0 < 8 or y1 - y0 < 8:
+        return None
+    return (x0, y0, x1, y1)
+
+
+def _image_pixel_dimensions(image_source: Any) -> tuple[int, int] | None:
+    if isinstance(image_source, Mapping):
+        w = image_source.get("width")
+        h = image_source.get("height")
+        if isinstance(w, int) and isinstance(h, int) and w > 0 and h > 0:
+            return (w, h)
+        raw = image_source.get("data_bytes")
+        if isinstance(raw, (bytes, bytearray)):
+            return _image_pixel_dimensions(bytes(raw))
+        b64 = image_source.get("data_base64") or image_source.get("data")
+        if isinstance(b64, str) and b64.strip():
+            try:
+                return _image_pixel_dimensions(base64.b64decode(b64))
+            except Exception:
+                return None
+        path_val = image_source.get("path")
+        if path_val:
+            return _image_pixel_dimensions(Path(str(path_val)))
+        return None
+
+    w = getattr(image_source, "width", None)
+    h = getattr(image_source, "height", None)
+    if isinstance(w, int) and isinstance(h, int) and w > 0 and h > 0:
+        return (w, h)
+
+    raw_bytes: bytes | None = None
+    if isinstance(image_source, (bytes, bytearray)):
+        raw_bytes = bytes(image_source)
+    elif isinstance(image_source, (str, Path)):
+        p = Path(image_source)
+        if p.is_file():
+            raw_bytes = p.read_bytes()
+    else:
+        data_attr = getattr(image_source, "data_bytes", None)
+        if isinstance(data_attr, (bytes, bytearray)):
+            raw_bytes = bytes(data_attr)
+        else:
+            b64_attr = getattr(image_source, "data_base64", None) or getattr(image_source, "data", None)
+            if isinstance(b64_attr, str) and b64_attr.strip():
+                try:
+                    raw_bytes = base64.b64decode(b64_attr)
+                except Exception:
+                    raw_bytes = None
+            else:
+                path_attr = getattr(image_source, "path", None)
+                if path_attr and Path(str(path_attr)).is_file():
+                    raw_bytes = Path(str(path_attr)).read_bytes()
+
+    if not raw_bytes:
+        return None
+    if len(raw_bytes) >= 24 and raw_bytes[:8] == _PNG_SIGNATURE and raw_bytes[12:16] == b"IHDR":
+        pw, ph = struct.unpack(">II", raw_bytes[16:24])
+        return (pw, ph) if pw > 0 and ph > 0 else None
+    try:
+        import io
+        from PIL import Image  # type: ignore
+
+        with Image.open(io.BytesIO(raw_bytes)) as im:
+            return (int(im.size[0]), int(im.size[1]))
+    except Exception:
+        return None
+
+
+def crop_box_norm_to_px(
+    crop_box_norm: Sequence[float] | None,
+    image_source: Any,
+) -> tuple[int, int, int, int] | None:
+    """Resolve pixel `(x0, y0, x1, y1)` from normalized `[x1, y1, x2, y2]` and an image source."""
+    if crop_box_norm is None or image_source is None:
+        return None
+    dims = _image_pixel_dimensions(image_source)
+    if dims is None:
+        return None
+    return crop_box_norm_to_px_dims(crop_box_norm, dims[0], dims[1])
+
+
+def _coerce_positive_float(value: Any) -> float | None:
+    if isinstance(value, bool) or value is None:
+        return None
+    if isinstance(value, (int, float)):
+        num = float(value)
+    elif isinstance(value, str):
+        match = re.match(r"^\s*([+-]?\d+(?:\.\d+)?)", value)
+        if not match:
+            return None
+        num = float(match.group(1))
+    else:
+        return None
+    if not math.isfinite(num) or num <= 0.0:
+        return None
+    return num
+
+
+def _coerce_confidence(value: Any, *, default: float = 0.0) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return default
+    num = float(value)
+    if not math.isfinite(num):
+        return default
+    return max(0.0, min(1.0, num))
+
+
+def _prepare_drawing_image_inputs(
+    image_paths: Any,
+) -> tuple[list[MultimodalImageBlock], list[str]]:
+    if image_paths is None:
+        items: list[Any] = []
+    elif isinstance(image_paths, (str, Path, MultimodalImageBlock, Mapping)) or not isinstance(
+        image_paths, Sequence
+    ):
+        items = [image_paths]
+    else:
+        items = list(image_paths)
+
+    blocks: list[MultimodalImageBlock] = []
+    name_tokens: list[str] = []
+    for idx, item in enumerate(items):
+        if isinstance(item, MultimodalImageBlock):
+            blocks.append(item)
+            if item.name:
+                p = Path(item.name)
+                name_tokens.extend((p.name, p.stem))
+            continue
+
+        if isinstance(item, (str, Path)):
+            p = Path(item)
+            name_tokens.extend((p.name, p.stem))
+            if p.is_file():
+                raw = p.read_bytes()
+                if raw:
+                    blocks.append(
+                        MultimodalImageBlock(
+                            name=p.name,
+                            mime_type=_guess_image_mime_type(raw, p.suffix),
+                            data_base64=base64.b64encode(raw).decode("ascii"),
+                        )
+                    )
+            continue
+
+        if isinstance(item, Mapping):
+            raw_path = item.get("path")
+            raw_name = item.get("name")
+            label = str(raw_name or (Path(str(raw_path)).name if raw_path else f"image_{idx}.png"))
+            p_label = Path(label)
+            name_tokens.extend((p_label.name, p_label.stem))
+            b64 = item.get("data_base64") or item.get("data")
+            raw_bytes = item.get("data_bytes")
+            mime = item.get("mime_type")
+            if isinstance(b64, str) and b64.strip():
+                blocks.append(
+                    MultimodalImageBlock(
+                        name=label,
+                        mime_type=str(mime or "image/png"),
+                        data_base64=b64,
+                    )
+                )
+            elif isinstance(raw_bytes, (bytes, bytearray)) and raw_bytes:
+                raw_b = bytes(raw_bytes)
+                blocks.append(
+                    MultimodalImageBlock(
+                        name=label,
+                        mime_type=str(mime or _guess_image_mime_type(raw_b, p_label.suffix)),
+                        data_base64=base64.b64encode(raw_b).decode("ascii"),
+                    )
+                )
+            elif raw_path and Path(str(raw_path)).is_file():
+                p = Path(str(raw_path))
+                raw_b = p.read_bytes()
+                if raw_b:
+                    blocks.append(
+                        MultimodalImageBlock(
+                            name=p.name,
+                            mime_type=str(mime or _guess_image_mime_type(raw_b, p.suffix)),
+                            data_base64=base64.b64encode(raw_b).decode("ascii"),
+                        )
+                    )
+            continue
+
+        raw_path = getattr(item, "path", None)
+        raw_name = getattr(item, "name", None)
+        label = str(raw_name or (Path(str(raw_path)).name if raw_path else f"image_{idx}.png"))
+        p_label = Path(label)
+        name_tokens.extend((p_label.name, p_label.stem))
+        b64 = getattr(item, "data_base64", None) or getattr(item, "data", None)
+        raw_bytes = getattr(item, "data_bytes", None)
+        mime = getattr(item, "mime_type", None)
+        if isinstance(b64, str) and b64.strip():
+            blocks.append(
+                MultimodalImageBlock(
+                    name=label,
+                    mime_type=str(mime or "image/png"),
+                    data_base64=b64,
+                )
+            )
+        elif isinstance(raw_bytes, (bytes, bytearray)) and raw_bytes:
+            raw_b = bytes(raw_bytes)
+            blocks.append(
+                MultimodalImageBlock(
+                    name=label,
+                    mime_type=str(mime or _guess_image_mime_type(raw_b, p_label.suffix)),
+                    data_base64=base64.b64encode(raw_b).decode("ascii"),
+                )
+            )
+        elif raw_path and Path(str(raw_path)).is_file():
+            p = Path(str(raw_path))
+            raw_b = p.read_bytes()
+            if raw_b:
+                blocks.append(
+                    MultimodalImageBlock(
+                        name=p.name,
+                        mime_type=str(mime or _guess_image_mime_type(raw_b, p.suffix)),
+                        data_base64=base64.b64encode(raw_b).decode("ascii"),
+                    )
+                )
+
+    return blocks, [tok for tok in name_tokens if tok]
+
+
+def extract_profile_drawing_spec(
+    image_paths: Any,
+    prompt: str = "",
+    llm_client: Any = None,
+) -> CrossSectionDrawingSpec:
+    """Extract cross-section drawing specs via optional multimodal VLM + deterministic fallback."""
+    from .spec_parser import extract_drawing_spec_hints
+
+    blocks, filename_tokens = _prepare_drawing_image_inputs(image_paths)
+    spec = CrossSectionDrawingSpec()
+
+    multimodal_fn = getattr(llm_client, "complete_multimodal", None) if llm_client is not None else None
+    if callable(multimodal_fn) and blocks:
+        user_sections = [
+            f"prompt: {prompt.strip() or '(none)'}",
+            f"image_names: {', '.join(blk.name for blk in blocks)}",
+            "Extract the cross-section drawing specification JSON object.",
+        ]
+        try:
+            raw_response = multimodal_fn(
+                _DRAWING_SPEC_SYSTEM_PROMPT,
+                "\n".join(user_sections),
+                blocks,
+            )
+            if not isinstance(raw_response, str):
+                raise ValueError("VLM client returned non-string response")
+            sanitized_raw = _redact_secrets(raw_response, llm_client)
+            payload = _extract_vlm_json(sanitized_raw)
+
+            raw_code = payload.get("profile_code")
+            if isinstance(raw_code, str) and raw_code.strip():
+                spec.profile_code = _redact_secrets(raw_code.strip(), llm_client)
+            spec.width_mm = _coerce_positive_float(payload.get("width_mm"))
+            spec.height_mm = _coerce_positive_float(payload.get("height_mm"))
+            spec.extrude_mm = _coerce_positive_float(payload.get("extrude_mm"))
+            spec.wall_thickness_mm = _coerce_positive_float(payload.get("wall_thickness_mm"))
+            spec.outer_fillet_radius_mm = _coerce_positive_float(payload.get("outer_fillet_radius_mm"))
+            spec.linear_mass_kg_per_m = _coerce_positive_float(payload.get("linear_mass_kg_per_m"))
+            spec.side_hole_pitch_mm = _coerce_positive_float(payload.get("side_hole_pitch_mm"))
+
+            raw_holes = payload.get("hole_diameters_mm")
+            if isinstance(raw_holes, list):
+                holes: list[float] = []
+                for item in raw_holes:
+                    dia = _coerce_positive_float(item)
+                    if dia is not None:
+                        holes.append(dia)
+                spec.hole_diameters_mm = holes
+
+            crop_box = _coerce_norm_bbox(payload.get("crop_box_norm"))
+            if crop_box is not None and crop_box[2] > crop_box[0] and crop_box[3] > crop_box[1]:
+                spec.crop_box_norm = crop_box
+
+            spec.confidence = _coerce_confidence(payload.get("confidence"), default=0.85)
+        except Exception as exc:
+            safe_err = _redact_secrets(f"{type(exc).__name__}: {exc}", llm_client)
+            observe.warn(
+                "vision",
+                "drawing_spec_extract",
+                f"VLM drawing spec extraction fell back to deterministic parsing: {safe_err}",
+                code=observe.CODE_VLM_DEGRADED,
+                error_type=type(exc).__name__,
+            )
+
+    combined_text = "\n".join(part for part in (prompt.strip(), " ".join(filename_tokens)) if part)
+    hints = extract_drawing_spec_hints(combined_text)
+
+    if spec.profile_code is None and isinstance(hints.get("profile_code"), str):
+        spec.profile_code = hints["profile_code"]
+    if spec.width_mm is None and hints.get("width_mm") is not None:
+        spec.width_mm = float(hints["width_mm"])
+    if spec.height_mm is None and hints.get("height_mm") is not None:
+        spec.height_mm = float(hints["height_mm"])
+    if spec.extrude_mm is None and hints.get("extrude_mm") is not None:
+        spec.extrude_mm = float(hints["extrude_mm"])
+    if spec.wall_thickness_mm is None and hints.get("wall_thickness_mm") is not None:
+        spec.wall_thickness_mm = float(hints["wall_thickness_mm"])
+    if spec.outer_fillet_radius_mm is None and hints.get("outer_fillet_radius_mm") is not None:
+        spec.outer_fillet_radius_mm = float(hints["outer_fillet_radius_mm"])
+    if spec.linear_mass_kg_per_m is None and hints.get("linear_mass_kg_per_m") is not None:
+        spec.linear_mass_kg_per_m = float(hints["linear_mass_kg_per_m"])
+    if spec.side_hole_pitch_mm is None and hints.get("side_hole_pitch_mm") is not None:
+        spec.side_hole_pitch_mm = float(hints["side_hole_pitch_mm"])
+    if not spec.hole_diameters_mm and hints.get("hole_diameters_mm"):
+        spec.hole_diameters_mm = [float(d) for d in hints["hole_diameters_mm"]]
+
+    if spec.profile_code and (spec.width_mm is None or spec.height_mm is None):
+        code_hints = extract_drawing_spec_hints(spec.profile_code)
+        if spec.width_mm is None and code_hints.get("width_mm") is not None:
+            spec.width_mm = float(code_hints["width_mm"])
+        if spec.height_mm is None and code_hints.get("height_mm") is not None:
+            spec.height_mm = float(code_hints["height_mm"])
+        if spec.outer_fillet_radius_mm is None and code_hints.get("outer_fillet_radius_mm") is not None:
+            spec.outer_fillet_radius_mm = float(code_hints["outer_fillet_radius_mm"])
+
+    if spec.confidence == 0.0 and any(
+        val is not None
+        for val in (
+            spec.profile_code,
+            spec.width_mm,
+            spec.height_mm,
+            spec.extrude_mm,
+            spec.linear_mass_kg_per_m,
+        )
+    ) or (spec.confidence == 0.0 and bool(spec.hole_diameters_mm)):
+        spec.confidence = 0.6
+
+    return spec
+
+
 def create_view_inspector(
     llm_client: LLMClient | None = None,
     *,
@@ -1904,6 +2327,7 @@ def create_view_inspector(
 
 
 __all__ = [
+    "CrossSectionDrawingSpec",
     "DecodedPngImage",
     "EXPECTED_VIEWS",
     "MultimodalImageBlock",
@@ -1915,7 +2339,10 @@ __all__ = [
     "VisualReviewResult",
     "attach_visual_assist",
     "create_view_inspector",
+    "crop_box_norm_to_px",
+    "crop_box_norm_to_px_dims",
     "decode_png",
+    "extract_profile_drawing_spec",
     "review_offscreen_semantic_masks",
     "lookup_semantic_region",
     "render_svg_to_png_base64",

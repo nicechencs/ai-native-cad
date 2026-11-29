@@ -25,11 +25,9 @@ impl BBox3 {
     }
 
     pub fn is_valid(&self) -> bool {
-        self.min[0].is_finite()
-            && self.max[0].is_finite()
-            && self.min[0] <= self.max[0]
-            && self.min[1] <= self.max[1]
-            && self.min[2] <= self.max[2]
+        (0..3).all(|i| {
+            self.min[i].is_finite() && self.max[i].is_finite() && self.min[i] <= self.max[i]
+        })
     }
 
     pub fn expand_point(&mut self, p: [f64; 3]) {
@@ -118,6 +116,71 @@ pub struct BRepFace {
     pub ast_span: Span,
 }
 
+impl Default for BRepFace {
+    fn default() -> Self {
+        Self {
+            face_id: String::new(),
+            surface_type: SurfaceType::Plane,
+            normal_hint: [0.0, 0.0, 0.0],
+            center_hint: [0.0, 0.0, 0.0],
+            radius_hint: None,
+            area_mm2: 0.0,
+            vertices: Vec::new(),
+            normals: Vec::new(),
+            indices: Vec::new(),
+            outer_loop: Vec::new(),
+            top_loop: None,
+            inner_loops: Vec::new(),
+            provenance_tags: Vec::new(),
+            exact_interface: false,
+            component_id: None,
+            ast_span: Span::default(),
+        }
+    }
+}
+
+impl BRepFace {
+    /// Returns the unit axis direction for cylindrical or conical faces.
+    pub fn axis_dir(&self) -> Option<[f64; 3]> {
+        if !matches!(self.surface_type, SurfaceType::Cylinder | SurfaceType::Cone) {
+            return None;
+        }
+        let [x, y, z] = self.normal_hint;
+        if !x.is_finite() || !y.is_finite() || !z.is_finite() {
+            return None;
+        }
+        let len = x.hypot(y).hypot(z);
+        if len <= 1e-12 {
+            None
+        } else {
+            Some([x / len, y / len, z / len])
+        }
+    }
+
+    /// Returns a point on the axis for cylindrical or conical faces.
+    pub fn axis_origin(&self) -> Option<[f64; 3]> {
+        if !matches!(self.surface_type, SurfaceType::Cylinder | SurfaceType::Cone) {
+            return None;
+        }
+        self.center_hint
+            .iter()
+            .all(|v| v.is_finite())
+            .then_some(self.center_hint)
+    }
+
+    /// Sets the axis origin and normalized axis direction on this face.
+    pub fn with_axis(mut self, origin: [f64; 3], dir: [f64; 3]) -> Self {
+        let len = dir[0].hypot(dir[1]).hypot(dir[2]);
+        if len.is_finite() && len > 1e-12 {
+            self.normal_hint = [dir[0] / len, dir[1] / len, dir[2] / len];
+        } else {
+            self.normal_hint = dir;
+        }
+        self.center_hint = origin;
+        self
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct BRepEdge {
     pub edge_id: String,
@@ -201,4 +264,49 @@ impl SketchPlane {
             SketchPlane::Yz => [1.0, 0.0, 0.0],
         }
     }
+}
+
+/// Exact 2D curve segment belonging to a planar closed sketch loop.
+/// Framed profile operations interpret these coordinates in the supplied profile frame.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum ProfileSegment2D {
+    Line {
+        start: [f64; 2],
+        end: [f64; 2],
+    },
+    Arc {
+        start: [f64; 2],
+        mid: [f64; 2],
+        end: [f64; 2],
+    },
+    Circle {
+        center: [f64; 2],
+        radius: f64,
+        ccw: bool,
+    },
+}
+
+/// Closed planar loop together with exact curve segments, polygon approximation,
+/// and outer vs. inner cavity classification.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ProfileLoop2D {
+    pub segments: Vec<ProfileSegment2D>,
+    pub polygon_2d: Vec<[f64; 2]>,
+    pub is_outer: bool,
+}
+
+/// 3D spine path definition for curve-guided sweeps.
+#[derive(Debug, Clone, PartialEq)]
+pub enum SweepSpine3D {
+    Polyline {
+        points: Vec<[f64; 3]>,
+        closed: bool,
+    },
+    BSplineInterpolate {
+        points: Vec<[f64; 3]>,
+        closed: bool,
+        start_tangent: Option<[f64; 3]>,
+        end_tangent: Option<[f64; 3]>,
+        samples_per_span: usize,
+    },
 }

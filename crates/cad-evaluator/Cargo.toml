@@ -5,15 +5,17 @@ edition.workspace = true
 license.workspace = true
 
 [features]
-default = []
+default = ["container"]
+container = ["dep:cad-container"]
 implicit = ["dep:cad-implicit"]
 subd = ["dep:cad-subd"]
 experimental = ["implicit", "subd"]
 occt-ffi = ["cad-kernel-occt/occt-ffi"]
 
 [dependencies]
+cad-math.workspace = true
 cad-assembly-solver.workspace = true
-cad-container.workspace = true
+cad-container = { workspace = true, optional = true }
 cad-ir.workspace = true
 cad-kcl-bridge.workspace = true
 cad-topo.workspace = true
@@ -23,6 +25,7 @@ cad-subd = { workspace = true, optional = true }
 cad-syntax.workspace = true
 cad-hir.workspace = true
 cad-gcs.workspace = true
+cad-gpu-compute = { workspace = true, default-features = false }
 cad-kernel-occt.workspace = true
 cad-mesh-io.workspace = true
 cad-observe.workspace = true

@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { loadWorkbenchUiPrefs, updateWorkbenchUiPrefs } from "../../core/layout/workbenchPrefsStore.ts";
 import type { NotificationItem, NotificationLevel } from "../../core/notifications/notificationStore.ts";
 import { CadIcon, type CadIconName } from "../icons/CadIcons.tsx";
@@ -106,6 +106,34 @@ export function NotificationDrawer({
   readonly onClear: () => void;
 }) {
   const [filter, setFilterState] = useState<"all" | NotificationLevel>(() => loadWorkbenchUiPrefs().notificationFilter);
+  const drawerRef = useRef<HTMLElement | null>(null);
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
+
+  useEffect(() => {
+    if (!open) return;
+    const handlePointerDown = (event: PointerEvent) => {
+      const target = event.target;
+      if (!(target instanceof Node)) return;
+      if (drawerRef.current?.contains(target)) return;
+      const el = target instanceof Element ? target : target.parentElement;
+      if (el?.closest(".status-bell-btn")) return;
+      onCloseRef.current();
+    };
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        event.preventDefault();
+        onCloseRef.current();
+      }
+    };
+    window.addEventListener("pointerdown", handlePointerDown, true);
+    window.addEventListener("keydown", handleKeyDown);
+    return () => {
+      window.removeEventListener("pointerdown", handlePointerDown, true);
+      window.removeEventListener("keydown", handleKeyDown);
+    };
+  }, [open]);
+
   const setFilter = (next: "all" | NotificationLevel) => {
     setFilterState(next);
     updateWorkbenchUiPrefs({ notificationFilter: next });
@@ -116,7 +144,7 @@ export function NotificationDrawer({
   const visible = filter === "all" ? logs : logs.filter((item) => item.level === filter);
 
   return (
-    <aside className="notification-drawer" role="dialog" aria-label="通知中心与事件日志">
+    <aside ref={drawerRef} className="notification-drawer" role="dialog" aria-label="通知中心与事件日志">
       <div className="drawer-header">
         <div className="drawer-title">
           <CadIcon name="bell" size={15} />
@@ -147,6 +175,7 @@ export function NotificationDrawer({
             key={id}
             type="button"
             className={`filter-chip${filter === id ? " is-active" : ""}`}
+            aria-pressed={filter === id}
             onClick={() => setFilter(id)}
           >
             {label}

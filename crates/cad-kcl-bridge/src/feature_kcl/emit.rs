@@ -1,10 +1,12 @@
 //! `FeatureSpec` -> deterministic `.kcl` block.
 
 use cad_ir::{
-    DesignAssertionKind, DimInput, DirectFaceEditOp, FeatureBodyOp, FeatureSpec, HoleDepthSpec,
-    HoleProfileSpec, IntInput, IrNode, LinearPatternAxisSpec, MateKindSpec, SketchAnchor,
+    Curve3DDef, DatumFrameDef, DatumPlaneDef, DesignAssertionKind, DimInput, DirectFaceEditOp,
+    FeatureBodyOp, FeatureSpec, FlangeHoleSpec, HoleDepthSpec, HoleProfileSpec, IntInput, IrNode,
+    LinearPatternAxisSpec, MateKindSpec, OUTPUT_PORT, Point3Input, SheetMetalBendPosition,
+    SheetMetalBendSide, SheetMetalReliefKind, SheetMetalReliefSpec, SketchAnchor,
     SketchConstraint2D, SketchDimValue, SketchEntity2D, SketchPlaneSpec, SketchPointRef,
-    SweepPathSpec, OUTPUT_PORT,
+    SweepPathSpec, TransformSpec,
 };
 
 use crate::model::{
@@ -105,6 +107,51 @@ fn fields_of(spec: &FeatureSpec) -> Vec<Field> {
             push_vec3(&mut fields, "axis", axis, Z_AXIS);
             fields
         }
+        FeatureSpec::DatumPoint {
+            position_mm,
+            parent_frame,
+        } => {
+            let mut fields = vec![field("position", emit_number_list(position_mm))];
+            if let Some(parent) = parent_frame {
+                fields.push(field("parent_frame", emit_node(parent)));
+            }
+            fields
+        }
+        FeatureSpec::DatumFrame {
+            definition,
+            parent_frame,
+        } => {
+            let mut fields = vec![field("definition", emit_frame_definition(definition))];
+            if let Some(parent) = parent_frame {
+                fields.push(field("parent_frame", emit_node(parent)));
+            }
+            fields
+        }
+        FeatureSpec::DatumPlane { definition } => {
+            vec![field("definition", emit_plane_definition(definition))]
+        }
+        FeatureSpec::Curve3D {
+            definition,
+            parent_frame,
+        } => {
+            let mut fields = vec![field("definition", emit_curve_definition(definition))];
+            if let Some(parent) = parent_frame {
+                fields.push(field("parent_frame", emit_node(parent)));
+            }
+            fields
+        }
+        FeatureSpec::Transform {
+            solid,
+            transform,
+            copy,
+        } => {
+            let mut fields = vec![
+                field("solid", emit_node(solid)),
+                field("transform", emit_transform(transform)),
+            ];
+            push_bool(&mut fields, "copy", *copy, false);
+            fields
+        }
         FeatureSpec::Sketch2D(sketch) => {
             let mut fields = vec![field("plane", emit_plane(&sketch.plane))];
             if !sketch.entities.is_empty() {
@@ -159,6 +206,8 @@ fn fields_of(spec: &FeatureSpec) -> Vec<Field> {
             angle,
             operation,
             target,
+            axis_frame,
+            axis_point,
         } => {
             let mut fields = vec![field("sketch", emit_node(sketch))];
             push_vec3(&mut fields, "origin", axis_origin_mm, ZERO);
@@ -170,18 +219,32 @@ fn fields_of(spec: &FeatureSpec) -> Vec<Field> {
             if let Some(target) = target {
                 fields.push(field("target", emit_node(target)));
             }
+            if let Some(frame) = axis_frame {
+                fields.push(field("axis_frame", emit_node(frame)));
+            }
+            if let Some(point) = axis_point {
+                fields.push(field("axis_point", emit_node(point)));
+            }
             fields
         }
         FeatureSpec::Sweep {
             profile,
             path,
             keep_normal,
+            twist_angle,
+            end_scale,
         } => {
             let mut fields = vec![
                 field("profile", emit_node(profile)),
                 field("path", emit_sweep_path(path)),
             ];
             push_bool(&mut fields, "keep_normal", *keep_normal, false);
+            if let Some(twist_angle) = twist_angle {
+                fields.push(field("twist_angle", emit_dim(twist_angle)));
+            }
+            if let Some(end_scale) = end_scale {
+                fields.push(field("end_scale", format_scalar(*end_scale)));
+            }
             fields
         }
         FeatureSpec::Loft {
@@ -314,6 +377,7 @@ fn fields_of(spec: &FeatureSpec) -> Vec<Field> {
             count,
             spacing,
             second_direction,
+            frame,
         } => {
             let mut fields = vec![
                 field("solid", emit_node(solid)),
@@ -323,6 +387,9 @@ fn fields_of(spec: &FeatureSpec) -> Vec<Field> {
             ];
             if let Some(second) = second_direction {
                 fields.push(field("second", emit_pattern_axis(second)));
+            }
+            if let Some(frame) = frame {
+                fields.push(field("frame", emit_node(frame)));
             }
             fields
         }
@@ -334,6 +401,8 @@ fn fields_of(spec: &FeatureSpec) -> Vec<Field> {
             total_angle,
             radius,
             start_angle,
+            frame,
+            axis_point,
         } => {
             let mut fields = vec![field("solid", emit_node(solid))];
             push_vec3(&mut fields, "axis_origin", axis_origin_mm, ZERO);
@@ -345,6 +414,12 @@ fn fields_of(spec: &FeatureSpec) -> Vec<Field> {
             }
             if let Some(start_angle) = start_angle {
                 fields.push(field("start_angle", emit_dim(start_angle)));
+            }
+            if let Some(frame) = frame {
+                fields.push(field("frame", emit_node(frame)));
+            }
+            if let Some(axis_point) = axis_point {
+                fields.push(field("axis_point", emit_node(axis_point)));
             }
             fields
         }
@@ -410,6 +485,8 @@ fn fields_of(spec: &FeatureSpec) -> Vec<Field> {
             translation_mm,
             rotation_deg,
             grounded,
+            placeholder_envelope,
+            placeholder_note,
         } => {
             let mut fields = Vec::new();
             match source {
@@ -426,6 +503,15 @@ fn fields_of(spec: &FeatureSpec) -> Vec<Field> {
             push_vec3(&mut fields, "translation", translation_mm, ZERO);
             push_vec3(&mut fields, "rotation", rotation_deg, ZERO);
             push_bool(&mut fields, "grounded", *grounded, false);
+            push_bool(
+                &mut fields,
+                "placeholder_envelope",
+                *placeholder_envelope,
+                false,
+            );
+            if let Some(note) = placeholder_note {
+                fields.push(field("placeholder_note", format_string(note)));
+            }
             fields
         }
         FeatureSpec::MateConstraint {
@@ -466,6 +552,124 @@ fn fields_of(spec: &FeatureSpec) -> Vec<Field> {
             }
             fields.push(field("id", format_string(assertion_id)));
             fields.push(field("rule", emit_rule(kind)));
+            fields
+        }
+        FeatureSpec::SheetMetalBaseFlange {
+            sketch,
+            thickness,
+            default_bend_radius,
+            k_factor,
+            relief,
+        } => {
+            let mut fields = vec![
+                field("sketch", emit_node(sketch)),
+                field("thickness", emit_dim(thickness)),
+                field("default_bend_radius", emit_dim(default_bend_radius)),
+            ];
+            if let Some(k) = k_factor {
+                fields.push(field("k_factor", format_scalar(*k)));
+            }
+            if relief != &SheetMetalReliefSpec::default() {
+                fields.push(field("relief", emit_relief(relief)));
+            }
+            fields
+        }
+        FeatureSpec::SheetMetalEdgeFlange {
+            solid,
+            edge_ref,
+            bend_line_start_mm,
+            bend_line_end_mm,
+            sheet_normal,
+            outward_dir,
+            bend_side,
+            bend_position,
+            angle,
+            flange_length,
+            inner_radius,
+            k_factor,
+            start_offset,
+            end_offset,
+            relief,
+            holes,
+            profile_2d,
+        } => {
+            let mut fields = vec![field("solid", emit_node(solid))];
+            if let Some(edge) = edge_ref {
+                fields.push(field("edge_ref", emit_topo(edge)));
+            }
+            fields.push(field("bend_line_start", emit_vec3(bend_line_start_mm)));
+            fields.push(field("bend_line_end", emit_vec3(bend_line_end_mm)));
+            fields.push(field("sheet_normal", emit_vec3(sheet_normal)));
+            fields.push(field("outward_dir", emit_vec3(outward_dir)));
+            if *bend_side != SheetMetalBendSide::Up {
+                fields.push(field("bend_side", bend_side_name(*bend_side)));
+            }
+            if *bend_position != SheetMetalBendPosition::BendOutside {
+                fields.push(field("bend_position", bend_position_name(*bend_position)));
+            }
+            fields.push(field("angle", emit_dim(angle)));
+            fields.push(field("flange_length", emit_dim(flange_length)));
+            if let Some(radius) = inner_radius {
+                fields.push(field("inner_radius", emit_dim(radius)));
+            }
+            if let Some(k) = k_factor {
+                fields.push(field("k_factor", format_scalar(*k)));
+            }
+            if let Some(offset) = start_offset {
+                fields.push(field("start_offset", emit_dim(offset)));
+            }
+            if let Some(offset) = end_offset {
+                fields.push(field("end_offset", emit_dim(offset)));
+            }
+            if let Some(relief) = relief {
+                fields.push(field("relief", emit_relief(relief)));
+            }
+            if !holes.is_empty() {
+                let items = holes.iter().map(emit_flange_hole).collect::<Vec<_>>();
+                fields.push(field("holes", render_lines(&items)));
+            }
+            if let Some(pts) = profile_2d {
+                let items = pts.iter().map(emit_vec2).collect::<Vec<_>>();
+                fields.push(field("profile_2d", render_inline(&items)));
+            }
+            fields
+        }
+        FeatureSpec::SheetMetalCurl {
+            solid,
+            edge_start_mm,
+            edge_end_mm,
+            sheet_normal,
+            outward_dir,
+            bend_side,
+            inner_radius,
+            sweep_angle,
+            lead_in,
+            symmetric_u_crimp,
+            k_factor,
+            relief,
+        } => {
+            let mut fields = vec![
+                field("solid", emit_node(solid)),
+                field("edge_start", emit_vec3(edge_start_mm)),
+                field("edge_end", emit_vec3(edge_end_mm)),
+                field("sheet_normal", emit_vec3(sheet_normal)),
+                field("outward_dir", emit_vec3(outward_dir)),
+            ];
+            if *bend_side != SheetMetalBendSide::Up {
+                fields.push(field("bend_side", bend_side_name(*bend_side)));
+            }
+            fields.push(field("inner_radius", emit_dim(inner_radius)));
+            fields.push(field("sweep_angle", emit_dim(sweep_angle)));
+            if let Some(lead_in) = lead_in {
+                fields.push(field("lead_in", emit_dim(lead_in)));
+            }
+            push_bool(&mut fields, "symmetric_u_crimp", *symmetric_u_crimp, false);
+            if let Some(k) = k_factor {
+                fields.push(field("k_factor", format_scalar(*k)));
+            }
+            if let Some(relief) = relief {
+                fields.push(field("relief", emit_relief(relief)));
+            }
             fields
         }
     }
@@ -562,6 +766,243 @@ fn render_lines(items: &[String]) -> String {
     out
 }
 
+fn emit_number_list(values: &[f64]) -> String {
+    render_inline(
+        &values
+            .iter()
+            .copied()
+            .map(format_scalar)
+            .collect::<Vec<_>>(),
+    )
+}
+
+fn emit_matrix(matrix: &[[f64; 4]; 4]) -> String {
+    render_inline(&matrix.each_ref().map(|row| emit_number_list(row)))
+}
+
+fn emit_point3_input(point: &Point3Input) -> String {
+    match point {
+        Point3Input::Literal { position_mm } => emit_number_list(position_mm),
+        Point3Input::DatumPoint { node_id } => format!("point_ref({})", emit_node(node_id)),
+    }
+}
+
+fn emit_frame_definition(definition: &DatumFrameDef) -> String {
+    match definition {
+        DatumFrameDef::OriginNormalX {
+            origin_mm,
+            normal,
+            x_axis,
+        } => {
+            let mut args = format!(
+                "origin = {}, normal = {}",
+                emit_number_list(origin_mm),
+                emit_number_list(normal)
+            );
+            if let Some(x_axis) = x_axis {
+                args.push_str(&format!(", x_axis = {}", emit_number_list(x_axis)));
+            }
+            format!("origin_normal_x({args})")
+        }
+        DatumFrameDef::OriginXY {
+            origin_mm,
+            x_axis,
+            y_hint,
+        } => format!(
+            "origin_xy(origin = {}, x_axis = {}, y_hint = {})",
+            emit_number_list(origin_mm),
+            emit_number_list(x_axis),
+            emit_number_list(y_hint)
+        ),
+        DatumFrameDef::ThreePoints {
+            origin_mm,
+            x_point_mm,
+            xy_point_mm,
+        } => format!(
+            "three_points(origin = {}, x_point = {}, xy_point = {})",
+            emit_number_list(origin_mm),
+            emit_number_list(x_point_mm),
+            emit_number_list(xy_point_mm)
+        ),
+        DatumFrameDef::ThreePointRefs {
+            origin,
+            x_point,
+            xy_point,
+        } => format!(
+            "three_point_refs(origin = {}, x_point = {}, xy_point = {})",
+            emit_point3_input(origin),
+            emit_point3_input(x_point),
+            emit_point3_input(xy_point)
+        ),
+        DatumFrameDef::OnCurve {
+            curve,
+            parameter,
+            up_hint,
+        } => {
+            let mut args = vec![format!("curve = {}", emit_node(curve))];
+            if *parameter != 0.0 {
+                args.push(format!("parameter = {}", format_scalar(*parameter)));
+            }
+            if let Some(up_hint) = up_hint {
+                args.push(format!("up_hint = {}", emit_number_list(up_hint)));
+            }
+            format!("on_curve({})", args.join(", "))
+        }
+        DatumFrameDef::Pose {
+            translation_mm,
+            rotation_deg,
+        } => format!(
+            "pose(translation = {}, rotation = {})",
+            emit_number_list(translation_mm),
+            emit_number_list(rotation_deg)
+        ),
+        DatumFrameDef::FromMatrix { matrix } => {
+            format!("from_matrix(rows = {})", emit_matrix(matrix))
+        }
+    }
+}
+
+fn emit_plane_definition(definition: &DatumPlaneDef) -> String {
+    match definition {
+        DatumPlaneDef::FromFrame {
+            frame,
+            plane,
+            offset,
+        } => {
+            let mut args = vec![format!("frame = {}", emit_node(frame))];
+            if *plane != cad_ir::DatumPlane::Xy {
+                args.push(format!("plane = {}", format_string(datum_name(*plane))));
+            }
+            if let Some(offset) = offset {
+                args.push(format!("offset = {}", emit_sketch_dim(offset)));
+            }
+            format!("from_frame({})", args.join(", "))
+        }
+        DatumPlaneDef::OffsetDatum { plane, offset } => format!(
+            "offset_datum(plane = {}, offset = {})",
+            format_string(datum_name(*plane)),
+            emit_sketch_dim(offset)
+        ),
+        DatumPlaneDef::ThroughThreePoints {
+            origin,
+            x_point,
+            xy_point,
+        } => format!(
+            "through_three_points(origin = {}, x_point = {}, xy_point = {})",
+            emit_point3_input(origin),
+            emit_point3_input(x_point),
+            emit_point3_input(xy_point)
+        ),
+        DatumPlaneDef::NormalToCurve {
+            curve,
+            parameter,
+            up_hint,
+        } => {
+            let mut args = vec![format!("curve = {}", emit_node(curve))];
+            if *parameter != 0.0 {
+                args.push(format!("parameter = {}", format_scalar(*parameter)));
+            }
+            if let Some(up_hint) = up_hint {
+                args.push(format!("up_hint = {}", emit_number_list(up_hint)));
+            }
+            format!("normal_to_curve({})", args.join(", "))
+        }
+    }
+}
+
+fn emit_curve_definition(definition: &Curve3DDef) -> String {
+    match definition {
+        Curve3DDef::SplineInterpolate {
+            points,
+            closed,
+            start_tangent,
+            end_tangent,
+            samples_per_span,
+        } => {
+            let pts = render_inline(&points.iter().map(emit_point3_input).collect::<Vec<_>>());
+            let mut text = format!("spline_interpolate(points = {pts}");
+            push_call_flag(&mut text, "closed", *closed);
+            if let Some(tangent) = start_tangent {
+                text.push_str(&format!(", start_tangent = {}", emit_number_list(tangent)));
+            }
+            if let Some(tangent) = end_tangent {
+                text.push_str(&format!(", end_tangent = {}", emit_number_list(tangent)));
+            }
+            if let Some(samples) = samples_per_span {
+                text.push_str(&format!(", samples_per_span = {samples}"));
+            }
+            text.push(')');
+            text
+        }
+        Curve3DDef::Polyline { points, closed } => {
+            let pts = render_inline(&points.iter().map(emit_point3_input).collect::<Vec<_>>());
+            let mut text = format!("polyline(points = {pts}");
+            push_call_flag(&mut text, "closed", *closed);
+            text.push(')');
+            text
+        }
+        Curve3DDef::Helix {
+            radius,
+            pitch,
+            turns,
+            origin_mm,
+            left_handed,
+            samples_per_turn,
+        } => {
+            let mut text = format!(
+                "helix(radius = {}, pitch = {}, turns = {}",
+                emit_dim(radius),
+                emit_dim(pitch),
+                format_scalar(*turns)
+            );
+            if origin_mm != &ZERO {
+                text.push_str(&format!(", origin = {}", emit_number_list(origin_mm)));
+            }
+            push_call_flag(&mut text, "left_handed", *left_handed);
+            if let Some(samples) = samples_per_turn {
+                text.push_str(&format!(", samples_per_turn = {samples}"));
+            }
+            text.push(')');
+            text
+        }
+    }
+}
+
+fn emit_transform(transform: &TransformSpec) -> String {
+    match transform {
+        TransformSpec::TranslateRotate {
+            translation_mm,
+            rotation_deg,
+        } => format!(
+            "translate_rotate(translation = {}, rotation = {})",
+            emit_number_list(translation_mm),
+            emit_number_list(rotation_deg)
+        ),
+        TransformSpec::RotateAxis {
+            axis_origin_mm,
+            axis_direction,
+            angle,
+        } => format!(
+            "rotate_axis(origin = {}, axis = {}, angle = {})",
+            emit_number_list(axis_origin_mm),
+            emit_number_list(axis_direction),
+            emit_dim(angle)
+        ),
+        TransformSpec::Matrix { matrix } => format!("matrix(rows = {})", emit_matrix(matrix)),
+        TransformSpec::FrameToFrame {
+            from_frame,
+            to_frame,
+        } => match from_frame {
+            Some(from) => format!(
+                "frame_to_frame(from = {}, to = {})",
+                emit_node(from),
+                emit_node(to_frame)
+            ),
+            None => format!("frame_to_frame(to = {})", emit_node(to_frame)),
+        },
+    }
+}
+
 fn emit_plane(plane: &SketchPlaneSpec) -> String {
     match plane {
         SketchPlaneSpec::Datum { plane, offset } => match offset {
@@ -579,6 +1020,22 @@ fn emit_plane(plane: &SketchPlaneSpec) -> String {
                 emit_sketch_dim(offset)
             ),
             None => format!("face({})", emit_topo(face)),
+        },
+        SketchPlaneSpec::FrameRef { frame, offset } => match offset {
+            Some(offset) => format!(
+                "frame({}, offset = {})",
+                emit_node(frame),
+                emit_sketch_dim(offset)
+            ),
+            None => format!("frame({})", emit_node(frame)),
+        },
+        SketchPlaneSpec::PlaneRef { plane, offset } => match offset {
+            Some(offset) => format!(
+                "plane({}, offset = {})",
+                emit_node(plane),
+                emit_sketch_dim(offset)
+            ),
+            None => format!("plane({})", emit_node(plane)),
         },
         SketchPlaneSpec::Custom {
             origin_mm,
@@ -603,6 +1060,7 @@ fn emit_plane(plane: &SketchPlaneSpec) -> String {
 fn emit_sketch_dim(value: &SketchDimValue) -> String {
     match value {
         SketchDimValue::Literal(quantity) => format_quantity(*quantity),
+        SketchDimValue::Driven(value) => emit_sketch_dim(value),
         SketchDimValue::Param { param_id } => format!("param({})", format_binding(&param_id.0)),
     }
 }
@@ -806,6 +1264,16 @@ fn emit_constraint(constraint: &SketchConstraint2D) -> String {
             emit_point_ref(point),
             emit_id(line)
         ),
+        SketchConstraint2D::PointOnCircle {
+            name,
+            point,
+            circle,
+        } => format!(
+            "point_on_circle({}point = {}, circle = {})",
+            name_prefix(name),
+            emit_point_ref(point),
+            emit_id(circle)
+        ),
         SketchConstraint2D::Horizontal { name, entity }
         | SketchConstraint2D::Vertical { name, entity } => {
             let kind = match constraint {
@@ -815,12 +1283,14 @@ fn emit_constraint(constraint: &SketchConstraint2D) -> String {
             format!("{kind}({}entity = {})", name_prefix(name), emit_id(entity))
         }
         SketchConstraint2D::Parallel { name, a, b }
+        | SketchConstraint2D::Collinear { name, a, b }
         | SketchConstraint2D::Perpendicular { name, a, b }
         | SketchConstraint2D::Tangent { name, a, b }
         | SketchConstraint2D::Concentric { name, a, b }
         | SketchConstraint2D::Equal { name, a, b } => {
             let kind = match constraint {
                 SketchConstraint2D::Parallel { .. } => "parallel",
+                SketchConstraint2D::Collinear { .. } => "collinear",
                 SketchConstraint2D::Perpendicular { .. } => "perpendicular",
                 SketchConstraint2D::Tangent { .. } => "tangent",
                 SketchConstraint2D::Concentric { .. } => "concentric",
@@ -845,41 +1315,59 @@ fn emit_constraint(constraint: &SketchConstraint2D) -> String {
             emit_point_ref(b),
             emit_id(axis_line)
         ),
-        SketchConstraint2D::Distance { name, a, b, value } => format!(
-            "distance({}a = {}, b = {}, value = {})",
+        SketchConstraint2D::Distance {
+            name,
+            a,
+            b,
+            value,
+        } => format!(
+            "distance({}a = {}, b = {}, value = {}{})",
             name_prefix(name),
             emit_point_ref(a),
             emit_point_ref(b),
-            emit_sketch_dim(value)
+            emit_sketch_dim(value),
+            driven_suffix(value.is_driven())
         ),
         SketchConstraint2D::Radius {
             name,
             entity,
             value,
-        } => format!(
-            "radius({}entity = {}, value = {})",
-            name_prefix(name),
-            emit_id(entity),
-            emit_sketch_dim(value)
-        ),
-        SketchConstraint2D::Diameter {
+        }
+        | SketchConstraint2D::Diameter {
             name,
             entity,
             value,
+        } => {
+            let kind = match constraint {
+                SketchConstraint2D::Radius { .. } => "radius",
+                _ => "diameter",
+            };
+            format!(
+                "{kind}({}entity = {}, value = {}{})",
+                name_prefix(name),
+                emit_id(entity),
+                emit_sketch_dim(value),
+                driven_suffix(value.is_driven())
+            )
+        }
+        SketchConstraint2D::Angle {
+            name,
+            a,
+            b,
+            value,
         } => format!(
-            "diameter({}entity = {}, value = {})",
-            name_prefix(name),
-            emit_id(entity),
-            emit_sketch_dim(value)
-        ),
-        SketchConstraint2D::Angle { name, a, b, value } => format!(
-            "angle({}a = {}, b = {}, value = {})",
+            "angle({}a = {}, b = {}, value = {}{})",
             name_prefix(name),
             emit_id(a),
             emit_id(b),
-            emit_sketch_dim(value)
+            emit_sketch_dim(value),
+            driven_suffix(value.is_driven())
         ),
     }
+}
+
+fn driven_suffix(driven: bool) -> &'static str {
+    if driven { ", driven = true" } else { "" }
 }
 
 fn name_prefix(name: &Option<String>) -> String {
@@ -930,6 +1418,7 @@ fn emit_pattern_axis(axis: &LinearPatternAxisSpec) -> String {
 fn emit_sweep_path(path: &SweepPathSpec) -> String {
     match path {
         SweepPathSpec::Sketch { node_id } => emit_node(node_id),
+        SweepPathSpec::Curve3D { node_id } => format!("curve({})", emit_node(node_id)),
         SweepPathSpec::Polyline { points_mm } => render_inline(
             &points_mm
                 .iter()
@@ -1019,4 +1508,53 @@ fn fastener_name(standard: cad_ir::FastenerHoleStandard) -> &'static str {
         cad_ir::FastenerHoleStandard::MetricTapDrill => "metric_tap_drill",
         cad_ir::FastenerHoleStandard::MetricClearance => "metric_clearance",
     }
+}
+
+fn bend_side_name(side: SheetMetalBendSide) -> &'static str {
+    match side {
+        SheetMetalBendSide::Up => "up",
+        SheetMetalBendSide::Down => "down",
+    }
+}
+
+fn bend_position_name(pos: SheetMetalBendPosition) -> &'static str {
+    match pos {
+        SheetMetalBendPosition::BendOutside => "bend_outside",
+        SheetMetalBendPosition::MaterialInside => "material_inside",
+        SheetMetalBendPosition::MaterialOutside => "material_outside",
+    }
+}
+
+fn relief_kind_name(kind: SheetMetalReliefKind) -> &'static str {
+    match kind {
+        SheetMetalReliefKind::None => "none",
+        SheetMetalReliefKind::Rectangular => "rectangular",
+        SheetMetalReliefKind::Obround => "obround",
+    }
+}
+
+fn emit_relief(relief: &SheetMetalReliefSpec) -> String {
+    let mut args = vec![format!("kind = {}", relief_kind_name(relief.kind))];
+    if let Some(width) = relief.width_mm {
+        args.push(format!("width = {}", format_scalar(width)));
+    }
+    if let Some(depth) = relief.depth_mm {
+        args.push(format!("depth = {}", format_scalar(depth)));
+    }
+    format!("relief({})", args.join(", "))
+}
+
+fn emit_flange_hole(hole: &FlangeHoleSpec) -> String {
+    let mut text = format!(
+        "flange_hole(u = {}, v = {}, diameter = {}",
+        format_scalar(hole.u_along_edge_mm),
+        format_scalar(hole.v_from_bend_mm),
+        format_scalar(hole.diameter_mm),
+    );
+    if let Some(slot_length) = hole.slot_length_mm {
+        text.push_str(&format!(", slot_length = {}", format_scalar(slot_length)));
+    }
+    push_call_flag(&mut text, "slot_axis_along_edge", hole.slot_axis_along_edge);
+    text.push(')');
+    text
 }

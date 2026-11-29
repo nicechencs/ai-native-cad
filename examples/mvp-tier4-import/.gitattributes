@@ -1,2 +1,5 @@
 # The KCL examples pin SHA-256 of the asset bytes. Do not rewrite line endings.
 assets/* -text
+
+# The fixture generator also compares the generated KCL examples byte-for-byte.
+/*.kcl text eol=lf

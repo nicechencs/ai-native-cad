@@ -13,6 +13,7 @@ export type CommandCategory =
   | "视图"
   | "工具"
   | "AI"
+  | "设置"
   | "窗口"
   | "帮助";
 
@@ -36,6 +37,7 @@ export interface CommandContext {
   readonly explodeActive: boolean;
   readonly leftOpen: boolean;
   readonly rightOpen: boolean;
+  readonly inspectorDockSide?: "right" | "left" | "swap";
   readonly zenMode: boolean;
   readonly theme: "dark" | "light";
   readonly measurementMode: "circle" | "face" | null;

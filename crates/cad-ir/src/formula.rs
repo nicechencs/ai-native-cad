@@ -6,6 +6,7 @@ use std::{
     f64::consts::PI,
 };
 
+use cad_math::{Mat3, SpatialError, add3, cross3, dist3, dot3, norm3, normalize3, scale3, sub3};
 use serde::{Deserialize, Serialize};
 
 use crate::{
@@ -82,6 +83,13 @@ pub enum BuiltinFunc {
     Sin,
     Cos,
     Tan,
+    Dot,
+    Cross,
+    Norm,
+    Normalize,
+    Dist,
+    Atan2,
+    RotateVec,
 }
 
 impl BuiltinFunc {
@@ -94,14 +102,28 @@ impl BuiltinFunc {
             "sin" => Some(Self::Sin),
             "cos" => Some(Self::Cos),
             "tan" => Some(Self::Tan),
+            "dot" => Some(Self::Dot),
+            "cross" => Some(Self::Cross),
+            "norm" => Some(Self::Norm),
+            "normalize" => Some(Self::Normalize),
+            "dist" => Some(Self::Dist),
+            "atan2" => Some(Self::Atan2),
+            "rotate_vec" => Some(Self::RotateVec),
             _ => None,
         }
     }
 
     pub const fn arity(self) -> usize {
         match self {
-            Self::Min | Self::Max => 2,
-            Self::Abs | Self::Sqrt | Self::Sin | Self::Cos | Self::Tan => 1,
+            Self::Abs
+            | Self::Sqrt
+            | Self::Sin
+            | Self::Cos
+            | Self::Tan
+            | Self::Norm
+            | Self::Normalize => 1,
+            Self::Min | Self::Max | Self::Dot | Self::Cross | Self::Dist | Self::Atan2 => 2,
+            Self::RotateVec => 3,
         }
     }
 
@@ -114,6 +136,13 @@ impl BuiltinFunc {
             Self::Sin => "sin",
             Self::Cos => "cos",
             Self::Tan => "tan",
+            Self::Dot => "dot",
+            Self::Cross => "cross",
+            Self::Norm => "norm",
+            Self::Normalize => "normalize",
+            Self::Dist => "dist",
+            Self::Atan2 => "atan2",
+            Self::RotateVec => "rotate_vec",
         }
     }
 }
@@ -551,21 +580,16 @@ fn eval_expr(
             }
         }
         FormulaExpr::Binary { op, left, right } => {
-            let lhs = eval_expr(param, left, env, all_params, depth + 1)?
-                .expect_dim(param, "binary arithmetic")?;
-            let rhs = eval_expr(param, right, env, all_params, depth + 1)?
-                .expect_dim(param, "binary arithmetic")?;
-            Ok(EvalValue::Dim(eval_binary(param, *op, lhs, rhs)?))
+            let lhs = eval_expr(param, left, env, all_params, depth + 1)?;
+            let rhs = eval_expr(param, right, env, all_params, depth + 1)?;
+            eval_binary(param, *op, lhs, rhs)
         }
         FormulaExpr::Call { func, args } => {
             let mut vals = Vec::with_capacity(args.len());
             for arg in args {
-                vals.push(
-                    eval_expr(param, arg, env, all_params, depth + 1)?
-                        .expect_dim(param, func.as_str())?,
-                );
+                vals.push(eval_expr(param, arg, env, all_params, depth + 1)?);
             }
-            Ok(EvalValue::Dim(eval_builtin(param, *func, &vals)?))
+            eval_builtin(param, *func, &vals)
         }
         FormulaExpr::Vec3(components) => {
             let x = eval_expr(param, &components[0], env, all_params, depth + 1)?
@@ -604,6 +628,75 @@ fn eval_expr(
 }
 
 fn eval_binary(
+    param: &ParamId,
+    op: BinaryOp,
+    lhs: EvalValue,
+    rhs: EvalValue,
+) -> Result<EvalValue, IrError> {
+    use EvalValue::{Dim, Vec3Dir, Vec3Length};
+
+    match (op, lhs, rhs) {
+        (_, Dim(a), Dim(b)) => eval_dim_binary(param, op, a, b).map(Dim),
+        (BinaryOp::Add, Vec3Dir(a), Vec3Dir(b)) => check_vec3_finite(add3(a, b)).map(Vec3Dir),
+        (BinaryOp::Add, Vec3Length(a), Vec3Length(b)) => {
+            check_vec3_finite(add3(a, b)).map(Vec3Length)
+        }
+        (BinaryOp::Sub, Vec3Dir(a), Vec3Dir(b)) => check_vec3_finite(sub3(a, b)).map(Vec3Dir),
+        (BinaryOp::Sub, Vec3Length(a), Vec3Length(b)) => {
+            check_vec3_finite(sub3(a, b)).map(Vec3Length)
+        }
+        (BinaryOp::Mul, Vec3Dir(v), Dim(s)) | (BinaryOp::Mul, Dim(s), Vec3Dir(v)) => match s.dim {
+            Dimension::Scalar => check_vec3_finite(scale3(v, s.canonical)).map(Vec3Dir),
+            Dimension::Length => check_vec3_finite(scale3(v, s.canonical)).map(Vec3Length),
+            _ => Err(binary_dimension_mismatch(param, op, lhs, rhs)),
+        },
+        (BinaryOp::Mul, Vec3Length(v), Dim(s)) | (BinaryOp::Mul, Dim(s), Vec3Length(v))
+            if s.dim == Dimension::Scalar =>
+        {
+            check_vec3_finite(scale3(v, s.canonical)).map(Vec3Length)
+        }
+        (BinaryOp::Div, Vec3Dir(v), Dim(s)) if s.dim == Dimension::Scalar => {
+            divide_vec3(v, s.canonical).map(Vec3Dir)
+        }
+        (BinaryOp::Div, Vec3Length(v), Dim(s)) => match s.dim {
+            Dimension::Scalar => divide_vec3(v, s.canonical).map(Vec3Length),
+            Dimension::Length => divide_vec3(v, s.canonical).map(Vec3Dir),
+            _ => Err(binary_dimension_mismatch(param, op, lhs, rhs)),
+        },
+        _ => Err(binary_dimension_mismatch(param, op, lhs, rhs)),
+    }
+}
+
+fn divide_vec3(vector: [f64; 3], divisor: f64) -> Result<[f64; 3], IrError> {
+    if divisor == 0.0 {
+        return Err(IrError::DivisionByZero);
+    }
+    check_vec3_finite(vector.map(|component| component / divisor))
+}
+
+fn binary_dimension_mismatch(
+    param: &ParamId,
+    op: BinaryOp,
+    lhs: EvalValue,
+    rhs: EvalValue,
+) -> IrError {
+    let symbol = match op {
+        BinaryOp::Add => "+",
+        BinaryOp::Sub => "-",
+        BinaryOp::Mul => "*",
+        BinaryOp::Div => "/",
+    };
+    IrError::FormulaDimensionMismatch {
+        param: param.clone(),
+        message: format!(
+            "cannot evaluate {} {symbol} {}",
+            lhs.dim_name(),
+            rhs.dim_name(),
+        ),
+    }
+}
+
+fn eval_dim_binary(
     param: &ParamId,
     op: BinaryOp,
     lhs: DimValue,
@@ -674,8 +767,10 @@ fn eval_binary(
 fn eval_builtin(
     param: &ParamId,
     func: BuiltinFunc,
-    args: &[DimValue],
-) -> Result<DimValue, IrError> {
+    args: &[EvalValue],
+) -> Result<EvalValue, IrError> {
+    use EvalValue::{Dim, Vec3Dir, Vec3Length};
+
     if args.len() != func.arity() {
         return Err(IrError::FormulaParseError {
             param: param.clone(),
@@ -687,38 +782,32 @@ fn eval_builtin(
             ),
         });
     }
-    match func {
-        BuiltinFunc::Min => {
-            let (a, b) = (args[0], args[1]);
+    match (func, args) {
+        (BuiltinFunc::Min | BuiltinFunc::Max | BuiltinFunc::Atan2, [Dim(a), Dim(b)]) => {
             if a.dim != b.dim {
                 return Err(IrError::FormulaDimensionMismatch {
                     param: param.clone(),
                     message: format!(
-                        "min() requires matching dimensions, got {} and {}",
+                        "{}() requires matching dimensions, got {} and {}",
+                        func.as_str(),
                         a.dim.as_str(),
                         b.dim.as_str()
                     ),
                 });
             }
-            DimValue::checked(a.dim, a.canonical.min(b.canonical))
+            let (dim, value) = match func {
+                BuiltinFunc::Min => (a.dim, a.canonical.min(b.canonical)),
+                BuiltinFunc::Max => (a.dim, a.canonical.max(b.canonical)),
+                BuiltinFunc::Atan2 => (
+                    Dimension::Angle,
+                    a.canonical.atan2(b.canonical).to_degrees(),
+                ),
+                _ => unreachable!(),
+            };
+            DimValue::checked(dim, value).map(Dim)
         }
-        BuiltinFunc::Max => {
-            let (a, b) = (args[0], args[1]);
-            if a.dim != b.dim {
-                return Err(IrError::FormulaDimensionMismatch {
-                    param: param.clone(),
-                    message: format!(
-                        "max() requires matching dimensions, got {} and {}",
-                        a.dim.as_str(),
-                        b.dim.as_str()
-                    ),
-                });
-            }
-            DimValue::checked(a.dim, a.canonical.max(b.canonical))
-        }
-        BuiltinFunc::Abs => DimValue::checked(args[0].dim, args[0].canonical.abs()),
-        BuiltinFunc::Sqrt => {
-            let x = args[0];
+        (BuiltinFunc::Abs, [Dim(x)]) => DimValue::checked(x.dim, x.canonical.abs()).map(Dim),
+        (BuiltinFunc::Sqrt, [Dim(x)]) => {
             if x.dim != Dimension::Scalar {
                 return Err(IrError::FormulaDimensionMismatch {
                     param: param.clone(),
@@ -734,10 +823,9 @@ fn eval_builtin(
                     message: format!("sqrt() domain error: negative input {}", x.canonical),
                 });
             }
-            DimValue::checked(Dimension::Scalar, x.canonical.sqrt())
+            DimValue::checked(Dimension::Scalar, x.canonical.sqrt()).map(Dim)
         }
-        BuiltinFunc::Sin | BuiltinFunc::Cos | BuiltinFunc::Tan => {
-            let angle = args[0];
+        (BuiltinFunc::Sin | BuiltinFunc::Cos | BuiltinFunc::Tan, [Dim(angle)]) => {
             if angle.dim != Dimension::Angle {
                 return Err(IrError::FormulaDimensionMismatch {
                     param: param.clone(),
@@ -760,8 +848,84 @@ fn eval_builtin(
                 }
                 _ => unreachable!(),
             };
-            DimValue::checked(Dimension::Scalar, result)
+            DimValue::checked(Dimension::Scalar, result).map(Dim)
         }
+        (BuiltinFunc::Dot, [Vec3Dir(a), Vec3Dir(b)]) => {
+            DimValue::checked(Dimension::Scalar, dot3(*a, *b)).map(Dim)
+        }
+        (BuiltinFunc::Dot, [Vec3Dir(a), Vec3Length(b)] | [Vec3Length(a), Vec3Dir(b)]) => {
+            DimValue::checked(Dimension::Length, dot3(*a, *b)).map(Dim)
+        }
+        (BuiltinFunc::Cross, [Vec3Dir(a), Vec3Dir(b)]) => {
+            check_vec3_finite(cross3(*a, *b)).map(Vec3Dir)
+        }
+        (BuiltinFunc::Cross, [Vec3Dir(a), Vec3Length(b)] | [Vec3Length(a), Vec3Dir(b)]) => {
+            check_vec3_finite(cross3(*a, *b)).map(Vec3Length)
+        }
+        (BuiltinFunc::Norm, [Vec3Dir(v)]) => {
+            DimValue::checked(Dimension::Scalar, norm3(*v)).map(Dim)
+        }
+        (BuiltinFunc::Norm, [Vec3Length(v)]) => {
+            DimValue::checked(Dimension::Length, norm3(*v)).map(Dim)
+        }
+        (BuiltinFunc::Normalize, [Vec3Dir(v) | Vec3Length(v)]) => {
+            let scaled = scale_nonzero_vec3(param, "normalize() input", *v)?;
+            let unit = normalize3(scaled).map_err(|err| spatial_formula_error(param, func, err))?;
+            check_vec3_finite(unit).map(Vec3Dir)
+        }
+        (BuiltinFunc::Dist, [Vec3Dir(a), Vec3Dir(b)]) => {
+            DimValue::checked(Dimension::Scalar, dist3(*a, *b)).map(Dim)
+        }
+        (BuiltinFunc::Dist, [Vec3Length(a), Vec3Length(b)]) => {
+            DimValue::checked(Dimension::Length, dist3(*a, *b)).map(Dim)
+        }
+        (BuiltinFunc::RotateVec, [Vec3Dir(v) | Vec3Length(v), Vec3Dir(axis), Dim(angle)])
+            if angle.dim == Dimension::Angle =>
+        {
+            let axis = scale_nonzero_vec3(param, "rotate_vec() axis", *axis)?;
+            let rotation = Mat3::from_axis_angle(axis, angle.canonical.to_radians())
+                .map_err(|err| spatial_formula_error(param, func, err))?;
+            let rotated = check_vec3_finite(rotation.mul_vec(*v))?;
+            if matches!(args[0], Vec3Dir(_)) {
+                Ok(Vec3Dir(rotated))
+            } else {
+                Ok(Vec3Length(rotated))
+            }
+        }
+        _ => {
+            let dims: Vec<_> = args.iter().map(|arg| arg.dim_name()).collect();
+            Err(IrError::FormulaDimensionMismatch {
+                param: param.clone(),
+                message: format!("{}() does not accept ({})", func.as_str(), dims.join(", ")),
+            })
+        }
+    }
+}
+
+fn scale_nonzero_vec3(
+    param: &ParamId,
+    context: &str,
+    vector: [f64; 3],
+) -> Result<[f64; 3], IrError> {
+    // Direction is independent of magnitude. Scaling keeps any nonzero
+    // formula vector above the shared geometric tolerance during normalization.
+    let max = vector.into_iter().map(f64::abs).fold(0.0, f64::max);
+    if max == 0.0 {
+        return Err(IrError::FormulaEvalError {
+            param: param.clone(),
+            message: format!("{context} must be a nonzero vector"),
+        });
+    }
+    Ok(vector.map(|component| component / max))
+}
+
+fn spatial_formula_error(param: &ParamId, func: BuiltinFunc, err: SpatialError) -> IrError {
+    match err {
+        SpatialError::NonFiniteNumber => IrError::NonFiniteNumber,
+        _ => IrError::FormulaEvalError {
+            param: param.clone(),
+            message: format!("{}() failed: {err}", func.as_str()),
+        },
     }
 }
 

@@ -1,5 +1,6 @@
 use cad_gcs::{EdgeId, PointId, SketchGeom, SketchSystem};
 use cad_kernel_occt::SketchPlane;
+use cad_math::tolerance::ZERO_LENGTH_SQ_EPSILON;
 
 fn dot(a: [f64; 3], b: [f64; 3]) -> f64 {
     a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
@@ -18,18 +19,20 @@ pub(crate) fn sample_sketch_path(
     let xy = |i: PointId| [sys.points[i].x, sys.points[i].y];
     let distance = |a: [f64; 2], b: [f64; 2]| (a[0] - b[0]).hypot(a[1] - b[1]);
     for (index, &id) in ids.iter().enumerate() {
-        let (mut a, mut b, center) = match sys.geoms[id] {
-            SketchGeom::Line { p1, p2, .. } => (xy(p1), xy(p2), None),
-            SketchGeom::Arc { p1, p2, center, .. } => (xy(p1), xy(p2), Some(xy(center))),
+        let (mut a, mut b, is_arc) = match sys.geoms[id] {
+            SketchGeom::Line { p1, p2, .. } => (xy(p1), xy(p2), false),
+            SketchGeom::Arc { p1, p2, .. } => (xy(p1), xy(p2), true),
             _ => return Err("region::path supports lines and arcs only".into()),
         };
-        if distance(a, b) < 1e-6 {
+        if distance(a, b) < 1e-6 && !is_arc {
             return Err(format!("degenerate path edge {index}"));
         }
+        let mut reverse = false;
         if let Some(&prev) = points.last() {
             if distance(prev, a) > 1e-3 {
                 if distance(prev, b) <= 1e-3 {
                     std::mem::swap(&mut a, &mut b);
+                    reverse = true;
                 } else {
                     return Err(format!("disconnected path edge {index}"));
                 }
@@ -37,15 +40,20 @@ pub(crate) fn sample_sketch_path(
         } else {
             points.push(a);
         }
-        if let Some(c) = center {
+        if is_arc {
+            let SketchGeom::Arc { center, .. } = sys.geoms[id] else {
+                unreachable!();
+            };
+            let c = xy(center);
             let r = distance(a, c);
             if r <= 1e-6 || (r - distance(b, c)).abs() > 1e-3 {
                 return Err(format!("invalid radius on path arc {index}"));
             }
-            let start = (a[1] - c[1]).atan2(a[0] - c[0]);
-            let end = (b[1] - c[1]).atan2(b[0] - c[0]);
-            let sweep = (end - start).sin().atan2((end - start).cos());
-            let segments = ((sweep.abs() / std::f64::consts::PI) * 24.0).ceil() as usize;
+            let (start_xy, _mid_xy, _end_xy, r, sweep) = sys.resolve_arc_sweep(id, reverse)?;
+            let start = (start_xy[1] - c[1]).atan2(start_xy[0] - c[0]);
+            let segments = ((sweep.abs() / std::f64::consts::PI) * 24.0)
+                .ceil()
+                .max(1.0) as usize;
             for i in 1..segments {
                 let theta = start + sweep * i as f64 / segments as f64;
                 points.push([c[0] + r * theta.cos(), c[1] + r * theta.sin()]);
@@ -269,7 +277,7 @@ fn segments_intersect_2d(a: [f64; 2], b: [f64; 2], c: [f64; 2], d: [f64; 2]) -> 
         (-eps..=1.0 + eps).contains(&t) && (-eps..=1.0 + eps).contains(&u)
     } else if q_cross_r.abs() <= 1e-12 {
         let r_len_sq = r[0] * r[0] + r[1] * r[1];
-        if r_len_sq <= 1e-12 {
+        if r_len_sq <= ZERO_LENGTH_SQ_EPSILON {
             return false;
         }
         let t0 = (q[0] * r[0] + q[1] * r[1]) / r_len_sq;
@@ -334,7 +342,7 @@ pub fn sample_helix_path(
 
     if pts.windows(2).any(|pair| {
         let d = delta(pair[0], pair[1]);
-        dot(d, d) <= 1e-12
+        dot(d, d) <= ZERO_LENGTH_SQ_EPSILON
     }) {
         return Err("path::helix generated degenerate consecutive points".to_string());
     }

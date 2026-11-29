@@ -6,26 +6,127 @@ import type {
   AiProgressStep,
   AiTestConnectionPayload,
   AiTestConnectionResult,
+  AssetInspectionSummary,
+  BoundingBox3D,
+  CompilerDiagnostic,
   DiagnosticsReport,
+  LspQueryResponse,
   SceneMeshPayload,
-} from "../../studio-ui/src/types/scene.ts";
+  Vec3,
+  WorkspaceAssetFile as WorkspaceAsset,
+} from "../../../packages/workbench-shared/src/scene.ts";
 import type {
   CacheStatus,
   CanonicalGraph,
   GraphPatch,
   ProjectStorageKind,
-} from "../../studio-ui/src/types/graphIr.ts";
+} from "../../../packages/workbench-shared/src/graphIr.ts";
 import type {
+  HlodLevel,
   ProjectBranchInfo,
   ProjectInitResult,
   ProjectPatchResult,
-} from "../../studio-ui/src/sync/projectClient.ts";
+  PrototypeChunkMap,
+  PrototypeHlodChunkIds,
+  TreePageSlice,
+  VirtualTreeNode,
+} from "../../../packages/workbench-shared/src/projectTypes.ts";
 import {
-  compactSceneToSceneMesh,
-  decodeCms2Envelope,
+  HLOD_LEVELS,
+  HLOD_SECTION_KIND,
+} from "../../../packages/workbench-shared/src/projectTypes.ts";
+import {
+  createLazyCms2SceneMesh,
   type Cms2ArtifactMetadata,
   type DecodedCompactScene,
-} from "../../studio-ui/src/sync/cms2Decoder.ts";
+} from "../../../packages/workbench-shared/src/cms2Decoder.ts";
+import { decodeCms2EnvelopeAny } from "../../../packages/workbench-shared/src/cms2V2Delta.ts";
+import {
+  isValidAppUpdaterInfo,
+  isValidClearLocalLogsResult,
+  isValidExportBundleResult,
+  isValidExportSummaryResult,
+  isValidLocalLogStats,
+  isValidPrivacySettingsState,
+  isValidTelemetryFlushResult,
+  isValidTelemetrySamplePreview,
+  type ActiveRhythm,
+  type AiMcpHabits,
+  type ArchKind,
+  type ClearLocalLogsResult,
+  type CommandHabits,
+  type CpuCoresBucket,
+  type DiagnosticCounts,
+  type EffectivePrivacyState,
+  type EnvironmentInfo,
+  type ExportBundleResult,
+  type ExportSummaryResult,
+  type GpuBackendKind,
+  type HardwareOcctReport,
+  type InteropHabits,
+  type LocalLogFileEntry,
+  type LocalLogStats,
+  type ModelScaleBucket,
+  type OsKind,
+  type PreferencesSnapshot,
+  type PrivacySettingsPatch,
+  type PrivacySettingsState,
+  type RuntimeCode,
+  type RuntimeLogLevel,
+  type SessionDurationBucket,
+  type SessionRollup,
+  type SessionRollupPayload,
+  type TelemetryFlushResult,
+  type TelemetryRollupEnvelope,
+  type TelemetryRunMode,
+  type TelemetrySamplePreview,
+  type TelemetrySettings,
+  type UiLogRecord,
+  type UsageSummaryDocument,
+} from "../../../packages/workbench-shared/src/telemetry.ts";
+
+export { createLazyCms2SceneMesh, HLOD_LEVELS, HLOD_SECTION_KIND };
+export type {
+  ActiveRhythm,
+  AiMcpHabits,
+  ArchKind,
+  ClearLocalLogsResult,
+  CommandHabits,
+  CpuCoresBucket,
+  DiagnosticCounts,
+  EffectivePrivacyState,
+  EnvironmentInfo,
+  ExportBundleResult,
+  ExportSummaryResult,
+  GpuBackendKind,
+  HardwareOcctReport,
+  HlodLevel,
+  InteropHabits,
+  LocalLogFileEntry,
+  LocalLogStats,
+  ModelScaleBucket,
+  OsKind,
+  PreferencesSnapshot,
+  PrivacySettingsPatch,
+  PrivacySettingsState,
+  PrototypeChunkMap,
+  PrototypeHlodChunkIds,
+  RuntimeCode,
+  RuntimeLogLevel,
+  SessionDurationBucket,
+  SessionRollup,
+  SessionRollupPayload,
+  TelemetryFlushResult,
+  TelemetryRollupEnvelope,
+  TelemetryRunMode,
+  TelemetrySamplePreview,
+  TelemetrySettings,
+  TreePageSlice,
+  UiLogRecord,
+  UsageSummaryDocument,
+  VirtualTreeNode,
+  WorkspaceAsset,
+};
 
 export interface EngineStatus {
   readonly runtime: "tauri-v2" | "browser-standalone";
@@ -43,6 +144,129 @@ export interface CompileKclRequest {
   readonly source: string;
   /** Optional identifier for a workspace already authorized by the native host. */
   readonly workspace_root?: string;
+  readonly component_id?: string;
+}
+
+interface WorkspaceIpcRequest {
+  /** Optional identifier for a workspace already authorized by the native host. */
+  readonly workspaceRoot?: string;
+  readonly traceId?: string;
+}
+
+export interface VerifyKclDocumentRequest extends WorkspaceIpcRequest {
+  readonly source: string;
+}
+
+type VerificationVerdict = "PASS" | "FAIL" | "UNKNOWN";
+type VerificationLayer =
+  | "L0_structure_units"
+  | "L1_geometry_topology"
+  | "L2_interfaces_constraints"
+  | "L3_manufacturability_physics"
+  | "L4_interop_roundtrip";
+
+export interface VerifyKclDocumentResult {
+  readonly graph: CanonicalGraph;
+  readonly report: {
+    readonly schema_version: number;
+    readonly overall_status: VerificationVerdict;
+    readonly kernel_identity: { readonly provider: string; readonly version: string; readonly authoritative: boolean };
+    readonly layers: Readonly<Record<VerificationLayer, VerificationVerdict>>;
+    readonly checks: readonly {
+      readonly code: string;
+      readonly layer: VerificationLayer;
+      readonly status: VerificationVerdict;
+      readonly message: string;
+      readonly evidence: Readonly<Record<string, unknown>>;
+    }[];
+    readonly summary?: string | null;
+  };
+}
+
+export interface InspectWorkspaceAssetRequest extends WorkspaceIpcRequest {
+  readonly path: string;
+  readonly sourceUnit?: "mm" | "cm" | "m" | "in" | "ft" | "um";
+  readonly heal?: boolean;
+  readonly sewingTol?: number;
+  readonly detailed?: boolean;
+}
+
+export interface InspectWorkspaceAssetResult extends AssetInspectionSummary {
+  readonly status: "ok" | "error";
+  readonly file: string;
+  readonly format: string;
+  readonly sha256?: string;
+  readonly unit_detected?: string;
+  readonly bbox_mm?: BoundingBox3D;
+  readonly components?: readonly {
+    readonly component_id: string;
+    readonly part_name: string;
+    readonly bbox_mm: BoundingBox3D;
+  }[];
+  readonly datum_planes?: readonly {
+    readonly id: string;
+    readonly normal: Vec3;
+    readonly origin_mm: Vec3;
+    readonly area_mm2: number;
+  }[];
+  readonly diagnostics?: readonly CompilerDiagnostic[];
+  /** Present for CADPack files, instead of geometry metrics. */
+  readonly size_bytes?: number;
+  readonly chunk_count?: number;
+  readonly chunks?: readonly {
+    readonly id: number;
+    readonly kind: number;
+    readonly offset: number;
+    readonly length: number;
+  }[];
+}
+
+export interface AnalyzeKclLspRequest extends WorkspaceIpcRequest {
+  readonly fileName?: string;
+  readonly source: string;
+  /** One-based cursor position; omitted coordinates default to 1. */
+  readonly line?: number;
+  readonly col?: number;
+}
+
+interface LspPosition {
+  readonly line: number;
+  readonly character: number;
+}
+
+interface LspRange {
+  readonly start: LspPosition;
+  readonly end: LspPosition;
+}
+
+interface LspDocumentSymbol {
+  readonly name: string;
+  readonly detail: string | null;
+  readonly kind: number;
+  readonly range: LspRange;
+  readonly selection_range: LspRange;
+  readonly children: readonly LspDocumentSymbol[];
+}
+
+export interface AnalyzeKclLspResult extends Omit<LspQueryResponse, "backend"> {
+  readonly backend: "cad-lsp";
+  readonly file: string;
+  readonly status: "ok" | "error";
+  readonly variables: LspQueryResponse["completions"];
+  readonly symbols: readonly LspDocumentSymbol[];
+  readonly diagnostics: readonly {
+    readonly range: LspRange;
+    readonly severity: number;
+    readonly code: string;
+    readonly source: string;
+    readonly message: string;
+  }[];
+}
+
+export interface CompileGraphIrRequest extends WorkspaceIpcRequest {
+  readonly fileName: string;
+  readonly graph: CanonicalGraph;
+  readonly componentId?: string;
 }
 
 export interface BuildArtifactResponse {
@@ -55,6 +279,13 @@ export interface BuildArtifactCms2Response extends BuildArtifactResponse {
   readonly compact_scene: DecodedCompactScene;
   readonly trace_id?: string;
 }
+
+type GraphArtifactMetadata = Cms2ArtifactMetadata & {
+  readonly kcl: string;
+  readonly graph: CanonicalGraph;
+};
+
+export interface CompileGraphIrResult extends BuildArtifactCms2Response, Pick<GraphArtifactMetadata, "kcl" | "graph"> {}
 
 export class Cms2IpcUnavailableError extends Error {
   constructor(message: string) {
@@ -69,16 +300,18 @@ export interface ExportRequest {
   /** Optional identifier for a workspace already authorized by the native host. */
   readonly workspace_root?: string;
   readonly out_path: string;
+  readonly component_id?: string;
   readonly include_pmi?: boolean;
   readonly views?: readonly string[];
-  /** Workbench trace id. Required for desktop STEP, DXF, drawing SVG, and 3MF cancel to name one publication. */
+  /** Workbench trace id. Required for desktop export cancellation to name one publication. */
   readonly trace_id?: string;
   readonly allow_non_authoritative_preview?: boolean;
 }
 
 export interface ExportResult {
-  readonly format: "STEP_AP242" | "DXF" | "DRAWING_SVG" | "3MF" | "SCENE_MESH_JSON";
+  readonly format: "STEP_AP242" | "DXF" | "DRAWING_SVG" | "DRAWING_PDF" | "3MF" | "SCENE_MESH_JSON";
   readonly out_path: string;
+  readonly trace_id?: string;
   readonly bytes_written: number;
   readonly pmi_entity_count: number;
   readonly message: string;
@@ -86,11 +319,18 @@ export interface ExportResult {
   readonly kernel_backend?: string;
 }
 
-export interface WorkspaceAsset {
+export interface RegisterWorkspaceAssetHandleRequest {
+  readonly relative_path: string;
+  readonly workspace_root?: string;
+  readonly trace_id?: string;
+}
+
+export interface WorkspaceAssetHandle {
   readonly name: string;
   readonly path: string;
   readonly sizeBytes: number;
-  readonly format: "step" | "brep" | "iges" | "stl" | "3mf" | "obj" | "gltf";
+  readonly format: "step" | "brep" | "iges" | "stl" | "3mf" | "obj" | "gltf" | "cadpack";
+  readonly sha256: string;
   readonly expression: string;
   readonly source: string;
 }
@@ -150,11 +390,23 @@ export interface ImportAicadDocumentIpcRequest {
   readonly workspace_root?: string;
 }
 
+export type DocumentKindIpc = "part" | "assembly";
+
 export interface SaveAicadDocumentIpcRequest {
   readonly project_path: string;
   readonly project_name: string;
   readonly source: string;
+  readonly graph?: CanonicalGraph;
+  readonly document_kind?: DocumentKindIpc;
   readonly workspace_root?: string;
+  readonly trace_id?: string;
+  readonly request_id?: string;
+  readonly document_id?: string;
+  readonly client_revision?: number;
+}
+
+export interface CancelActiveExportsRequest {
+  readonly trace_id?: string | null;
 }
 
 export interface AicadContainerHistoryIpc {
@@ -168,15 +420,28 @@ export interface OpenAicadDocumentResult {
   readonly status: "ok";
   readonly project_path: string;
   readonly project_name: string;
+  readonly document_kind?: DocumentKindIpc;
   readonly source: string;
+  readonly graph: CanonicalGraph;
   readonly history?: AicadContainerHistoryIpc;
+  readonly document_id?: string;
+  readonly saved_revision?: number;
+  readonly source_hash?: string;
 }
 
 export interface SaveAicadDocumentResult {
   readonly status: "ok";
   readonly project_path: string;
   readonly project_name: string;
+  readonly document_kind?: DocumentKindIpc;
+  readonly source?: string;
+  readonly graph?: CanonicalGraph;
   readonly history?: AicadContainerHistoryIpc;
+  readonly document_id?: string;
+  readonly saved_revision?: number;
+  readonly source_hash?: string;
+  readonly request_id?: string;
+  readonly client_revision?: number;
 }
 
 export interface UndoAicadContainerIpcRequest {
@@ -188,8 +453,58 @@ export interface UndoAicadContainerResult {
   readonly status: "ok";
   readonly project_path: string;
   readonly project_name: string;
+  readonly document_kind?: DocumentKindIpc;
   readonly source: string;
+  readonly graph: CanonicalGraph;
   readonly history: AicadContainerHistoryIpc;
+  readonly document_id?: string;
+  readonly saved_revision?: number;
+  readonly source_hash?: string;
+}
+
+export interface RenderProjectDrawingSheetRequest {
+  readonly projectPath: string;
+  readonly sheetId?: string;
+  readonly workspaceRoot?: string;
+  readonly traceId?: string;
+  readonly includeDxf?: boolean;
+  readonly includePdf?: boolean;
+}
+
+export interface RenderedSheetViewMeta {
+  readonly id: string;
+  readonly kind: string;
+  readonly label: string;
+}
+
+export interface RenderedSheetDimensionMeta {
+  readonly id: string;
+  readonly label: string;
+  readonly nominalMm: number;
+  readonly toleranceText: string;
+  readonly status: "resolved" | "dangling" | "ambiguous";
+  readonly topoRefId: string;
+  readonly view: string;
+  readonly viewId?: string;
+}
+
+export interface RenderProjectDrawingSheetResult {
+  readonly status: "ok";
+  readonly sheet_id: string;
+  readonly title: string;
+  readonly paper_size: string;
+  readonly scale_label: string;
+  readonly svg: string;
+  readonly dxf?: string;
+  readonly pdf_base64?: string;
+  readonly resolved_dimensions: number;
+  readonly dangling_dimensions: number;
+  readonly views: readonly RenderedSheetViewMeta[];
+  readonly dimensions: readonly RenderedSheetDimensionMeta[];
+  readonly available_sheet_ids: readonly string[];
+  readonly title_block_meta?: Readonly<Record<string, string>>;
+  readonly summary_notes?: readonly string[];
+  readonly trace_id?: string;
 }
 
 export interface BranchAicadProjectIpcRequest {
@@ -288,14 +603,13 @@ interface TauriInternals {
 
 interface WindowWithTauri {
   readonly __TAURI_INTERNALS__?: TauriInternals;
+  readonly __TAURI__?: {
+    readonly core?: TauriInternals;
+  };
 }
 
 export function isTauriRuntime(): boolean {
-  if (typeof window === "undefined") {
-    return false;
-  }
-  const win = window as unknown as WindowWithTauri;
-  return typeof win.__TAURI_INTERNALS__?.invoke === "function";
+  return getTauriInvoker() !== null;
 }
 
 const EXPORT_CLIENT_ABORTED = "CLIENT_ABORTED";
@@ -323,6 +637,13 @@ export class DrawingSvgExportDiscardError extends Error {
   }
 }
 
+export class DrawingPdfExportDiscardError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "DrawingPdfExportDiscardError";
+  }
+}
+
 export class ThreeMfExportDiscardError extends Error {
   constructor(message: string) {
     super(message);
@@ -330,11 +651,19 @@ export class ThreeMfExportDiscardError extends Error {
   }
 }
 
+/** A failed cleanup must remain visible even when the export was cancelled. */
+export function isExportDiscardError(error: unknown): error is Error {
+  return error instanceof StepExportDiscardError || error instanceof ThreeMfExportDiscardError ||
+    error instanceof DxfExportDiscardError || error instanceof DrawingSvgExportDiscardError ||
+    error instanceof DrawingPdfExportDiscardError;
+}
+
 interface ExportPublication {
   readonly command: string;
   readonly cancelCommand: string;
   readonly discardCommand: string;
   readonly formatLabel: string;
+  readonly format: ExportResult["format"];
   readonly discardError: DiscardErrorCtor;
 }
 
@@ -343,6 +672,7 @@ const STEP_PUBLICATION: ExportPublication = {
   cancelCommand: "cancel_export_step_ap242",
   discardCommand: "discard_export_step_ap242",
   formatLabel: "STEP",
+  format: "STEP_AP242",
   discardError: StepExportDiscardError,
 };
 
@@ -351,6 +681,7 @@ const DXF_PUBLICATION: ExportPublication = {
   cancelCommand: "cancel_export_dxf_drawing",
   discardCommand: "discard_export_dxf_drawing",
   formatLabel: "DXF",
+  format: "DXF",
   discardError: DxfExportDiscardError,
 };
 
@@ -359,7 +690,17 @@ const DRAWING_SVG_PUBLICATION: ExportPublication = {
   cancelCommand: "cancel_export_drawing_svg",
   discardCommand: "discard_export_drawing_svg",
   formatLabel: "Drawing SVG",
+  format: "DRAWING_SVG",
   discardError: DrawingSvgExportDiscardError,
+};
+
+const DRAWING_PDF_PUBLICATION: ExportPublication = {
+  command: "export_drawing_pdf",
+  cancelCommand: "cancel_export_drawing_pdf",
+  discardCommand: "discard_export_drawing_pdf",
+  formatLabel: "Drawing PDF",
+  format: "DRAWING_PDF",
+  discardError: DrawingPdfExportDiscardError,
 };
 
 const THREEMF_PUBLICATION: ExportPublication = {
@@ -367,6 +708,7 @@ const THREEMF_PUBLICATION: ExportPublication = {
   cancelCommand: "cancel_export_3mf",
   discardCommand: "discard_export_3mf",
   formatLabel: "3MF",
+  format: "3MF",
   discardError: ThreeMfExportDiscardError,
 };
 
@@ -378,10 +720,14 @@ export interface AppUpdaterInfo {
   readonly configured: boolean;
   readonly endpoint: string;
   readonly message: string;
+  readonly suppressed?: boolean;
+  readonly suppressReason?: string | null;
+  readonly effectiveRunMode?: TelemetryRunMode;
+  readonly updaterAllowed?: boolean;
 }
 
 export interface AppUpdateCheckResult {
-  readonly status: "available" | "up_to_date" | "unconfigured" | "error";
+  readonly status: "available" | "up_to_date" | "unconfigured" | "suppressed" | "error";
   readonly currentVersion: string;
   readonly availableVersion?: string;
   readonly releaseDate?: string;
@@ -389,6 +735,8 @@ export interface AppUpdateCheckResult {
   readonly downloadUrl?: string;
   readonly configured: boolean;
   readonly message: string;
+  readonly suppressed?: boolean;
+  readonly suppressReason?: string | null;
 }
 
 export interface InstallAppUpdateRequest {
@@ -396,17 +744,31 @@ export interface InstallAppUpdateRequest {
 }
 
 export interface AppUpdateInstallResult {
-  readonly status: "installed" | "up_to_date" | "unconfigured";
+  readonly status: "installed" | "up_to_date" | "unconfigured" | "suppressed";
   readonly currentVersion: string;
   readonly installedVersion?: string;
   readonly restarted: boolean;
   readonly message: string;
+  readonly suppressed?: boolean;
+  readonly suppressReason?: string | null;
+}
+
+export interface ExportUsageSummaryOptions {
+  readonly destPath?: string;
+  readonly format?: "directory" | "zip";
+  readonly includeArchiveBase64?: boolean;
 }
 
 export interface AppUpdaterProgressEvent {
   readonly event: "started" | "progress" | "finished";
   readonly downloadedBytes: number;
   readonly totalBytes?: number;
+}
+
+export interface AiReferenceImageIpcPayload {
+  readonly name?: string;
+  readonly mimeType: string;
+  readonly dataBase64: string;
 }
 
 export interface AiAgentRunRequest {
@@ -427,6 +789,8 @@ export interface AiAgentRunRequest {
   readonly selectedTopoRefs?: readonly string[];
   readonly selected_node_ids?: readonly string[];
   readonly selectedNodeIds?: readonly string[];
+  readonly reference_images?: readonly AiReferenceImageIpcPayload[];
+  readonly referenceImages?: readonly AiReferenceImageIpcPayload[];
   readonly llm?: AiLlmConfig;
 }
 
@@ -498,12 +862,12 @@ async function invokePublishedExport(
   request: ExportRequest,
   signal: AbortSignal | undefined,
   publication: ExportPublication,
-  standalone: ExportResult | null,
+  standalone: Omit<ExportResult, "format"> | null,
 ): Promise<ExportResult> {
   signal?.throwIfAborted();
   const invoker = getTauriInvoker();
   if (!invoker) {
-    if (standalone) return standalone;
+    if (standalone) return { ...standalone, format: publication.format };
     throw new Error("3MF 导出只在 Tauri 桌面端可用，浏览器预览不会假装写出 3MF 文件。");
   }
   const traceId = request.trace_id?.trim() ?? "";
@@ -515,9 +879,21 @@ async function invokePublishedExport(
   try {
     signal?.throwIfAborted();
     const result = await invoker.invoke<ExportResult>(publication.command, { request });
+    const outPath = isObject(result) && typeof result.out_path === "string" ? result.out_path : null;
+    const requiresPath = publication.format === "DRAWING_PDF" || publication.format === "3MF";
     if (signal?.aborted) {
-      await discardPublishedExport(invoker, publication, traceId, result.out_path);
+      if (outPath === null || (requiresPath && !outPath.trim())) {
+        throw new publication.discardError(
+          `${publication.formatLabel} export was aborted, but its IPC response did not identify a file to remove.`,
+        );
+      }
+      await discardPublishedExport(invoker, publication, traceId, outPath);
       signal.throwIfAborted();
+    }
+    if (outPath === null || (requiresPath && !outPath.trim()) || result.format !== publication.format || typeof result.message !== "string" ||
+        !Number.isSafeInteger(result.bytes_written) || result.bytes_written < 0 ||
+        !Number.isSafeInteger(result.pmi_entity_count) || result.pmi_entity_count < 0) {
+      throw new Error(`Invalid ${publication.command} IPC response`);
     }
     return result;
   } catch (error) {
@@ -530,11 +906,17 @@ async function invokePublishedExport(
 }
 
 function getTauriInvoker(): TauriInternals | null {
-  if (!isTauriRuntime()) {
+  if (typeof window === "undefined") {
     return null;
   }
   const win = window as unknown as WindowWithTauri;
-  return win.__TAURI_INTERNALS__ ?? null;
+  if (typeof win.__TAURI_INTERNALS__?.invoke === "function") {
+    return win.__TAURI_INTERNALS__;
+  }
+  if (typeof win.__TAURI__?.core?.invoke === "function") {
+    return win.__TAURI__.core;
+  }
+  return null;
 }
 
 function requireTauri(command: string): TauriInternals {
@@ -543,6 +925,66 @@ function requireTauri(command: string): TauriInternals {
     throw new Error(`${command} IPC is only available inside the Tauri v2 desktop runtime.`);
   }
   return invoker;
+}
+
+function isObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function hasGraphId(value: unknown): boolean {
+  return isObject(value) && typeof value.graph_id === "string";
+}
+
+function isReportStatus(value: unknown): value is "ok" | "error" {
+  return value === "ok" || value === "error";
+}
+
+function isValidAppUpdateCheckResult(value: unknown): value is AppUpdateCheckResult {
+  if (!isObject(value)) return false;
+  return (
+    (value.status === "available" ||
+      value.status === "up_to_date" ||
+      value.status === "unconfigured" ||
+      value.status === "suppressed" ||
+      value.status === "error") &&
+    typeof value.currentVersion === "string" &&
+    typeof value.configured === "boolean" &&
+    typeof value.message === "string" &&
+    (value.suppressed === undefined || typeof value.suppressed === "boolean") &&
+    (value.suppressReason === undefined || value.suppressReason === null || typeof value.suppressReason === "string")
+  );
+}
+
+function isValidAppUpdateInstallResult(value: unknown): value is AppUpdateInstallResult {
+  if (!isObject(value)) return false;
+  return (
+    (value.status === "installed" ||
+      value.status === "up_to_date" ||
+      value.status === "unconfigured" ||
+      value.status === "suppressed") &&
+    typeof value.currentVersion === "string" &&
+    typeof value.restarted === "boolean" &&
+    typeof value.message === "string" &&
+    (value.suppressed === undefined || typeof value.suppressed === "boolean") &&
+    (value.suppressReason === undefined || value.suppressReason === null || typeof value.suppressReason === "string")
+  );
+}
+
+// Read-only invokes cannot stop native work, but aborted callers must not use its reply.
+async function invokeCheckedRead<T extends object>(
+  command: string,
+  request: object | undefined,
+  isValid: (result: T) => boolean,
+  signal?: AbortSignal,
+): Promise<T> {
+  const invoker = requireTauri(command);
+  signal?.throwIfAborted();
+  const result = request === undefined
+    ? await invoker.invoke<T>(command)
+    : await invoker.invoke<T>(command, { request });
+  signal?.throwIfAborted();
+  if (!isObject(result) || !isValid(result)) throw new Error(`Invalid ${command} IPC response`);
+  return result;
 }
 
 function newAgentTraceId(): string {
@@ -568,6 +1010,7 @@ function agentRequestBody(request: AiAgentRunRequest, traceId: string): AiAgentR
     project_path: request.project_path ?? request.projectPath,
     selected_topo_refs: request.selected_topo_refs ?? request.selectedTopoRefs,
     selected_node_ids: request.selected_node_ids ?? request.selectedNodeIds,
+    reference_images: request.reference_images ?? request.referenceImages,
     llm: request.llm,
   };
 }
@@ -598,18 +1041,51 @@ async function listenTauriEvent<T>(
   }
 }
 
+export type McpConfigTarget = "claude" | "cursor" | "codex";
+
+export interface McpSetupInfo {
+  readonly workspaceRoot: string;
+  readonly cadCliPath?: string;
+  readonly cadCliAvailable: boolean;
+  readonly activeProjectPath?: string;
+  readonly liveAttachRunning: boolean;
+  readonly docsDir?: string;
+  readonly skillPath?: string;
+  readonly pythonAvailable: boolean;
+  readonly pythonBundled: boolean;
+  readonly pythonSource: "bundled" | "env" | "system" | "missing";
+  readonly claudeCodeMcpJson: string;
+  readonly cursorMcpJson: string;
+  readonly codexConfigToml: string;
+  readonly quickstartPrompt: string;
+}
+
+export interface WriteMcpConfigResult {
+  readonly target: McpConfigTarget;
+  readonly writtenPath: string;
+  readonly mergedExisting: boolean;
+  readonly message: string;
+}
+
 export interface DesktopIpcClient {
   getEngineStatus(): Promise<EngineStatus>;
   compileKcl(request: CompileKclRequest): Promise<DiagnosticsReport>;
+  verifyKclDocument(request: VerifyKclDocumentRequest, signal?: AbortSignal): Promise<VerifyKclDocumentResult>;
+  analyzeKclLsp(request: AnalyzeKclLspRequest, signal?: AbortSignal): Promise<AnalyzeKclLspResult>;
+  compileGraphIr(request: CompileGraphIrRequest, signal?: AbortSignal): Promise<CompileGraphIrResult>;
   buildCadArtifact(request: CompileKclRequest): Promise<BuildArtifactResponse>;
   buildCadArtifactBinary(request: CompileKclRequest, signal?: AbortSignal): Promise<BuildArtifactResponse>;
   buildCadArtifactCms2?(request: CompileKclRequest, signal?: AbortSignal): Promise<BuildArtifactCms2Response>;
   listWorkspaceAssets(): Promise<readonly WorkspaceAsset[]>;
+  inspectWorkspaceAsset(request: InspectWorkspaceAssetRequest, signal?: AbortSignal): Promise<InspectWorkspaceAssetResult>;
   uploadWorkspaceAsset(name: string, bytes: ArrayBuffer): Promise<WorkspaceAsset>;
+  registerWorkspaceAssetHandle?(request: RegisterWorkspaceAssetHandleRequest, signal?: AbortSignal): Promise<WorkspaceAssetHandle>;
   exportStepAp242(request: ExportRequest, signal?: AbortSignal): Promise<ExportResult>;
   exportDxfDrawing(request: ExportRequest, signal?: AbortSignal): Promise<ExportResult>;
   exportDrawingSvg(request: ExportRequest, signal?: AbortSignal): Promise<ExportResult>;
+  exportDrawingPdf(request: ExportRequest, signal?: AbortSignal): Promise<ExportResult>;
   exportThreeMf(request: ExportRequest, signal?: AbortSignal): Promise<ExportResult>;
+  cancelActiveExports?(request?: CancelActiveExportsRequest): Promise<void>;
   getAiConfig(): Promise<AiConfigStatus>;
   getAiProfiles(): Promise<AiProfilesResponse>;
   saveAiProfiles(request: SaveAiProfilesIpcRequest): Promise<AiProfilesResponse>;
@@ -621,7 +1097,7 @@ export interface DesktopIpcClient {
   ): Promise<AiAgentRunResult>;
   cancelAiAgent(traceId: string): Promise<boolean>;
   initAicadProject(request: InitAicadProjectIpcRequest): Promise<ProjectInitResult>;
-  inspectAicadProject(request: InspectAicadProjectIpcRequest): Promise<DesktopProjectSummary>;
+  inspectAicadProject(request: InspectAicadProjectIpcRequest, signal?: AbortSignal): Promise<DesktopProjectSummary>;
   applyAicadPatch(request: ApplyAicadPatchIpcRequest): Promise<ProjectPatchResult>;
   emitAicadKcl(request: EmitAicadKclIpcRequest): Promise<string>;
   branchAicadProject(request: BranchAicadProjectIpcRequest): Promise<DesktopBranchResponse>;
@@ -632,12 +1108,33 @@ export interface DesktopIpcClient {
   importAicadDocument(request: ImportAicadDocumentIpcRequest): Promise<OpenAicadDocumentResult>;
   saveAicadDocument(request: SaveAicadDocumentIpcRequest): Promise<SaveAicadDocumentResult>;
   undoAicadContainer(request: UndoAicadContainerIpcRequest): Promise<UndoAicadContainerResult>;
+  renderProjectDrawingSheet?(
+    request: RenderProjectDrawingSheetRequest,
+    signal?: AbortSignal,
+  ): Promise<RenderProjectDrawingSheetResult>;
+  startLiveAttach(projectPath: string): Promise<void>;
+  stopLiveAttach(projectPath: string): Promise<void>;
+  closeLiveAttachDocument(projectPath: string): Promise<void>;
+  getLiveAttachActiveProject(): Promise<string | null>;
+  updateLiveAttachSelection(selectedTopoRefs: readonly string[], selectedNodeIds: readonly string[]): Promise<void>;
+  getMcpSetupInfo(): Promise<McpSetupInfo>;
+  writeWorkspaceMcpConfig(target: McpConfigTarget): Promise<WriteMcpConfigResult>;
   getAppUpdaterInfo(): Promise<AppUpdaterInfo>;
   checkAppUpdate(): Promise<AppUpdateCheckResult>;
   installAppUpdate(
     request?: InstallAppUpdateRequest,
     onProgress?: (event: AppUpdaterProgressEvent) => void,
   ): Promise<AppUpdateInstallResult>;
+  recordUiLog(event: UiLogRecord, signal?: AbortSignal): Promise<void>;
+  getPrivacySettings(signal?: AbortSignal): Promise<PrivacySettingsState>;
+  updatePrivacySettings(patch: PrivacySettingsPatch, signal?: AbortSignal): Promise<PrivacySettingsState>;
+  resetInstallId(signal?: AbortSignal): Promise<PrivacySettingsState>;
+  submitTelemetryRollup(rollup: SessionRollupPayload, signal?: AbortSignal): Promise<TelemetryFlushResult>;
+  previewTelemetrySample(signal?: AbortSignal): Promise<TelemetrySamplePreview>;
+  exportDiagnosticBundle(destPath?: string, signal?: AbortSignal): Promise<ExportBundleResult>;
+  exportUsageSummary(options?: string | ExportUsageSummaryOptions, signal?: AbortSignal): Promise<ExportSummaryResult>;
+  getLocalLogStats(signal?: AbortSignal): Promise<LocalLogStats>;
+  clearLocalLogs(signal?: AbortSignal): Promise<ClearLocalLogsResult>;
 }
 
 const nativeLittleEndian = new Uint8Array(Uint32Array.of(1).buffer)[0] === 1;
@@ -692,6 +1189,37 @@ function decodeBinaryArtifact(payload: ArrayBuffer | number[]): BuildArtifactRes
   return { ...metadata, scene_mesh: { ...metadata.scene_mesh, faces, edges } };
 }
 
+async function invokeCms2Artifact<T extends Cms2ArtifactMetadata>(
+  command: string,
+  request: CompileKclRequest | CompileGraphIrRequest,
+  signal?: AbortSignal,
+) {
+  const invoker = getTauriInvoker();
+  if (!invoker) throw new Cms2IpcUnavailableError("CMS2 Scene IPC requires the Tauri v2 desktop runtime");
+  signal?.throwIfAborted();
+  const payload = await invoker.invoke<ArrayBuffer | number[]>(command, { request });
+  signal?.throwIfAborted();
+  const artifact = decodeCms2EnvelopeAny<T>(payload);
+  if (!isObject(artifact.metadata) || !isObject(artifact.metadata.diagnostics) ||
+      !Number.isFinite(artifact.metadata.elapsed_ms)) {
+    throw new Error("Invalid CMS2 artifact metadata");
+  }
+  return artifact;
+}
+
+function toCms2Artifact({ metadata, scene }: {
+  metadata: Cms2ArtifactMetadata;
+  scene: DecodedCompactScene;
+}): BuildArtifactCms2Response {
+  return {
+    diagnostics: metadata.diagnostics,
+    scene_mesh: createLazyCms2SceneMesh(scene, metadata),
+    compact_scene: scene,
+    elapsed_ms: metadata.elapsed_ms,
+    ...(metadata.trace_id ? { trace_id: metadata.trace_id } : {}),
+  };
+}
+
 export function createDesktopIpcClient(): DesktopIpcClient {
   return {
     async getEngineStatus(): Promise<EngineStatus> {
@@ -718,6 +1246,30 @@ export function createDesktopIpcClient(): DesktopIpcClient {
       return invoker.invoke<DiagnosticsReport>("compile_kcl", { request });
     },
 
+    async verifyKclDocument(request, signal) {
+      return invokeCheckedRead<VerifyKclDocumentResult>("verify_kcl_document", request, ({ report, graph }) => (
+        isObject(report) && Number.isInteger(report.schema_version) && Array.isArray(report.checks) && hasGraphId(graph)
+      ), signal);
+    },
+
+    async analyzeKclLsp(request, signal) {
+      return invokeCheckedRead<AnalyzeKclLspResult>("analyze_kcl_lsp", request, (result) => (
+        result.backend === "cad-lsp" && typeof result.file === "string" && isReportStatus(result.status) &&
+        Array.isArray(result.completions) && Array.isArray(result.variables) && Array.isArray(result.symbols) &&
+        Array.isArray(result.diagnostics) && (result.hover === null || isObject(result.hover))
+      ), signal);
+    },
+
+    async compileGraphIr(request, signal) {
+      const artifact = await invokeCms2Artifact<GraphArtifactMetadata>("compile_graph_ir", request, signal);
+      signal?.throwIfAborted();
+      const { kcl, graph } = artifact.metadata;
+      if (typeof kcl !== "string" || !hasGraphId(graph)) {
+        throw new Error("Invalid graph CMS2 artifact metadata");
+      }
+      return { ...toCms2Artifact(artifact), kcl, graph };
+    },
+
     async buildCadArtifact(
       request: CompileKclRequest,
     ): Promise<BuildArtifactResponse> {
@@ -742,25 +1294,9 @@ export function createDesktopIpcClient(): DesktopIpcClient {
     },
 
     async buildCadArtifactCms2(request, signal) {
-      const invoker = getTauriInvoker();
-      if (!invoker) throw new Cms2IpcUnavailableError("CMS2 Scene IPC requires the Tauri v2 desktop runtime");
+      const artifact = await invokeCms2Artifact<Cms2ArtifactMetadata>("build_cad_artifact_cms2", request, signal);
       signal?.throwIfAborted();
-      const payload = await invoker.invoke<ArrayBuffer | number[]>("build_cad_artifact_cms2", { request });
-      signal?.throwIfAborted();
-      const { metadata, scene } = decodeCms2Envelope<Cms2ArtifactMetadata>(payload);
-      const scene_mesh = compactSceneToSceneMesh(scene, {
-        diagnostics: metadata.diagnostics,
-        edit_handles: metadata.edit_handles,
-        hole_offsets: metadata.hole_offsets,
-        components: metadata.components,
-      });
-      return {
-        diagnostics: metadata.diagnostics,
-        scene_mesh,
-        compact_scene: scene,
-        elapsed_ms: metadata.elapsed_ms,
-        ...(metadata.trace_id ? { trace_id: metadata.trace_id } : {}),
-      };
+      return toCms2Artifact(artifact);
     },
 
     async listWorkspaceAssets() {
@@ -769,15 +1305,34 @@ export function createDesktopIpcClient(): DesktopIpcClient {
       return invoker.invoke<readonly WorkspaceAsset[]>("list_workspace_assets");
     },
 
+    async inspectWorkspaceAsset(request, signal) {
+      return invokeCheckedRead<InspectWorkspaceAssetResult>("inspect_workspace_asset", request, (result) => (
+        isReportStatus(result.status) && typeof result.file === "string" && typeof result.format === "string"
+      ), signal);
+    },
+
     async uploadWorkspaceAsset(name, bytes) {
       const invoker = getTauriInvoker();
       if (!invoker) throw new Error("Native workspace is not available");
-      return invoker.invoke<WorkspaceAsset>("upload_workspace_asset", bytes, { headers: { "X-Asset-Name": name } });
+      return invoker.invoke<WorkspaceAsset>("upload_workspace_asset", bytes, {
+        headers: {
+          "X-Asset-Name": encodeURIComponent(name),
+          "X-Asset-Name-Encoding": "uri",
+        },
+      });
+    },
+
+    async registerWorkspaceAssetHandle(request, signal) {
+      return invokeCheckedRead<WorkspaceAssetHandle>("register_workspace_asset_handle", request, (result) => (
+        typeof result.name === "string" && typeof result.path === "string" && typeof result.format === "string" &&
+        Number.isSafeInteger(result.sizeBytes) && result.sizeBytes > 0 &&
+        typeof result.sha256 === "string" && /^[0-9a-f]{64}$/.test(result.sha256) &&
+        typeof result.expression === "string" && typeof result.source === "string"
+      ), signal);
     },
 
     async exportStepAp242(request: ExportRequest, signal?: AbortSignal): Promise<ExportResult> {
       return invokePublishedExport(request, signal, STEP_PUBLICATION, {
-        format: "STEP_AP242",
         out_path: request.out_path,
         bytes_written: 0,
         pmi_entity_count: 2,
@@ -787,7 +1342,6 @@ export function createDesktopIpcClient(): DesktopIpcClient {
 
     async exportDxfDrawing(request: ExportRequest, signal?: AbortSignal): Promise<ExportResult> {
       return invokePublishedExport(request, signal, DXF_PUBLICATION, {
-        format: "DXF",
         out_path: request.out_path,
         bytes_written: 0,
         pmi_entity_count: 0,
@@ -797,7 +1351,6 @@ export function createDesktopIpcClient(): DesktopIpcClient {
 
     async exportDrawingSvg(request: ExportRequest, signal?: AbortSignal): Promise<ExportResult> {
       return invokePublishedExport(request, signal, DRAWING_SVG_PUBLICATION, {
-        format: "DRAWING_SVG",
         out_path: request.out_path,
         bytes_written: 0,
         pmi_entity_count: 0,
@@ -805,8 +1358,23 @@ export function createDesktopIpcClient(): DesktopIpcClient {
       });
     },
 
+    async exportDrawingPdf(request: ExportRequest, signal?: AbortSignal): Promise<ExportResult> {
+      return invokePublishedExport(request, signal, DRAWING_PDF_PUBLICATION, {
+        out_path: request.out_path,
+        bytes_written: 0,
+        pmi_entity_count: 0,
+        message: "浏览器独立预览模式：2D 工程图 PDF 需在 Tauri 桌面端生成，尚未写出文件。",
+      });
+    },
+
     async exportThreeMf(request: ExportRequest, signal?: AbortSignal): Promise<ExportResult> {
       return invokePublishedExport(request, signal, THREEMF_PUBLICATION, null);
+    },
+
+    async cancelActiveExports(request?: CancelActiveExportsRequest): Promise<void> {
+      const invoker = getTauriInvoker();
+      if (!invoker) return;
+      await invoker.invoke<void>("cancel_active_exports", request ? { request } : {});
     },
 
     async getAiConfig(): Promise<AiConfigStatus> {
@@ -868,10 +1436,12 @@ export function createDesktopIpcClient(): DesktopIpcClient {
       return invoker.invoke<ProjectInitResult>("init_aicad_project", { request });
     },
 
-    async inspectAicadProject(request: InspectAicadProjectIpcRequest): Promise<DesktopProjectSummary> {
-      const invoker = getTauriInvoker();
-      if (!invoker) throw new Error("inspect_aicad_project IPC requires the Tauri v2 desktop runtime.");
-      return invoker.invoke<DesktopProjectSummary>("inspect_aicad_project", { request });
+    async inspectAicadProject(request, signal) {
+      return invokeCheckedRead<DesktopProjectSummary>("inspect_aicad_project", request, (result) => (
+        result.status === "ok" && typeof result.project_name === "string" &&
+        typeof result.active_branch === "string" && Number.isSafeInteger(result.node_count) &&
+        result.node_count >= 0
+      ), signal);
     },
 
     async applyAicadPatch(request: ApplyAicadPatchIpcRequest): Promise<ProjectPatchResult> {
@@ -934,14 +1504,67 @@ export function createDesktopIpcClient(): DesktopIpcClient {
       return invoker.invoke<UndoAicadContainerResult>("undo_aicad_container", { request });
     },
 
+    async renderProjectDrawingSheet(
+      request: RenderProjectDrawingSheetRequest,
+      signal?: AbortSignal,
+    ): Promise<RenderProjectDrawingSheetResult> {
+      return invokeCheckedRead<RenderProjectDrawingSheetResult>(
+        "render_project_drawing_sheet",
+        request,
+        (result) => (
+          result.status === "ok" &&
+          typeof result.sheet_id === "string" &&
+          typeof result.svg === "string" &&
+          Array.isArray(result.views) &&
+          Array.isArray(result.dimensions)
+        ),
+        signal,
+      );
+    },
+
+    async startLiveAttach(projectPath) {
+      await requireTauri("live_attach_start").invoke("live_attach_start", { projectPath });
+    },
+
+    stopLiveAttach(projectPath) {
+      return requireTauri("live_attach_stop").invoke<void>("live_attach_stop", { projectPath });
+    },
+
+    closeLiveAttachDocument(projectPath) {
+      return requireTauri("live_attach_close_document").invoke<void>("live_attach_close_document", { projectPath });
+    },
+
+    getLiveAttachActiveProject() {
+      return requireTauri("live_attach_active_project").invoke<string | null>("live_attach_active_project");
+    },
+
+    async updateLiveAttachSelection(
+      selectedTopoRefs: readonly string[],
+      selectedNodeIds: readonly string[],
+    ): Promise<void> {
+      await requireTauri("live_attach_update_selection").invoke<void>("live_attach_update_selection", {
+        selectedTopoRefs,
+        selectedNodeIds,
+      });
+    },
+
+    async getMcpSetupInfo(): Promise<McpSetupInfo> {
+      return requireTauri("get_mcp_setup_info").invoke<McpSetupInfo>("get_mcp_setup_info");
+    },
+
+    async writeWorkspaceMcpConfig(target: McpConfigTarget): Promise<WriteMcpConfigResult> {
+      return requireTauri("write_workspace_mcp_config").invoke<WriteMcpConfigResult>(
+        "write_workspace_mcp_config",
+        { request: { target } },
+      );
+    },
+
     async getAppUpdaterInfo(): Promise<AppUpdaterInfo> {
-      const invoker = requireTauri("get_app_updater_info");
-      return invoker.invoke<AppUpdaterInfo>("get_app_updater_info");
+      return invokeCheckedRead<AppUpdaterInfo>("get_app_updater_info", undefined, isValidAppUpdaterInfo);
     },
 
     async checkAppUpdate(): Promise<AppUpdateCheckResult> {
-      const invoker = requireTauri("check_app_update");
-      return invoker.invoke<AppUpdateCheckResult>("check_app_update");
+      return invokeCheckedRead<AppUpdateCheckResult>("check_app_update", undefined, isValidAppUpdateCheckResult);
     },
 
     async installAppUpdate(
@@ -953,13 +1576,175 @@ export function createDesktopIpcClient(): DesktopIpcClient {
         ? await listenTauriEvent<AppUpdaterProgressEvent>(invoker, APP_UPDATER_PROGRESS_EVENT, onProgress)
         : () => {};
       try {
-        return await invoker.invoke<AppUpdateInstallResult>(
+        const result = await invoker.invoke<AppUpdateInstallResult>(
           "install_app_update",
           request ? { request } : {},
         );
+        if (!isValidAppUpdateInstallResult(result)) {
+          throw new Error("Invalid install_app_update IPC response");
+        }
+        return result;
       } finally {
         stop();
       }
+    },
+
+    async recordUiLog(event: UiLogRecord, signal?: AbortSignal): Promise<void> {
+      const invoker = requireTauri("record_ui_log");
+      signal?.throwIfAborted();
+      await invoker.invoke<void>("record_ui_log", { request: event });
+      signal?.throwIfAborted();
+    },
+
+    async getPrivacySettings(signal?: AbortSignal): Promise<PrivacySettingsState> {
+      return invokeCheckedRead<PrivacySettingsState>(
+        "get_privacy_settings",
+        undefined,
+        isValidPrivacySettingsState,
+        signal,
+      );
+    },
+
+    async updatePrivacySettings(
+      patch: PrivacySettingsPatch,
+      signal?: AbortSignal,
+    ): Promise<PrivacySettingsState> {
+      return invokeCheckedRead<PrivacySettingsState>(
+        "update_privacy_settings",
+        patch,
+        isValidPrivacySettingsState,
+        signal,
+      );
+    },
+
+    async resetInstallId(signal?: AbortSignal): Promise<PrivacySettingsState> {
+      return invokeCheckedRead<PrivacySettingsState>(
+        "reset_install_id",
+        undefined,
+        isValidPrivacySettingsState,
+        signal,
+      );
+    },
+
+    async submitTelemetryRollup(
+      rollup: SessionRollupPayload,
+      signal?: AbortSignal,
+    ): Promise<TelemetryFlushResult> {
+      return invokeCheckedRead<TelemetryFlushResult>(
+        "submit_telemetry_rollup",
+        rollup,
+        isValidTelemetryFlushResult,
+        signal,
+      );
+    },
+
+    async previewTelemetrySample(signal?: AbortSignal): Promise<TelemetrySamplePreview> {
+      return invokeCheckedRead<TelemetrySamplePreview>(
+        "preview_telemetry_sample",
+        undefined,
+        isValidTelemetrySamplePreview,
+        signal,
+      );
+    },
+
+    async exportDiagnosticBundle(destPath?: string, signal?: AbortSignal): Promise<ExportBundleResult> {
+      return invokeCheckedRead<ExportBundleResult>(
+        "export_diagnostic_bundle",
+        destPath !== undefined ? { dest_path: destPath } : {},
+        isValidExportBundleResult,
+        signal,
+      );
+    },
+
+    async exportUsageSummary(
+      options?: string | ExportUsageSummaryOptions,
+      signal?: AbortSignal,
+    ): Promise<ExportSummaryResult> {
+      const request =
+        typeof options === "string"
+          ? { dest_path: options }
+          : options
+            ? {
+                ...(options.destPath !== undefined ? { dest_path: options.destPath } : {}),
+                ...(options.format !== undefined ? { format: options.format } : {}),
+                ...(options.includeArchiveBase64 !== undefined
+                  ? { include_archive_base64: options.includeArchiveBase64 }
+                  : {}),
+              }
+            : {};
+      return invokeCheckedRead<ExportSummaryResult>(
+        "export_usage_summary",
+        request,
+        isValidExportSummaryResult,
+        signal,
+      );
+    },
+
+    async getLocalLogStats(signal?: AbortSignal): Promise<LocalLogStats> {
+      return invokeCheckedRead<LocalLogStats>(
+        "get_local_log_stats",
+        undefined,
+        isValidLocalLogStats,
+        signal,
+      );
+    },
+
+    async clearLocalLogs(signal?: AbortSignal): Promise<ClearLocalLogsResult> {
+      return invokeCheckedRead<ClearLocalLogsResult>(
+        "clear_local_logs",
+        undefined,
+        isValidClearLocalLogsResult,
+        signal,
+      );
+    },
+  };
+}
+
+export interface DesktopWindowControls {
+  readonly supported: boolean;
+  minimize(): Promise<void>;
+  toggleMaximize(): Promise<boolean>;
+  isMaximized(): Promise<boolean>;
+  close(): Promise<void>;
+  startDragging(): Promise<void>;
+}
+
+/**
+ * Window chrome controls for frameless Tauri desktop windows (`decorations: false`).
+ * Safely degrades to no-ops in browser standalone mode.
+ */
+export function createDesktopWindowControls(): DesktopWindowControls {
+  const invoker = getTauriInvoker();
+  if (!invoker) {
+    return {
+      supported: false,
+      async minimize() {},
+      async toggleMaximize() {
+        return false;
+      },
+      async isMaximized() {
+        return false;
+      },
+      async close() {},
+      async startDragging() {},
+    };
+  }
+  return {
+    supported: true,
+    async minimize() {
+      await invoker.invoke<void>("window_minimize");
+    },
+    async toggleMaximize() {
+      return invoker.invoke<boolean>("window_toggle_maximize");
+    },
+    async isMaximized() {
+      return invoker.invoke<boolean>("window_is_maximized");
+    },
+    async close() {
+      await invoker.invoke<void>("window_close");
+    },
+    async startDragging() {
+      await invoker.invoke<void>("window_start_dragging");
     },
   };
 }

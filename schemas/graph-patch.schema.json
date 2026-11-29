@@ -29,6 +29,17 @@
       "minItems": 3,
       "maxItems": 3
     },
+    "length_unit": {
+      "type": "string",
+      "enum": [
+        "mm",
+        "m",
+        "in",
+        "um",
+        "cm",
+        "ft"
+      ]
+    },
     "quantity": {
       "oneOf": [
         {
@@ -38,7 +49,7 @@
           "properties": {
             "dimension": { "const": "length" },
             "value": { "type": "number" },
-            "unit": { "enum": ["mm", "m", "in", "um", "cm"] }
+            "unit": { "$ref": "#/$defs/length_unit" }
           }
         },
         {
@@ -121,7 +132,11 @@
         "component",
         "topo_ref",
         "blob_ref",
-        "external_ref"
+        "external_ref",
+        "point3",
+        "frame",
+        "plane",
+        "curve_3d"
       ]
     },
     "node_ref": {
@@ -322,6 +337,11 @@
         "kind": {
           "enum": [
             "sketch_2d",
+            "datum_point",
+            "datum_frame",
+            "datum_plane",
+            "curve_3d",
+            "transform",
             "primitive_box",
             "primitive_cylinder",
             "extrude",
@@ -339,6 +359,9 @@
             "boolean_subtract",
             "boolean_intersect",
             "hole",
+            "sheet_metal_base_flange",
+            "sheet_metal_edge_flange",
+            "sheet_metal_curl",
             "direct_face_edit",
             "surface_boundary",
             "surface_trim",
@@ -634,11 +657,19 @@
       "type": "string",
       "enum": [
         "upsert_parameter",
+        "set_feature_input",
         "remove_parameter",
         "set_design_contract",
+        "create_datum_point",
+        "create_datum_frame",
+        "create_datum_plane",
+        "create_curve_3d",
+        "transform_solid",
         "create_sketch",
         "upsert_sketch_entities",
         "upsert_sketch_constraints",
+        "create_primitive_box",
+        "create_primitive_cylinder",
         "extrude_sketch",
         "revolve_sketch",
         "sweep_profile",
@@ -651,12 +682,18 @@
         "pattern_feature",
         "mirror_feature",
         "boolean_solids",
+        "direct_face_edit",
         "insert_component",
         "add_mate",
         "rename_node",
         "set_node_suppressed",
         "delete_node",
         "reorder_feature",
+        "tag_topology",
+        "add_design_assertion",
+        "create_sheet_metal_base_flange",
+        "add_sheet_metal_flange",
+        "add_sheet_metal_curl",
         "inspect_document_summary",
         "slice_context",
         "query_topology",

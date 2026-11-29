@@ -8,6 +8,9 @@ use cad_ir::{CanonicalGraph, GraphPatch, IrType, IrValue, NodeId, UnitSystem};
 
 use crate::command::DesignContract;
 
+// The crate root re-exports the DTO module but lists legacy inspect functions explicitly.
+pub use crate::inspect::{inspect_document_summary_paged, read_design_contract};
+
 /// Machine-readable recovery hint attached to a node during evaluation.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -109,6 +112,42 @@ pub struct DocumentSummary {
     pub design_contract: Option<DesignContract>,
     #[serde(default)]
     pub node_merkle: BTreeMap<String, String>,
+}
+
+/// Select a page for [`crate::inspect_document_summary_paged`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct InspectSummaryOptions {
+    pub offset: usize,
+    pub limit: usize,
+    pub include_merkle: bool,
+    pub include_execution_order: bool,
+}
+
+impl Default for InspectSummaryOptions {
+    fn default() -> Self {
+        Self {
+            offset: 0,
+            limit: 64,
+            include_merkle: false,
+            include_execution_order: false,
+        }
+    }
+}
+
+/// Bounded summary and its node-page metadata. The summary fields are flattened in JSON.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PagedDocumentSummary {
+    #[serde(flatten)]
+    pub summary: DocumentSummary,
+    pub offset: usize,
+    pub limit: usize,
+    /// Count of all graph nodes, including those not shown in the feature outline.
+    pub total_nodes: usize,
+    /// Whether any paged collection has more entries after this page.
+    pub truncated: bool,
+    /// Offset to request next. May advance past `total_nodes` for parameters or outputs.
+    pub next_offset: Option<usize>,
 }
 
 /// What [`crate::explain_entity`] should describe.

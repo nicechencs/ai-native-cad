@@ -8,6 +8,7 @@
 
 mod error;
 mod http;
+mod prompts;
 mod protocol;
 mod resources;
 mod sanitize;
@@ -22,8 +23,9 @@ pub use http::{
     serve_one_http_connection, validate_http_request,
 };
 pub use sanitize::sanitize_untrusted_label;
-pub use server::McpServer;
+pub use server::{McpServer, McpToolCountsSnapshot, McpToolMetrics, ToolInvocationCount};
 pub use stdio::serve_stdio;
 pub use tools::{
-    estimate_token_budget, export_openai_tool_schemas, token_budget_of_tools_list, tool_definitions,
+    TOOL_NAMES, estimate_token_budget, export_openai_tool_schemas, token_budget_of_tools_list,
+    tool_definitions,
 };

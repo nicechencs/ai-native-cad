@@ -28,14 +28,22 @@ pub struct FaceUse {
     pub is_seam: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct EdgeGeometry {
+    pub start_mm: [f64; 3],
+    pub mid_mm: [f64; 3],
+    pub end_mm: [f64; 3],
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub struct Edge {
     pub curve_kind: CurveKind,
     pub is_degenerate: bool,
     pub face_uses: Vec<FaceUse>,
+    pub geometry: Option<EdgeGeometry>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct ExactTopology {
     pub faces: Vec<SurfaceKind>,
     pub edges: Vec<Edge>,
@@ -53,6 +61,11 @@ struct RawEdge {
     is_degenerate: i32,
     use_offset: u32,
     use_count: u32,
+    has_geometry: i32,
+    _reserved: i32,
+    start_mm: [f64; 3],
+    mid_mm: [f64; 3],
+    end_mm: [f64; 3],
 }
 
 #[derive(Default)]
@@ -175,6 +188,20 @@ pub fn extract_from_handle(raw_handle: u64) -> Result<ExactTopology, KernelError
                 })
             })
             .collect::<Result<_, _>>()?;
+        let has_geometry = flag(edge.has_geometry)?;
+        let geometry = if has_geometry {
+            let finite = |p: &[f64; 3]| p.iter().all(|v| v.is_finite());
+            if !finite(&edge.start_mm) || !finite(&edge.mid_mm) || !finite(&edge.end_mm) {
+                return Err(invalid());
+            }
+            Some(EdgeGeometry {
+                start_mm: edge.start_mm,
+                mid_mm: edge.mid_mm,
+                end_mm: edge.end_mm,
+            })
+        } else {
+            None
+        };
         owned_edges.push(Edge {
             curve_kind: match edge.curve_kind {
                 0 => CurveKind::Line,
@@ -186,6 +213,7 @@ pub fn extract_from_handle(raw_handle: u64) -> Result<ExactTopology, KernelError
             },
             is_degenerate: flag(edge.is_degenerate)?,
             face_uses,
+            geometry,
         });
         next = end;
     }
@@ -196,4 +224,65 @@ pub fn extract_from_handle(raw_handle: u64) -> Result<ExactTopology, KernelError
         faces,
         edges: owned_edges,
     })
+}
+
+pub(crate) fn point_segment_dist(p: [f64; 3], a: [f64; 3], b: [f64; 3]) -> f64 {
+    let ab = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
+    let ap = [p[0] - a[0], p[1] - a[1], p[2] - a[2]];
+    let ab_len_sq = ab[0] * ab[0] + ab[1] * ab[1] + ab[2] * ab[2];
+    let t = if ab_len_sq <= 1e-18 {
+        0.0
+    } else {
+        ((ap[0] * ab[0] + ap[1] * ab[1] + ap[2] * ab[2]) / ab_len_sq).clamp(0.0, 1.0)
+    };
+    let dx = p[0] - (a[0] + t * ab[0]);
+    let dy = p[1] - (a[1] + t * ab[1]);
+    let dz = p[2] - (a[2] + t * ab[2]);
+    (dx * dx + dy * dy + dz * dz).sqrt()
+}
+
+fn point_to_polyline_dist(pt: [f64; 3], polyline: &[f64]) -> f64 {
+    let n = polyline.len() / 3;
+    if n == 0 {
+        return f64::INFINITY;
+    }
+    if n == 1 {
+        let a = [polyline[0], polyline[1], polyline[2]];
+        return point_segment_dist(pt, a, a);
+    }
+    let mut best = f64::INFINITY;
+    for k in 0..(n - 1) {
+        let a = [polyline[k * 3], polyline[k * 3 + 1], polyline[k * 3 + 2]];
+        let b = [
+            polyline[(k + 1) * 3],
+            polyline[(k + 1) * 3 + 1],
+            polyline[(k + 1) * 3 + 2],
+        ];
+        best = best.min(point_segment_dist(pt, a, b));
+    }
+    best
+}
+
+/// Hausdorff-like discrepancy (in mm) between a native edge's 3-sample curve
+/// geometry `(start_mm, mid_mm, end_mm)` and a triangulated preview polyline.
+pub(crate) fn edge_polyline_match_error(geom: &EdgeGeometry, polyline: &[f64]) -> f64 {
+    let n = polyline.len() / 3;
+    if n < 2 {
+        return f64::INFINITY;
+    }
+    let mid_err = point_to_polyline_dist(geom.mid_mm, polyline);
+    let closed_geom = point_segment_dist(geom.start_mm, geom.end_mm, geom.end_mm) <= 1e-4;
+    if closed_geom {
+        return point_to_polyline_dist(geom.start_mm, polyline).max(mid_err);
+    }
+    let p0 = [polyline[0], polyline[1], polyline[2]];
+    let p1 = [
+        polyline[(n - 1) * 3],
+        polyline[(n - 1) * 3 + 1],
+        polyline[(n - 1) * 3 + 2],
+    ];
+    let dist = |u: [f64; 3], v: [f64; 3]| point_segment_dist(u, v, v);
+    let fwd = dist(p0, geom.start_mm).max(dist(p1, geom.end_mm));
+    let rev = dist(p0, geom.end_mm).max(dist(p1, geom.start_mm));
+    fwd.min(rev).max(mid_err)
 }

@@ -20,6 +20,7 @@ use cad_ir::{CanonicalGraph, VerificationReport};
 
 pub use blobs::compute_sha256_hex;
 pub use cache::{CacheStatus, LastKnownGoodCache};
+pub use cad_ir::KernelFingerprint;
 pub use detect::{
     JournalPolicy, SQLITE_APPLICATION_ID, SQLITE_MAGIC, StorageKind, detect_storage_kind,
     is_network_or_unc_path, is_reparse_or_symlink, resolve_journal_mode_for_path,
@@ -28,16 +29,18 @@ pub use drawing::{DrawingDimension, DrawingSheet, DrawingViewKind, DrawingViewSp
 pub use engineering::{
     AppearanceOverride, BomItem, EngineeringMetadata, PmiAnnotation, PmiAnnotationKind, PmiKind,
 };
+/// Metadata-first project access, including verified on-demand blob reads.
 pub use lazy::{LazyProjectReader, ProjectInspectionSummary};
 pub use lifecycle::{PackAndGoReport, VacuumReport, pack_and_go, vacuum_container};
 pub use manifest::{
-    CONTAINER_FORMAT_VERSION, ContainerManifest, KclProjectionPolicy, KernelFingerprint,
+    CONTAINER_FORMAT_VERSION, ContainerManifest, DocumentKind, KclProjectionPolicy,
     SHARDED_ENTRY_GRAPH_PATH,
 };
 pub use sharded::{GraphNodeShard, ShardedGraphHeader, merge_sharded_graph, split_graph_into_shards};
 pub use sqlite::{
     BranchInfo, BranchPurpose, BranchStatus, BundledRefEntry, NodeBrepCacheEntry, OplogActor,
-    OplogEntry, SqliteContainer, apply_patch_in_place,
+    OplogEntry, RedoEntry, SqliteContainer, apply_patch_in_place,
+    apply_patch_in_place_with_expected_seq,
 };
 
 /// A project shared across SQLite and unpacked directory (single-graph or sharded) formats.
@@ -99,6 +102,12 @@ pub enum ContainerError {
     UnknownBranch(String),
     #[error("cannot delete active branch `{0}`")]
     CannotDeleteActiveBranch(String),
+    #[error("revision conflict: expected seq {expected}, actual seq {actual}")]
+    RevisionConflict { expected: u64, actual: u64 },
+    #[error("nothing to undo on branch `{0}`")]
+    NothingToUndo(String),
+    #[error("nothing to redo on branch `{0}`")]
+    NothingToRedo(String),
     #[error(
         "invalid rollback target sequence {target_seq} on branch `{branch}` (head: {head_seq})"
     )]
@@ -128,4 +137,61 @@ pub enum ContainerError {
     Json(#[from] serde_json::Error),
     #[error(transparent)]
     Ir(#[from] cad_ir::IrError),
+}
+
+pub(crate) fn container_error_type(err: &ContainerError) -> &'static str {
+    match err {
+        ContainerError::UnsupportedVersion { .. } => "UnsupportedVersion",
+        ContainerError::UnsupportedFormat(_) => "UnsupportedFormat",
+        ContainerError::UnsafePath(_) => "UnsafePath",
+        ContainerError::MissingEntry(_) => "MissingEntry",
+        ContainerError::MissingBlob(_) => "MissingBlob",
+        ContainerError::BlobHashMismatch { .. } => "BlobHashMismatch",
+        ContainerError::DrawingIdMismatch { .. } => "DrawingIdMismatch",
+        ContainerError::DuplicateBranch(_) => "DuplicateBranch",
+        ContainerError::UnknownBranch(_) => "UnknownBranch",
+        ContainerError::CannotDeleteActiveBranch(_) => "CannotDeleteActiveBranch",
+        ContainerError::RevisionConflict { .. } => "RevisionConflict",
+        ContainerError::NothingToUndo(_) => "NothingToUndo",
+        ContainerError::NothingToRedo(_) => "NothingToRedo",
+        ContainerError::InvalidRollbackTarget { .. } => "InvalidRollbackTarget",
+        ContainerError::ExternalRefCycle(_) => "ExternalRefCycle",
+        ContainerError::ExternalRefHashMismatch { .. } => "ExternalRefHashMismatch",
+        ContainerError::Io(_) => "Io",
+        ContainerError::Sqlite(_) => "Sqlite",
+        ContainerError::Utf8(_) => "Utf8",
+        ContainerError::Json(_) => "Json",
+        ContainerError::Ir(_) => "Ir",
+    }
+}
+
+pub(crate) fn log_container_error(
+    component: &'static str,
+    operation: &'static str,
+    path: &std::path::Path,
+    duration_ms: u64,
+    err: &ContainerError,
+) {
+    let error_type = container_error_type(err);
+    let safe_msg = cad_observe::sanitize_message(&err.to_string());
+    if matches!(err, ContainerError::Io(_) | ContainerError::Sqlite(_)) {
+        cad_observe::tracing::error!(
+            component,
+            operation,
+            code = cad_observe::codes::R016_IO_ERROR,
+            error_type,
+            path = %path.display(),
+            duration_ms,
+            "{safe_msg}"
+        );
+    } else {
+        cad_observe::tracing::error!(
+            component,
+            operation,
+            error_type,
+            path = %path.display(),
+            duration_ms,
+            "{safe_msg}"
+        );
+    }
 }

@@ -1,20 +1,95 @@
 //! Node-level Merkle geometry snapshot cache (`MerkleEvalCache`) with `(merkle_hash, KernelFingerprint)`
-//! lookup, hit/miss telemetry, and persistence bridge to `SqliteContainer::node_brep_cache`.
+//! lookup, hit/miss telemetry, and optional persistent storage.
 
-use std::collections::{BTreeMap, BTreeSet};
-
-use cad_container::{ContainerError, KernelFingerprint, SqliteContainer};
-use cad_ir::{CanonicalGraph, NodeId, compute_node_merkle_hashes};
-use cad_kernel_occt::{
-    BBox3, BRepEdge, BRepFace, ComponentMeta, CsgNode, KernelPayload, Mat4, MateRecord, PmiRecord,
-    SketchPlane, SolidShape,
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fmt,
+    mem::size_of,
+    sync::{
+        Arc, RwLock,
+        atomic::{AtomicUsize, Ordering},
+    },
 };
-use cad_topo::{CandidateEntity, EvolutionRecord, GeometricFingerprint, TopoEntityId, TopoSnapshot};
+
+#[cfg(feature = "container")]
+use cad_container::{ContainerError, SqliteContainer};
+use cad_ir::{CanonicalGraph, IrError, KernelFingerprint, NodeId, compute_node_merkle_hashes};
+use cad_kernel_occt::{
+    BBox3, BRepEdge, BRepFace, ComponentMeta, CsgNode, GeometryKernel, KernelPayload, Mat4,
+    MateRecord, PmiRecord, SketchPlane, SolidShape,
+};
+use cad_topo::{
+    CandidateEntity, EvolutionRecord, GeometricFingerprint, TopoEntityId, TopoSnapshot,
+};
 use serde::{Deserialize, Serialize};
 
-const CACHE_CODEC_VERSION: u32 = 1;
+/// Storage for encoded node snapshots, keyed by Merkle hash and kernel fingerprint.
+pub trait PersistentBrepCache {
+    type Error;
 
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+    fn get_brep_cache_bytes(
+        &self,
+        merkle_hash: &str,
+        kernel: &KernelFingerprint,
+    ) -> Result<Option<Vec<u8>>, Self::Error>;
+
+    /// When `require_output_pin` is true, an unpinned entry does not satisfy the query.
+    fn is_brep_cache_entry_present(
+        &self,
+        merkle_hash: &str,
+        kernel: &KernelFingerprint,
+        require_output_pin: bool,
+    ) -> Result<bool, Self::Error>;
+
+    fn put_brep_cache_bytes(
+        &mut self,
+        merkle_hash: &str,
+        kernel: &KernelFingerprint,
+        bytes: &[u8],
+        is_output_pinned: bool,
+    ) -> Result<(), Self::Error>;
+}
+
+#[cfg(feature = "container")]
+impl PersistentBrepCache for SqliteContainer {
+    type Error = ContainerError;
+
+    fn get_brep_cache_bytes(
+        &self,
+        merkle_hash: &str,
+        kernel: &KernelFingerprint,
+    ) -> Result<Option<Vec<u8>>, Self::Error> {
+        self.get_node_brep_cache(merkle_hash, kernel)
+    }
+
+    fn is_brep_cache_entry_present(
+        &self,
+        merkle_hash: &str,
+        kernel: &KernelFingerprint,
+        require_output_pin: bool,
+    ) -> Result<bool, Self::Error> {
+        Ok(self
+            .get_node_brep_cache_entry(merkle_hash, kernel)?
+            .is_some_and(|entry| entry.is_output_pinned || !require_output_pin))
+    }
+
+    fn put_brep_cache_bytes(
+        &mut self,
+        merkle_hash: &str,
+        kernel: &KernelFingerprint,
+        bytes: &[u8],
+        is_output_pinned: bool,
+    ) -> Result<(), Self::Error> {
+        self.put_node_brep_cache_pinned(merkle_hash, kernel, bytes, is_output_pinned)
+    }
+}
+
+const CACHE_CODEC_VERSION: u32 = 1;
+/// Default upper bound on resident in-memory `(merkle_hash, KernelFingerprint)` snapshots
+/// so persistent `cad-cli daemon` processes remain memory-bounded across edits.
+pub const DEFAULT_MAX_CACHE_ENTRIES: usize = 8192;
+
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
 struct MerkleCacheKey {
     merkle_hash: String,
     kernel_id: String,
@@ -31,62 +106,167 @@ impl MerkleCacheKey {
     }
 }
 
-#[derive(Debug, Clone)]
 struct CachedNodeEntry {
     origin_node_id: String,
-    solid: SolidShape,
+    solid: Arc<SolidShape>,
     topo_snapshot: TopoSnapshot,
+    estimated_bytes: usize,
+}
+
+#[derive(Clone)]
+struct IndexedEntry {
+    last_used: u128,
+    snapshot: Arc<CachedNodeEntry>,
+}
+
+#[derive(Clone, Default)]
+struct CacheState {
+    entries: BTreeMap<Arc<MerkleCacheKey>, IndexedEntry>,
+    // Each resident key has exactly one slot, ordered from oldest to newest.
+    recency: BTreeMap<u128, Arc<MerkleCacheKey>>,
+    access_seq: u128,
+    estimated_bytes: usize,
+}
+
+impl CacheState {
+    fn touch(&mut self, key: &MerkleCacheKey) -> Option<Arc<CachedNodeEntry>> {
+        let entry = self.entries.get_mut(key)?;
+        let stored_key = self
+            .recency
+            .remove(&entry.last_used)
+            .expect("indexed entry");
+        self.access_seq += 1;
+        entry.last_used = self.access_seq;
+        self.recency.insert(entry.last_used, stored_key);
+        Some(Arc::clone(&entry.snapshot))
+    }
+
+    fn remove(&mut self, key: &MerkleCacheKey) {
+        if let Some(entry) = self.entries.remove(key) {
+            self.recency.remove(&entry.last_used);
+            self.estimated_bytes -= entry.snapshot.estimated_bytes;
+        }
+    }
+
+    fn evict_oldest(&mut self) {
+        let (_, key) = self.recency.pop_first().expect("cache exceeds bounds");
+        let entry = self.entries.remove(&key).expect("indexed entry");
+        self.estimated_bytes -= entry.snapshot.estimated_bytes;
+    }
 }
 
 /// Cross-evaluation and cross-branch node-level geometry cache keyed by `(merkle_hash, KernelFingerprint)`.
-#[derive(Debug, Clone, Default)]
 pub struct MerkleEvalCache {
-    entries: BTreeMap<MerkleCacheKey, CachedNodeEntry>,
-    cache_hits: usize,
-    cache_misses: usize,
+    state: RwLock<CacheState>,
+    max_entries: usize,
+    max_bytes: Option<usize>,
+    cache_hits: AtomicUsize,
+    cache_misses: AtomicUsize,
+}
+
+impl Default for MerkleEvalCache {
+    fn default() -> Self {
+        Self::with_capacity(DEFAULT_MAX_CACHE_ENTRIES)
+    }
+}
+
+impl fmt::Debug for MerkleEvalCache {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let (len, estimated_bytes) = {
+            let state = self.state.read().unwrap_or_else(|e| e.into_inner());
+            (state.entries.len(), state.estimated_bytes)
+        };
+        f.debug_struct("MerkleEvalCache")
+            .field("entry_count", &len)
+            .field("max_entries", &self.max_entries)
+            .field("max_bytes", &self.max_bytes)
+            .field("estimated_bytes", &self.max_bytes.map(|_| estimated_bytes))
+            .field("cache_hits", &self.cache_hits())
+            .field("cache_misses", &self.cache_misses())
+            .finish()
+    }
+}
+
+impl Clone for MerkleEvalCache {
+    fn clone(&self) -> Self {
+        let state = self.state.read().unwrap_or_else(|e| e.into_inner()).clone();
+        Self {
+            state: RwLock::new(state),
+            max_entries: self.max_entries,
+            max_bytes: self.max_bytes,
+            cache_hits: AtomicUsize::new(self.cache_hits()),
+            cache_misses: AtomicUsize::new(self.cache_misses()),
+        }
+    }
 }
 
 impl MerkleEvalCache {
-    /// Create an empty node-level Merkle geometry cache.
+    /// Create an empty node-level Merkle geometry cache bounded to [`DEFAULT_MAX_CACHE_ENTRIES`].
     pub fn new() -> Self {
         Self::default()
     }
 
+    /// Create an empty node-level Merkle geometry cache bounded to at most `max_entries` snapshots.
+    pub fn with_capacity(max_entries: usize) -> Self {
+        Self::with_limits(max_entries, None)
+    }
+
+    /// Create a cache bounded by entry count and, optionally, estimated snapshot bytes.
+    /// The estimate counts Rust snapshot data per entry, including shared geometry,
+    /// and excludes cache index overhead and opaque native B-Rep allocations.
+    pub fn with_limits(max_entries: usize, max_bytes: Option<usize>) -> Self {
+        Self {
+            state: RwLock::new(CacheState::default()),
+            max_entries,
+            max_bytes,
+            cache_hits: AtomicUsize::new(0),
+            cache_misses: AtomicUsize::new(0),
+        }
+    }
+
     /// Total number of `(merkle_hash, kernel)` lookups that hit a cached snapshot.
-    pub const fn cache_hits(&self) -> usize {
-        self.cache_hits
+    pub fn cache_hits(&self) -> usize {
+        self.cache_hits.load(Ordering::Relaxed)
     }
 
     /// Total number of `(merkle_hash, kernel)` lookups that missed.
-    pub const fn cache_misses(&self) -> usize {
-        self.cache_misses
+    pub fn cache_misses(&self) -> usize {
+        self.cache_misses.load(Ordering::Relaxed)
     }
 
     /// Reset hit and miss counters without evicting cached geometry.
     pub fn reset_stats(&mut self) {
-        self.cache_hits = 0;
-        self.cache_misses = 0;
+        self.cache_hits.store(0, Ordering::Relaxed);
+        self.cache_misses.store(0, Ordering::Relaxed);
     }
 
-    /// Record an external/in-memory cache hit in telemetry counters.
-    pub(crate) fn record_hit(&mut self) {
-        self.cache_hits += 1;
+    /// Thread-safe external/in-memory cache hit counter update.
+    pub(crate) fn record_hit_shared(&self) {
+        self.cache_hits.fetch_add(1, Ordering::Relaxed);
     }
 
     /// Number of unique `(merkle_hash, kernel)` geometry snapshots currently resident.
     pub fn len(&self) -> usize {
-        self.entries.len()
+        self.state
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .entries
+            .len()
     }
 
     /// Returns true if no cached geometry snapshots are stored.
     pub fn is_empty(&self) -> bool {
-        self.entries.is_empty()
+        self.len() == 0
     }
 
     /// Check whether `(merkle_hash, kernel)` is present without updating hit/miss counters.
     pub fn contains(&self, merkle_hash: &str, kernel: &KernelFingerprint) -> bool {
-        self.entries
-            .contains_key(&MerkleCacheKey::new(merkle_hash, kernel))
+        let key = MerkleCacheKey::new(merkle_hash, kernel);
+        self.state
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .entries
+            .contains_key(&key)
     }
 
     /// Peek a cached `(SolidShape, TopoSnapshot)` adapted for `target_node_id` without mutating stats.
@@ -97,14 +277,59 @@ impl MerkleEvalCache {
         target_node_id: &NodeId,
         preserve_creator: bool,
     ) -> Option<(SolidShape, TopoSnapshot)> {
-        let entry = self.entries.get(&MerkleCacheKey::new(merkle_hash, kernel))?;
+        self.peek_arc(merkle_hash, kernel, target_node_id, preserve_creator)
+            .map(|(solid, topo)| ((*solid).clone(), topo))
+    }
+
+    fn peek_arc(
+        &self,
+        merkle_hash: &str,
+        kernel: &KernelFingerprint,
+        target_node_id: &NodeId,
+        preserve_creator: bool,
+    ) -> Option<(Arc<SolidShape>, TopoSnapshot)> {
+        let key = MerkleCacheKey::new(merkle_hash, kernel);
+        let entry = self
+            .state
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .touch(&key)?;
         let topo = adapt_topo_snapshot(
             &entry.topo_snapshot,
             &entry.origin_node_id,
             &target_node_id.0,
             preserve_creator,
         );
-        Some((entry.solid.clone(), topo))
+        Some((Arc::clone(&entry.solid), topo))
+    }
+
+    /// Look up `(merkle_hash, kernel)` concurrently, updating `cache_hits` or `cache_misses`.
+    pub fn get_shared(
+        &self,
+        merkle_hash: &str,
+        kernel: &KernelFingerprint,
+        target_node_id: &NodeId,
+        preserve_creator: bool,
+    ) -> Option<(SolidShape, TopoSnapshot)> {
+        self.get_arc(merkle_hash, kernel, target_node_id, preserve_creator)
+            .map(|(solid, topo)| ((*solid).clone(), topo))
+    }
+
+    /// Look up shared geometry with topology adapted for `target_node_id`, updating hit/miss stats.
+    pub fn get_arc(
+        &self,
+        merkle_hash: &str,
+        kernel: &KernelFingerprint,
+        target_node_id: &NodeId,
+        preserve_creator: bool,
+    ) -> Option<(Arc<SolidShape>, TopoSnapshot)> {
+        if let Some(found) = self.peek_arc(merkle_hash, kernel, target_node_id, preserve_creator) {
+            self.cache_hits.fetch_add(1, Ordering::Relaxed);
+            Some(found)
+        } else {
+            self.cache_misses.fetch_add(1, Ordering::Relaxed);
+            None
+        }
     }
 
     /// Look up `(merkle_hash, kernel)`, updating `cache_hits` or `cache_misses`.
@@ -115,13 +340,73 @@ impl MerkleEvalCache {
         target_node_id: &NodeId,
         preserve_creator: bool,
     ) -> Option<(SolidShape, TopoSnapshot)> {
-        if let Some(found) = self.peek(merkle_hash, kernel, target_node_id, preserve_creator) {
-            self.cache_hits += 1;
-            Some(found)
-        } else {
-            self.cache_misses += 1;
-            None
+        self.get_shared(merkle_hash, kernel, target_node_id, preserve_creator)
+    }
+
+    /// Insert or update a node snapshot under `(merkle_hash, kernel)` concurrently.
+    pub fn insert_shared(
+        &self,
+        merkle_hash: String,
+        kernel: &KernelFingerprint,
+        origin_node_id: &NodeId,
+        solid: SolidShape,
+        topo_snapshot: TopoSnapshot,
+    ) {
+        self.insert_arc(
+            merkle_hash,
+            kernel,
+            origin_node_id,
+            Arc::new(solid),
+            topo_snapshot,
+        );
+    }
+
+    /// Insert or update a node snapshot while sharing its geometry with the caller.
+    /// A snapshot larger than the byte budget removes any previous value for its key.
+    pub fn insert_arc(
+        &self,
+        merkle_hash: String,
+        kernel: &KernelFingerprint,
+        origin_node_id: &NodeId,
+        solid: Arc<SolidShape>,
+        topo_snapshot: TopoSnapshot,
+    ) {
+        if self.max_entries == 0 {
+            return;
         }
+        let key = MerkleCacheKey::new(&merkle_hash, kernel);
+        let estimated_bytes = self.max_bytes.map_or(0, |_| {
+            estimate_snapshot_bytes(origin_node_id, &solid, &topo_snapshot)
+        });
+        let max_bytes = self.max_bytes.unwrap_or(usize::MAX);
+        let mut state = self.state.write().unwrap_or_else(|e| e.into_inner());
+        state.remove(&key);
+        if estimated_bytes > max_bytes {
+            return;
+        }
+        while state.entries.len() >= self.max_entries
+            || state.estimated_bytes > max_bytes - estimated_bytes
+        {
+            state.evict_oldest();
+        }
+
+        let key = Arc::new(key);
+        state.access_seq += 1;
+        let last_used = state.access_seq;
+        state.estimated_bytes += estimated_bytes;
+        state.recency.insert(last_used, Arc::clone(&key));
+        state.entries.insert(
+            key,
+            IndexedEntry {
+                last_used,
+                snapshot: Arc::new(CachedNodeEntry {
+                    origin_node_id: origin_node_id.0.clone(),
+                    solid,
+                    topo_snapshot,
+                    estimated_bytes,
+                }),
+            },
+        );
     }
 
     /// Insert or update a node snapshot under `(merkle_hash, kernel)`.
@@ -133,15 +418,7 @@ impl MerkleEvalCache {
         solid: SolidShape,
         topo_snapshot: TopoSnapshot,
     ) {
-        let key = MerkleCacheKey::new(&merkle_hash, kernel);
-        self.entries.insert(
-            key,
-            CachedNodeEntry {
-                origin_node_id: origin_node_id.0.clone(),
-                solid,
-                topo_snapshot,
-            },
-        );
+        self.insert_shared(merkle_hash, kernel, origin_node_id, solid, topo_snapshot);
     }
 
     /// Encode a cached node snapshot into deterministic portable bytes suitable for `SqliteContainer::node_brep_cache`.
@@ -151,7 +428,21 @@ impl MerkleEvalCache {
         solid: &SolidShape,
         topo_snapshot: &TopoSnapshot,
     ) -> Result<Option<Vec<u8>>, String> {
-        let Some(wire_solid) = WireSolidShape::from_solid(solid) else {
+        Self::encode_snapshot_bytes_with_kernel(origin_node_id, solid, topo_snapshot, None)
+    }
+
+    /// Encode a snapshot, using `kernel` for an optional native B-Rep payload.
+    pub fn encode_snapshot_bytes_with_kernel(
+        origin_node_id: &str,
+        solid: &SolidShape,
+        topo_snapshot: &TopoSnapshot,
+        kernel: Option<&dyn GeometryKernel>,
+    ) -> Result<Option<Vec<u8>>, String> {
+        let wire_solid = match kernel {
+            Some(kernel) => WireSolidShape::from_solid_with_kernel(solid, kernel)?,
+            None => WireSolidShape::from_solid(solid),
+        };
+        let Some(wire_solid) = wire_solid else {
             return Ok(None);
         };
         let payload = WireCachedNodeSnapshot {
@@ -169,6 +460,14 @@ impl MerkleEvalCache {
     pub fn decode_snapshot_bytes(
         bytes: &[u8],
     ) -> Result<(String, SolidShape, TopoSnapshot), String> {
+        Self::decode_snapshot_bytes_with_kernel(bytes, None)
+    }
+
+    /// Decode a snapshot, using `kernel` to hydrate native B-Rep payloads.
+    pub fn decode_snapshot_bytes_with_kernel(
+        bytes: &[u8],
+        kernel: Option<&dyn GeometryKernel>,
+    ) -> Result<(String, SolidShape, TopoSnapshot), String> {
         let decoded: WireCachedNodeSnapshot =
             serde_json::from_slice(bytes).map_err(|err| err.to_string())?;
         if decoded.codec_version != CACHE_CODEC_VERSION {
@@ -177,40 +476,124 @@ impl MerkleEvalCache {
                 decoded.codec_version, CACHE_CODEC_VERSION
             ));
         }
+        let solid = match kernel {
+            Some(kernel) => decoded.solid.into_solid_with_kernel(kernel)?,
+            None => decoded.solid.into_solid()?,
+        };
         Ok((
             decoded.origin_node_id,
-            decoded.solid.into_solid(),
+            solid,
             decoded.topo_snapshot.into_topo(),
         ))
     }
 
     /// Hydrate matching `(merkle_hash, kernel)` entries for `graph` from `SqliteContainer::node_brep_cache`.
     /// Returns the number of newly loaded node snapshots.
+    #[cfg(feature = "container")]
     pub fn load_from_sqlite(
         &mut self,
         container: &SqliteContainer,
         graph: &CanonicalGraph,
         kernel: &KernelFingerprint,
     ) -> Result<usize, ContainerError> {
-        let hashes = compute_node_merkle_hashes(graph)?;
-        self.load_hashes_from_sqlite(container, &hashes, kernel)
+        self.load_from_persistent_cache(container, graph, kernel)
     }
 
-    pub(crate) fn load_hashes_from_sqlite(
-        &mut self,
-        container: &SqliteContainer,
-        hashes: &BTreeMap<NodeId, String>,
+    /// Persist resident `(merkle_hash, kernel)` entries referenced by `graph` into `SqliteContainer::node_brep_cache`.
+    /// Declared `graph.outputs` are marked `is_output_pinned = true`. Returns the number of written entries.
+    #[cfg(feature = "container")]
+    pub fn flush_to_sqlite(
+        &self,
+        container: &mut SqliteContainer,
+        graph: &CanonicalGraph,
         kernel: &KernelFingerprint,
     ) -> Result<usize, ContainerError> {
+        self.flush_to_persistent_cache(container, graph, kernel)
+    }
+
+    /// Load SQLite snapshots using an explicit codec kernel, including native B-Reps.
+    #[cfg(feature = "container")]
+    pub fn load_from_sqlite_with_kernel(
+        &mut self,
+        container: &SqliteContainer,
+        graph: &CanonicalGraph,
+        fingerprint: &KernelFingerprint,
+        kernel: &dyn GeometryKernel,
+    ) -> Result<usize, ContainerError> {
+        let hashes = compute_node_merkle_hashes(graph)?;
+        self.load_hashes_from_persistent_cache_with_kernel(
+            container,
+            &hashes,
+            fingerprint,
+            Some(kernel),
+        )
+    }
+
+    /// Persist SQLite snapshots using an explicit codec kernel, including native B-Reps.
+    #[cfg(feature = "container")]
+    pub fn flush_to_sqlite_with_kernel(
+        &self,
+        container: &mut SqliteContainer,
+        graph: &CanonicalGraph,
+        fingerprint: &KernelFingerprint,
+        kernel: &dyn GeometryKernel,
+    ) -> Result<usize, ContainerError> {
+        let hashes = compute_node_merkle_hashes(graph)?;
+        let pinned_outputs = graph.outputs.iter().collect();
+        self.flush_hashes_to_persistent_cache_with_kernel(
+            container,
+            &hashes,
+            &pinned_outputs,
+            fingerprint,
+            Some(kernel),
+        )
+    }
+
+    /// Hydrate matching `(merkle_hash, kernel)` entries for `graph` from persistent storage.
+    /// Returns the number of newly loaded node snapshots.
+    pub fn load_from_persistent_cache<S: PersistentBrepCache + ?Sized>(
+        &mut self,
+        storage: &S,
+        graph: &CanonicalGraph,
+        kernel: &KernelFingerprint,
+    ) -> Result<usize, S::Error>
+    where
+        S::Error: From<IrError>,
+    {
+        let hashes = compute_node_merkle_hashes(graph)?;
+        self.load_hashes_from_persistent_cache(storage, &hashes, kernel)
+    }
+
+    pub fn load_hashes_from_persistent_cache<S: PersistentBrepCache + ?Sized>(
+        &mut self,
+        storage: &S,
+        hashes: &BTreeMap<NodeId, String>,
+        kernel: &KernelFingerprint,
+    ) -> Result<usize, S::Error> {
+        self.load_hashes_from_persistent_cache_with_kernel(
+            storage,
+            hashes,
+            kernel,
+            builtin_cache_codec(kernel),
+        )
+    }
+
+    fn load_hashes_from_persistent_cache_with_kernel<S: PersistentBrepCache + ?Sized>(
+        &mut self,
+        storage: &S,
+        hashes: &BTreeMap<NodeId, String>,
+        kernel: &KernelFingerprint,
+        codec: Option<&dyn GeometryKernel>,
+    ) -> Result<usize, S::Error> {
         let mut loaded = 0_usize;
         let mut seen_hashes = BTreeSet::new();
         for merkle_hash in hashes.values() {
             if !seen_hashes.insert(merkle_hash.as_str()) || self.contains(merkle_hash, kernel) {
                 continue;
             }
-            if let Some(bytes) = container.get_node_brep_cache(merkle_hash, kernel)?
+            if let Some(bytes) = storage.get_brep_cache_bytes(merkle_hash, kernel)?
                 && let Ok((origin_node_id, solid, topo_snapshot)) =
-                    Self::decode_snapshot_bytes(&bytes)
+                    Self::decode_snapshot_bytes_with_kernel(&bytes, codec)
             {
                 self.insert(
                     merkle_hash.clone(),
@@ -225,49 +608,185 @@ impl MerkleEvalCache {
         Ok(loaded)
     }
 
-    /// Persist resident `(merkle_hash, kernel)` entries referenced by `graph` into `SqliteContainer::node_brep_cache`.
+    /// Persist resident `(merkle_hash, kernel)` entries referenced by `graph` into persistent storage.
     /// Declared `graph.outputs` are marked `is_output_pinned = true`. Returns the number of written entries.
-    pub fn flush_to_sqlite(
+    pub fn flush_to_persistent_cache<S: PersistentBrepCache + ?Sized>(
         &self,
-        container: &mut SqliteContainer,
+        storage: &mut S,
         graph: &CanonicalGraph,
         kernel: &KernelFingerprint,
-    ) -> Result<usize, ContainerError> {
+    ) -> Result<usize, S::Error>
+    where
+        S::Error: From<IrError>,
+    {
         let hashes = compute_node_merkle_hashes(graph)?;
         let pinned_outputs: BTreeSet<&NodeId> = graph.outputs.iter().collect();
-        self.flush_hashes_to_sqlite(container, &hashes, &pinned_outputs, kernel)
+        self.flush_hashes_to_persistent_cache(storage, &hashes, &pinned_outputs, kernel)
     }
 
-    pub(crate) fn flush_hashes_to_sqlite(
+    pub fn flush_hashes_to_persistent_cache<S: PersistentBrepCache + ?Sized>(
         &self,
-        container: &mut SqliteContainer,
+        storage: &mut S,
         hashes: &BTreeMap<NodeId, String>,
         pinned_outputs: &BTreeSet<&NodeId>,
         kernel: &KernelFingerprint,
-    ) -> Result<usize, ContainerError> {
+    ) -> Result<usize, S::Error> {
+        self.flush_hashes_to_persistent_cache_with_kernel(
+            storage,
+            hashes,
+            pinned_outputs,
+            kernel,
+            builtin_cache_codec(kernel),
+        )
+    }
+
+    fn flush_hashes_to_persistent_cache_with_kernel<S: PersistentBrepCache + ?Sized>(
+        &self,
+        storage: &mut S,
+        hashes: &BTreeMap<NodeId, String>,
+        pinned_outputs: &BTreeSet<&NodeId>,
+        kernel: &KernelFingerprint,
+        codec: Option<&dyn GeometryKernel>,
+    ) -> Result<usize, S::Error> {
+        let snapshots = {
+            let state = self.state.read().unwrap_or_else(|e| e.into_inner());
+            hashes
+                .iter()
+                .filter_map(|(node_id, merkle_hash)| {
+                    let key = MerkleCacheKey::new(merkle_hash, kernel);
+                    let entry = state.entries.get(&key)?;
+                    Some((node_id, merkle_hash, Arc::clone(&entry.snapshot)))
+                })
+                .collect::<Vec<_>>()
+        };
         let mut written = 0_usize;
-        for (node_id, merkle_hash) in hashes {
-            let key = MerkleCacheKey::new(merkle_hash, kernel);
-            let Some(entry) = self.entries.get(&key) else {
-                continue;
-            };
+        for (node_id, merkle_hash, entry) in snapshots {
             let is_pinned = pinned_outputs.contains(node_id);
-            let already_cached = container
-                .get_node_brep_cache_entry(merkle_hash, kernel)?
-                .is_some_and(|existing| existing.is_output_pinned || !is_pinned);
-            if already_cached {
+            if storage.is_brep_cache_entry_present(merkle_hash, kernel, is_pinned)? {
                 continue;
             }
-            if let Ok(Some(bytes)) = Self::encode_snapshot_bytes(
+            if let Ok(Some(bytes)) = Self::encode_snapshot_bytes_with_kernel(
                 &entry.origin_node_id,
                 &entry.solid,
                 &entry.topo_snapshot,
+                codec,
             ) {
-                container.put_node_brep_cache_pinned(merkle_hash, kernel, &bytes, is_pinned)?;
+                storage.put_brep_cache_bytes(merkle_hash, kernel, &bytes, is_pinned)?;
                 written += 1;
             }
         }
         Ok(written)
+    }
+}
+
+// The existing evaluator persistence path only passes a fingerprint. Built-in
+// OCCT evaluations can resolve their codec here without changing that API.
+fn builtin_cache_codec(_fingerprint: &KernelFingerprint) -> Option<&'static dyn GeometryKernel> {
+    #[cfg(feature = "occt-ffi")]
+    {
+        static OCCT: cad_kernel_occt::OcctKernel = cad_kernel_occt::OcctKernel;
+        if _fingerprint.kernel_id == OCCT.backend_name() {
+            return Some(&OCCT);
+        }
+    }
+    None
+}
+
+fn estimate_snapshot_bytes(origin: &NodeId, solid: &SolidShape, topo: &TopoSnapshot) -> usize {
+    let mut bytes = size_of::<CachedNodeEntry>() + size_of::<SolidShape>();
+    bytes += origin.0.len() + solid.part_name.capacity() + csg_heap_bytes(&solid.csg);
+
+    bytes += vec_bytes(&solid.faces);
+    for face in &solid.faces {
+        bytes += face.face_id.capacity()
+            + face.component_id.as_ref().map_or(0, String::capacity)
+            + vec_bytes(&face.vertices)
+            + vec_bytes(&face.normals)
+            + vec_bytes(&face.indices)
+            + vec_bytes(&face.outer_loop)
+            + face.top_loop.as_ref().map_or(0, vec_bytes)
+            + vec_bytes(&face.inner_loops)
+            + face.inner_loops.iter().map(vec_bytes).sum::<usize>()
+            + strings_bytes(&face.provenance_tags);
+    }
+
+    bytes += vec_bytes(&solid.edges);
+    for edge in &solid.edges {
+        bytes += edge.edge_id.capacity()
+            + edge.component_id.as_ref().map_or(0, String::capacity)
+            + vec_bytes(&edge.polyline)
+            + strings_bytes(&edge.provenance_tags);
+    }
+
+    bytes += vec_bytes(&solid.pmi);
+    for pmi in &solid.pmi {
+        bytes += pmi.kind.capacity()
+            + pmi.label.capacity()
+            + pmi.datum.as_ref().map_or(0, String::capacity)
+            + strings_bytes(&pmi.target_tags);
+    }
+
+    bytes += vec_bytes(&solid.components);
+    for component in &solid.components {
+        bytes += component.component_id.capacity() + component.part_name.capacity();
+    }
+
+    bytes += vec_bytes(&solid.mates);
+    for mate in &solid.mates {
+        bytes += mate.kind.capacity()
+            + mate.component_a.capacity()
+            + mate.component_b.capacity()
+            + mate.message.capacity();
+    }
+
+    bytes += vec_bytes(&topo.candidates);
+    for candidate in &topo.candidates {
+        bytes += candidate.entity_id.0.capacity()
+            + candidate.creator_node_id.capacity()
+            + candidate.local_output_slot.capacity()
+            + vec_bytes(&candidate.fingerprint.adjacent_signature)
+            + strings_bytes(&candidate.provenance_tags)
+            + vec_bytes(&candidate.evolution_chain);
+        for record in &candidate.evolution_chain {
+            bytes +=
+                record.step_node_id.capacity() + record.note.as_ref().map_or(0, String::capacity);
+        }
+    }
+    bytes
+}
+
+fn vec_bytes<T>(vec: &Vec<T>) -> usize {
+    vec.capacity() * size_of::<T>()
+}
+
+fn strings_bytes(strings: &Vec<String>) -> usize {
+    vec_bytes(strings) + strings.iter().map(String::capacity).sum::<usize>()
+}
+
+fn csg_heap_bytes(node: &CsgNode) -> usize {
+    match node {
+        CsgNode::Prism { polygon_2d, .. } | CsgNode::Revolve { polygon_2d, .. } => {
+            vec_bytes(polygon_2d)
+        }
+        CsgNode::Union(children) => {
+            vec_bytes(children) + children.iter().map(csg_heap_bytes).sum::<usize>()
+        }
+        CsgNode::Subtract { base, tools } => {
+            size_of::<CsgNode>()
+                + csg_heap_bytes(base)
+                + vec_bytes(tools)
+                + tools.iter().map(csg_heap_bytes).sum::<usize>()
+        }
+        CsgNode::Transform { child, .. } | CsgNode::Reflect { child, .. } => {
+            size_of::<CsgNode>() + csg_heap_bytes(child)
+        }
+        CsgNode::Mesh { triangles, .. } => vec_bytes(triangles),
+        CsgNode::Occt { triangles, .. } => std::mem::size_of_val(triangles.as_ref()),
+        CsgNode::Empty
+        | CsgNode::Box { .. }
+        | CsgNode::ChamferedBox { .. }
+        | CsgNode::Cylinder { .. }
+        | CsgNode::Counterbore { .. } => 0,
     }
 }
 
@@ -313,13 +832,15 @@ struct WireCachedNodeSnapshot {
 enum WirePayloadKind {
     Analytic,
     TriMesh,
+    OcctBin { brep_bin: Vec<u8> },
 }
 
 #[derive(Serialize, Deserialize)]
 struct WireSolidShape {
     payload: WirePayloadKind,
     part_name: String,
-    csg: WireCsgNode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    csg: Option<WireCsgNode>,
     faces: Vec<BRepFace>,
     edges: Vec<BRepEdge>,
     pmi: Vec<PmiRecord>,
@@ -336,7 +857,29 @@ impl WireSolidShape {
             KernelPayload::Occt(_) => return None,
         };
         let csg = WireCsgNode::from_csg(&solid.csg)?;
-        Some(Self {
+        Some(Self::with_payload(solid, payload, Some(csg)))
+    }
+
+    fn from_solid_with_kernel(
+        solid: &SolidShape,
+        kernel: &dyn GeometryKernel,
+    ) -> Result<Option<Self>, String> {
+        if !matches!(solid.payload, KernelPayload::Occt(_)) {
+            return Ok(Self::from_solid(solid));
+        }
+        let bytes = kernel
+            .serialize_solid_brep_bin(solid)
+            .map_err(|err| err.to_string())?;
+        Ok(bytes
+            .map(|brep_bin| Self::with_payload(solid, WirePayloadKind::OcctBin { brep_bin }, None)))
+    }
+
+    fn with_payload(
+        solid: &SolidShape,
+        payload: WirePayloadKind,
+        csg: Option<WireCsgNode>,
+    ) -> Self {
+        Self {
             payload,
             part_name: solid.part_name.clone(),
             csg,
@@ -346,24 +889,50 @@ impl WireSolidShape {
             exact_brep: solid.exact_brep,
             components: solid.components.clone(),
             mates: solid.mates.clone(),
-        })
+        }
     }
 
-    fn into_solid(self) -> SolidShape {
-        SolidShape {
-            payload: match self.payload {
-                WirePayloadKind::Analytic => KernelPayload::Analytic,
-                WirePayloadKind::TriMesh => KernelPayload::TriMesh,
-            },
+    fn into_solid(self) -> Result<SolidShape, String> {
+        self.decode(None)
+    }
+
+    fn into_solid_with_kernel(self, kernel: &dyn GeometryKernel) -> Result<SolidShape, String> {
+        self.decode(Some(kernel))
+    }
+
+    fn decode(self, kernel: Option<&dyn GeometryKernel>) -> Result<SolidShape, String> {
+        let (payload, csg) = match self.payload {
+            WirePayloadKind::OcctBin { brep_bin } => {
+                let kernel = kernel.ok_or("native B-Rep cache entry requires a kernel")?;
+                let solid = kernel
+                    .deserialize_solid_brep_bin(&brep_bin, &self.part_name)
+                    .map_err(|err| err.to_string())?
+                    .ok_or("kernel does not support native B-Rep cache entries")?;
+                (solid.payload, solid.csg)
+            }
+            kind => {
+                let payload = match kind {
+                    WirePayloadKind::Analytic => KernelPayload::Analytic,
+                    WirePayloadKind::TriMesh => KernelPayload::TriMesh,
+                    WirePayloadKind::OcctBin { .. } => unreachable!(),
+                };
+                (
+                    payload,
+                    self.csg.ok_or("missing cached CSG geometry")?.into_csg(),
+                )
+            }
+        };
+        Ok(SolidShape {
+            payload,
             part_name: self.part_name,
-            csg: self.csg.into_csg(),
+            csg,
             faces: self.faces,
             edges: self.edges,
             pmi: self.pmi,
             exact_brep: self.exact_brep,
             components: self.components,
             mates: self.mates,
-        }
+        })
     }
 }
 
@@ -488,12 +1057,18 @@ impl WireCsgNode {
                 axis: *axis,
                 angle_deg: *angle_deg,
             },
-            CsgNode::Union(items) => {
-                Self::Union(items.iter().map(Self::from_csg).collect::<Option<Vec<_>>>()?)
-            }
+            CsgNode::Union(items) => Self::Union(
+                items
+                    .iter()
+                    .map(Self::from_csg)
+                    .collect::<Option<Vec<_>>>()?,
+            ),
             CsgNode::Subtract { base, tools } => Self::Subtract {
                 base: Box::new(Self::from_csg(base)?),
-                tools: tools.iter().map(Self::from_csg).collect::<Option<Vec<_>>>()?,
+                tools: tools
+                    .iter()
+                    .map(Self::from_csg)
+                    .collect::<Option<Vec<_>>>()?,
             },
             CsgNode::Transform { child, fwd, inv } => Self::Transform {
                 child: Box::new(Self::from_csg(child)?),
@@ -576,9 +1151,7 @@ impl WireCsgNode {
                 axis,
                 angle_deg,
             },
-            Self::Union(items) => {
-                CsgNode::Union(items.into_iter().map(Self::into_csg).collect())
-            }
+            Self::Union(items) => CsgNode::Union(items.into_iter().map(Self::into_csg).collect()),
             Self::Subtract { base, tools } => CsgNode::Subtract {
                 base: Box::new(base.into_csg()),
                 tools: tools.into_iter().map(Self::into_csg).collect(),

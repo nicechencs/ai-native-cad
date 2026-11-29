@@ -7,6 +7,7 @@ pub mod aag;
 mod occt;
 pub mod recognize;
 pub mod reconstruct;
+pub mod sketch_profile;
 
 pub use aag::{
     AagEdge, AagFace, AagSurfaceKind, AttributedAdjacencyGraph, CylinderAttributes, EdgeConvexity,
@@ -22,6 +23,7 @@ pub use reconstruct::{
     VerificationMethod, decompile_solid, decompile_solid_with_recognizer,
     reconstruct_canonical_graph, save_decompiled_project, verify_decompilation,
 };
+pub use sketch_profile::{CircularRim, PlanarRim, RecoveredSketchProfile, recover_sketch_profile};
 
 /// A zero-based face index in one graph. It is not a persistent reference
 /// across topology-changing operations, export/import, or healing.

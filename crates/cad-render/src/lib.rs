@@ -1,20 +1,25 @@
-use cad_kernel_occt::{BBox3, CheckReport, SolidShape};
+use cad_kernel_occt::{BBox3, CheckReport, GeometryKernel, SolidShape};
 use std::fmt::Write;
 
 pub mod associative_drawing;
+mod bvh;
 mod camera;
 mod compact_scene;
 mod drawing;
+pub mod drawing_sheet;
 mod dxf;
 #[cfg(feature = "wgpu-renderer")]
 mod gpu;
 mod hlr;
 mod picking;
+pub mod sheet_metal_dxf;
+pub mod tpms_raymarch;
 
 pub use associative_drawing::{
     DimensionStatus, LabelBox, PlacedDimension, ResolvedDimension, ResolvedDrawingSheet,
     render_associative_sheet_svg, resolve_drawing_sheet, resolve_label_overlaps,
 };
+pub use bvh::PrototypeBvh;
 pub use cad_scene_mesh::{
     EditHandle, FaceMesh, HoleOffsetHandle, SceneMeshPayload, TopoEdge, build_scene_mesh,
 };
@@ -25,15 +30,35 @@ pub use compact_scene::{
     CMS2_ENVELOPE_MAGIC, CadEdgeSegment, CadVertex, CompactScene, EdgeRecord, FaceRecord,
     PartPrototype, SceneInstance, decode_cms2_envelope, encode_cms2_envelope,
 };
-pub use drawing::{DrawingOptions, render_drawing_svg, try_render_drawing_svg};
-pub use dxf::{render_dxf, render_dxf_view};
+pub use drawing::{
+    DrawingOptions, DrawingSvgMetadata, DrawingSvgOutput, render_drawing_svg,
+    try_render_drawing_svg, try_render_drawing_svg_with_kernel,
+    try_render_drawing_svg_with_metadata,
+};
+pub use drawing_sheet::{
+    DrawingBundle, render_drawing_bundle_with_kernel, render_gbt_sheet_dxf_with_kernel,
+    render_gbt_sheet_pdf_with_kernel, render_gbt_sheet_svg_with_kernel,
+};
+pub use dxf::{
+    DxfExportMetadata, DxfExportOutput, DxfProjectionKind, render_dxf, render_dxf_view,
+    render_dxf_view_with_kernel, render_dxf_view_with_metadata, render_dxf_with_metadata,
+};
 #[cfg(feature = "wgpu-renderer")]
 pub use gpu::{
-    ClipPlane, RenderEngine, RenderImage, RenderOptions, RenderedFrame, SemanticEntry,
+    ClipPlane, CustomRenderContext, CustomRenderPass, RenderEngine, RenderImage, RenderOptions,
+    RenderedFrame, SemanticEntry,
 };
 pub use picking::{
-    PickHit, PickRay, PickTargetMode, RenderPassOptions, SectionPlane, pick_pixel,
+    PickHit, PickRay, PickTargetMode, RenderPassOptions, ScenePicker, SectionPlane, pick_pixel,
     pick_pixel_with_options, pixel_ray, project_world_point_to_pixel,
+    project_world_point_to_pixel_with_options,
+};
+pub use sheet_metal_dxf::render_flat_pattern_dxf;
+#[cfg(feature = "wgpu-renderer")]
+pub use tpms_raymarch::GpuTpmsRaymarcher;
+pub use tpms_raymarch::{
+    TpmsClipPlane, TpmsRenderDomain, TpmsRenderSpec, TpmsRgbaImage, WGSL_TPMS_RAYMARCH_SHADER,
+    render_tpms_cpu_raymarch,
 };
 
 #[derive(Debug, Clone)]
@@ -100,10 +125,29 @@ pub fn try_render_views_svg(
     shape: &SolidShape,
     check: &CheckReport,
 ) -> Result<RenderedViews, String> {
-    let render = |view| {
-        Ok::<_, String>(match hlr::project(shape, view)? {
+    try_render_views_svg_with_kernel(&*cad_kernel_occt::default_brep_kernel(), shape, check)
+}
+
+/// Renders engineering views using the supplied kernel's HLR projections.
+/// Views without an HLR projection use the shaded preview renderer.
+pub fn try_render_views_svg_with_kernel(
+    kernel: &dyn GeometryKernel,
+    shape: &SolidShape,
+    check: &CheckReport,
+) -> Result<RenderedViews, String> {
+    let render = |view: ViewKind| {
+        Ok::<_, String>(match hlr::project_with_kernel(kernel, shape, view)? {
             Some(projection) => render_hlr_view(shape, check, view, &projection),
-            None => render_single_view(shape, check, view),
+            None => {
+                cad_observe::tracing::warn!(
+                    component = "cad-render",
+                    operation = "hlr_projection",
+                    error_type = "HlrMeshFallback",
+                    "exact HLR unavailable for {}; falling back to shaded mesh preview",
+                    view.title()
+                );
+                render_single_view(shape, check, view)
+            }
         })
     };
     Ok(RenderedViews {
@@ -338,7 +382,7 @@ fn bbox_corners(bb: BBox3) -> [[f64; 3]; 8] {
     ]
 }
 
-/// Reserved `wgpu` hybrid Raymarching + B-Rep viewport interface for Phase 1/2 desktop & WASM hosts.
+/// Reserved `wgpu` hybrid Raymarching + B-Rep viewport interface for desktop & WASM hosts.
 pub trait WgpuViewportPipeline {
     fn upload_scene_mesh(&mut self, payload: &SceneMeshPayload);
     fn resize(&mut self, width: u32, height: u32);

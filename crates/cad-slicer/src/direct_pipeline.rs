@@ -5,8 +5,6 @@
 //! directly to [`crate::slice_field`] -> [`crate::verify_stack_contours`] ->
 //! [`crate::export_cli_ascii`] & [`crate::export_sli_binary`].
 
-use std::f64::consts::TAU;
-
 use crate::{
     SliceConfig, SliceField, SliceStack, SlicerError, StackVerificationReport, TpmsVariant,
     export_cli_ascii, export_sli_binary, slice_field, verify_stack_contours,
@@ -217,29 +215,7 @@ pub fn slice_hybrid_tpms_to_stack(
 }
 
 fn eval_tpms_sheet(kind: TpmsVariant, point: [f64; 3], period_mm: f64, wall_thickness_mm: f64) -> f64 {
-    let [(sx, cx), (sy, cy), (sz, cz)] =
-        point.map(|p| (((p % period_mm) / period_mm) * TAU).sin_cos());
-    let (value, [dx, dy, dz]) = match kind {
-        TpmsVariant::Gyroid => (
-            sx * cy + sy * cz + sz * cx,
-            [cx * cy - sz * sx, cy * cz - sx * sy, cz * cx - sy * sz],
-        ),
-        TpmsVariant::SchwarzP => (cx + cy + cz, [-sx, -sy, -sz]),
-        TpmsVariant::Diamond => {
-            let a = [sy * sz + cy * cz, sz * sx + cz * cx, sx * sy + cx * cy];
-            let b = [sy * cz + cy * sz, sz * cx + cz * sx, sx * cy + cx * sy];
-            (
-                sx * a[0] + cx * b[0],
-                [
-                    cx * a[0] - sx * b[0],
-                    cy * a[1] - sy * b[1],
-                    cz * a[2] - sz * b[2],
-                ],
-            )
-        }
-    };
-    let gradient = (dx * dx + dy * dy + dz * dz).sqrt().max(1e-6);
-    (value.abs() / gradient / TAU) * period_mm - 0.5 * wall_thickness_mm
+    crate::gpu_slicer::eval_tpms_sheet_anisotropic(kind, point, [period_mm; 3], wall_thickness_mm)
 }
 
 fn box_sdf(p: [f64; 3], center_mm: [f64; 3], half_extents_mm: [f64; 3]) -> f64 {

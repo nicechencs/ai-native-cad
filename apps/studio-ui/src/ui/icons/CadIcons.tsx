@@ -26,6 +26,7 @@ export type CadIconName =
   | "assembly"
   | "assetImport"
   | "export"
+  | "save"
   | "measureCircle"
   | "measureFace"
   | "shieldCheck"
@@ -74,6 +75,11 @@ export type CadIconName =
   | "sketch"
   | "extrude"
   | "revolve"
+  | "sweep"
+  | "loft"
+  | "datumPoint"
+  | "datumFrame"
+  | "transformSolid"
   | "shell"
   | "draft"
   | "pattern"
@@ -90,7 +96,11 @@ export type CadIconName =
   | "boxPrimitive"
   | "cylinderPrimitive"
   | "plus"
-  | "assertGate";
+  | "assertGate"
+  | "windowMinimize"
+  | "windowMaximize"
+  | "windowRestore"
+  | "typeFont";
 
 export interface CadIconProps extends Omit<SVGProps<SVGSVGElement>, "name"> {
   readonly name: CadIconName;
@@ -272,6 +282,14 @@ function renderIconPaths(name: CadIconName) {
         <>
           <path d="M10 12.5V3.5M6.8 6.7L10 3.5L13.2 6.7" />
           <path d="M3.5 13.5V15.5a1.5 1.5 0 0 0 1.5 1.5h10a1.5 1.5 0 0 0 1.5-1.5v-2" />
+        </>
+      );
+    case "save":
+      return (
+        <>
+          <path d="M4.5 3.5H13.5L16.5 6.5V15.5a1 1 0 0 1-1 1h-11a1 1 0 0 1-1-1v-11a1 1 0 0 1 1-1Z" />
+          <path d="M7 3.5V7.5H12.5V3.5" />
+          <rect x="6.8" y="11" width="6.4" height="5.5" rx="0.5" />
         </>
       );
     case "measureCircle":
@@ -553,7 +571,7 @@ function renderIconPaths(name: CadIconName) {
       return (
         <>
           <polygon points="10,3 16.5,6.8 16.5,13.2 10,17 3.5,13.2 3.5,6.8" opacity="0.3" />
-          <path d="M10 3L16.5 6.8M10 10.2V17" strokeWidth={2.2} />
+          <path d="M10 3L16.5 6.8M10 10.2V17" strokeWidth={1.6} />
           <circle cx="10" cy="3" r="1.2" fill="currentColor" stroke="none" />
           <circle cx="16.5" cy="6.8" r="1.2" fill="currentColor" stroke="none" />
         </>
@@ -627,6 +645,16 @@ function renderIconPaths(name: CadIconName) {
           <path d="M10 6.5H15V13.5H10" opacity="0.7" />
         </>
       );
+    case "sweep":
+      return <><ellipse cx="5.5" cy="14" rx="2.5" ry="3.5" /><path d="M5.5 10.5C9 10.5 8 5 13 5h3M5.5 17.5c7 0 5-8.5 9.5-8.5h1M13.5 2.5 16 5l-2.5 2.5" /></>;
+    case "loft":
+      return <><ellipse cx="10" cy="5" rx="3" ry="1.7" /><ellipse cx="10" cy="15" rx="6.5" ry="2.5" /><path d="M7 5c0 5-3.5 6-3.5 10M13 5c0 5 3.5 6 3.5 10" /></>;
+    case "datumPoint":
+      return <><path d="M10 3v3m0 8v3M3 10h3m8 0h3" /><circle cx="10" cy="10" r="2" fill="currentColor" stroke="none" /></>;
+    case "datumFrame":
+      return <path d="M9 4v9m0 0h8m-8 0-5 4M7 6l2-2 2 2m4 5 2 2-2 2M4.5 14.5 4 17h2.5" />;
+    case "transformSolid":
+      return <><path d="M3.5 11 8 8.5l4.5 2.5v5L8 18.5 3.5 16Zm0 0L8 13.5l4.5-2.5M8 13.5v5" /><path d="M11 7l5-4m-4 0h4v4" /></>;
     case "shell":
       return (
         <>
@@ -717,7 +745,7 @@ function renderIconPaths(name: CadIconName) {
         <>
           <rect x="5.5" y="3" width="9" height="14" rx="4.5" />
           <path d="M10 3V8.2M5.5 8.2H14.5" />
-          <path d="M10 5.2V7.2" strokeWidth={2} />
+          <path d="M10 5.2V7.2" strokeWidth={1.6} />
         </>
       );
     case "fileMenu":
@@ -748,6 +776,23 @@ function renderIconPaths(name: CadIconName) {
         <>
           <rect x="3.5" y="3.5" width="13" height="13" rx="2" />
           <path d="M6.8 10.2L9 12.4L13.5 7.6" />
+        </>
+      );
+    case "windowMinimize":
+      return <path d="M5 10.5H15" />;
+    case "windowMaximize":
+      return <rect x="5" y="5" width="10" height="10" rx="1" />;
+    case "windowRestore":
+      return (
+        <>
+          <rect x="4.5" y="6.8" width="8.5" height="8.5" rx="0.8" />
+          <path d="M7.5 6.8V4.8h8v8h-2" />
+        </>
+      );
+    case "typeFont":
+      return (
+        <>
+          <path d="M4.5 5.5H15.5M10 5.5V15.5M7.5 15.5H12.5" />
         </>
       );
   }

@@ -20,7 +20,7 @@
         "minWidth": 1200,
         "minHeight": 720,
         "resizable": true,
-        "decorations": true
+        "decorations": false
       }
     ],
     "security": {

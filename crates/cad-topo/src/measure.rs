@@ -4,6 +4,9 @@
 //! a point on the plane. Coaxiality treats it as a point on the axis. The kernel
 //! adapter is responsible for storing those points that way.
 
+use std::f64::consts::PI;
+
+use cad_math::tolerance::{TOPO_CENTROID_TOLERANCE_MM, TOPO_NORMAL_ANGLE_TOLERANCE_DEG};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -40,8 +43,8 @@ pub struct MeasurementOptions {
 impl Default for MeasurementOptions {
     fn default() -> Self {
         Self {
-            angle_tol_deg: 1.0,
-            coaxial_radial_tol_mm: 1.0e-3,
+            angle_tol_deg: TOPO_NORMAL_ANGLE_TOLERANCE_DEG,
+            coaxial_radial_tol_mm: TOPO_CENTROID_TOLERANCE_MM,
         }
     }
 }
@@ -66,7 +69,9 @@ pub struct MeasurementResult {
     pub unsigned_distance_mm: Option<f64>,
     /// Undirected axis angle in degrees, from 0 to 90. Set for coaxiality.
     pub angular_deviation_deg: Option<f64>,
-    /// Shortest distance between the two axes, in millimetres.
+    /// Radial offset in millimetres. Within the angular tolerance this is the maximum
+    /// distance from either feature's axis segment to the other axis. Beyond the angular
+    /// tolerance this is the shortest distance between the supporting axes.
     pub radial_offset_mm: Option<f64>,
     pub is_coaxial: Option<bool>,
     pub notes: Vec<String>,
@@ -270,14 +275,27 @@ fn coaxiality(
                 entity_id: left.entity_id.0.clone(),
             }
         })?;
-    let radial = tidy(axis_separation(
-        left_axis.centroid,
-        left_axis.direction,
-        right_axis.centroid,
-        right_axis.direction,
-    ));
-    let is_coaxial = angular <= options.angle_tol_deg + 1.0e-9
-        && radial <= options.coaxial_radial_tol_mm + 1.0e-9;
+    let within_angle_tolerance = angular <= options.angle_tol_deg + 1.0e-9;
+    let (radial, radial_note) = if within_angle_tolerance {
+        let left_half_length = entity_axis_half_length(left, left_axis.direction);
+        let right_half_length = entity_axis_half_length(right, right_axis.direction);
+        let radial = max_axis_endpoint_distance(&left_axis, left_half_length, &right_axis).max(
+            max_axis_endpoint_distance(&right_axis, right_half_length, &left_axis),
+        );
+        let note = if left_half_length > 0.0 || right_half_length > 0.0 {
+            "radial offset is the maximum endpoint-to-axis distance in either direction using the available finite axial extent"
+        } else {
+            "radial offset is the maximum distance from either centroid to the other axis"
+        };
+        (radial, note)
+    } else {
+        (
+            axis_separation(&left_axis, &right_axis),
+            "radial offset is the shortest distance between the supporting axes when the angular tolerance is exceeded",
+        )
+    };
+    let radial = tidy(radial);
+    let is_coaxial = within_angle_tolerance && radial <= options.coaxial_radial_tol_mm + 1.0e-9;
     Ok(MeasurementResult {
         kind: MeasurementKind::Coaxiality,
         left_entity_id: left.entity_id.clone(),
@@ -292,7 +310,7 @@ fn coaxiality(
         is_coaxial: Some(is_coaxial),
         notes: vec![
             "axis direction sign is ignored".to_owned(),
-            "radial offset is the shortest distance between the two axes".to_owned(),
+            radial_note.to_owned(),
             "centroids are treated as points on those axes".to_owned(),
         ],
     })
@@ -399,19 +417,46 @@ fn finite_centroid(entity: &CandidateEntity) -> Result<[f64; 3], MeasurementErro
     Ok(centroid)
 }
 
-/// Shortest distance between two parametric axes.
-fn axis_separation(
-    origin_left: [f64; 3],
-    direction_left: [f64; 3],
-    origin_right: [f64; 3],
-    direction_right: [f64; 3],
-) -> f64 {
-    let delta = sub(origin_right, origin_left);
-    let crossed = cross(direction_left, direction_right);
-    let crossed_length = vector_norm(crossed);
-    if crossed_length <= 1.0e-12 {
-        vector_norm(cross(delta, direction_left))
+fn axis_separation(left: &Axis, right: &Axis) -> f64 {
+    let delta = sub(right.centroid, left.centroid);
+    let axis_cross = cross(left.direction, right.direction);
+    let cross_length = vector_norm(axis_cross);
+    if cross_length <= 1.0e-12 {
+        vector_norm(cross(delta, left.direction))
     } else {
-        dot(delta, crossed).abs() / crossed_length
+        dot(delta, axis_cross).abs() / cross_length
     }
+}
+
+fn entity_axis_half_length(candidate: &CandidateEntity, _axis_dir: [f64; 3]) -> f64 {
+    let fingerprint = &candidate.fingerprint;
+    let area = fingerprint.area_or_length_mm;
+    let Some(radius) = fingerprint.radius_mm else {
+        return 0.0;
+    };
+    if fingerprint.entity_kind == EntityKind::Face
+        && fingerprint.surface_class == Some(SurfaceClass::Cylinder)
+        && area.is_finite()
+        && area > 0.0
+        && radius.is_finite()
+        && radius > 0.0
+    {
+        // A full cylinder's lateral area is its circumference times its axial length.
+        let half_length = (area / (4.0 * PI)) / radius;
+        if half_length.is_finite() {
+            return half_length;
+        }
+    }
+    0.0
+}
+
+fn max_axis_endpoint_distance(feature: &Axis, half_length: f64, datum: &Axis) -> f64 {
+    // Distance to a line is convex, so only the two endpoints can set the maximum.
+    // Apply the cross product before adding the axial shift to keep small offsets
+    // when a centroid or half-length is large.
+    let center_offset = cross(sub(feature.centroid, datum.centroid), datum.direction);
+    let axial_offset = cross(feature.direction, datum.direction).map(|c| c * half_length);
+    let start = sub(center_offset, axial_offset);
+    let end = std::array::from_fn(|i| center_offset[i] + axial_offset[i]);
+    vector_norm(start).max(vector_norm(end))
 }

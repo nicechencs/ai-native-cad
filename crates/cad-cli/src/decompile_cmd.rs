@@ -5,9 +5,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use cad_decompiler::{
-    DecompileOptions, DecompileReport, DecompileStatus, decompile_solid, save_decompiled_project,
-};
+use cad_decompiler::{DecompileOptions, DecompileReport, DecompileStatus, decompile_solid};
 use cad_evaluator::{FsAssetResolver, ImportOptions, evaluate_import_with_kernel};
 use cad_hir::{Diagnostic, Severity};
 use cad_kcl_bridge::EvalEngineMode;
@@ -34,6 +32,9 @@ pub(crate) struct DecompileArgs {
     /// Maximum allowed relative symmetric volume error for PASS (default: 0.001 = 0.1%)
     #[arg(long, default_value_t = 1e-3)]
     max_rel_error: f64,
+    /// Preserve a reference mesh and recovered tools when full reconstruction is unavailable
+    #[arg(long, alias = "allow-hybrid-fallback")]
+    hybrid: bool,
     /// Emit structured JSON output
     #[arg(long)]
     json: bool,
@@ -208,6 +209,7 @@ pub(crate) fn run(args: DecompileArgs, kernel: &dyn GeometryKernel) -> ExitCode 
 
     let options = DecompileOptions {
         max_relative_volume_error: args.max_rel_error,
+        allow_hybrid_fallback: args.hybrid,
         ..Default::default()
     };
     let decompiled = match decompile_solid(&solid, kernel, &options) {
@@ -249,12 +251,7 @@ pub(crate) fn run(args: DecompileArgs, kernel: &dyn GeometryKernel) -> ExitCode 
 
     let mut out_project_str = None;
     if let Some(project_path) = &args.out_project {
-        if let Err(err) = save_decompiled_project(
-            project_path,
-            &decompiled.graph,
-            &decompiled.kcl_source,
-            kernel.backend_name(),
-        ) {
+        if let Err(err) = decompiled.save_project(project_path, kernel.backend_name()) {
             let out = DecompileCliOutput {
                 status: "error",
                 input: input_display,

@@ -1,12 +1,14 @@
 import {
   RADIAL_MENU_SLOTS,
   type RadialDirection,
+  type RadialMenuSlot,
 } from "../../core/viewport/navigationPreset.ts";
 import { CadIcon, type CadIconName } from "../../ui/icons/CadIcons.tsx";
 
 export interface RadialMenuProps {
   readonly origin: { readonly x: number; readonly y: number } | null;
   readonly activeDirection: RadialDirection | null;
+  readonly slots?: readonly RadialMenuSlot[];
 }
 
 const RING_RADIUS = 78;
@@ -15,10 +17,10 @@ const RING_RADIUS = 78;
  * Siemens NX style 8-way Radial Gesture Menu (Swish Menu).
  * Appears around the cursor when holding Right Mouse Button and dragging outward.
  */
-export function RadialMenu({ origin, activeDirection }: RadialMenuProps) {
+export function RadialMenu({ origin, activeDirection, slots = RADIAL_MENU_SLOTS }: RadialMenuProps) {
   if (!origin) return null;
 
-  const activeSlot = RADIAL_MENU_SLOTS.find((slot) => slot.direction === activeDirection) ?? null;
+  const activeSlot = slots.find((slot) => slot.direction === activeDirection) ?? null;
 
   return (
     <div
@@ -30,7 +32,7 @@ export function RadialMenu({ origin, activeDirection }: RadialMenuProps) {
       <div className="nx-radial-center">
         <span>{activeSlot ? activeSlot.label : "划动选择"}</span>
       </div>
-      {RADIAL_MENU_SLOTS.map((slot) => {
+      {slots.map((slot) => {
         const rad = (slot.angleDeg * Math.PI) / 180;
         const offsetX = Math.cos(rad) * RING_RADIUS;
         const offsetY = Math.sin(rad) * RING_RADIUS;

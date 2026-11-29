@@ -6,11 +6,14 @@ license.workspace = true
 description = "Stateful CAD document runtime: sessions, optimistic concurrency, undo/redo, and branch preview."
 
 [features]
+default = ["wgpu-compute", "wgpu-renderer"]
 occt-ffi = ["cad-kernel-occt/occt-ffi", "cad-evaluator/occt-ffi"]
 wgpu-compute = ["cad-gpu-compute/wgpu-compute"]
+wgpu-renderer = ["cad-render/wgpu-renderer"]
 
 [dependencies]
 cad-api.workspace = true
+cad-cadpack.workspace = true
 cad-container.workspace = true
 cad-evaluator.workspace = true
 cad-gpu-compute.workspace = true
@@ -18,14 +21,19 @@ cad-ir.workspace = true
 cad-kcl-bridge.workspace = true
 cad-kernel-occt.workspace = true
 cad-mesh-io.workspace = true
+cad-observe.workspace = true
 cad-render.workspace = true
 cad-scene-mesh.workspace = true
 cad-stdlib.workspace = true
+cad-syntax.workspace = true
 cad-topo.workspace = true
 getrandom = "0.4"
 serde.workspace = true
 serde_json.workspace = true
+sha2 = "0.10"
 thiserror.workspace = true
 
 [dev-dependencies]
-cad-syntax.workspace = true
+cad-assembly-solver.workspace = true
+cad-observe = { workspace = true, features = ["sink"] }
+tracing-subscriber.workspace = true

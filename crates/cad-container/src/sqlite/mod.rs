@@ -4,7 +4,7 @@
 use std::{
     fs, io,
     path::{Path, PathBuf},
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Instant, SystemTime, UNIX_EPOCH},
 };
 
 use cad_ir::validate_graph;
@@ -26,21 +26,23 @@ mod project_io;
 mod schema;
 mod types;
 
-pub use patch::apply_patch_in_place;
+pub use patch::{apply_patch_in_place, apply_patch_in_place_with_expected_seq};
 pub use types::{
     BranchInfo, BranchPurpose, BranchStatus, BundledRefEntry, NodeBrepCacheEntry, OplogActor,
-    OplogEntry,
+    OplogEntry, RedoEntry,
 };
 
 pub(crate) use blobs::{read_raw_blob_by_sha256, stream_blob_by_sha256};
 pub(crate) use cache::{load_whole_graph_cache_from_conn, load_whole_graph_cache_metadata_from_conn};
 pub(crate) use project_io::{
     load_branch_graph_from_conn, load_drawings_from_conn, load_engineering_from_conn,
-    load_verification_report_from_conn, read_meta_row,
+    load_verification_report_from_conn, read_meta_row, redo_stack_table_exists,
 };
 
 use project_io::populate_initial_project;
-use schema::{SCHEMA_DDL, SQLITE_USER_VERSION, configure_journal_pragmas};
+use schema::{
+    SCHEMA_DDL, SQLITE_USER_VERSION, configure_journal_pragmas, open_connection_with_journal_policy,
+};
 
 /// High-performance single-file SQLite `.aicad` container engine.
 pub struct SqliteContainer {
@@ -64,6 +66,30 @@ impl SqliteContainer {
     }
 
     pub(crate) fn create_with_policy_at(
+        path: &Path,
+        project: &AicadProject,
+        policy: JournalPolicy,
+        now_ms: i64,
+    ) -> Result<Self, ContainerError> {
+        let started = Instant::now();
+        let res = Self::create_with_policy_at_inner(path, project, policy, now_ms);
+        let duration_ms = started.elapsed().as_millis() as u64;
+        match &res {
+            Ok(_) => cad_observe::tracing::info!(
+                component = "cad-container.sqlite",
+                operation = "create",
+                path = %path.display(),
+                duration_ms,
+                "created sqlite container"
+            ),
+            Err(err) => {
+                crate::log_container_error("cad-container.sqlite", "create", path, duration_ms, err)
+            }
+        }
+        res
+    }
+
+    fn create_with_policy_at_inner(
         path: &Path,
         project: &AicadProject,
         policy: JournalPolicy,
@@ -138,14 +164,31 @@ impl SqliteContainer {
 
     /// Open an existing SQLite `.aicad` container with an explicit `JournalPolicy`.
     pub fn open_with_policy(path: &Path, policy: JournalPolicy) -> Result<Self, ContainerError> {
+        let started = Instant::now();
+        let res = Self::open_with_policy_inner(path, policy);
+        let duration_ms = started.elapsed().as_millis() as u64;
+        match &res {
+            Ok(_) => cad_observe::tracing::info!(
+                component = "cad-container.sqlite",
+                operation = "open",
+                path = %path.display(),
+                duration_ms,
+                "opened sqlite container"
+            ),
+            Err(err) => {
+                crate::log_container_error("cad-container.sqlite", "open", path, duration_ms, err)
+            }
+        }
+        res
+    }
+
+    fn open_with_policy_inner(path: &Path, policy: JournalPolicy) -> Result<Self, ContainerError> {
         let meta = fs::symlink_metadata(path)?;
         if is_reparse_or_symlink(&meta) || !meta.is_file() {
             return Err(ContainerError::UnsafePath(path.display().to_string()));
         }
 
-        let conn = Connection::open(path)?;
-        conn.execute_batch("PRAGMA foreign_keys = ON;")?;
-        configure_journal_pragmas(&conn, path, policy)?;
+        let conn = open_connection_with_journal_policy(path, policy)?;
 
         let app_id: i32 = conn.query_row("PRAGMA application_id;", [], |row| row.get(0))?;
         if app_id != SQLITE_APPLICATION_ID {

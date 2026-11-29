@@ -7,6 +7,13 @@ param(
     [switch]$CliOnly,
     [switch]$WithOcct,
     [switch]$WithoutOcct,
+    [switch]$WithPython,
+    [switch]$WithoutPython,
+    [string]$PythonRuntimeDir = "",
+    [string]$PythonDepsDir = "",
+    [string]$PythonWheelhouse = "",
+    [switch]$SkipPythonDeps,
+    [switch]$RequirePythonDeps,
     [switch]$NoZip,
     [switch]$DryRun
 )
@@ -19,6 +26,12 @@ if ($Version -notmatch '^[0-9]+\.[0-9]+\.[0-9]+(?:[-+][0-9A-Za-z.-]+)*$') {
 }
 if ($WithOcct -and $WithoutOcct) {
     throw "Pass only one of -WithOcct or -WithoutOcct."
+}
+if ($WithPython -and $WithoutPython) {
+    throw "Pass only one of -WithPython or -WithoutPython."
+}
+if ($SkipPythonDeps -and $RequirePythonDeps) {
+    throw "Pass only one of -SkipPythonDeps or -RequirePythonDeps."
 }
 # Release bundles include the OCCT bridge and runtime DLLs unless -WithoutOcct is set.
 if (-not $WithoutOcct) {
@@ -52,6 +65,143 @@ function Get-PackageSha256 {
     } finally {
         $Stream.Dispose()
         $Algorithm.Dispose()
+    }
+}
+
+function Copy-FilteredTree {
+    param(
+        [string]$SourceDir,
+        [string]$DestDir,
+        [string[]]$ExcludeNames = @("__pycache__", ".DS_Store", "*.pyc", "*.pyo")
+    )
+
+    [System.IO.Directory]::CreateDirectory($DestDir) | Out-Null
+    foreach ($Item in (Get-ChildItem -LiteralPath $SourceDir -Force)) {
+        $Excluded = $false
+        foreach ($Pattern in $ExcludeNames) {
+            if ($Item.Name -like $Pattern) {
+                $Excluded = $true
+                break
+            }
+        }
+        if ($Excluded) {
+            continue
+        }
+        $TargetPath = Join-Path $DestDir $Item.Name
+        if ($Item.PSIsContainer) {
+            Copy-FilteredTree -SourceDir $Item.FullName -DestDir $TargetPath -ExcludeNames $ExcludeNames
+        } else {
+            Copy-Item -LiteralPath $Item.FullName -Destination $TargetPath -Force
+        }
+    }
+}
+
+function Resolve-CleanEnvPath {
+    param([string]$RawPath, [string]$BaseRoot)
+
+    $Cleaned = $RawPath.Trim()
+    if ($Cleaned.StartsWith("\\?\UNC\")) {
+        $Cleaned = "\\" + $Cleaned.Substring(8)
+    } elseif ($Cleaned.StartsWith("\\?\")) {
+        $Cleaned = $Cleaned.Substring(4)
+    }
+    if ([System.IO.Path]::IsPathRooted($Cleaned)) {
+        return $Cleaned
+    }
+    return (Join-Path $BaseRoot $Cleaned)
+}
+
+function Resolve-CargoArtifactPath {
+    param(
+        [string]$BinaryName,
+        [string]$DefaultRelative,
+        [string]$ProfileName,
+        [bool]$UseOcct,
+        [string]$BaseRoot
+    )
+
+    $Candidates = @()
+    if ($env:CARGO_TARGET_DIR -and $env:CARGO_TARGET_DIR.Trim()) {
+        $TargetBase = Resolve-CleanEnvPath -RawPath $env:CARGO_TARGET_DIR -BaseRoot $BaseRoot
+        if ($UseOcct) {
+            $Candidates += (Join-Path (Join-Path (Join-Path $TargetBase "occt-ffi") $ProfileName) $BinaryName)
+        }
+        $Candidates += (Join-Path (Join-Path $TargetBase $ProfileName) $BinaryName)
+    }
+    $DefaultPath = Join-Path $BaseRoot $DefaultRelative
+    if ($UseOcct) {
+        $Candidates += (Join-Path (Join-Path (Join-Path (Join-Path $BaseRoot "target") "occt-ffi") $ProfileName) $BinaryName)
+    }
+    $Candidates += $DefaultPath
+    foreach ($Candidate in $Candidates) {
+        if (Test-Path -LiteralPath $Candidate -PathType Leaf) {
+            return $Candidate
+        }
+    }
+    return $Candidates[0]
+}
+
+function Test-HasPdfDeps {
+    param([string]$SiteDir)
+
+    $HasFitz = (Test-Path -LiteralPath (Join-Path $SiteDir "fitz") -PathType Container) -or
+               (Test-Path -LiteralPath (Join-Path $SiteDir "fitz.py") -PathType Leaf)
+    $HasPil = (Test-Path -LiteralPath (Join-Path $SiteDir "PIL") -PathType Container)
+    return ($HasFitz -and $HasPil)
+}
+
+function Get-PdfRequirements {
+    param([string]$BaseRoot)
+
+    $PyProject = Join-Path $BaseRoot "services/cad-agent/pyproject.toml"
+    if (Test-Path -LiteralPath $PyProject -PathType Leaf) {
+        $Raw = Get-Content -Raw -LiteralPath $PyProject -Encoding UTF8
+        if ($Raw -match '(?ms)^\s*pdf\s*=\s*\[(.*?)\]') {
+            $Block = $Matches[1]
+            $Parsed = @()
+            foreach ($Match in [regex]::Matches($Block, '"([^"]+)"|''([^'']+)''')) {
+                $Item = if ($Match.Groups[1].Success) { $Match.Groups[1].Value } else { $Match.Groups[2].Value }
+                if ($Item.Trim()) {
+                    $Parsed += $Item.Trim()
+                }
+            }
+            if ($Parsed.Count -gt 0) {
+                return $Parsed
+            }
+        }
+    }
+    return @("pymupdf>=1.24.0", "pillow>=10.0.0")
+}
+
+function Find-HostPipPython {
+    foreach ($Cmd in @("python", "python3")) {
+        $Found = Get-Command $Cmd -ErrorAction SilentlyContinue
+        if ($Found) {
+            $ProbeOut = & $Found.Source -m pip --version 2>&1
+            if ($LASTEXITCODE -eq 0) {
+                return $Found.Source
+            }
+        }
+    }
+    throw "No Python interpreter with pip available to stage [pdf] dependencies."
+}
+
+$ResolvedPythonDir = $null
+$DefaultPythonDir = Join-Path $RepoRoot "runtime/python-standalone/windows-x64"
+if (-not $WithoutPython) {
+    if ($PythonRuntimeDir) {
+        $CandidatePythonDir = $PythonRuntimeDir
+        if (-not [System.IO.Path]::IsPathRooted($CandidatePythonDir)) {
+            $CandidatePythonDir = Join-Path $RepoRoot $CandidatePythonDir
+        }
+        if (-not $DryRun -and -not (Test-Path -LiteralPath (Join-Path $CandidatePythonDir "python.exe") -PathType Leaf)) {
+            throw "Standalone Python runtime (python.exe) not found under $CandidatePythonDir."
+        }
+        $ResolvedPythonDir = $CandidatePythonDir
+    } elseif (Test-Path -LiteralPath (Join-Path $DefaultPythonDir "python.exe") -PathType Leaf) {
+        $ResolvedPythonDir = $DefaultPythonDir
+    } elseif ($WithPython -and -not $DryRun) {
+        throw "Standalone Python runtime not found under $DefaultPythonDir. Run scripts/fetch-python-standalone.py --platform windows-x64 or pass -PythonRuntimeDir."
     }
 }
 
@@ -97,6 +247,17 @@ if ($DryRun) {
     if ($WithOcct) {
         $Steps += "Stage available occt_bridge.dll, cpp/occt-prebuilt/Library/bin/*.dll, and cpp/occt-prebuilt/*.dll"
     }
+    if ((Test-Path -LiteralPath (Join-Path $RepoRoot "docs/public") -PathType Container) -or (Test-Path -LiteralPath (Join-Path $RepoRoot "docs") -PathType Container)) {
+        $Steps += "Stage docs/ into $BundlePath\docs"
+    }
+    $Steps += "Stage packages/python-sdk/src/aicad into $BundlePath\packages\python-sdk\src\aicad"
+    $Steps += "Stage schemas/materials.json into $BundlePath\schemas\materials.json"
+    if (Test-Path -LiteralPath (Join-Path $RepoRoot "skills/aicad-engineering") -PathType Container) {
+        $Steps += "Stage skills/aicad-engineering/ into $BundlePath\skills\aicad-engineering"
+    }
+    if (-not $WithoutPython -and ($WithPython -or $ResolvedPythonDir)) {
+        $Steps += "Stage standalone Python runtime into $BundlePath\python"
+    }
     $Steps += "Write start-web-workbench.cmd, README-PORTABLE.txt, BUILD-MANIFEST.json and SHA256SUMS.txt"
     if ($ArchivePath) {
         $Steps += "Compress-Archive -Force to $ArchivePath"
@@ -111,6 +272,7 @@ if ($DryRun) {
         bundle = $BundlePath
         archive = $ArchivePath
         binaries = @($BinarySources | ForEach-Object { Split-Path -Leaf $_ })
+        bundledPython = (-not $WithoutPython -and [bool]($WithPython -or $ResolvedPythonDir))
         steps = $Steps
     } | ConvertTo-Json -Depth 4
     return
@@ -158,6 +320,13 @@ try {
         }
     }
 
+    $ResolvedBinarySources = @()
+    $ResolvedBinarySources += (Resolve-CargoArtifactPath -BinaryName "cad-cli.exe" -DefaultRelative "target/$Profile/cad-cli.exe" -ProfileName $Profile -UseOcct ([bool]$WithOcct) -BaseRoot $RepoRoot)
+    if (-not $CliOnly) {
+        $ResolvedBinarySources += (Resolve-CargoArtifactPath -BinaryName "ai-native-cad-desktop.exe" -DefaultRelative "apps/desktop/src-tauri/target/$Profile/ai-native-cad-desktop.exe" -ProfileName $Profile -UseOcct ([bool]$WithOcct) -BaseRoot $RepoRoot)
+    }
+    $BinarySources = $ResolvedBinarySources
+
     foreach ($Source in $BinarySources) {
         if (-not (Test-Path -LiteralPath $Source -PathType Leaf)) {
             throw "Missing binary: $Source. Build the selected profile before using -SkipBuild."
@@ -165,10 +334,33 @@ try {
     }
 
     if ($WithOcct) {
-        $OcctPrefixDir = "cpp/occt-prebuilt"
-        $OcctBinDir = "cpp/occt-prebuilt/Library/bin"
-        $BridgeDirs = @(
-            $env:OCCT_BRIDGE_LIB_DIR
+        $OcctRuntimeDirs = @()
+        if ($env:OCCT_RUNTIME_BIN_DIR -and $env:OCCT_RUNTIME_BIN_DIR.Trim()) {
+            $OcctRuntimeDirs += (Resolve-CleanEnvPath -RawPath $env:OCCT_RUNTIME_BIN_DIR -BaseRoot $RepoRoot)
+        }
+        if ($env:OCCT_ROOT -and $env:OCCT_ROOT.Trim()) {
+            $OcctRootResolved = Resolve-CleanEnvPath -RawPath $env:OCCT_ROOT -BaseRoot $RepoRoot
+            $OcctRuntimeDirs += @(
+                (Join-Path $OcctRootResolved "Library/bin"),
+                (Join-Path $OcctRootResolved "bin"),
+                $OcctRootResolved
+            )
+        }
+        if ($OcctRuntimeDirs.Count -eq 0) {
+            $OcctRuntimeDirs = @("cpp/occt-prebuilt/Library/bin", "cpp/occt-prebuilt")
+        }
+        $UniqueRuntimeDirs = @()
+        $SeenRuntimeDirs = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+        foreach ($DirItem in $OcctRuntimeDirs) {
+            if ($SeenRuntimeDirs.Add($DirItem)) {
+                $UniqueRuntimeDirs += $DirItem
+            }
+        }
+        $BridgeDirs = @()
+        if ($env:OCCT_BRIDGE_LIB_DIR -and $env:OCCT_BRIDGE_LIB_DIR.Trim()) {
+            $BridgeDirs += (Resolve-CleanEnvPath -RawPath $env:OCCT_BRIDGE_LIB_DIR -BaseRoot $RepoRoot)
+        }
+        $BridgeDirs += @(
             "build/occt-bridge/$Profile"
             "build/occt-bridge/Release"
             "build/occt-bridge/RelWithDebInfo"
@@ -183,8 +375,7 @@ try {
             "cpp/occt-bridge/build/MinSizeRel"
             "cpp/occt-bridge/build/Debug"
             "cpp/occt-bridge/build"
-            $OcctBinDir
-        )
+        ) + $UniqueRuntimeDirs
         $StagedNames = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
         foreach ($ExistingSource in $BinarySources) {
             [void]$StagedNames.Add((Split-Path -Leaf $ExistingSource))
@@ -200,7 +391,7 @@ try {
             }
         }
         # Conda-forge packages on Windows place OCCT DLLs in Library/bin and transitive DLLs (e.g. zlib.dll) in the prefix root.
-        foreach ($RuntimeDir in @($OcctBinDir, $OcctPrefixDir)) {
+        foreach ($RuntimeDir in $UniqueRuntimeDirs) {
             if (Test-Path -LiteralPath $RuntimeDir -PathType Container) {
                 $RuntimeDlls = @(Get-ChildItem -LiteralPath $RuntimeDir -Filter "*.dll" -File |
                     Sort-Object -Property Name)
@@ -229,7 +420,7 @@ try {
             $Name -like "*.dll" -and $Name -ne "occt_bridge.dll"
         })
         if ($RuntimeDllsStaged.Count -lt 1) {
-            throw "No OCCT runtime DLLs found under cpp/occt-prebuilt."
+            throw "No OCCT runtime DLLs found under $($UniqueRuntimeDirs -join ', ')."
         }
     }
 
@@ -265,6 +456,132 @@ try {
             throw "Failed to stage cad_agent.cli into the portable bundle."
         }
 
+        $SdkInit = Join-Path $RepoRoot "packages/python-sdk/src/aicad/__init__.py"
+        if (-not (Test-Path -LiteralPath $SdkInit -PathType Leaf)) {
+            throw "aicad SDK package not found at $SdkInit"
+        }
+        $SdkDest = Join-Path $StageDir "packages/python-sdk/src/aicad"
+        Copy-FilteredTree -SourceDir (Join-Path $RepoRoot "packages/python-sdk/src/aicad") -DestDir $SdkDest -ExcludeNames @("__pycache__", ".DS_Store", "*.pyc", "*.pyo", ".pytest_cache")
+        $SdkPyProject = Join-Path $RepoRoot "packages/python-sdk/pyproject.toml"
+        if (Test-Path -LiteralPath $SdkPyProject -PathType Leaf) {
+            Copy-Item -LiteralPath $SdkPyProject -Destination (Join-Path $StageDir "packages/python-sdk/pyproject.toml") -Force
+        }
+
+        $MaterialsSrc = Join-Path $RepoRoot "schemas/materials.json"
+        if (-not (Test-Path -LiteralPath $MaterialsSrc -PathType Leaf)) {
+            throw "Materials catalog not found at $MaterialsSrc"
+        }
+        $SchemasDestDir = Join-Path $StageDir "schemas"
+        [System.IO.Directory]::CreateDirectory($SchemasDestDir) | Out-Null
+        Copy-Item -LiteralPath $MaterialsSrc -Destination (Join-Path $SchemasDestDir "materials.json") -Force
+
+        $PublicDocsDir = Join-Path $RepoRoot "docs/public"
+        $FallbackDocsDir = Join-Path $RepoRoot "docs"
+        if (Test-Path -LiteralPath $PublicDocsDir -PathType Container) {
+            Copy-FilteredTree -SourceDir $PublicDocsDir -DestDir (Join-Path $StageDir "docs") -ExcludeNames @("internal", "qa", "__pycache__", ".DS_Store", "*.pyc", "*.pyo")
+        } elseif (Test-Path -LiteralPath $FallbackDocsDir -PathType Container) {
+            Copy-FilteredTree -SourceDir $FallbackDocsDir -DestDir (Join-Path $StageDir "docs") -ExcludeNames @("internal", "qa", "__pycache__", ".DS_Store", "*.pyc", "*.pyo")
+        }
+
+        $SkillsDir = Join-Path $RepoRoot "skills/aicad-engineering"
+        if (Test-Path -LiteralPath $SkillsDir -PathType Container) {
+            Copy-FilteredTree -SourceDir $SkillsDir -DestDir (Join-Path $StageDir "skills/aicad-engineering") -ExcludeNames @("__pycache__", ".DS_Store", "*.pyc", "*.pyo")
+        }
+
+        $ResolvedDepsDir = $null
+        if ($PythonDepsDir -and $PythonDepsDir.Trim()) {
+            $ResolvedDepsDir = Resolve-CleanEnvPath -RawPath $PythonDepsDir -BaseRoot $RepoRoot
+        } elseif ($env:CAD_PYTHON_DEPS_DIR -and $env:CAD_PYTHON_DEPS_DIR.Trim()) {
+            $ResolvedDepsDir = Resolve-CleanEnvPath -RawPath $env:CAD_PYTHON_DEPS_DIR -BaseRoot $RepoRoot
+        }
+
+        $ResolvedWheelhouse = $null
+        if ($PythonWheelhouse -and $PythonWheelhouse.Trim()) {
+            $ResolvedWheelhouse = Resolve-CleanEnvPath -RawPath $PythonWheelhouse -BaseRoot $RepoRoot
+        } elseif ($env:CAD_PYTHON_WHEELHOUSE -and $env:CAD_PYTHON_WHEELHOUSE.Trim()) {
+            $ResolvedWheelhouse = Resolve-CleanEnvPath -RawPath $env:CAD_PYTHON_WHEELHOUSE -BaseRoot $RepoRoot
+        } else {
+            $DefaultWheelhouse = Join-Path $RepoRoot "runtime/python-wheelhouse"
+            if ((Test-Path -LiteralPath $DefaultWheelhouse -PathType Container) -and
+                @(Get-ChildItem -LiteralPath $DefaultWheelhouse -Filter "*.whl" -File).Count -gt 0) {
+                $ResolvedWheelhouse = $DefaultWheelhouse
+            }
+        }
+
+        $TargetSiteDir = $null
+        $PyVer = "3.12"
+        $IsRunnablePython = $false
+        if ($ResolvedPythonDir) {
+            $PythonDest = Join-Path $StageDir "python"
+            Copy-FilteredTree -SourceDir $ResolvedPythonDir -DestDir $PythonDest -ExcludeNames @("__pycache__", ".DS_Store", "*.pyc", "*.pyo", ".pytest_cache")
+            $BundledPyExe = Join-Path $PythonDest "python.exe"
+            if (-not (Test-Path -LiteralPath $BundledPyExe -PathType Leaf)) {
+                throw "Failed to stage python/python.exe into the portable bundle."
+            }
+            if ((Get-Item -LiteralPath $BundledPyExe).Length -ge 4096) {
+                try {
+                    $VerOutput = (& $BundledPyExe -c "import sys; print(f'{sys.version_info[0]}.{sys.version_info[1]}')" 2>$null | Out-String).Trim()
+                    if ($LASTEXITCODE -eq 0 -and $VerOutput -match '^\d+\.\d+$') {
+                        $PyVer = $VerOutput
+                        $IsRunnablePython = $true
+                    }
+                } catch {
+                    $IsRunnablePython = $false
+                }
+            }
+            $TargetSiteDir = Join-Path $PythonDest "Lib/site-packages"
+            [System.IO.Directory]::CreateDirectory($TargetSiteDir) | Out-Null
+            $Utf8NoBom = New-Object System.Text.UTF8Encoding $false
+            [System.IO.File]::WriteAllLines(
+                (Join-Path $TargetSiteDir "aicad_bundle.pth"),
+                [string[]]@("../../../services/cad-agent/src", "../../../packages/python-sdk/src"),
+                $Utf8NoBom
+            )
+        } elseif (-not $SkipPythonDeps -and ($ResolvedDepsDir -or $ResolvedWheelhouse -or $RequirePythonDeps)) {
+            $TargetSiteDir = Join-Path $StageDir "python-deps"
+        }
+
+        if ($TargetSiteDir -and -not $SkipPythonDeps) {
+            if ($ResolvedDepsDir) {
+                if (-not (Test-Path -LiteralPath $ResolvedDepsDir -PathType Container)) {
+                    throw "Python deps directory not found: $ResolvedDepsDir"
+                }
+                Copy-FilteredTree -SourceDir $ResolvedDepsDir -DestDir $TargetSiteDir -ExcludeNames @("__pycache__", ".DS_Store", "*.pyc", "*.pyo", ".pytest_cache")
+                if (-not (Test-HasPdfDeps -SiteDir $TargetSiteDir)) {
+                    throw "Staged Python deps from $ResolvedDepsDir are missing 'fitz' or 'PIL' in $TargetSiteDir."
+                }
+            } elseif (-not (Test-HasPdfDeps -SiteDir $TargetSiteDir)) {
+                if (-not ($ResolvedPythonDir -and -not $IsRunnablePython -and -not $ResolvedWheelhouse -and -not $RequirePythonDeps)) {
+                    $PdfReqs = Get-PdfRequirements -BaseRoot $RepoRoot
+                    $PipPy = Find-HostPipPython
+                    $AbiTag = "cp$($PyVer.Replace('.', ''))"
+                    [System.IO.Directory]::CreateDirectory($TargetSiteDir) | Out-Null
+                    $PipArgs = @(
+                        "-m", "pip", "install",
+                        "--disable-pip-version-check",
+                        "--only-binary", ":all:",
+                        "--python-version", $PyVer,
+                        "--platform", "win_amd64",
+                        "--implementation", "cp",
+                        "--abi", $AbiTag,
+                        "--upgrade",
+                        "--target", $TargetSiteDir
+                    )
+                    if ($ResolvedWheelhouse) {
+                        if (-not (Test-Path -LiteralPath $ResolvedWheelhouse -PathType Container)) {
+                            throw "Python wheelhouse directory not found: $ResolvedWheelhouse"
+                        }
+                        $PipArgs += @("--no-index", "--find-links", $ResolvedWheelhouse)
+                    }
+                    $PipArgs += $PdfReqs
+                    Invoke-BuildStep -Tool $PipPy -Arguments $PipArgs
+                    if (-not (Test-HasPdfDeps -SiteDir $TargetSiteDir)) {
+                        throw "Python [pdf] dependency installation completed but 'fitz' or 'PIL' is missing in $TargetSiteDir."
+                    }
+                }
+            }
+        }
+
         $PortableReadme = @("AI-Native CAD $Version portable bundle", "")
         if (-not $CliOnly) {
             $PortableReadme += "Open ai-native-cad-desktop.exe to start the desktop workbench."
@@ -274,8 +591,13 @@ try {
             "Run cad-cli.exe daemon to start the CLI daemon."
             "For the web workbench, run start-web-workbench.cmd from a source checkout."
             "This bundle includes services/cad-agent for the desktop AI assistant. The workbench locates it next to the executable."
-            "Use SHA256SUMS.txt to verify the packaged binaries."
+            "Documentation is included under docs/ (see docs/zh/getting-started.md and docs/zh/workbench-guide.md)."
+            "External AI (MCP) guide and skill templates are under docs/zh/agent-and-mcp-guide.md and skills/aicad-engineering/SKILL.md."
         )
+        if ($ResolvedPythonDir) {
+            $PortableReadme += "A standalone Python 3.12 runtime is bundled under python/ (python/python.exe)."
+        }
+        $PortableReadme += "Use SHA256SUMS.txt to verify the packaged binaries."
         $Launcher = @'
 @echo off
 if exist "apps\studio-ui\dev-server.mjs" (

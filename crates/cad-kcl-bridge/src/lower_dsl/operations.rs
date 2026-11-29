@@ -1,11 +1,12 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use cad_hir::{DimType, IrArg, IrExpr, IrSketchStmt};
-use cad_ir::{BuiltinFunc,
-    AngleUnit, BooleanOpKind, ComponentSourceSpec, DatumPlane, DesignAssertionKind, DimInput,
-    DirectFaceEditOp, FEATURE_SPEC_PORT, FeatureBodyOp, FeatureSpec, IntInput, IrType, IrValue,
-    LengthUnit, NodeId, NodeKind, Quantity, SketchDimValue, SketchEntity2D, SketchPlaneSpec,
-    SketchProfileLoop, StructuredSketch2D, SweepPathSpec,
+use cad_ir::{
+    AngleUnit, BooleanOpKind, BuiltinFunc, ComponentSourceSpec, DatumPlane, DesignAssertionKind,
+    DimInput, DirectFaceEditOp, FEATURE_SPEC_PORT, FeatureBodyOp, FeatureSpec, IntInput, IrNode,
+    IrType, IrValue, LengthUnit, LinearPatternAxisSpec, NodeId, NodeKind, Quantity, SketchDimValue,
+    SketchEntity2D, SketchPlaneSpec, SketchProfileLoop, StructuredSketch2D, SweepPathSpec,
+    TransformSpec,
 };
 use cad_syntax::Span;
 use cad_topo::{
@@ -13,6 +14,7 @@ use cad_topo::{
 };
 
 use super::{Inputs, Lowering, Result, at, sketch_spec::datum_plane_from_name};
+use crate::eval_bridge::PmiOperation;
 
 impl Lowering {
     pub(super) fn call(
@@ -31,7 +33,7 @@ impl Lowering {
             if piped.is_some() {
                 return Err(at(span, format!("`{callee}` does not accept a pipe input")));
             }
-            return self.scalar_builtin(func, args, name, span);
+            return self.math_builtin(func, args, name, span);
         }
         let (kind, output, receiver, positional): (_, _, _, &[&str]) = match callee {
             "box" => (PrimitiveBox, IrType::Solid, None, &["size", "origin"]),
@@ -64,6 +66,12 @@ impl Lowering {
                 IrType::Solid,
                 Some("solid"),
                 &["solid", "distance", "edges"],
+            ),
+            "draft" => (
+                Draft,
+                IrType::Solid,
+                Some("solid"),
+                &["solid", "faces", "pull_direction", "neutral_plane", "angle"],
             ),
             "shell" => (
                 Shell,
@@ -167,15 +175,32 @@ impl Lowering {
                 }
                 return self.extension(callee, IrType::TopoRef, args, piped, name);
             }
-            "pmi::datum" | "pmi::perpendicularity" | "pmi::flatness" | "pmi::tolerance"
-            | "pmi::thread" => {
-                return self.extension(callee, IrType::TopoRef, args, piped, name);
-            }
             "assert::bbox"
             | "assert::dfm_accessible"
             | "assert::no_interference"
             | "assert::physics" => {
                 return self.assert_call(callee, args, name, span);
+            }
+            _ if PmiOperation::parse(callee).is_some() => {
+                let is_unbound_note = callee == "pmi::note"
+                    && piped.is_none()
+                    && args.iter().all(|arg| arg.name.as_deref() != Some("receiver"));
+                let annotation = self.extension(callee, IrType::TopoRef, args, piped, name)?;
+                if is_unbound_note
+                    && let IrValue::NodeRef { node_id, .. } = &annotation
+                    && let Some(part) = self.parts.values().find(|part| {
+                        part.span.start_byte <= span.start_byte
+                            && span.end_byte <= part.span.end_byte
+                    })
+                {
+                    self.graph
+                        .nodes
+                        .get_mut(&node_id.0)
+                        .unwrap()
+                        .metadata
+                        .insert("dsl.pmi_part".to_owned(), part.name.clone());
+                }
+                return Ok(annotation);
             }
             _ => {
                 return Err(at(
@@ -312,18 +337,26 @@ impl Lowering {
         for (port, raw) in inputs {
             let arg_span = arg_spans.get(port.as_str()).copied().unwrap_or(span);
             let normalized = match (port.as_str(), &kind) {
-                ("origin", PrimitiveBox | PrimitiveCylinder | Hole) => {
+                ("origin", PrimitiveBox | PrimitiveCylinder | Revolve | Hole | FieldRamp)
+                | ("axis_origin", PatternPolar)
+                | ("bend_line_start" | "bend_line_end", SheetMetalEdgeFlange)
+                | ("edge_start" | "edge_end", SheetMetalCurl) => {
                     self.vector(raw, IrType::Vec3Length, arg_span)?
                 }
                 ("axis", PrimitiveCylinder | Hole | Revolve | PatternPolar)
-                | ("direction", Extrude | PatternLinear) => {
+                | ("direction", Extrude | PatternLinear | FieldRamp)
+                | ("second_direction", PatternLinear)
+                | ("pull_direction", Draft)
+                | ("sheet_normal" | "outward_dir", SheetMetalEdgeFlange | SheetMetalCurl) => {
                     self.vector(raw, IrType::Vec3Dir, arg_span)?
                 }
-                ("count", PatternLinear | PatternPolar) => self.count(raw, arg_span)?,
-                ("path", Sweep) => self.normalize_path(raw, arg_span)?,
-                ("edges", Fillet | Chamfer) | ("open_faces", Shell) | ("faces", TagFaces) => {
-                    topology_list(raw, &port, arg_span)?
+                ("count" | "second_count", PatternLinear) | ("count", PatternPolar) => {
+                    self.count(raw, arg_span)?
                 }
+                ("path", Sweep) => self.normalize_path(raw, arg_span)?,
+                ("edges", Fillet | Chamfer)
+                | ("open_faces", Shell)
+                | ("faces", TagFaces | Draft) => topology_list(raw, &port, arg_span)?,
                 _ => raw,
             };
             raw_normalized.insert(port.clone(), normalized.clone());
@@ -358,9 +391,9 @@ impl Lowering {
         span: Span,
     ) -> Result<IrValue> {
         let slots: &[&str] = match callee {
-            "translate" => &["solid", "offset"],
-            "rotate" => &["solid", "axis", "angle"],
-            _ => &["solid", "matrix"],
+            "translate" => &["solid", "translation", "copy"],
+            "rotate" => &["solid", "axis", "angle", "origin", "copy"],
+            _ => &["solid", "matrix", "copy"],
         };
         let mut positions = slots.iter().copied();
         let mut inputs = Inputs::new();
@@ -368,35 +401,123 @@ impl Lowering {
             inputs.insert("solid".to_owned(), value);
         }
         for arg in args {
-            let port = match arg.name.as_deref() {
-                Some("body" | "target" | "base") => "solid",
-                Some(port) => port,
-                None => positions
+            let port = match (callee, arg.name.as_deref()) {
+                (_, Some("body" | "target" | "base")) => "solid",
+                ("translate", Some("offset" | "by" | "vector")) | ("transform", Some("offset")) => {
+                    "translation"
+                }
+                (_, Some(port)) => port,
+                (_, None) => positions
                     .find(|port| !inputs.contains_key(*port))
                     .ok_or_else(|| at(arg.span, "unexpected positional transform argument"))?,
             };
+            if !slots.contains(&port)
+                && !(callee == "transform" && matches!(port, "translation" | "rotation"))
+            {
+                return Err(at(
+                    arg.span,
+                    format!("unknown `{callee}` argument `{port}`"),
+                ));
+            }
             let value = self.value(&arg.value, None)?;
             put(&mut inputs, port, value, arg.span)?;
         }
-        let Some(IrValue::NodeRef { node_id, .. }) = inputs.get("solid") else {
+        let required = |port: &str| {
+            inputs
+                .get(port)
+                .ok_or_else(|| at(span, format!("`{callee}` requires `{port}`")))
+        };
+        let IrValue::NodeRef { node_id, .. } = required("solid")? else {
             return Err(at(span, format!("`{callee}` requires an input Solid")));
         };
         if self.graph.nodes[&node_id.0].output_type != IrType::Solid {
             return Err(at(span, format!("`{callee}` requires an input Solid")));
         }
-        put(
-            &mut inputs,
-            "function",
-            IrValue::String(callee.to_owned()),
-            span,
-        )?;
-        Ok(self.add_node(
-            name,
-            NodeKind::StdLibCall,
-            IrType::Solid,
-            inputs,
-            BTreeMap::new(),
-        ))
+        let mut metadata = BTreeMap::new();
+        let copy = match inputs.get("copy") {
+            None => false,
+            Some(value) => match self.literal_option("copy", value.clone(), &mut metadata, span)? {
+                IrValue::Bool(copy) => copy,
+                _ => return Err(at(span, "expected Bool for `copy`")),
+            },
+        };
+        let mut vector = |port, ty| {
+            let value = self.literal_option(port, required(port)?.clone(), &mut metadata, span)?;
+            let value = if port == "rotation" {
+                self.angle_vector(value, span)?
+            } else {
+                // Check the type before using the nominal Vec3, whose payload is unitless.
+                if self
+                    .parameter(required(port)?)
+                    .is_some_and(|p| p.ir_type != ty)
+                    || (ty == IrType::Vec3Length && matches!(required(port)?, IrValue::Vec3(_)))
+                {
+                    return Err(at(span, format!("expected {ty:?} for `{port}`")));
+                }
+                self.vector(value, ty, span)?
+            };
+            origin_vec3(self, &value)
+                .ok_or_else(|| at(span, format!("expected a 3D vector for `{port}`")))
+        };
+        let transform = match callee {
+            "translate" => TransformSpec::TranslateRotate {
+                translation_mm: vector("translation", IrType::Vec3Length)?,
+                rotation_deg: [0.0; 3],
+            },
+            "rotate" => {
+                let axis_direction = vector("axis", IrType::Vec3Dir)?;
+                let axis_origin_mm = if inputs.contains_key("origin") {
+                    vector("origin", IrType::Vec3Length)?
+                } else {
+                    [0.0; 3]
+                };
+                let angle = required("angle")?;
+                let angle = self
+                    .dim_input_from_value(angle)
+                    .filter(|_| {
+                        matches!(
+                            self.nominal(angle),
+                            IrValue::Quantity(Quantity::Angle { .. })
+                        )
+                    })
+                    .ok_or_else(|| at(span, "expected Angle for `angle`"))?;
+                TransformSpec::RotateAxis {
+                    axis_origin_mm,
+                    axis_direction,
+                    angle,
+                }
+            }
+            _ if inputs.contains_key("matrix") => {
+                if inputs.contains_key("translation") || inputs.contains_key("rotation") {
+                    return Err(at(
+                        span,
+                        "`transform` cannot combine `matrix` with `translation` or `rotation`",
+                    ));
+                }
+                let value = self.literal_option(
+                    "matrix",
+                    required("matrix")?.clone(),
+                    &mut metadata,
+                    span,
+                )?;
+                TransformSpec::Matrix {
+                    matrix: transform_matrix(&value, span)?,
+                }
+            }
+            _ => TransformSpec::TranslateRotate {
+                translation_mm: vector("translation", IrType::Vec3Length)?,
+                rotation_deg: vector("rotation", IrType::Angle)?,
+            },
+        };
+        let spec = FeatureSpec::Transform {
+            solid: node_id.clone(),
+            transform,
+            copy,
+        };
+        // The canonical constructor validates the spec and projects its dependency ports.
+        let node = IrNode::from_feature_spec("spec", "spec", spec)
+            .map_err(|error| at(span, error.to_string()))?;
+        Ok(self.add_node(name, node.kind, node.output_type, node.inputs, metadata))
     }
 
     fn import_asset(
@@ -533,6 +654,16 @@ impl Lowering {
         } else {
             String::new()
         };
+        // A bare part reference can instantiate a default part before this call.
+        for node in self.graph.nodes.values_mut() {
+            if !node.metadata.contains_key("dsl.pmi_owner")
+                && let Some(part) = node.metadata.get("dsl.pmi_part")
+                && let Some(output) = self.default_part_outputs.get(part)
+            {
+                node.metadata
+                    .insert("dsl.pmi_owner".to_owned(), output.0.clone());
+            }
+        }
         if let Some(spec) = self.component_feature_spec(&inputs)
             && spec.validate(&NodeId("spec".into())).is_ok()
             && let Ok(spec_json) = serde_json::to_string(&spec)
@@ -650,7 +781,36 @@ impl Lowering {
             let value = self.value(&arg.value, None)?;
             overrides.insert(key, value);
         }
-        self.instantiate_part(callee, &overrides, span)
+        if overrides.is_empty() {
+            return self.instantiate_part(callee, &overrides, span);
+        }
+        let existing_notes: BTreeSet<_> = self
+            .graph
+            .nodes
+            .iter()
+            .filter(|(_, node)| {
+                node.metadata
+                    .get("dsl.pmi_part")
+                    .is_some_and(|part| part == callee)
+            })
+            .map(|(id, _)| id.clone())
+            .collect();
+        let geometry = self.instantiate_part(callee, &overrides, span)?;
+        if let IrValue::NodeRef { node_id, .. } = &geometry {
+            for (id, node) in &mut self.graph.nodes {
+                if !existing_notes.contains(id)
+                    && !node.metadata.contains_key("dsl.pmi_owner")
+                    && node
+                        .metadata
+                        .get("dsl.pmi_part")
+                        .is_some_and(|part| part == callee)
+                {
+                    node.metadata
+                        .insert("dsl.pmi_owner".to_owned(), node_id.0.clone());
+                }
+            }
+        }
+        Ok(geometry)
     }
 
     fn tag_face_query(
@@ -724,7 +884,7 @@ impl Lowering {
                 return Err(at(
                     span,
                     format!(
-                        "E202_EMPTY_SELECTOR: `{callee}` requires a face topology selector on the input solid"
+                        "E202_EMPTY_SELECTOR: `{callee}` requires a face topology selector on the input solid; re-select faces from the current solid"
                     ),
                 ));
             }
@@ -1477,9 +1637,39 @@ impl Lowering {
         piped: Option<IrValue>,
         name: Option<&str>,
     ) -> Result<IrValue> {
-        let mut inputs = self.ordered_args(args, |lower, value| lower.value(value, None))?;
-        if let Some(receiver) = piped {
-            inputs.insert("receiver".to_owned(), receiver);
+        let mut inputs = Inputs::new();
+        let pmi_ports: Option<&[&str]> = match callee {
+            "pmi::datum" => Some(&["label", "flatness"]),
+            "pmi::flatness" => Some(&["tol"]),
+            "pmi::perpendicularity" => Some(&["datum", "tol"]),
+            "pmi::tolerance" => Some(&["label", "roughness"]),
+            "pmi::thread" => Some(&["spec"]),
+            _ => PmiOperation::parse(callee).and_then(PmiOperation::positional_ports),
+        };
+        if let Some(ports) = pmi_ports {
+            if let Some(receiver) = piped {
+                inputs.insert("receiver".to_owned(), receiver);
+            }
+            let mut positions = ports.iter().copied();
+            for arg in args {
+                let port = match arg.name.as_deref() {
+                    Some(port) => port,
+                    None => positions
+                        .find(|port| !inputs.contains_key(*port))
+                        .ok_or_else(|| {
+                            at(
+                                arg.span,
+                                format!("unexpected positional argument to `{callee}`"),
+                            )
+                        })?,
+                };
+                put(&mut inputs, port, self.value(&arg.value, None)?, arg.span)?;
+            }
+        } else {
+            inputs = self.ordered_args(args, |lower, value| lower.value(value, None))?;
+            if let Some(receiver) = piped {
+                inputs.insert("receiver".to_owned(), receiver);
+            }
         }
         let inputs = Inputs::from([
             ("function".to_owned(), IrValue::String(callee.to_owned())),
@@ -1552,6 +1742,11 @@ impl Lowering {
                 && let Ok(tangents_json) = serde_json::to_string(&built.anchor_tangents)
             {
                 metadata.insert("dsl.sketch_anchor_tangents".to_owned(), tangents_json);
+            }
+            if !built.unspecified_ccw_arcs.is_empty()
+                && let Ok(arcs_json) = serde_json::to_string(&built.unspecified_ccw_arcs)
+            {
+                metadata.insert("dsl.arc_unspecified_ccw".to_owned(), arcs_json);
             }
             if let Ok(spec_json) = serde_json::to_string(&FeatureSpec::Sketch2D(built.sketch)) {
                 inputs.insert(FEATURE_SPEC_PORT.to_owned(), IrValue::String(spec_json));
@@ -1702,6 +1897,8 @@ impl Lowering {
                     angle,
                     operation: FeatureBodyOp::NewBody,
                     target: None,
+                    axis_frame: None,
+                    axis_point: None,
                 })
             }
             NodeKind::BooleanUnion => {
@@ -1856,6 +2053,45 @@ impl Lowering {
                     inward,
                 })
             }
+            NodeKind::Draft => {
+                let Some(IrValue::NodeRef { node_id: solid, .. }) = inputs.get("solid") else {
+                    return;
+                };
+                let Some(pull_direction) = inputs
+                    .get("pull_direction")
+                    .and_then(|v| origin_vec3(self, v))
+                else {
+                    return;
+                };
+                let Some(IrValue::String(plane_name)) = inputs.get("neutral_plane") else {
+                    return;
+                };
+                let Some(datum) = datum_plane_from_name(plane_name) else {
+                    return;
+                };
+                let Some(angle) = inputs
+                    .get("angle")
+                    .and_then(|v| self.dim_input_from_value(v))
+                else {
+                    return;
+                };
+                let mut faces = Vec::new();
+                if let Some(IrValue::List(items)) = inputs.get("faces") {
+                    for item in items {
+                        let IrValue::TopoRefExpr(expr) = item else {
+                            return;
+                        };
+                        faces.push(expr.clone());
+                    }
+                }
+                Some(FeatureSpec::Draft {
+                    solid: solid.clone(),
+                    faces,
+                    pull_direction,
+                    neutral_plane: SketchPlaneSpec::datum(datum),
+                    angle,
+                })
+            }
             NodeKind::PatternLinear => {
                 let Some(IrValue::NodeRef { node_id: solid, .. }) = inputs.get("solid") else {
                     return;
@@ -1878,22 +2114,45 @@ impl Lowering {
                 else {
                     return;
                 };
+                let second_axis = (inputs.get("second_direction"), inputs.get("second_count"));
+                let second_direction = match second_axis {
+                    (Some(direction), Some(count)) => {
+                        let Some(direction) = origin_vec3(self, direction) else {
+                            return;
+                        };
+                        let Some(count) = self.int_input_from_value(count) else {
+                            return;
+                        };
+                        let second_spacing = match inputs.get("second_spacing") {
+                            Some(value) => match self.dim_input_from_value(value) {
+                                Some(value) => value,
+                                None => return,
+                            },
+                            None => spacing.clone(),
+                        };
+                        Some(LinearPatternAxisSpec {
+                            direction,
+                            count,
+                            spacing: second_spacing,
+                        })
+                    }
+                    (None, None) => None,
+                    _ => return,
+                };
                 Some(FeatureSpec::LinearPattern {
                     solid: solid.clone(),
                     direction,
                     count,
                     spacing,
-                    second_direction: None,
+                    second_direction,
+                    frame: None,
                 })
             }
             NodeKind::PatternPolar => {
                 let Some(IrValue::NodeRef { node_id: solid, .. }) = inputs.get("solid") else {
                     return;
                 };
-                let axis_origin_mm = match raw_inputs
-                    .get("axis_origin")
-                    .or_else(|| inputs.get("axis_origin"))
-                {
+                let axis_origin_mm = match inputs.get("axis_origin") {
                     Some(v) => match origin_vec3(self, v) {
                         Some(o) => o,
                         None => return,
@@ -1933,6 +2192,8 @@ impl Lowering {
                     total_angle,
                     radius,
                     start_angle,
+                    frame: None,
+                    axis_point: None,
                 })
             }
             NodeKind::Mirror => {
@@ -1982,6 +2243,8 @@ impl Lowering {
                     profile: profile.clone(),
                     path,
                     keep_normal: false,
+                    twist_angle: None,
+                    end_scale: None,
                 })
             }
             NodeKind::LoftGuided => {
@@ -2684,6 +2947,8 @@ impl Lowering {
             translation_mm,
             rotation_deg,
             grounded,
+            placeholder_envelope: false,
+            placeholder_note: None,
         })
     }
 
@@ -2865,6 +3130,7 @@ impl Lowering {
     fn project_topo_ports(&self, kind: &NodeKind, inputs: &mut Inputs) {
         let (solid_port, ports): (&str, &[&str]) = match kind {
             NodeKind::Shell => ("solid", &["open_faces"]),
+            NodeKind::Draft => ("solid", &["faces"]),
             NodeKind::Fillet | NodeKind::Chamfer => ("solid", &["edges"]),
             NodeKind::TagFaces => ("geometry", &["faces"]),
             _ => return,
@@ -2908,7 +3174,7 @@ fn canonical_port<'a>(kind: &NodeKind, port: &'a str) -> &'a str {
         (ImplicitSmoothBlend, "items") => "solids",
         (ImplicitSmoothBlend, "blend_radius") => "radius",
         (
-            Shell | Fillet | Chamfer | PatternLinear | PatternPolar | Hole,
+            Shell | Fillet | Chamfer | Draft | PatternLinear | PatternPolar | Hole,
             "base" | "target" | "body",
         ) => "solid",
         (TagFaces, "solid" | "surface") => "geometry",
@@ -2965,7 +3231,7 @@ fn connected_port(kind: &NodeKind, port: &str) -> bool {
         ) | (
             Extrude,
             "profile" | "height" | "depth" | "distance" | "thickness" | "direction"
-        ) | (Revolve, "profile" | "axis" | "angle")
+        ) | (Revolve, "profile" | "origin" | "axis" | "angle")
             | (
                 BooleanUnion | BooleanSubtract,
                 "base" | "target" | "left" | "right" | "tool" | "a" | "b" | "solids" | "tools"
@@ -2973,15 +3239,26 @@ fn connected_port(kind: &NodeKind, port: &str) -> bool {
             | (Fillet, "solid" | "radius" | "edges")
             | (Chamfer, "solid" | "distance" | "edges")
             | (Shell, "solid" | "thickness" | "open_faces")
+            | (Draft, "solid" | "faces" | "pull_direction" | "angle")
             | (
                 Hole,
                 "solid" | "diameter" | "radius" | "depth" | "origin" | "axis"
             )
             | (
                 PatternLinear,
-                "solid" | "direction" | "count" | "spacing" | "step"
+                "solid"
+                    | "direction"
+                    | "count"
+                    | "spacing"
+                    | "step"
+                    | "second_direction"
+                    | "second_count"
+                    | "second_spacing"
             )
-            | (PatternPolar, "solid" | "axis" | "count" | "angle")
+            | (
+                PatternPolar,
+                "solid" | "axis_origin" | "axis" | "count" | "angle"
+            )
             | (TagFaces, "geometry" | "faces")
             | (Mirror, "solid")
             | (Sweep, "profile" | "sketch" | "path")
@@ -3053,6 +3330,35 @@ fn is_pos_z(axis: [f64; 3]) -> bool {
 
 fn axis_nominal(lower: &Lowering, axis: Option<&IrValue>) -> Option<[f64; 3]> {
     origin_vec3(lower, axis?)
+}
+
+fn transform_matrix(value: &IrValue, span: Span) -> Result<[[f64; 4]; 4]> {
+    let shape_error = || at(span, "expected a flat 16-element or 4x4 transform matrix");
+    let IrValue::List(items) = value else {
+        return Err(shape_error());
+    };
+    let rows = match items.len() {
+        16 => items.chunks_exact(4).collect::<Vec<_>>(),
+        4 => items
+            .iter()
+            .map(|row| match row {
+                IrValue::List(items) if items.len() == 4 => Ok(items.as_slice()),
+                _ => Err(shape_error()),
+            })
+            .collect::<Result<Vec<_>>>()?,
+        _ => return Err(shape_error()),
+    };
+    let mut matrix = [[0.0; 4]; 4];
+    for (output, row) in matrix.iter_mut().zip(rows) {
+        for (entry, value) in output.iter_mut().zip(row) {
+            *entry = match value {
+                IrValue::Scalar(value) => *value,
+                IrValue::Int(value) => *value as f64,
+                _ => return Err(at(span, "expected scalar transform matrix entries")),
+            };
+        }
+    }
+    Ok(matrix)
 }
 
 fn origin_vec3(lower: &Lowering, value: &IrValue) -> Option<[f64; 3]> {

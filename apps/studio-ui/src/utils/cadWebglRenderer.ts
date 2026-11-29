@@ -6,6 +6,13 @@ import {
   type ViewportDisplayState,
 } from "../core/viewport/displayState.ts";
 import { normalizePolyline } from "./studioHelpers.ts";
+import {
+  SHADE,
+  VIEWPORT_PALETTE,
+  shaderFloat,
+  shaderVec3,
+  stageFog,
+} from "../ui/theme/viewportPalette.ts";
 
 export interface CadWebglCamera {
   readonly yaw: number;
@@ -31,6 +38,7 @@ export interface CadWebglFrameState {
   readonly hoveredTarget: SelectionTarget;
   readonly selectedComponentId?: string | null;
   readonly measuredFaces?: ReadonlySet<FaceMesh>;
+  readonly theme?: "dark" | "light";
 }
 
 export interface CadWebglRenderer {
@@ -119,37 +127,42 @@ void main() {
     N = -N;
   }
 
-  // Camera-space 3-point CAD studio lighting (headlight + fill + rim)
+  // Studio 3-point CAD lighting. Coefficients come from viewportPalette.ts.
   vec3 V = vec3(0.0, 0.0, 1.0);
-  vec3 L1 = normalize(vec3(0.45, 0.62, 0.72));   // Key light (upper-right front)
-  vec3 L2 = normalize(vec3(-0.68, -0.32, 0.42)); // Fill light (lower-left cool)
-  vec3 L3 = normalize(vec3(0.0, -0.85, 0.35));   // Subtle bottom bounce
+  vec3 L1 = normalize(vec3(${shaderVec3(SHADE.keyLight)}));
+  vec3 L2 = normalize(vec3(${shaderVec3(SHADE.fillLight)}));
+  vec3 L3 = normalize(vec3(${shaderVec3(SHADE.bounceLight)}));
 
   float ndotl1 = dot(N, L1);
-  float wrap1 = max(0.0, (ndotl1 + 0.22) / 1.22);
+  float wrap1 = max(0.0, (ndotl1 + ${shaderFloat(SHADE.wrapBias)}) / ${shaderFloat(SHADE.wrapScale)});
   float diff2 = max(dot(N, L2), 0.0);
   float bounce = max(dot(N, L3), 0.0);
 
+  float hemi = 0.5 + 0.5 * N.y;
+  vec3 hemiAmbient = mix(vec3(${shaderVec3(SHADE.hemiGround)}), vec3(${shaderVec3(SHADE.hemiSky)}), hemi);
+  float ao = mix(${shaderFloat(SHADE.aoMin)}, 1.0, hemi);
+
   vec3 H1 = normalize(L1 + V);
-  float spec1 = pow(max(dot(N, H1), 0.0), 42.0);
-  float rim = pow(1.0 - max(dot(N, V), 0.0), 2.6);
+  float spec1 = pow(max(dot(N, H1), 0.0), ${shaderFloat(SHADE.specPower)});
+  float fresnel = pow(1.0 - max(dot(N, V), 0.0), 3.0);
 
   vec3 litColor;
   if (uParams.y > 0.5) {
     // HLR engineering white-model: clean subtle tonal separation so slopes stay readable
     float tone = isBack
-      ? (0.76 + 0.12 * wrap1)
-      : (0.86 + 0.12 * wrap1 + 0.02 * diff2);
-    litColor = vec3(tone, min(1.0, tone + 0.008), min(1.0, tone + 0.018));
+      ? (0.78 + 0.11 * wrap1)
+      : (0.87 + 0.11 * wrap1 + 0.02 * diff2);
+    litColor = vec3(tone, min(1.0, tone + 0.005), min(1.0, tone + 0.012));
   } else if (isBack) {
-    // Distinct warm-dark inner/backface shading so front vs. back/cavity is unmistakable
-    float lum = 0.26 + 0.48 * wrap1 + 0.14 * diff2;
-    litColor = uBackColor.rgb * lum + vec3(0.75, 0.62, 0.52) * rim * 0.08;
+    // Cool-slate interior/cavity shading for machined-metal consistency
+    float lum = (${shaderFloat(SHADE.ambient)} + ${shaderFloat(SHADE.backKey)} * wrap1 + ${shaderFloat(SHADE.backFill)} * diff2) * ao;
+    litColor = uBackColor.rgb * lum + vec3(${shaderVec3(VIEWPORT_PALETTE.cavityFresnel)}) * fresnel * ${shaderFloat(SHADE.cavityFresnelStrength)};
   } else {
-    float lum = 0.24 + 0.62 * wrap1 + 0.18 * diff2 + 0.06 * bounce;
-    vec3 specular = vec3(0.95, 0.98, 1.0) * spec1 * uParams.z;
-    vec3 rimGlow = vec3(0.62, 0.78, 0.96) * rim * 0.20;
-    litColor = uBaseColor.rgb * lum + specular + rimGlow;
+    vec3 directLight = (${shaderFloat(SHADE.key)} * wrap1 + ${shaderFloat(SHADE.fill)} * diff2 + ${shaderFloat(SHADE.bounce)} * bounce) * vec3(1.0);
+    vec3 ambientLight = ${shaderFloat(SHADE.ambient)} * hemiAmbient;
+    vec3 specular = vec3(${shaderVec3(SHADE.specular)}) * spec1 * uParams.z;
+    vec3 rimGlow = vec3(${shaderVec3(SHADE.rim)}) * fresnel * ${shaderFloat(SHADE.rimStrength)};
+    litColor = uBaseColor.rgb * (directLight + ambientLight) * ao + specular + rimGlow;
   }
 
   // Subtle depth cueing: foreground stays crisp, distant surfaces gently recede
@@ -184,6 +197,7 @@ in vec3 vWorldPos;
 uniform vec4 uEdgeColor;
 uniform vec4 uSectionPlane;
 uniform float uSectionEnabled;
+uniform float uGridFadeRadius;
 
 out vec4 outColor;
 
@@ -193,7 +207,11 @@ void main() {
       discard;
     }
   }
-  outColor = uEdgeColor;
+  float alpha = uEdgeColor.a;
+  if (uGridFadeRadius > 0.0) {
+    alpha *= smoothstep(uGridFadeRadius, uGridFadeRadius * 0.28, length(vWorldPos.xy));
+  }
+  outColor = vec4(uEdgeColor.rgb, alpha);
 }`;
 
 function compileProgram(
@@ -258,18 +276,18 @@ export function buildCadProjectionMatrix(camera: CadWebglCamera): {
   const sinP = Math.sin(pitch);
 
   // Basis rows in camera space:
-  // x1 =  cosY * dx - sinY * dy
+  // x1 =  cosY * dx - sinY * dy                         (screen right)
   // z2 =  sinY*sinP * dx + cosY*sinP * dy + cosP * dz   (screen up)
-  // y2 =  sinY*cosP * dx + cosY*cosP * dy - sinP * dz   (toward viewer; larger is nearer)
+  // y2 =  sinY*cosP * dx + cosY*cosP * dy - sinP * dz   (depth: larger is farther; toward-eye = -rz)
   const rx0 = cosY, rx1 = -sinY, rx2 = 0;
   const ry0 = sinY * sinP, ry1 = cosY * sinP, ry2 = cosP;
   const rz0 = sinY * cosP, rz1 = cosY * cosP, rz2 = -sinP;
 
   // Column-major 3x3 normal matrix transforming world normals -> camera space (right, up, toward-eye)
   const normalView = new Float32Array([
-    rx0, ry0, rz0,
-    rx1, ry1, rz1,
-    rx2, ry2, rz2,
+    rx0, ry0, -rz0,
+    rx1, ry1, -rz1,
+    rx2, ry2, -rz2,
   ]);
 
   const sx = (2 * zoom) / width;
@@ -281,30 +299,30 @@ export function buildCadProjectionMatrix(camera: CadWebglCamera): {
   if (projection === "perspective") {
     const dist = Math.max(240, safeRadius * 4.2);
     const invDist = 1 / dist;
-    // Map y2 in [-R, +R] -> ndcZ in [+0.92, -0.92] monotonically after perspective divide.
+    // Map y2 = -R (near) -> ndcZ = -0.92, y2 = +R (far) -> ndcZ = +0.92, clipW = 1 + invDist * y2
     const R = Math.min(dist * 0.85, safeRadius * 2.2);
     const wNear = 1 - R * invDist;
     const wFar = 1 + R * invDist;
     const zNear = -0.92 * wNear;
     const zFar = 0.92 * wFar;
-    const za = (zNear - zFar) / (2 * R);
+    const za = (zFar - zNear) / (2 * R);
     const zb = (zNear + zFar) / 2;
 
-    // clipX = sx * x1 + tx * (1 - y2/dist)
-    // clipY = sy * z2 + ty * (1 - y2/dist)
+    // clipX = sx * x1 + tx * (1 + y2/dist)
+    // clipY = sy * z2 + ty * (1 + y2/dist)
     // clipZ = za * y2 + zb
-    // clipW = -invDist * y2 + 1
+    // clipW = invDist * y2 + 1
     const viewProj = new Float32Array([
-      sx * rx0 - tx * invDist * rz0, sy * ry0 - ty * invDist * rz0, za * rz0, -invDist * rz0,
-      sx * rx1 - tx * invDist * rz1, sy * ry1 - ty * invDist * rz1, za * rz1, -invDist * rz1,
-      sx * rx2 - tx * invDist * rz2, sy * ry2 - ty * invDist * rz2, za * rz2, -invDist * rz2,
+      sx * rx0 + tx * invDist * rz0, sy * ry0 + ty * invDist * rz0, za * rz0, invDist * rz0,
+      sx * rx1 + tx * invDist * rz1, sy * ry1 + ty * invDist * rz1, za * rz1, invDist * rz1,
+      sx * rx2 + tx * invDist * rz2, sy * ry2 + ty * invDist * rz2, za * rz2, invDist * rz2,
       tx, ty, zb, 1,
     ]);
     return viewProj.every(Number.isFinite) ? { viewProj, normalView } : null;
   }
 
   const depthRange = Math.max(1, safeRadius * 2.5);
-  const invDepth = -1 / depthRange;
+  const invDepth = 1 / depthRange;
   const viewProj = new Float32Array([
     sx * rx0, sy * ry0, invDepth * rz0, 0,
     sx * rx1, sy * ry1, invDepth * rz1, 0,
@@ -389,6 +407,7 @@ export function createCadWebglRenderer(
     edgeColor: gl.getUniformLocation(edgeProgram, "uEdgeColor"),
     sectionPlane: gl.getUniformLocation(edgeProgram, "uSectionPlane"),
     sectionEnabled: gl.getUniformLocation(edgeProgram, "uSectionEnabled"),
+    gridFadeRadius: gl.getUniformLocation(edgeProgram, "uGridFadeRadius"),
   };
 
   let uploaded: UploadedScene | null = null;
@@ -616,12 +635,12 @@ export function createCadWebglRenderer(
         hoveredTarget,
         selectedComponentId,
         measuredFaces,
+        theme = "light",
       } = state;
 
       const isHlrGlobal = displayState.visualStyle === "hlr";
-      const fogRgb: readonly [number, number, number] = isHlrGlobal
-        ? [0.91, 0.93, 0.95]
-        : [0.13, 0.16, 0.20];
+      const isLightTheme = theme === "light";
+      const fogRgb = stageFog(isHlrGlobal ? "hlr" : isLightTheme ? "light" : "dark");
 
       const sign = sectionCut.flip ? -1 : 1;
       const secNx = sectionCut.axis === "X" ? sign : 0;
@@ -658,33 +677,31 @@ export function createCadWebglRenderer(
 
         const alpha = isSelectedFace || isMeasuredFace ? 1.0 : faceDisplay.opacity;
         let rgb: readonly [number, number, number];
-        let backRgb: readonly [number, number, number] = [0.46, 0.37, 0.33];
-        let specStrength = 0.28;
+        let backRgb: readonly [number, number, number] = VIEWPORT_PALETTE.bodyBack;
+        let specStrength: number = SHADE.specStrength;
 
         if (isMeasuredFace) {
-          rgb = [0.20, 0.72, 0.78];
-          backRgb = [0.14, 0.48, 0.54];
+          rgb = VIEWPORT_PALETTE.measured;
+          backRgb = VIEWPORT_PALETTE.measuredBack;
         } else if (isSelectedFace || isSelectedComp) {
-          rgb = [0.98, 0.80, 0.18];
-          backRgb = [0.72, 0.56, 0.14];
-          specStrength = 0.34;
+          rgb = VIEWPORT_PALETTE.selection;
+          backRgb = VIEWPORT_PALETTE.selectionBack;
+          specStrength = SHADE.selectionSpec;
         } else if (isHoveredFace) {
-          rgb = [0.34, 0.76, 0.98];
-          backRgb = [0.22, 0.52, 0.72];
-          specStrength = 0.34;
+          rgb = VIEWPORT_PALETTE.hover;
+          backRgb = VIEWPORT_PALETTE.hoverBack;
+          specStrength = SHADE.hoverSpec;
         } else {
           const overrideRgb = parseHexRgb(faceDisplay.colorOverride);
           if (overrideRgb) {
             rgb = overrideRgb;
           } else if (faceDisplay.isSemanticHighlighted) {
-            rgb = [0.36, 0.72, 0.92];
-            backRgb = [0.24, 0.46, 0.62];
-            specStrength = 0.36;
+            rgb = VIEWPORT_PALETTE.semantic;
+            backRgb = VIEWPORT_PALETTE.semanticBack;
+            specStrength = SHADE.selectionSpec;
           } else {
-            // Crisp industrial machined-aluminum slate blue-silver
-            rgb = [0.66, 0.72, 0.79];
-            // Warm bronze-charcoal back/cavity shading for clear front-vs-back distinction
-            backRgb = [0.48, 0.38, 0.34];
+            rgb = VIEWPORT_PALETTE.body;
+            backRgb = VIEWPORT_PALETTE.bodyBack;
           }
         }
 
@@ -710,6 +727,8 @@ export function createCadWebglRenderer(
 
       gl.enable(gl.DEPTH_TEST);
       gl.depthFunc(gl.LEQUAL);
+      // (rx, ry, toward_eye = -rz) has det = +1, so outward CCW triangles stay CCW in clip/NDC space.
+      gl.frontFace(gl.CCW);
       gl.enable(gl.POLYGON_OFFSET_FILL);
       gl.polygonOffset(1.0, 1.0);
 
@@ -726,13 +745,13 @@ export function createCadWebglRenderer(
             sectionCut.enabled ? 1.0 : 0.0,
             item.isHlr ? 1.0 : 0.0,
             item.specStrength,
-            item.isHlr ? 0.04 : 0.11,
+            item.isHlr ? 0.03 : SHADE.fog,
           );
           gl.drawElements(gl.TRIANGLES, item.record.indexCount, gl.UNSIGNED_INT, item.record.indexOffset * 4);
         }
       }
 
-      // Pass 1.5: Depth-tested Z=0 reference grid (occluded behind opaque solids, visible in front)
+      // Pass 1.5: Depth-tested Z=0 reference grid with smooth radial fade
       if (displayState.categories.grid && uploaded.gridVao) {
         gl.useProgram(edgeProgram);
         gl.bindVertexArray(uploaded.gridVao);
@@ -741,22 +760,21 @@ export function createCadWebglRenderer(
         gl.uniform3f(edgeLoc.explodeOffset, 0, 0, 0);
         gl.uniform1f(edgeLoc.depthBias, 0.0);
         gl.uniform1f(edgeLoc.sectionEnabled, 0.0);
+        gl.uniform1f(edgeLoc.gridFadeRadius, 100.0);
         gl.enable(gl.DEPTH_TEST);
         gl.depthFunc(gl.LEQUAL);
         gl.enable(gl.BLEND);
         gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
         gl.depthMask(false);
 
-        if (isHlrGlobal) {
-          gl.uniform4f(edgeLoc.edgeColor, 0.28, 0.33, 0.41, 0.16);
-        } else {
-          gl.uniform4f(edgeLoc.edgeColor, 0.45, 0.56, 0.72, 0.18);
-        }
+        const gridRgb = isHlrGlobal ? VIEWPORT_PALETTE.gridHlr : isLightTheme ? VIEWPORT_PALETTE.gridLight : VIEWPORT_PALETTE.gridDark;
+        const gridAlpha = isHlrGlobal ? SHADE.gridAlphaHlr : isLightTheme ? SHADE.gridAlphaLight : SHADE.gridAlphaDark;
+        gl.uniform4f(edgeLoc.edgeColor, gridRgb[0], gridRgb[1], gridRgb[2], gridAlpha);
         gl.drawArrays(gl.LINES, 0, uploaded.gridRegularCount);
         // X axis (subtle red) & Y axis (subtle green) for instant spatial orientation
-        gl.uniform4f(edgeLoc.edgeColor, 0.96, 0.44, 0.44, isHlrGlobal ? 0.42 : 0.36);
+        gl.uniform4f(edgeLoc.edgeColor, isLightTheme ? 0.84 : 0.94, isLightTheme ? 0.24 : 0.42, isLightTheme ? 0.24 : 0.42, isHlrGlobal || isLightTheme ? 0.46 : 0.38);
         gl.drawArrays(gl.LINES, uploaded.gridAxisXOffset, 2);
-        gl.uniform4f(edgeLoc.edgeColor, 0.29, 0.85, 0.50, isHlrGlobal ? 0.42 : 0.36);
+        gl.uniform4f(edgeLoc.edgeColor, isLightTheme ? 0.12 : 0.28, isLightTheme ? 0.62 : 0.82, isLightTheme ? 0.30 : 0.48, isHlrGlobal || isLightTheme ? 0.46 : 0.38);
         gl.drawArrays(gl.LINES, uploaded.gridAxisYOffset, 2);
 
         gl.depthMask(true);
@@ -796,6 +814,7 @@ export function createCadWebglRenderer(
         gl.uniform3f(edgeLoc.sceneCenter, camera.center[0], camera.center[1], camera.center[2]);
         gl.uniform4f(edgeLoc.sectionPlane, secNx, secNy, secNz, secW);
         gl.uniform1f(edgeLoc.sectionEnabled, sectionCut.enabled ? 1.0 : 0.0);
+        gl.uniform1f(edgeLoc.gridFadeRadius, 0.0);
 
         const isWireframe = displayState.visualStyle === "wireframe";
         const isTranslucent = displayState.visualStyle === "translucent";
@@ -825,28 +844,27 @@ export function createCadWebglRenderer(
           let rgb: readonly [number, number, number];
           let alpha = edgeDisplay.opacity;
           if (isSelectedEdge) {
-            rgb = [0.98, 0.80, 0.08];
+            rgb = VIEWPORT_PALETTE.selectionEdge;
             alpha = 1.0;
           } else if (isHoveredEdge) {
-            rgb = [0.22, 0.74, 0.97];
+            rgb = VIEWPORT_PALETTE.hoverEdge;
             alpha = 1.0;
           } else {
             const overrideRgb = parseHexRgb(edgeDisplay.colorOverride);
             if (overrideRgb) {
               rgb = overrideRgb;
             } else if (isHlrGlobal) {
-              rgb = [0.10, 0.14, 0.21];
+              rgb = VIEWPORT_PALETTE.hlrEdge;
             } else if (
               displayState.categories.semanticHighlights &&
               record.edge.provenance_tags.includes("bearing_seat_wall")
             ) {
-              rgb = [0.25, 0.78, 0.98];
+              rgb = VIEWPORT_PALETTE.semanticEdge;
             } else if (isWireframe) {
-              rgb = [0.58, 0.77, 0.99];
+              rgb = isLightTheme ? VIEWPORT_PALETTE.wireLight : VIEWPORT_PALETTE.wireDark;
             } else {
-              // Crisp dark-slate contour edges on shaded metal give clear visual hierarchy
-              rgb = [0.13, 0.17, 0.23];
-              alpha *= 0.88;
+              rgb = VIEWPORT_PALETTE.silhouette;
+              alpha *= isLightTheme ? SHADE.silhouetteAlphaLight : SHADE.silhouetteAlphaDark;
             }
           }
 

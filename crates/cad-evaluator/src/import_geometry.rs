@@ -1,6 +1,8 @@
 //! Shared, content-addressed geometry evaluation for the DSL and asset inspection.
 
-use crate::asset_resolver::{AssetResolveError, AssetResolver, asset_sha256};
+use crate::asset_resolver::{
+    AssetResolveError, AssetResolver, MAX_EXACT_ASSET_BYTES, VerifiedAssetFile, asset_sha256,
+};
 use cad_hir::{Diagnostic, Severity};
 use cad_kernel_occt::{
     BBox3, BRepEdge, BRepFace, CheckReport, ComponentMeta, CsgNode, CurveType, GeometryKernel,
@@ -77,6 +79,8 @@ pub struct ImportOptions {
     pub heal: bool,
     /// In millimeters, used when `heal` is true; defaults to 0.001 mm.
     pub sewing_tol_mm: Option<f64>,
+    /// Skip preview tessellation for exact imports on kernels that support it.
+    pub skip_tessellation: bool,
 }
 
 impl Default for ImportOptions {
@@ -91,6 +95,7 @@ impl Default for ImportOptions {
             allow_open_shell: false,
             heal: false,
             sewing_tol_mm: None,
+            skip_tessellation: false,
         }
     }
 }
@@ -125,6 +130,7 @@ enum CanonicalOptions {
         deflection_bits: u64,
         component: Option<String>,
         healing_tol_bits: Option<u64>,
+        skip_tessellation: bool,
     },
 }
 
@@ -236,6 +242,63 @@ pub fn evaluate_import_with_kernel(
     evaluate_import_for_family(resolver, path, options, None, span, kernel)
 }
 
+fn is_parasolid_extension(path: &str) -> bool {
+    Path::new(path)
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| {
+            matches!(
+                ext.to_ascii_lowercase().as_str(),
+                "x_t" | "x_b" | "xmt_txt" | "xmt_bin"
+            )
+        })
+}
+
+fn parasolid_diagnostic_message(path: &str, head_bytes: &[u8]) -> String {
+    let ext = Path::new(path)
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| format!(".{}", e.to_ascii_lowercase()))
+        .unwrap_or_else(|| ".x_t".to_owned());
+    let text = String::from_utf8_lossy(head_bytes);
+    let extract = |key: &str| -> Option<String> {
+        let marker = format!("{key}=");
+        let start = text.find(&marker)? + marker.len();
+        let rest = &text[start..];
+        let end = rest.find(';').unwrap_or_else(|| {
+            rest.find(['\r', '\n']).unwrap_or(rest.len())
+        });
+        let value = rest[..end].trim();
+        (!value.is_empty()).then(|| value.to_owned())
+    };
+    let fru = extract("FRU");
+    let appl = extract("APPL");
+    let sch = extract("SCH");
+    let mut details = vec![ext];
+    if let Some(fru) = fru.as_deref() {
+        details.push(format!("kernel: {fru}"));
+    }
+    if let Some(appl) = appl.as_deref() {
+        details.push(format!("source CAD: {appl}"));
+    }
+    if let Some(sch) = sch.as_deref() {
+        details.push(format!("schema: {sch}"));
+    }
+    let source_hint = appl
+        .as_deref()
+        .map(|a| format!(" from {a}"))
+        .unwrap_or_default();
+    format!(
+        "Parasolid transmit format ({}) requires a commercial Parasolid kernel adapter (T2) and cannot be decoded directly by open-source OCCT; export the model as STEP AP242 (.step/.stp) or IGES (.igs){source_hint} and re-import",
+        details.join("; ")
+    )
+}
+
+enum ResolvedPayload {
+    Bytes(Vec<u8>),
+    VerifiedFile(VerifiedAssetFile),
+}
+
 /// DSL operator family (`true` = mesh, `false` = exact) restricts formats without
 /// letting filename validation take precedence over the resolver's sandbox.
 pub(crate) fn evaluate_import_for_family(
@@ -247,8 +310,28 @@ pub(crate) fn evaluate_import_for_family(
     kernel: &dyn GeometryKernel,
 ) -> Result<EvaluatedImport, Diagnostic> {
     let asset_error = |e: AssetResolveError| import_diagnostic(e.code(), e.to_string(), span);
-    let bytes = resolver.resolve(path).map_err(asset_error)?;
-    let sha256 = asset_sha256(&bytes);
+    let requested_format = options.format.or_else(|| ImportFormat::from_path(path));
+    let prefer_streaming_file = (requested_format.is_some_and(|f| !f.is_mesh())
+        && mesh_family != Some(true))
+        || (requested_format.is_none() && is_parasolid_extension(path));
+
+    let (payload, sha256) = if prefer_streaming_file {
+        if let Some(verified) = resolver
+            .resolve_verified_file(path, MAX_EXACT_ASSET_BYTES)
+            .map_err(asset_error)?
+        {
+            let digest = verified.sha256().to_owned();
+            (ResolvedPayload::VerifiedFile(verified), digest)
+        } else {
+            let bytes = resolver.resolve(path).map_err(asset_error)?;
+            let digest = asset_sha256(&bytes);
+            (ResolvedPayload::Bytes(bytes), digest)
+        }
+    } else {
+        let bytes = resolver.resolve(path).map_err(asset_error)?;
+        let digest = asset_sha256(&bytes);
+        (ResolvedPayload::Bytes(bytes), digest)
+    };
     if let Some(expected) = &options.sha256
         && !expected.eq_ignore_ascii_case(&sha256)
     {
@@ -257,9 +340,18 @@ pub(crate) fn evaluate_import_for_family(
             actual: sha256,
         }));
     }
-    let format = options
-        .format
-        .or_else(|| ImportFormat::from_path(path))
+    if requested_format.is_none() && is_parasolid_extension(path) {
+        let head = match &payload {
+            ResolvedPayload::VerifiedFile(file) => file.read_head(4096).unwrap_or_default(),
+            ResolvedPayload::Bytes(bytes) => bytes[..bytes.len().min(4096)].to_vec(),
+        };
+        return Err(import_diagnostic(
+            "E504_UNSUPPORTED_IMPORT_FORMAT",
+            parasolid_diagnostic_message(path, &head),
+            span,
+        ));
+    }
+    let format = requested_format
         .filter(|f| mesh_family.is_none_or(|mesh| mesh == f.is_mesh()))
         .ok_or_else(|| {
             import_diagnostic(
@@ -310,6 +402,7 @@ pub(crate) fn evaluate_import_for_family(
         }
         CanonicalOptions::Exact {
             cache_namespace: kernel.exact_import_cache_namespace(),
+            skip_tessellation: options.skip_tessellation,
             deflection_bits: options.deflection_mm.to_bits(),
             component: options.component.clone(),
             healing_tol_bits: options.heal.then(|| {
@@ -345,18 +438,27 @@ pub(crate) fn evaluate_import_for_family(
         geometry
     } else {
         let parse_result = match &key.options {
-            CanonicalOptions::Mesh { unit, cluster } => make_mesh_geometry(
-                &bytes,
-                format,
-                *unit,
-                *cluster,
-                options.allow_open_shell,
-                span,
-            ),
+            CanonicalOptions::Mesh { unit, cluster } => {
+                let bytes = match &payload {
+                    ResolvedPayload::Bytes(bytes) => bytes.as_slice(),
+                    ResolvedPayload::VerifiedFile(_) => {
+                        unreachable!("mesh payloads always resolve as bounded bytes")
+                    }
+                };
+                make_mesh_geometry(
+                    bytes,
+                    format,
+                    *unit,
+                    *cluster,
+                    options.allow_open_shell,
+                    span,
+                )
+            }
             CanonicalOptions::Exact {
                 deflection_bits,
                 component,
                 healing_tol_bits,
+                skip_tessellation,
                 ..
             } => {
                 let mut native = OcctImportOptions {
@@ -370,14 +472,15 @@ pub(crate) fn evaluate_import_for_family(
                 }
                 make_exact_geometry(
                     kernel,
-                    &bytes,
+                    &payload,
                     format,
                     &native,
                     component.as_deref(),
                     options.allow_open_shell,
+                    *skip_tessellation,
                     span,
                 )
-            },
+            }
         };
         Arc::new(parse_result?)
     };
@@ -432,11 +535,12 @@ pub(crate) fn evaluate_import_for_family(
 
 fn make_exact_geometry(
     kernel: &dyn GeometryKernel,
-    bytes: &[u8],
+    payload: &ResolvedPayload,
     format: ImportFormat,
     options: &OcctImportOptions,
     component: Option<&str>,
     allow_open_shell: bool,
+    skip_tessellation: bool,
     span: Span,
 ) -> Result<ImportedGeometry, Diagnostic> {
     let format = match format {
@@ -445,15 +549,41 @@ fn make_exact_geometry(
         ImportFormat::Iges => OcctImportFormat::Iges,
         _ => unreachable!("mesh formats are decoded by the mesh importer"),
     };
-    let (solid, metadata) = kernel.import_exact(
-        bytes,
-        format,
-        options,
-        component,
-        allow_open_shell,
-        Span::default(),
-    )
-    .map_err(|err| match err {
+    let import_res = match (payload, skip_tessellation) {
+        (ResolvedPayload::VerifiedFile(file), true) => kernel.import_exact_file_brep_only(
+            file.path(),
+            format,
+            options,
+            component,
+            allow_open_shell,
+            Span::default(),
+        ),
+        (ResolvedPayload::Bytes(bytes), true) => kernel.import_exact_brep_only(
+            bytes,
+            format,
+            options,
+            component,
+            allow_open_shell,
+            Span::default(),
+        ),
+        (ResolvedPayload::VerifiedFile(file), false) => kernel.import_exact_file(
+            file.path(),
+            format,
+            options,
+            component,
+            allow_open_shell,
+            Span::default(),
+        ),
+        (ResolvedPayload::Bytes(bytes), false) => kernel.import_exact(
+            bytes,
+            format,
+            options,
+            component,
+            allow_open_shell,
+            Span::default(),
+        ),
+    };
+    let (solid, metadata) = import_res.map_err(|err| match err {
         KernelError::OperationFailed(message) => {
             import_diagnostic("E504_UNSUPPORTED_IMPORT_FORMAT", message, span)
         }

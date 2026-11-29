@@ -1,4 +1,4 @@
-//! Fast 3D matrix-free linear-elastic voxel FEA static solver (H2-E07).
+//! Fast 3D matrix-free linear-elastic voxel FEA static solver.
 //!
 //! Voxelizes closed triangle meshes via ROI-rebased LBVH ray-crossing parity,
 //! computes the exact 8-node hexahedral (H8) isotropic linear-elastic element
@@ -11,7 +11,7 @@ use std::collections::VecDeque;
 
 use serde::{Deserialize, Serialize};
 
-use crate::lbvh::{LbvhTree, TriRef, cross, dot, sub};
+use crate::lbvh::{LbvhTree, TriRef, cross, dot, parallel_worker_count, sub};
 use crate::roi::RoiAnchor;
 
 /// Local corner signs `(xi, eta, zeta)` for the 8-node hexahedral (H8) element.
@@ -333,6 +333,9 @@ pub struct VoxelFeaConfig {
     pub tolerance: f64,
     /// Maximum PCG iterations (default `2000`).
     pub max_iters: usize,
+    /// Include the nodal displacement field in converged reports (default `false`).
+    #[serde(default)]
+    pub include_displacement_field: bool,
 }
 
 impl VoxelFeaConfig {
@@ -351,6 +354,7 @@ impl VoxelFeaConfig {
             min_safety_factor: 1.5,
             tolerance: 1.0e-6,
             max_iters: 2000,
+            include_displacement_field: false,
         }
     }
 
@@ -374,6 +378,13 @@ impl VoxelFeaConfig {
         self.max_iters = max_iters;
         self
     }
+
+    /// Controls whether converged reports include the nodal displacement field.
+    #[must_use]
+    pub fn with_displacement_field(mut self, include_displacement_field: bool) -> Self {
+        self.include_displacement_field = include_displacement_field;
+        self
+    }
 }
 
 /// Deterministic three-valued L3 structural gate verdict.
@@ -383,6 +394,20 @@ pub enum FeaGateVerdict {
     Pass,
     Fail,
     Unknown,
+}
+
+/// Displacements and stresses from a converged voxel FEA solve.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct VoxelDisplacementField {
+    /// XYZ displacements in millimeters, indexed by `nx + node_dims[0] * (ny + node_dims[1] * nz)`
+    /// using [`VoxelGrid::node_dims`]. Nodes touching no active voxel have zero displacement.
+    pub nodal_displacements_mm: Vec<[f64; 3]>,
+    /// Per-voxel Von Mises stress in MPa, ordered as in [`VoxelFeaReport::voxel_von_mises_mpa`].
+    pub voxel_von_mises_mpa: Vec<f32>,
+    /// Largest Euclidean displacement magnitude among the active nodes, in millimeters.
+    pub max_displacement_mm: f64,
+    /// World-space `[min, max]` of deformed nodes touching active voxels, in millimeters.
+    pub deformed_bbox_mm: [[f64; 3]; 2],
 }
 
 /// Complete output of a voxel FEA static solve, including grid-ordered Von Mises stress field.
@@ -402,6 +427,9 @@ pub struct VoxelFeaReport {
     pub voxel_von_mises_mpa: Vec<f32>,
     /// World-space centroid of the voxel with peak Von Mises stress, if any.
     pub peak_stress_point_mm: Option<[f64; 3]>,
+    /// Present only when the solve converged and displacement output was requested.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub displacement_field: Option<VoxelDisplacementField>,
 }
 
 impl VoxelFeaReport {
@@ -424,6 +452,7 @@ impl VoxelFeaReport {
             min_safety_factor: 0.0,
             voxel_von_mises_mpa: vec![0.0_f32; grid_voxel_count],
             peak_stress_point_mm: None,
+            displacement_field: None,
         }
     }
 }
@@ -469,10 +498,9 @@ pub fn voxelize_mesh(triangles: &[TriRef], voxel_size_mm: f64) -> Option<VoxelGr
     let ray_start_x = local_bounds.min[0] - voxel_size_mm.max(1.0);
     let ray_dir = [1.0, 0.0, 0.0];
     let dedup_eps = 1.0e-9 * voxel_size_mm.max(1.0);
+    let slice_len = dims[0] * dims[1];
 
-    let mut crossings = [Vec::<f64>::new(), Vec::<f64>::new(), Vec::<f64>::new()];
-
-    for iz in 0..dims[2] {
+    let voxelize_slice = |iz: usize, active_slice: &mut [bool], crossings: &mut [Vec<f64>; 3]| {
         let cz = local_origin[2] + (iz as f64 + 0.5) * voxel_size_mm;
         for iy in 0..dims[1] {
             let cy = local_origin[1] + (iy as f64 + 0.5) * voxel_size_mm;
@@ -519,11 +547,36 @@ pub fn voxelize_mesh(triangles: &[TriRef], voxel_size_mm: f64) -> Option<VoxelGr
                     }
                 }
                 if inside_votes >= 2 {
-                    let idx = ix + dims[0] * (iy + dims[1] * iz);
-                    active[idx] = true;
+                    active_slice[ix + dims[0] * iy] = true;
                 }
             }
         }
+    };
+
+    let workers = if total >= 512 && dims[2] > 1 {
+        parallel_worker_count(total).min(dims[2]).max(1)
+    } else {
+        1
+    };
+
+    if workers <= 1 {
+        let mut crossings = [Vec::<f64>::new(), Vec::<f64>::new(), Vec::<f64>::new()];
+        for (iz, active_slice) in active.chunks_exact_mut(slice_len).enumerate() {
+            voxelize_slice(iz, active_slice, &mut crossings);
+        }
+    } else {
+        let z_chunk = dims[2].div_ceil(workers);
+        std::thread::scope(|scope| {
+            for (chunk_idx, z_slices) in active.chunks_mut(z_chunk * slice_len).enumerate() {
+                let z_base = chunk_idx * z_chunk;
+                scope.spawn(move || {
+                    let mut crossings = [Vec::<f64>::new(), Vec::<f64>::new(), Vec::<f64>::new()];
+                    for (local_z, active_slice) in z_slices.chunks_exact_mut(slice_len).enumerate() {
+                        voxelize_slice(z_base + local_z, active_slice, &mut crossings);
+                    }
+                });
+            }
+        });
     }
 
     Some(VoxelGrid {
@@ -594,9 +647,83 @@ pub fn solve_mesh_voxel_fea_auto(
     solve_voxel_fea(&grid, config)
 }
 
+// Only retained when the caller requests displacement output.
+struct DisplacementFieldGeometry {
+    grid_to_active_node: Vec<usize>,
+    active_node_coords_mm: Vec<[f64; 3]>,
+}
+
+impl DisplacementFieldGeometry {
+    fn build_field(
+        &self,
+        u: &[f64],
+        voxel_von_mises_mpa: &[f32],
+        max_displacement_mm: f64,
+    ) -> VoxelDisplacementField {
+        let mut nodal_displacements_mm = vec![[0.0; 3]; self.grid_to_active_node.len()];
+        let mut min = [f64::INFINITY; 3];
+        let mut max = [f64::NEG_INFINITY; 3];
+        for (&node_id, displacement) in self
+            .grid_to_active_node
+            .iter()
+            .zip(&mut nodal_displacements_mm)
+        {
+            if node_id == usize::MAX {
+                continue;
+            }
+            *displacement = [u[3 * node_id], u[3 * node_id + 1], u[3 * node_id + 2]];
+            let coord = self.active_node_coords_mm[node_id];
+            for axis in 0..3 {
+                let deformed = coord[axis] + displacement[axis];
+                min[axis] = min[axis].min(deformed);
+                max[axis] = max[axis].max(deformed);
+            }
+        }
+        VoxelDisplacementField {
+            nodal_displacements_mm,
+            voxel_von_mises_mpa: voxel_von_mises_mpa.to_vec(),
+            max_displacement_mm,
+            deformed_bbox_mm: [min, max],
+        }
+    }
+}
+
+pub(crate) struct PreparedVoxelFea {
+    pub(crate) voxel_size_mm: f64,
+    pub(crate) grid_voxel_count: usize,
+    pub(crate) active_voxel_count: usize,
+    pub(crate) active_node_count: usize,
+    pub(crate) active_dof_count: usize,
+    pub(crate) elem_nodes: Vec<[usize; 8]>,
+    pub(crate) node_elems: Vec<[usize; 8]>,
+    pub(crate) elem_grid_indices: Vec<usize>,
+    pub(crate) elem_centers: Vec<[f64; 3]>,
+    pub(crate) fixed: Vec<bool>,
+    pub(crate) rhs: Vec<f64>,
+    pub(crate) rhs_norm: f64,
+    pub(crate) d_mat: [[f64; 6]; 6],
+    pub(crate) ke: [[f64; 24]; 24],
+    pub(crate) inv_diag: Vec<f64>,
+    displacement_field_geometry: Option<DisplacementFieldGeometry>,
+}
+
 /// Runs the matrix-free 3D H8 linear-elastic static FEA solver on `grid`.
 #[must_use]
 pub fn solve_voxel_fea(grid: &VoxelGrid, config: &VoxelFeaConfig) -> VoxelFeaReport {
+    crate::backend::GpuComputeBackend::shared_auto().solve_voxel_fea(grid, config)
+}
+
+pub(crate) fn solve_voxel_fea_cpu(grid: &VoxelGrid, config: &VoxelFeaConfig) -> VoxelFeaReport {
+    match prepare_voxel_fea(grid, config) {
+        Ok(prepared) => solve_prepared_voxel_fea_cpu(&prepared, config, None, 0),
+        Err(report) => *report,
+    }
+}
+
+pub(crate) fn prepare_voxel_fea(
+    grid: &VoxelGrid,
+    config: &VoxelFeaConfig,
+) -> Result<PreparedVoxelFea, Box<VoxelFeaReport>> {
     let grid_voxel_count = grid.active.len();
     let expected_len = grid
         .dims[0]
@@ -607,48 +734,53 @@ pub fn solve_voxel_fea(grid: &VoxelGrid, config: &VoxelFeaConfig) -> VoxelFeaRep
         || !grid.voxel_size_mm.is_finite()
         || grid.voxel_size_mm <= 0.0
     {
-        return VoxelFeaReport::unknown("invalid VoxelGrid dimensions or voxel size", 0, 0, 0);
+        return Err(Box::new(VoxelFeaReport::unknown(
+            "invalid VoxelGrid dimensions or voxel size",
+            0,
+            0,
+            0,
+        )));
     }
 
     if !config.material.is_valid() {
-        return VoxelFeaReport::unknown(
+        return Err(Box::new(VoxelFeaReport::unknown(
             "invalid material parameters (requires finite E > 0, 0 <= nu <= 0.49, yield > 0)",
             grid.active_count(),
             0,
             grid_voxel_count,
-        );
+        )));
     }
     if !config.min_safety_factor.is_finite() || config.min_safety_factor <= 0.0 {
-        return VoxelFeaReport::unknown(
+        return Err(Box::new(VoxelFeaReport::unknown(
             "invalid min_safety_factor (must be finite and > 0)",
             grid.active_count(),
             0,
             grid_voxel_count,
-        );
+        )));
     }
     if !config.tolerance.is_finite() || config.tolerance <= 0.0 || config.max_iters == 0 {
-        return VoxelFeaReport::unknown(
+        return Err(Box::new(VoxelFeaReport::unknown(
             "invalid solver tolerance or max_iters",
             grid.active_count(),
             0,
             grid_voxel_count,
-        );
+        )));
     }
     if config.constraints.is_empty() {
-        return VoxelFeaReport::unknown(
+        return Err(Box::new(VoxelFeaReport::unknown(
             "no fixed boundary constraints supplied (unconstrained rigid body)",
             grid.active_count(),
             0,
             grid_voxel_count,
-        );
+        )));
     }
     if config.loads.is_empty() {
-        return VoxelFeaReport::unknown(
+        return Err(Box::new(VoxelFeaReport::unknown(
             "no force loads supplied",
             grid.active_count(),
             0,
             grid_voxel_count,
-        );
+        )));
     }
 
     // 1. Build compact active node and element connectivity tables.
@@ -657,12 +789,12 @@ pub fn solve_voxel_fea(grid: &VoxelGrid, config: &VoxelFeaConfig) -> VoxelFeaRep
         .checked_mul(node_dims[1])
         .and_then(|v| v.checked_mul(node_dims[2]))
     else {
-        return VoxelFeaReport::unknown(
+        return Err(Box::new(VoxelFeaReport::unknown(
             "voxel grid node count overflow",
             grid.active_count(),
             0,
             grid_voxel_count,
-        );
+        )));
     };
 
     let mut grid_to_active_node = vec![usize::MAX; total_grid_nodes];
@@ -705,12 +837,12 @@ pub fn solve_voxel_fea(grid: &VoxelGrid, config: &VoxelFeaConfig) -> VoxelFeaRep
     let active_node_count = node_coords.len();
     let active_dof_count = active_node_count * 3;
     if active_voxel_count == 0 || active_dof_count == 0 {
-        return VoxelFeaReport::unknown(
+        return Err(Box::new(VoxelFeaReport::unknown(
             "voxel grid contains zero active solid voxels",
             0,
             0,
             grid_voxel_count,
-        );
+        )));
     }
 
     // 2. Apply Dirichlet fixed constraints.
@@ -734,23 +866,22 @@ pub fn solve_voxel_fea(grid: &VoxelGrid, config: &VoxelFeaConfig) -> VoxelFeaRep
     }
 
     if fixed_dof_count < 6 {
-        return VoxelFeaReport::unknown(
+        return Err(Box::new(VoxelFeaReport::unknown(
             format!(
                 "under-constrained model: only {fixed_dof_count} fixed DOFs (need >= 6 to suppress 3D rigid-body modes)"
             ),
             active_voxel_count,
             active_dof_count,
             grid_voxel_count,
-        );
+        )));
     }
 
-    // 3. Assemble nodal force vector using consistent tributary-weight distribution
-    //    (each active node's weight equals its count of incident active voxels, which
-    //    yields the exact 1:2:4 H8 consistent nodal traction weights on boundary faces
-    //    and eliminates artificial corner-node stress/displacement spikes).
+    // 3. Assemble nodal force vector using consistent tributary-weight distribution.
+    let mut node_elems = vec![[usize::MAX; 8]; active_node_count];
     let mut node_incident_voxels = vec![0usize; active_node_count];
-    for corners in &elem_nodes {
-        for &node_id in corners {
+    for (elem_idx, corners) in elem_nodes.iter().enumerate() {
+        for (local_n, &node_id) in corners.iter().enumerate() {
+            node_elems[node_id][local_n] = elem_idx;
             node_incident_voxels[node_id] += 1;
         }
     }
@@ -760,12 +891,12 @@ pub fn solve_voxel_fea(grid: &VoxelGrid, config: &VoxelFeaConfig) -> VoxelFeaRep
     let mut total_force_sq = 0.0_f64;
     for load in &config.loads {
         if !load.total_force_n.into_iter().all(f64::is_finite) {
-            return VoxelFeaReport::unknown(
+            return Err(Box::new(VoxelFeaReport::unknown(
                 "non-finite force load component",
                 active_voxel_count,
                 active_dof_count,
                 grid_voxel_count,
-            );
+            )));
         }
         let mag_sq = dot(load.total_force_n, load.total_force_n);
         if mag_sq == 0.0 {
@@ -779,12 +910,12 @@ pub fn solve_voxel_fea(grid: &VoxelGrid, config: &VoxelFeaConfig) -> VoxelFeaRep
             .filter_map(|(node_id, &coord)| load.region.contains_point(coord).then_some(node_id))
             .collect();
         if region_nodes.is_empty() {
-            return VoxelFeaReport::unknown(
+            return Err(Box::new(VoxelFeaReport::unknown(
                 "force load region matched zero active nodes",
                 active_voxel_count,
                 active_dof_count,
                 grid_voxel_count,
-            );
+            )));
         }
         matched_load_nodes += region_nodes.len();
         let total_weight: f64 = region_nodes
@@ -801,12 +932,12 @@ pub fn solve_voxel_fea(grid: &VoxelGrid, config: &VoxelFeaConfig) -> VoxelFeaRep
     }
 
     if total_force_sq == 0.0 || matched_load_nodes == 0 {
-        return VoxelFeaReport::unknown(
+        return Err(Box::new(VoxelFeaReport::unknown(
             "zero net force load applied to active nodes",
             active_voxel_count,
             active_dof_count,
             grid_voxel_count,
-        );
+        )));
     }
 
     // Enforce zero RHS on fixed DOFs.
@@ -817,19 +948,24 @@ pub fn solve_voxel_fea(grid: &VoxelGrid, config: &VoxelFeaConfig) -> VoxelFeaRep
     }
     let rhs_norm = l2_norm(&rhs);
     if !rhs_norm.is_finite() || rhs_norm <= 1.0e-15 {
-        return VoxelFeaReport::unknown(
+        return Err(Box::new(VoxelFeaReport::unknown(
             "all loaded DOFs are fixed or zero; no deformable load path exists",
             active_voxel_count,
             active_dof_count,
             grid_voxel_count,
-        );
+        )));
     }
 
     // 4. Verify every loaded connected component suppresses all 6 rigid-body modes.
     if let Err(msg) =
         verify_rigid_body_stability(active_node_count, &node_coords, &elem_nodes, &fixed, &rhs)
     {
-        return VoxelFeaReport::unknown(msg, active_voxel_count, active_dof_count, grid_voxel_count);
+        return Err(Box::new(VoxelFeaReport::unknown(
+            msg,
+            active_voxel_count,
+            active_dof_count,
+            grid_voxel_count,
+        )));
     }
 
     // 5. Compute exact 24x24 H8 element stiffness matrix once (shared by all cubic voxels).
@@ -854,27 +990,82 @@ pub fn solve_voxel_fea(grid: &VoxelGrid, config: &VoxelFeaConfig) -> VoxelFeaRep
         }
     }
 
-    // 7. Matrix-free Jacobi-PCG solve for K u = rhs.
-    let mut u = vec![0.0_f64; active_dof_count];
-    let mut r = rhs;
-    let mut z = vec![0.0_f64; active_dof_count];
-    let mut p = vec![0.0_f64; active_dof_count];
-    let mut ap = vec![0.0_f64; active_dof_count];
+    Ok(PreparedVoxelFea {
+        voxel_size_mm: grid.voxel_size_mm,
+        grid_voxel_count,
+        active_voxel_count,
+        active_node_count,
+        active_dof_count,
+        elem_nodes,
+        node_elems,
+        elem_grid_indices,
+        elem_centers,
+        fixed,
+        rhs,
+        rhs_norm,
+        d_mat,
+        ke,
+        inv_diag,
+        displacement_field_geometry: config.include_displacement_field.then_some(
+            DisplacementFieldGeometry {
+                grid_to_active_node,
+                active_node_coords_mm: node_coords,
+            },
+        ),
+    })
+}
+
+pub(crate) fn solve_prepared_voxel_fea_cpu(
+    prepared: &PreparedVoxelFea,
+    config: &VoxelFeaConfig,
+    u_init: Option<Vec<f64>>,
+    initial_iters: usize,
+) -> VoxelFeaReport {
+    let n_dof = prepared.active_dof_count;
+    let mut ap = vec![0.0_f64; n_dof];
+    let (mut u, mut r) = match u_init {
+        Some(u0) if u0.len() == n_dof => {
+            apply_matrix_free_stiffness(
+                &prepared.elem_nodes,
+                &prepared.node_elems,
+                &prepared.ke,
+                &prepared.fixed,
+                &u0,
+                &mut ap,
+            );
+            let mut r0 = prepared.rhs.clone();
+            for i in 0..n_dof {
+                r0[i] -= ap[i];
+            }
+            (u0, r0)
+        }
+        _ => (vec![0.0_f64; n_dof], prepared.rhs.clone()),
+    };
+
+    let mut z = vec![0.0_f64; n_dof];
+    let mut p = vec![0.0_f64; n_dof];
 
     let mut rz = 0.0_f64;
-    for i in 0..active_dof_count {
-        z[i] = r[i] * inv_diag[i];
+    for i in 0..n_dof {
+        z[i] = r[i] * prepared.inv_diag[i];
         p[i] = z[i];
         rz += r[i] * z[i];
     }
 
-    let mut iterations = 0usize;
-    let mut relative_residual = l2_norm(&r) / rhs_norm;
+    let mut iterations = initial_iters;
+    let mut relative_residual = l2_norm(&r) / prepared.rhs_norm;
     let mut converged = relative_residual <= config.tolerance;
 
     while !converged && iterations < config.max_iters {
         iterations += 1;
-        apply_matrix_free_stiffness(&elem_nodes, &ke, &fixed, &p, &mut ap);
+        apply_matrix_free_stiffness(
+            &prepared.elem_nodes,
+            &prepared.node_elems,
+            &prepared.ke,
+            &prepared.fixed,
+            &p,
+            &mut ap,
+        );
         let pap = dot_vec(&p, &ap);
         if !pap.is_finite() || pap <= 1.0e-30 {
             return VoxelFeaReport {
@@ -884,13 +1075,14 @@ pub fn solve_voxel_fea(grid: &VoxelGrid, config: &VoxelFeaConfig) -> VoxelFeaRep
                 converged: false,
                 iterations,
                 relative_residual,
-                active_voxel_count,
-                active_dof_count,
+                active_voxel_count: prepared.active_voxel_count,
+                active_dof_count: prepared.active_dof_count,
                 max_displacement_mm: 0.0,
                 max_von_mises_mpa: 0.0,
                 min_safety_factor: 0.0,
-                voxel_von_mises_mpa: vec![0.0_f32; grid_voxel_count],
+                voxel_von_mises_mpa: vec![0.0_f32; prepared.grid_voxel_count],
                 peak_stress_point_mm: None,
+                displacement_field: None,
             };
         }
 
@@ -898,29 +1090,29 @@ pub fn solve_voxel_fea(grid: &VoxelGrid, config: &VoxelFeaConfig) -> VoxelFeaRep
         if !alpha.is_finite() {
             return VoxelFeaReport::unknown(
                 "non-finite PCG step length",
-                active_voxel_count,
-                active_dof_count,
-                grid_voxel_count,
+                prepared.active_voxel_count,
+                prepared.active_dof_count,
+                prepared.grid_voxel_count,
             );
         }
 
         let mut r_norm_sq = 0.0_f64;
         let mut rz_new = 0.0_f64;
-        for i in 0..active_dof_count {
+        for i in 0..n_dof {
             u[i] += alpha * p[i];
             r[i] -= alpha * ap[i];
             r_norm_sq += r[i] * r[i];
-            z[i] = r[i] * inv_diag[i];
+            z[i] = r[i] * prepared.inv_diag[i];
             rz_new += r[i] * z[i];
         }
 
-        relative_residual = r_norm_sq.sqrt() / rhs_norm;
+        relative_residual = r_norm_sq.sqrt() / prepared.rhs_norm;
         if !relative_residual.is_finite() {
             return VoxelFeaReport::unknown(
                 "non-finite residual encountered during PCG",
-                active_voxel_count,
-                active_dof_count,
-                grid_voxel_count,
+                prepared.active_voxel_count,
+                prepared.active_dof_count,
+                prepared.grid_voxel_count,
             );
         }
         if relative_residual <= config.tolerance {
@@ -929,7 +1121,7 @@ pub fn solve_voxel_fea(grid: &VoxelGrid, config: &VoxelFeaConfig) -> VoxelFeaRep
         }
 
         let beta = if rz.abs() > 1.0e-30 { rz_new / rz } else { 0.0 };
-        for i in 0..active_dof_count {
+        for i in 0..n_dof {
             p[i] = z[i] + beta * p[i];
         }
         rz = rz_new;
@@ -945,19 +1137,29 @@ pub fn solve_voxel_fea(grid: &VoxelGrid, config: &VoxelFeaConfig) -> VoxelFeaRep
             converged: false,
             iterations,
             relative_residual,
-            active_voxel_count,
-            active_dof_count,
+            active_voxel_count: prepared.active_voxel_count,
+            active_dof_count: prepared.active_dof_count,
             max_displacement_mm: 0.0,
             max_von_mises_mpa: 0.0,
             min_safety_factor: 0.0,
-            voxel_von_mises_mpa: vec![0.0_f32; grid_voxel_count],
+            voxel_von_mises_mpa: vec![0.0_f32; prepared.grid_voxel_count],
             peak_stress_point_mm: None,
+            displacement_field: None,
         };
     }
 
-    // 8. Post-process displacements and centroid Cauchy / Von Mises stresses.
+    finalize_voxel_fea_report(prepared, config, &u, iterations, relative_residual)
+}
+
+pub(crate) fn finalize_voxel_fea_report(
+    prepared: &PreparedVoxelFea,
+    config: &VoxelFeaConfig,
+    u: &[f64],
+    iterations: usize,
+    relative_residual: f64,
+) -> VoxelFeaReport {
     let mut max_displacement_mm = 0.0_f64;
-    for node_id in 0..active_node_count {
+    for node_id in 0..prepared.active_node_count {
         let ux = u[3 * node_id];
         let uy = u[3 * node_id + 1];
         let uz = u[3 * node_id + 2];
@@ -967,20 +1169,18 @@ pub fn solve_voxel_fea(grid: &VoxelGrid, config: &VoxelFeaConfig) -> VoxelFeaRep
         }
     }
 
-    let b_center = compute_hex8_b_matrix(grid.voxel_size_mm, 0.0, 0.0, 0.0);
-    let mut voxel_von_mises_mpa = vec![0.0_f32; grid_voxel_count];
+    let b_center = compute_hex8_b_matrix(prepared.voxel_size_mm, 0.0, 0.0, 0.0);
+    let mut voxel_von_mises_mpa = vec![0.0_f32; prepared.grid_voxel_count];
     let mut max_von_mises_mpa = 0.0_f64;
-    let mut peak_stress_point_mm: Option<[f64; 3]> = None;
+    let mut peak_elem_idx: Option<usize> = None;
 
-    for (elem_idx, corners) in elem_nodes.iter().enumerate() {
+    let eval_elem = |corners: &[usize; 8]| -> f64 {
         let mut u_e = [0.0_f64; 24];
         for (local_n, &node_id) in corners.iter().enumerate() {
             u_e[3 * local_n] = u[3 * node_id];
             u_e[3 * local_n + 1] = u[3 * node_id + 1];
             u_e[3 * local_n + 2] = u[3 * node_id + 2];
         }
-
-        // Strain eps = B(0,0,0) * u_e
         let mut strain = [0.0_f64; 6];
         for row in 0..6 {
             let mut sum = 0.0_f64;
@@ -989,25 +1189,72 @@ pub fn solve_voxel_fea(grid: &VoxelGrid, config: &VoxelFeaConfig) -> VoxelFeaRep
             }
             strain[row] = sum;
         }
-
-        // Cauchy stress sigma = D * strain
         let mut stress = [0.0_f64; 6];
         for row in 0..6 {
             let mut sum = 0.0_f64;
             for col in 0..6 {
-                sum += d_mat[row][col] * strain[col];
+                sum += prepared.d_mat[row][col] * strain[col];
             }
             stress[row] = sum;
         }
+        von_mises_stress(&stress)
+    };
 
-        let vm = von_mises_stress(&stress);
-        voxel_von_mises_mpa[elem_grid_indices[elem_idx]] = vm as f32;
-        if vm > max_von_mises_mpa {
-            max_von_mises_mpa = vm;
-            peak_stress_point_mm = Some(elem_centers[elem_idx]);
+    let workers = parallel_worker_count(prepared.elem_nodes.len());
+    if workers <= 1 {
+        for (elem_idx, corners) in prepared.elem_nodes.iter().enumerate() {
+            let vm = eval_elem(corners);
+            voxel_von_mises_mpa[prepared.elem_grid_indices[elem_idx]] = vm as f32;
+            if vm > max_von_mises_mpa {
+                max_von_mises_mpa = vm;
+                peak_elem_idx = Some(elem_idx);
+            }
+        }
+    } else {
+        let chunk_size = prepared.elem_nodes.len().div_ceil(workers);
+        let elem_vms: Vec<(usize, f64)> = std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(workers);
+            for (chunk_idx, chunk) in prepared.elem_nodes.chunks(chunk_size).enumerate() {
+                let base = chunk_idx * chunk_size;
+                handles.push(scope.spawn(move || {
+                    let mut local_vms = Vec::with_capacity(chunk.len());
+                    let mut best_vm = 0.0_f64;
+                    let mut best_idx = None;
+                    for (offset, corners) in chunk.iter().enumerate() {
+                        let vm = eval_elem(corners);
+                        local_vms.push(vm as f32);
+                        if vm > best_vm {
+                            best_vm = vm;
+                            best_idx = Some(base + offset);
+                        }
+                    }
+                    (base, local_vms, best_idx, best_vm)
+                }));
+            }
+            let mut peaks = Vec::with_capacity(workers);
+            for handle in handles {
+                let (base, local_vms, best_idx, best_vm) =
+                    handle.join().expect("fea stress worker panicked");
+                for (offset, vm_f32) in local_vms.into_iter().enumerate() {
+                    voxel_von_mises_mpa[prepared.elem_grid_indices[base + offset]] = vm_f32;
+                }
+                if let Some(idx) = best_idx {
+                    peaks.push((idx, best_vm));
+                }
+            }
+            peaks
+        });
+        for (idx, vm) in elem_vms {
+            if vm > max_von_mises_mpa
+                || (vm == max_von_mises_mpa && peak_elem_idx.is_some_and(|cur| idx < cur))
+            {
+                max_von_mises_mpa = vm;
+                peak_elem_idx = Some(idx);
+            }
         }
     }
 
+    let peak_stress_point_mm = peak_elem_idx.map(|idx| prepared.elem_centers[idx]);
     let min_safety_factor = if max_von_mises_mpa > 1.0e-12 {
         config.material.yield_strength_mpa / max_von_mises_mpa
     } else {
@@ -1032,19 +1279,25 @@ pub fn solve_voxel_fea(grid: &VoxelGrid, config: &VoxelFeaConfig) -> VoxelFeaRep
         )
     };
 
+    let displacement_field = prepared
+        .displacement_field_geometry
+        .as_ref()
+        .map(|geometry| geometry.build_field(u, &voxel_von_mises_mpa, max_displacement_mm));
+
     VoxelFeaReport {
         verdict,
         reason,
         converged: true,
         iterations,
         relative_residual,
-        active_voxel_count,
-        active_dof_count,
+        active_voxel_count: prepared.active_voxel_count,
+        active_dof_count: prepared.active_dof_count,
         max_displacement_mm,
         max_von_mises_mpa,
         min_safety_factor,
         voxel_von_mises_mpa,
         peak_stress_point_mm,
+        displacement_field,
     }
 }
 
@@ -1138,49 +1391,76 @@ fn compute_hex8_stiffness_matrix(h_mm: f64, d_mat: &[[f64; 6]; 6]) -> [[f64; 24]
     ke
 }
 
-/// Applies `y = K x` element-by-element without assembling a global sparse matrix.
-fn apply_matrix_free_stiffness(
+/// Applies `y = K x` via race-free node-gather stencil without assembling a global sparse matrix.
+pub(crate) fn apply_matrix_free_stiffness(
     elem_nodes: &[[usize; 8]],
+    node_elems: &[[usize; 8]],
     ke: &[[f64; 24]; 24],
     fixed: &[bool],
     x: &[f64],
     y: &mut [f64],
 ) {
-    y.fill(0.0);
-    let mut u_e = [0.0_f64; 24];
-    let mut f_e = [0.0_f64; 24];
-
-    for corners in elem_nodes {
-        for (local_n, &node_id) in corners.iter().enumerate() {
-            let base_l = 3 * local_n;
-            let base_g = 3 * node_id;
-            u_e[base_l] = if fixed[base_g] { 0.0 } else { x[base_g] };
-            u_e[base_l + 1] = if fixed[base_g + 1] { 0.0 } else { x[base_g + 1] };
-            u_e[base_l + 2] = if fixed[base_g + 2] { 0.0 } else { x[base_g + 2] };
+    let eval_node = |node_id: usize, incident: &[usize; 8], out: &mut [f64]| {
+        let base_self = 3 * node_id;
+        let fix0 = fixed[base_self];
+        let fix1 = fixed[base_self + 1];
+        let fix2 = fixed[base_self + 2];
+        if fix0 && fix1 && fix2 {
+            out[0] = 0.0;
+            out[1] = 0.0;
+            out[2] = 0.0;
+            return;
         }
-
-        for row in 0..24 {
-            let k_row = &ke[row];
-            let mut sum = 0.0_f64;
-            for col in 0..24 {
-                sum += k_row[col] * u_e[col];
+        let mut sum0 = 0.0_f64;
+        let mut sum1 = 0.0_f64;
+        let mut sum2 = 0.0_f64;
+        for (local_n, &elem_idx) in incident.iter().enumerate() {
+            if elem_idx == usize::MAX {
+                continue;
             }
-            f_e[row] = sum;
+            let corners = &elem_nodes[elem_idx];
+            let row0 = &ke[3 * local_n];
+            let row1 = &ke[3 * local_n + 1];
+            let row2 = &ke[3 * local_n + 2];
+            for (col_n, &nbr) in corners.iter().enumerate() {
+                let g = 3 * nbr;
+                let px = if fixed[g] { 0.0 } else { x[g] };
+                let py = if fixed[g + 1] { 0.0 } else { x[g + 1] };
+                let pz = if fixed[g + 2] { 0.0 } else { x[g + 2] };
+                let c = 3 * col_n;
+                sum0 += row0[c] * px + row0[c + 1] * py + row0[c + 2] * pz;
+                sum1 += row1[c] * px + row1[c + 1] * py + row1[c + 2] * pz;
+                sum2 += row2[c] * px + row2[c + 1] * py + row2[c + 2] * pz;
+            }
         }
+        out[0] = if fix0 { 0.0 } else { sum0 };
+        out[1] = if fix1 { 0.0 } else { sum1 };
+        out[2] = if fix2 { 0.0 } else { sum2 };
+    };
 
-        for (local_n, &node_id) in corners.iter().enumerate() {
-            let base_l = 3 * local_n;
-            let base_g = 3 * node_id;
-            y[base_g] += f_e[base_l];
-            y[base_g + 1] += f_e[base_l + 1];
-            y[base_g + 2] += f_e[base_l + 2];
+    let workers = parallel_worker_count(y.len()).min(node_elems.len()).max(1);
+    if workers <= 1 {
+        for (node_id, (incident, out)) in node_elems.iter().zip(y.chunks_exact_mut(3)).enumerate() {
+            eval_node(node_id, incident, out);
         }
-    }
-
-    for (dof, &is_fixed) in fixed.iter().enumerate() {
-        if is_fixed {
-            y[dof] = 0.0;
-        }
+    } else {
+        let node_chunk = node_elems.len().div_ceil(workers);
+        std::thread::scope(|scope| {
+            for (chunk_idx, (ne_chunk, y_chunk)) in node_elems
+                .chunks(node_chunk)
+                .zip(y.chunks_mut(node_chunk * 3))
+                .enumerate()
+            {
+                let base_node = chunk_idx * node_chunk;
+                scope.spawn(move || {
+                    for (offset, (incident, out)) in
+                        ne_chunk.iter().zip(y_chunk.chunks_exact_mut(3)).enumerate()
+                    {
+                        eval_node(base_node + offset, incident, out);
+                    }
+                });
+            }
+        });
     }
 }
 
@@ -1339,10 +1619,10 @@ fn von_mises_stress(s: &[f64; 6]) -> f64 {
     (normal_term + shear_term).max(0.0).sqrt()
 }
 
-fn dot_vec(a: &[f64], b: &[f64]) -> f64 {
+pub(crate) fn dot_vec(a: &[f64], b: &[f64]) -> f64 {
     a.iter().zip(b.iter()).map(|(x, y)| x * y).sum()
 }
 
-fn l2_norm(v: &[f64]) -> f64 {
+pub(crate) fn l2_norm(v: &[f64]) -> f64 {
     dot_vec(v, v).sqrt()
 }

@@ -1,10 +1,10 @@
 //! Modular, pluggable prismatic mechanical feature recognition from an [`AttributedAdjacencyGraph`].
 //!
 //! Recognizes:
-//! - Base stock (`BaseBox` / `BaseCylinder`)
+//! - Base stock (`BaseBox`, `BaseCylinder`, or sketch extrusion)
 //! - Cylindrical holes (`ThroughHole` / `BlindHole` / `CounterboreHole`)
 //! - Cylindrical bosses (`Boss`)
-//! - Rectangular pockets / slots (`Pocket`)
+//! - Rectangular and sketch-based pockets / slots (`Pocket`)
 //! - Hole patterns (`PolarPattern` / `LinearPattern`, including 2D rectangular grids)
 //! - Fillet & chamfer dress-up hints (both smooth/cylindrical and faceted corner rounds / 45° bevels)
 
@@ -15,9 +15,10 @@ use serde::{Deserialize, Serialize};
 use crate::{
     FaceId,
     aag::{
-        AagFace, AttributedAdjacencyGraph, EdgeConvexity, Vec3, add, canonical_axis, dot, norm,
-        ortho_basis, radial_distance, scale, sub, unit,
+        AagFace, AttributedAdjacencyGraph, EdgeConvexity, Vec3, add, canonical_axis, cross, dot,
+        norm, ortho_basis, radial_distance, scale, sub, unit,
     },
+    sketch_profile::{CircularRim, PlanarRim, RecoveredSketchProfile, recover_sketch_profile},
 };
 
 const DIST_TOL: f64 = 0.05;
@@ -45,7 +46,7 @@ impl Default for RecognitionOptions {
     }
 }
 
-/// Outer base stock primitive inferred from the AAG.
+/// Outer base stock inferred from the AAG.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum BaseStock {
@@ -58,6 +59,11 @@ pub enum BaseStock {
         origin_mm: Vec3,
         axis: Vec3,
         radius_mm: f64,
+        height_mm: f64,
+        face_ids: Vec<usize>,
+    },
+    SketchExtrusion {
+        profile: RecoveredSketchProfile,
         height_mm: f64,
         face_ids: Vec<usize>,
     },
@@ -102,7 +108,7 @@ pub struct BossFeature {
     pub face_ids: Vec<usize>,
 }
 
-/// Recognized rectangular pocket or slot depression.
+/// Recognized pocket or slot depression.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PocketFeature {
     pub id: String,
@@ -113,6 +119,11 @@ pub struct PocketFeature {
     /// Outward normal of the opening face where the pocket enters the stock.
     pub opening_normal: Vec3,
     pub is_through: bool,
+    /// Sketch-based cutter, starting at the floor (or the opposite rim) and pointing toward the opening.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile: Option<RecoveredSketchProfile>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub depth_mm: Option<f64>,
     pub face_ids: Vec<usize>,
 }
 
@@ -308,11 +319,32 @@ fn run_prismatic_recognition(
         }
     }
 
-    // 1. Identify base stock (BaseCylinder vs BaseBox).
-    let (base_stock, used_outward_idx) = recognize_base_stock(aag, &full_outward, options);
+    // Prefer standard stock and uniform box dress-ups where they fit.
+    let (mut base_stock, used_outward_idx) = recognize_base_stock(aag, &full_outward, options);
+    if !matches!(base_stock, Some(BaseStock::BaseCylinder { .. })) {
+        let mut primitive_faces = BTreeSet::new();
+        let uniform_dressup = if let Some(BaseStock::BaseBox { face_ids, .. }) = &base_stock {
+            primitive_faces.extend(face_ids.iter().copied());
+            recognize_dressups(
+                aag,
+                base_stock.as_ref(),
+                &partial_cylinders,
+                &mut primitive_faces,
+            )
+            .iter()
+            .any(|hint| hint.uniform_base_dressup)
+        } else {
+            false
+        };
+        if !uniform_dressup && let Some(prism) = recognize_sketch_base(aag, options) {
+            base_stock = Some(prism);
+        }
+    }
     if let Some(base) = &base_stock {
         match base {
-            BaseStock::BaseBox { face_ids, .. } | BaseStock::BaseCylinder { face_ids, .. } => {
+            BaseStock::BaseBox { face_ids, .. }
+            | BaseStock::BaseCylinder { face_ids, .. }
+            | BaseStock::SketchExtrusion { face_ids, .. } => {
                 explained.extend(face_ids.iter().copied());
             }
         }
@@ -321,7 +353,7 @@ fn run_prismatic_recognition(
     // 2. Recognize bosses from remaining full outward cylinders.
     let mut bosses = Vec::new();
     for (idx, cyl) in full_outward.iter().enumerate() {
-        if used_outward_idx == Some(idx) {
+        if used_outward_idx == Some(idx) || cyl.face_ids.iter().any(|id| explained.contains(id)) {
             continue;
         }
         let boss = build_boss_feature(bosses.len() + 1, cyl, aag, base_stock.as_ref(), options);
@@ -334,7 +366,14 @@ fn run_prismatic_recognition(
         recognize_dressups(aag, base_stock.as_ref(), &partial_cylinders, &mut explained);
 
     // 4. Recognize holes (including stepped counterbores) from full inward cylinders.
-    let raw_holes = recognize_holes(aag, &full_inward, base_stock.as_ref(), &bosses, options, &mut explained);
+    let raw_holes = recognize_holes(
+        aag,
+        &full_inward,
+        base_stock.as_ref(),
+        &bosses,
+        options,
+        &mut explained,
+    );
 
     // 5. Group identical holes into parametric patterns when enabled.
     let (holes, hole_patterns) = if options.detect_hole_patterns {
@@ -343,8 +382,23 @@ fn run_prismatic_recognition(
         (raw_holes, Vec::new())
     };
 
-    // 6. Recognize rectangular pockets & slots from recessed planar loops.
-    let pockets = recognize_pockets(aag, base_stock.as_ref(), &mut explained, options);
+    // 6. Recover recessed pockets and through slots.
+    let mut pockets = recognize_sketch_pockets(
+        aag,
+        matches!(base_stock, Some(BaseStock::BaseBox { .. })),
+        &mut explained,
+        options,
+    );
+    pockets.extend(recognize_pockets(
+        aag,
+        base_stock.as_ref(),
+        &mut explained,
+        options,
+    ));
+    pockets.sort_by(|a, b| pocket_depth(a).total_cmp(&pocket_depth(b)));
+    for (index, pocket) in pockets.iter_mut().enumerate() {
+        pocket.id = format!("pocket_{}", index + 1);
+    }
 
     // Collect explained vs unrecognized faces.
     let all_face_ids: Vec<usize> = (0..aag.faces.len()).collect();
@@ -594,6 +648,315 @@ fn recognize_base_stock(
     )
 }
 
+/// Require matching translated cap rims and a sweep wall for every boundary span.
+fn recognize_sketch_base(
+    aag: &AttributedAdjacencyGraph,
+    options: &RecognitionOptions,
+) -> Option<BaseStock> {
+    let tol = options.distance_tol_mm;
+    let mut best = None;
+    let mut best_volume = 0.0;
+    for bottom in &aag.faces {
+        let Some(plane) = &bottom.plane else { continue };
+        let axis = scale(plane.normal, -1.0);
+        let rim = open_rim(&bottom.outer_loop);
+        let area = signed_rim_area(rim, axis).abs();
+        if rim.len() < 3 || area <= tol * tol || is_cardinal_rectangle(rim, axis, area) {
+            continue;
+        }
+        for top in &aag.faces {
+            let Some(top_plane) = &top.plane else {
+                continue;
+            };
+            let height = dot(sub(top_plane.origin, plane.origin), axis);
+            if dot(top_plane.normal, axis) < 1.0 - 1e-8
+                || height <= tol
+                || area * height <= best_volume
+                || !matching_rims(rim, &top.outer_loop, scale(axis, height), tol)
+            {
+                continue;
+            }
+            let Some((mut face_ids, supports)) = sweep_walls(aag, rim, axis, height, false, tol)
+            else {
+                continue;
+            };
+            let Some(profile) = recover_sketch_profile(
+                rim[0],
+                axis,
+                &[PlanarRim {
+                    points: rim,
+                    circular_spans: Some(&supports),
+                    is_outer: true,
+                }],
+                tol,
+            ) else {
+                continue;
+            };
+            face_ids.extend([bottom.id.0, top.id.0]);
+            face_ids.sort_unstable();
+            face_ids.dedup();
+            best_volume = area * height;
+            best = Some(BaseStock::SketchExtrusion {
+                profile,
+                height_mm: height,
+                face_ids,
+            });
+        }
+    }
+    best
+}
+
+fn pocket_depth(pocket: &PocketFeature) -> f64 {
+    pocket
+        .depth_mm
+        .unwrap_or_else(|| dot(pocket.size_mm, pocket.opening_normal.map(f64::abs)))
+}
+
+/// Match a real opening rim to a translated floor or opposite opening, independently of stock.
+fn recognize_sketch_pockets(
+    aag: &AttributedAdjacencyGraph,
+    use_rectangular_tools: bool,
+    explained: &mut BTreeSet<usize>,
+    options: &RecognitionOptions,
+) -> Vec<PocketFeature> {
+    let tol = options.distance_tol_mm;
+    let mut pockets = Vec::new();
+    for opening in &aag.faces {
+        let Some(plane) = &opening.plane else {
+            continue;
+        };
+        let axis = plane.normal;
+        for rim in &opening.inner_loops {
+            let rim = open_rim(rim);
+            if rim.len() < 3
+                || (use_rectangular_tools
+                    && is_cardinal_rectangle(rim, axis, signed_rim_area(rim, axis).abs()))
+            {
+                continue;
+            }
+            let mut ends = Vec::new();
+            for end in &aag.faces {
+                let Some(end_plane) = &end.plane else {
+                    continue;
+                };
+                let alignment = dot(end_plane.normal, axis);
+                let depth = dot(sub(rim[0], end_plane.origin), axis);
+                if alignment.abs() < 1.0 - 1e-8 || depth <= tol {
+                    continue;
+                }
+                let shift = scale(axis, -depth);
+                if alignment > 0.0 {
+                    if !explained.contains(&end.id.0)
+                        && matching_rims(rim, &end.outer_loop, shift, tol)
+                    {
+                        ends.push((depth, false, end.id.0));
+                    }
+                } else if end
+                    .inner_loops
+                    .iter()
+                    .any(|other| matching_rims(rim, other, shift, tol))
+                {
+                    ends.push((depth, true, end.id.0));
+                }
+            }
+            ends.sort_by(|a, b| a.0.total_cmp(&b.0));
+            for (depth, is_through, end_id) in ends {
+                let lower = rim
+                    .iter()
+                    .map(|&p| sub(p, scale(axis, depth)))
+                    .collect::<Vec<_>>();
+                let Some((mut face_ids, supports)) =
+                    sweep_walls(aag, &lower, axis, depth, true, tol)
+                else {
+                    continue;
+                };
+                if face_ids.iter().any(|id| explained.contains(id)) {
+                    continue;
+                }
+                let Some(profile) = recover_sketch_profile(
+                    lower[0],
+                    axis,
+                    &[PlanarRim {
+                        points: &lower,
+                        circular_spans: Some(&supports),
+                        is_outer: true,
+                    }],
+                    tol,
+                ) else {
+                    continue;
+                };
+                if !is_through {
+                    face_ids.push(end_id);
+                }
+                face_ids.sort_unstable();
+                face_ids.dedup();
+                explained.extend(face_ids.iter().copied());
+                let min = std::array::from_fn(|i| {
+                    lower
+                        .iter()
+                        .chain(rim)
+                        .map(|p| p[i])
+                        .fold(f64::INFINITY, f64::min)
+                });
+                let max = std::array::from_fn(|i| {
+                    lower
+                        .iter()
+                        .chain(rim)
+                        .map(|p| p[i])
+                        .fold(f64::NEG_INFINITY, f64::max)
+                });
+                pockets.push(PocketFeature {
+                    id: String::new(),
+                    origin_mm: min,
+                    size_mm: sub(max, min),
+                    opening_normal: axis,
+                    is_through,
+                    profile: Some(profile),
+                    depth_mm: Some(depth),
+                    face_ids,
+                });
+                break;
+            }
+        }
+    }
+    pockets
+}
+
+fn is_cardinal_rectangle(rim: &[Vec3], axis: Vec3, area: f64) -> bool {
+    let Some(normal_axis) = axis
+        .iter()
+        .position(|component| component.abs() >= 1.0 - 1e-8)
+    else {
+        return false;
+    };
+    let spans: [f64; 3] = std::array::from_fn(|i| {
+        let (lo, hi) = rim
+            .iter()
+            .map(|p| p[i])
+            .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), p| {
+                (lo.min(p), hi.max(p))
+            });
+        hi - lo
+    });
+    let rect_area = spans[(normal_axis + 1) % 3] * spans[(normal_axis + 2) % 3];
+    (area - rect_area).abs() <= rect_area * 1e-8
+}
+
+fn open_rim(rim: &[Vec3]) -> &[Vec3] {
+    if rim.len() > 1 && norm(sub(rim[0], rim[rim.len() - 1])) <= 1e-8 {
+        &rim[..rim.len() - 1]
+    } else {
+        rim
+    }
+}
+
+fn signed_rim_area(rim: &[Vec3], axis: Vec3) -> f64 {
+    let Some(&origin) = rim.first() else {
+        return 0.0;
+    };
+    rim.windows(2)
+        .map(|pair| dot(cross(sub(pair[0], origin), sub(pair[1], origin)), axis) * 0.5)
+        .sum()
+}
+
+fn rim_spans(rim: &[Vec3]) -> impl Iterator<Item = (Vec3, Vec3)> + '_ {
+    rim.iter().copied().zip(rim.iter().copied().cycle().skip(1))
+}
+
+fn matching_rims(a: &[Vec3], b: &[Vec3], shift: Vec3, tol: f64) -> bool {
+    let b = open_rim(b);
+    if a.len() < 3 || b.len() < 3 {
+        return false;
+    }
+    let on_rim = |point, rim: &[Vec3]| {
+        rim_spans(rim).any(|(start, end)| {
+            let dir = sub(end, start);
+            let t = (dot(sub(point, start), dir) / dot(dir, dir).max(1e-24)).clamp(0.0, 1.0);
+            norm(sub(point, add(start, scale(dir, t)))) <= tol
+        })
+    };
+    a.iter().all(|&p| on_rim(add(p, shift), b)) && b.iter().all(|&p| on_rim(sub(p, shift), a))
+}
+
+fn sweep_walls(
+    aag: &AttributedAdjacencyGraph,
+    rim: &[Vec3],
+    axis: Vec3,
+    height: f64,
+    inward: bool,
+    tol: f64,
+) -> Option<(Vec<usize>, Vec<Option<CircularRim>>)> {
+    let origin = rim[0];
+    let axis_shift = scale(axis, height);
+    let orientation = signed_rim_area(rim, axis).signum() * if inward { -1.0 } else { 1.0 };
+    let candidates: Vec<_> = aag
+        .faces
+        .iter()
+        .filter(|f| {
+            f.plane
+                .as_ref()
+                .is_some_and(|p| dot(p.normal, axis).abs() <= 1e-8)
+                || f.cylinder
+                    .as_ref()
+                    .is_some_and(|c| c.is_inward == inward && dot(c.axis, axis).abs() >= 1.0 - 1e-8)
+        })
+        .filter(|f| {
+            let (lo, hi) = if let Some(c) = &f.cylinder {
+                let a = dot(sub(c.origin, origin), axis);
+                let b = dot(sub(c.end_point, origin), axis);
+                (a.min(b), a.max(b))
+            } else {
+                f.outer_loop
+                    .iter()
+                    .map(|&p| dot(sub(p, origin), axis))
+                    .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), t| {
+                        (lo.min(t), hi.max(t))
+                    })
+            };
+            lo.abs() <= tol && (hi - height).abs() <= tol
+        })
+        .collect();
+    let mut used = BTreeSet::new();
+    let mut supports = Vec::with_capacity(rim.len());
+    for (a, b) in rim_spans(rim) {
+        let outward = scale(unit(cross(sub(b, a), axis))?, orientation);
+        let face = candidates
+            .iter()
+            .filter(|face| {
+                [a, b, add(a, axis_shift), add(b, axis_shift)]
+                    .iter()
+                    .all(|p| {
+                        (0..3).all(|i| {
+                            (face.bbox.min[i] - tol..=face.bbox.max[i] + tol).contains(&p[i])
+                        })
+                    })
+            })
+            .find(|f| {
+                if let Some(p) = &f.plane {
+                    return dot(p.normal, outward) >= 1.0 - 1e-8
+                        && [a, b]
+                            .iter()
+                            .all(|&point| dot(sub(point, p.origin), p.normal).abs() <= tol);
+                }
+                f.cylinder.as_ref().is_some_and(|c| {
+                    let radial = sub(scale(add(a, b), 0.5), c.origin);
+                    let radial = sub(radial, scale(axis, dot(radial, axis)));
+                    unit(radial)
+                        .is_some_and(|n| dot(n, outward) * if inward { -1.0 } else { 1.0 } > 0.9)
+                        && [a, b].iter().all(|&p| {
+                            (radial_distance(p, c.origin, axis) - c.radius_mm).abs() <= tol
+                        })
+                })
+            })?;
+        used.insert(face.id.0);
+        supports.push(face.cylinder.as_ref().map(|c| CircularRim {
+            center_mm: add(c.origin, scale(axis, dot(sub(origin, c.origin), axis))),
+            radius_mm: c.radius_mm,
+        }));
+    }
+    Some((used.into_iter().collect(), supports))
+}
+
 /// Identify planar faces that are strictly end caps of smaller protruding cylindrical bosses,
 /// so `BaseBox` does not erroneously expand its height to the top of a protruding boss.
 fn find_boss_cap_face_ids(
@@ -773,10 +1136,13 @@ fn build_boss_feature(
 
 fn point_on_base_surface(pt: Vec3, base: Option<&BaseStock>, tol: f64) -> bool {
     match base {
-        Some(BaseStock::BaseBox { origin_mm, size_mm, .. }) => {
+        Some(BaseStock::BaseBox {
+            origin_mm, size_mm, ..
+        }) => {
             let max = add(*origin_mm, *size_mm);
             let inside_or_on = (0..3).all(|k| pt[k] >= origin_mm[k] - tol && pt[k] <= max[k] + tol);
-            let on_boundary = (0..3).any(|k| (pt[k] - origin_mm[k]).abs() <= tol || (pt[k] - max[k]).abs() <= tol);
+            let on_boundary = (0..3)
+                .any(|k| (pt[k] - origin_mm[k]).abs() <= tol || (pt[k] - max[k]).abs() <= tol);
             inside_or_on && on_boundary
         }
         Some(BaseStock::BaseCylinder {
@@ -789,6 +1155,18 @@ fn point_on_base_surface(pt: Vec3, base: Option<&BaseStock>, tol: f64) -> bool {
             let t = dot(sub(pt, *origin_mm), *axis);
             let r = radial_distance(pt, *origin_mm, *axis);
             r <= radius_mm + tol && (t.abs() <= tol || (t - height_mm).abs() <= tol)
+        }
+        Some(BaseStock::SketchExtrusion {
+            profile, height_mm, ..
+        }) => {
+            let cad_ir::SketchPlaneSpec::Custom {
+                origin_mm, normal, ..
+            } = profile.sketch.plane
+            else {
+                return false;
+            };
+            let t = dot(sub(pt, origin_mm), normal);
+            t.abs() <= tol || (t - height_mm).abs() <= tol
         }
         None => false,
     }
@@ -805,7 +1183,10 @@ fn recognize_dressups(
     // A. Detect smooth partial cylindrical blends (OCCT exact fillets).
     let mut fillet_groups: Vec<(f64, Vec<usize>)> = Vec::new();
     for cyl in partial_cylinders {
-        if cyl.wrap_fraction() >= 0.10 && cyl.wrap_fraction() <= 0.65 {
+        if !cyl.face_ids.iter().any(|id| explained.contains(id))
+            && cyl.wrap_fraction() >= 0.10
+            && cyl.wrap_fraction() <= 0.65
+        {
             // Check if at least one adjacent edge is Smooth or tangent transition.
             let has_smooth = cyl.face_ids.iter().any(|&fid| {
                 aag.neighbors(FaceId(fid))
@@ -827,7 +1208,10 @@ fn recognize_dressups(
 
     // Check if the partial cylinders form the 4 vertical corner fillets of a BaseBox.
     let mut base_fillet_emitted = false;
-    if let Some(BaseStock::BaseBox { origin_mm, size_mm, .. }) = base_stock {
+    if let Some(BaseStock::BaseBox {
+        origin_mm, size_mm, ..
+    }) = base_stock
+    {
         for (r, fids) in &fillet_groups {
             let all_vertical_z = fids.iter().all(|&fid| {
                 aag.face(FaceId(fid))
@@ -841,8 +1225,8 @@ fn recognize_dressups(
             let uniform = all_vertical_z && fids.len() >= 4;
             if uniform {
                 base_fillet_emitted = true;
+                explained.extend(fids.iter().copied());
             }
-            explained.extend(fids.iter().copied());
             hints.push(DressUpHint {
                 id: format!("fillet_{}", hints.len() + 1),
                 kind: DressUpHintKind::Fillet,
@@ -855,7 +1239,8 @@ fn recognize_dressups(
         // B. Detect faceted vertical corner fillets on Analytic `box |> fillet(r)` solids:
         //    Each of the 4 XY corners has a chain of vertical oblique planar facets spanning [z_min, z_max].
         if !base_fillet_emitted {
-            if let Some(hint) = detect_analytic_box_corner_fillet(aag, *origin_mm, *size_mm, explained)
+            if let Some(hint) =
+                detect_analytic_box_corner_fillet(aag, *origin_mm, *size_mm, explained)
             {
                 explained.extend(hint.face_ids.iter().copied());
                 hints.push(hint);
@@ -869,7 +1254,6 @@ fn recognize_dressups(
         }
     } else {
         for (r, fids) in fillet_groups {
-            explained.extend(fids.iter().copied());
             hints.push(DressUpHint {
                 id: format!("fillet_{}", hints.len() + 1),
                 kind: DressUpHintKind::Fillet,
@@ -1604,7 +1988,7 @@ fn recognize_pockets(
         } else {
             floor.area_mm2
         };
-        if (effective_outer_area / outer_rect_area) < 0.96 {
+        if (effective_outer_area - outer_rect_area).abs() > 1e-6 * outer_rect_area {
             continue;
         }
 
@@ -1657,6 +2041,8 @@ fn recognize_pockets(
             size_mm: pocket_size,
             opening_normal,
             is_through: false,
+            profile: None,
+            depth_mm: None,
             face_ids: fids,
         });
     }
@@ -1728,6 +2114,8 @@ fn recognize_pockets(
                     size_mm: [x_max - x_min, y_max - y_min, base_size[2]],
                     opening_normal: [0.0, 0.0, 1.0],
                     is_through: true,
+                    profile: None,
+                    depth_mm: None,
                     face_ids: comp,
                 });
             }

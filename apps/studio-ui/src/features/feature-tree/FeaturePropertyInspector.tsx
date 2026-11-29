@@ -3,7 +3,14 @@
  * Rename, suppress, and parameter edits are semantic commands. The graph patch is only a fallback.
  */
 import { useState } from "react";
-import type { CanonicalGraph, GraphPatch, IrNode, ParameterDef } from "../../types/graphIr.ts";
+import type {
+  Curve3DDef,
+  DatumFrameDef,
+  DatumPlaneDef,
+  Point3Input,
+  Vec3,
+} from "../../types/apiCommands.ts";
+import type { CanonicalGraph, GraphPatch, IrNode, IrValue, ParameterDef } from "../../types/graphIr.ts";
 import { buildUpdateParameterPatch } from "./graphPatchBuilder.ts";
 import { formatIrValueText } from "./explainModel.ts";
 
@@ -28,7 +35,7 @@ export function FeaturePropertyInspector({
   const suppressed = node.state.status === "suppressed";
   const parameters = Object.values(graph.parameters).sort((left, right) => compareText(left.name, right.name));
   return (
-    <section className="panel-card feature-property-inspector" aria-label="特征属性">
+    <section className="panel-card inspector-section feature-property-inspector" aria-label="特征属性">
       <header className="panel-card-header">
         <h3 className="panel-card-title">属性</h3>
         <span className="mini-badge">{node.id}</span>
@@ -50,6 +57,8 @@ export function FeaturePropertyInspector({
       >
         {suppressed ? "取消抑制" : "抑制"}
       </button>
+      <DatumCurveSpecSection node={node} onEmitPatch={onEmitPatch} />
+      <FeatureSummarySection graph={graph} node={node} />
       <h4 className="explain-heading">参数</h4>
       {parameters.length === 0 ? (
         <p className="workbench-panel-empty">当前特征图没有参数。</p>
@@ -238,4 +247,601 @@ function compareText(left: string, right: string): number {
   if (left < right) return -1;
   if (left > right) return 1;
   return 0;
+}
+
+export type DatumCurveFeatureSpec =
+  | {
+      readonly feature: "datum_point";
+      readonly position_mm: Vec3;
+      readonly parent_frame?: string | null;
+    }
+  | {
+      readonly feature: "datum_frame";
+      readonly definition: DatumFrameDef;
+      readonly parent_frame?: string | null;
+    }
+  | {
+      readonly feature: "datum_plane";
+      readonly definition: DatumPlaneDef;
+    }
+  | {
+      readonly feature: "curve_3d";
+      readonly definition: Curve3DDef;
+      readonly parent_frame?: string | null;
+    };
+
+const DATUM_CURVE_NODE_KINDS = new Set([
+  "datum_point",
+  "datum_frame",
+  "datum_plane",
+  "curve_3d",
+]);
+
+export function parseDatumFeatureSpec(node: IrNode): DatumCurveFeatureSpec | null {
+  if (!DATUM_CURVE_NODE_KINDS.has(node.kind.kind)) return null;
+  const raw = node.inputs.feature_spec;
+  if (!raw || raw.type !== "string") return null;
+  try {
+    const parsed = JSON.parse(raw.value) as Record<string, unknown> | null;
+    if (!parsed || typeof parsed !== "object") return null;
+    if (
+      parsed.feature === "datum_point" ||
+      parsed.feature === "datum_frame" ||
+      parsed.feature === "datum_plane" ||
+      parsed.feature === "curve_3d"
+    ) {
+      return parsed as unknown as DatumCurveFeatureSpec;
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
+export function buildUpdateFeatureSpecPatch(
+  node: IrNode,
+  nextSpec: DatumCurveFeatureSpec,
+): GraphPatch {
+  return {
+    patch_id: `update-node:${node.id}`,
+    description: `Update ${node.id} feature_spec`,
+    ops: [
+      {
+        op: "update_node",
+        value: {
+          id: node.id,
+          name: null,
+          inputs: {
+            ...node.inputs,
+            feature_spec: { type: "string", value: JSON.stringify(nextSpec) },
+          },
+          kind: null,
+        },
+      },
+    ],
+  };
+}
+
+function formatPoint3Summary(pt: Point3Input): string {
+  return pt.source === "datum_point"
+    ? pt.node_id
+    : `[${pt.position_mm.join(", ")}]`;
+}
+
+const DETAIL_FEATURE_KINDS = new Set([
+  "sweep",
+  "loft_guided",
+  "revolve",
+  "pattern_linear",
+  "pattern_polar",
+]);
+
+function parseRawFeatureSpec(node: IrNode): Record<string, unknown> | null {
+  const raw = node.inputs.feature_spec;
+  if (!raw || raw.type !== "string") return null;
+  try {
+    const parsed = JSON.parse(raw.value) as unknown;
+    return parsed && typeof parsed === "object" ? (parsed as Record<string, unknown>) : null;
+  } catch {
+    return null;
+  }
+}
+
+function nodeDisplayLabel(graph: CanonicalGraph, id: string): string {
+  const target = graph.nodes[id];
+  return target && target.name && target.name !== id ? `${target.name} (${id})` : id;
+}
+
+function extractNodeRefId(value: IrValue | undefined): string | null {
+  return value?.type === "node_ref" ? value.value.node_id : null;
+}
+
+function extractNodeRefList(value: IrValue | undefined): string[] {
+  if (value?.type !== "list") return [];
+  return value.value.flatMap((item) => (item.type === "node_ref" ? [item.value.node_id] : []));
+}
+
+function formatSpecDim(raw: unknown, fallbackInput: IrValue | undefined): string | null {
+  if (raw && typeof raw === "object" && "source" in raw) {
+    const dim = raw as { source?: string; value?: number; unit?: string; param_id?: string; node_id?: string };
+    if (dim.source === "literal" && typeof dim.value === "number") {
+      return `${dim.value}${dim.unit ?? ""}`;
+    }
+    if (dim.source === "param" && dim.param_id) return `参数 ${dim.param_id}`;
+    if (dim.source === "node_output" && dim.node_id) return dim.node_id;
+  }
+  return fallbackInput ? formatIrValueText(fallbackInput) : null;
+}
+
+function formatSpecInt(raw: unknown, fallbackInput: IrValue | undefined): string | null {
+  if (raw && typeof raw === "object" && "source" in raw) {
+    const item = raw as { source?: string; value?: number; param_id?: string; node_id?: string };
+    if (item.source === "literal" && typeof item.value === "number") return String(item.value);
+    if (item.source === "param" && item.param_id) return `参数 ${item.param_id}`;
+    if (item.source === "node_output" && item.node_id) return item.node_id;
+  }
+  return fallbackInput ? formatIrValueText(fallbackInput) : null;
+}
+
+function stringList(raw: unknown): string[] {
+  return Array.isArray(raw) ? raw.filter((item): item is string => typeof item === "string" && item.length > 0) : [];
+}
+
+function FeatureSummarySection({
+  graph,
+  node,
+}: {
+  readonly graph: CanonicalGraph;
+  readonly node: IrNode;
+}) {
+  const kind = node.kind.kind;
+  if (!DETAIL_FEATURE_KINDS.has(kind)) return null;
+  const spec = parseRawFeatureSpec(node);
+  const details: string[] = [];
+  let title = "特征规格";
+
+  if (kind === "sweep") {
+    title = "扫掠规格";
+    if (typeof spec?.keep_normal === "boolean") {
+      details.push(`保持法向: ${spec.keep_normal ? "是" : "否"}`);
+    }
+    const twistText = formatSpecDim(spec?.twist_angle, node.inputs.twist_angle);
+    if (twistText) details.push(`扭转角: ${twistText}`);
+    if (typeof spec?.end_scale === "number") {
+      details.push(`末端缩放: ${spec.end_scale}`);
+    }
+  } else if (kind === "loft_guided") {
+    title = "放样规格";
+    const sections = stringList(spec?.sections);
+    const sectionIds = sections.length > 0 ? sections : extractNodeRefList(node.inputs.sections);
+    if (sectionIds.length > 0) details.push(`截面数: ${sectionIds.length}`);
+    const specGuides = stringList(spec?.guides);
+    const guideIds = specGuides.length > 0 ? specGuides : extractNodeRefList(node.inputs.guides);
+    if (guideIds.length > 0) {
+      details.push(`引导线: ${guideIds.map((id) => nodeDisplayLabel(graph, id)).join("、")}`);
+    }
+  } else if (kind === "revolve") {
+    title = "旋转规格";
+    const angleText = formatSpecDim(spec?.angle, node.inputs.angle);
+    if (angleText) details.push(`旋转角: ${angleText}`);
+    const axisFrame = typeof spec?.axis_frame === "string" ? spec.axis_frame : extractNodeRefId(node.inputs.axis_frame);
+    if (axisFrame) details.push(`轴参考坐标系: ${nodeDisplayLabel(graph, axisFrame)}`);
+    const axisPoint = typeof spec?.axis_point === "string" ? spec.axis_point : extractNodeRefId(node.inputs.axis_point);
+    if (axisPoint) details.push(`轴经过基准点: ${nodeDisplayLabel(graph, axisPoint)}`);
+  } else if (kind === "pattern_linear") {
+    title = "线性阵列规格";
+    const countText = formatSpecInt(spec?.count, node.inputs.count);
+    if (countText) details.push(`数量: ${countText}`);
+    const spacingText = formatSpecDim(spec?.spacing, node.inputs.spacing);
+    if (spacingText) details.push(`间距: ${spacingText}`);
+    const frameId = typeof spec?.frame === "string" ? spec.frame : extractNodeRefId(node.inputs.frame);
+    if (frameId) details.push(`参考坐标系: ${nodeDisplayLabel(graph, frameId)}`);
+  } else if (kind === "pattern_polar") {
+    title = "环形阵列规格";
+    const countText = formatSpecInt(spec?.count, node.inputs.count);
+    if (countText) details.push(`数量: ${countText}`);
+    const angleText = formatSpecDim(spec?.total_angle, node.inputs.angle);
+    if (angleText) details.push(`总角度: ${angleText}`);
+    const frameId = typeof spec?.frame === "string" ? spec.frame : extractNodeRefId(node.inputs.frame);
+    if (frameId) details.push(`参考坐标系: ${nodeDisplayLabel(graph, frameId)}`);
+    const axisPoint = typeof spec?.axis_point === "string" ? spec.axis_point : extractNodeRefId(node.inputs.axis_point);
+    if (axisPoint) details.push(`轴基准点: ${nodeDisplayLabel(graph, axisPoint)}`);
+  }
+
+  return (
+    <section className="datum-spec-inspector" aria-label="特征规格摘要">
+      <h4 className="explain-heading">{title}</h4>
+      {details.length === 0 ? (
+        <p className="workbench-panel-empty">未附带可选扩展参数。</p>
+      ) : (
+        <div className="explain-list">
+          {details.map((line) => (
+            <div key={line} className="muted-text">{line}</div>
+          ))}
+        </div>
+      )}
+    </section>
+  );
+}
+
+function DatumCurveSpecSection({
+  node,
+  onEmitPatch,
+}: {
+  readonly node: IrNode;
+  readonly onEmitPatch: (patch: GraphPatch) => void;
+}) {
+  if (!DATUM_CURVE_NODE_KINDS.has(node.kind.kind)) return null;
+  const spec = parseDatumFeatureSpec(node);
+  const emitSpec = (nextSpec: DatumCurveFeatureSpec) =>
+    onEmitPatch(buildUpdateFeatureSpecPatch(node, nextSpec));
+
+  const kindLabel =
+    node.kind.kind === "datum_point"
+      ? "基准点"
+      : node.kind.kind === "datum_frame"
+        ? "基准坐标系"
+        : node.kind.kind === "datum_plane"
+          ? "基准参考面"
+          : "3D 曲线";
+
+  if (!spec) {
+    return (
+      <section className="datum-spec-inspector" aria-label="基准与曲线规格">
+        <h4 className="explain-heading">{kindLabel}</h4>
+        <p className="workbench-panel-empty">未附带 feature_spec 定义。</p>
+      </section>
+    );
+  }
+
+  return (
+    <section className="datum-spec-inspector" aria-label="基准与曲线规格">
+      <h4 className="explain-heading">{kindLabel}规格</h4>
+      {spec.feature === "datum_point" && (
+        <div className="explain-list">
+          {spec.parent_frame ? <div className="muted-text">父坐标系: {spec.parent_frame}</div> : null}
+          <Vec3SpecFields
+            key={`${node.id}:pt:${spec.position_mm.join(",")}`}
+            labelPrefix="坐标"
+            unit="mm"
+            value={spec.position_mm}
+            onCommit={(nextVec) => emitSpec({ ...spec, position_mm: nextVec })}
+          />
+        </div>
+      )}
+
+      {spec.feature === "datum_frame" && (
+        <div className="explain-list">
+          <div className="muted-text">
+            方式: {spec.definition.mode}
+            {spec.parent_frame ? ` · 父坐标系: ${spec.parent_frame}` : ""}
+          </div>
+          {spec.definition.mode === "pose" && (
+            <>
+              <Vec3SpecFields
+                key={`${node.id}:tr:${(spec.definition.translation_mm ?? [0, 0, 0]).join(",")}`}
+                labelPrefix="原点"
+                unit="mm"
+                value={spec.definition.translation_mm ?? [0, 0, 0]}
+                onCommit={(nextVec) =>
+                  emitSpec({
+                    ...spec,
+                    definition: { ...spec.definition, mode: "pose", translation_mm: nextVec },
+                  })
+                }
+              />
+              <Vec3SpecFields
+                key={`${node.id}:rot:${(spec.definition.rotation_deg ?? [0, 0, 0]).join(",")}`}
+                labelPrefix="旋转"
+                unit="°"
+                value={spec.definition.rotation_deg ?? [0, 0, 0]}
+                onCommit={(nextVec) =>
+                  emitSpec({
+                    ...spec,
+                    definition: { ...spec.definition, mode: "pose", rotation_deg: nextVec },
+                  })
+                }
+              />
+            </>
+          )}
+          {spec.definition.mode === "on_curve" && (
+            <>
+              <div className="muted-text">曲线: {spec.definition.curve}</div>
+              <ScalarSpecField
+                key={`${node.id}:frame-t:${spec.definition.parameter ?? 0.5}`}
+                label="参数 t"
+                value={spec.definition.parameter ?? 0.5}
+                min={0}
+                max={1}
+                onCommit={(nextVal) =>
+                  emitSpec({
+                    ...spec,
+                    definition: {
+                      ...spec.definition,
+                      mode: "on_curve",
+                      curve: (spec.definition as Extract<DatumFrameDef, { mode: "on_curve" }>).curve,
+                      parameter: nextVal,
+                    },
+                  })
+                }
+              />
+            </>
+          )}
+          {spec.definition.mode === "three_point_refs" && (
+            <div className="muted-text">
+              三点: {formatPoint3Summary(spec.definition.origin)} / {formatPoint3Summary(spec.definition.x_point)} / {formatPoint3Summary(spec.definition.xy_point)}
+            </div>
+          )}
+          {(spec.definition.mode === "origin_normal_x" || spec.definition.mode === "origin_xy") && (
+            <Vec3SpecFields
+              key={`${node.id}:orig:${spec.definition.origin_mm.join(",")}`}
+              labelPrefix="原点"
+              unit="mm"
+              value={spec.definition.origin_mm}
+              onCommit={(nextVec) => {
+                if (spec.definition.mode === "origin_normal_x") {
+                  emitSpec({ ...spec, definition: { ...spec.definition, origin_mm: nextVec } });
+                } else if (spec.definition.mode === "origin_xy") {
+                  emitSpec({ ...spec, definition: { ...spec.definition, origin_mm: nextVec } });
+                }
+              }}
+            />
+          )}
+        </div>
+      )}
+
+      {spec.feature === "datum_plane" && (
+        <div className="explain-list">
+          <div className="muted-text">方式: {spec.definition.mode}</div>
+          {spec.definition.mode === "from_frame" && (
+            <>
+              <div className="muted-text">
+                坐标系: {spec.definition.frame} · 平面: {(spec.definition.plane ?? "xy").toUpperCase()}
+              </div>
+              {(!spec.definition.offset || spec.definition.offset.binding === "literal") && (
+                <ScalarSpecField
+                  key={`${node.id}:plane-off:${spec.definition.offset?.binding === "literal" ? spec.definition.offset.value : 0}`}
+                  label="偏移"
+                  unit="mm"
+                  value={spec.definition.offset?.binding === "literal" ? spec.definition.offset.value : 0}
+                  onCommit={(nextVal) =>
+                    emitSpec({
+                      ...spec,
+                      definition: {
+                        ...(spec.definition as Extract<DatumPlaneDef, { mode: "from_frame" }>),
+                        offset: { binding: "literal", dimension: "length", value: nextVal, unit: "mm" },
+                      },
+                    })
+                  }
+                />
+              )}
+            </>
+          )}
+          {spec.definition.mode === "offset_datum" && (
+            <>
+              <div className="muted-text">平面: {spec.definition.plane.toUpperCase()}</div>
+              {spec.definition.offset.binding === "literal" && (
+                <ScalarSpecField
+                  key={`${node.id}:datum-off:${spec.definition.offset.value}`}
+                  label="偏移"
+                  unit="mm"
+                  value={spec.definition.offset.value}
+                  onCommit={(nextVal) =>
+                    emitSpec({
+                      ...spec,
+                      definition: {
+                        ...(spec.definition as Extract<DatumPlaneDef, { mode: "offset_datum" }>),
+                        offset: { binding: "literal", dimension: "length", value: nextVal, unit: "mm" },
+                      },
+                    })
+                  }
+                />
+              )}
+            </>
+          )}
+          {spec.definition.mode === "normal_to_curve" && (
+            <>
+              <div className="muted-text">曲线: {spec.definition.curve}</div>
+              <ScalarSpecField
+                key={`${node.id}:plane-t:${spec.definition.parameter ?? 0.5}`}
+                label="参数 t"
+                value={spec.definition.parameter ?? 0.5}
+                min={0}
+                max={1}
+                onCommit={(nextVal) =>
+                  emitSpec({
+                    ...spec,
+                    definition: {
+                      ...(spec.definition as Extract<DatumPlaneDef, { mode: "normal_to_curve" }>),
+                      parameter: nextVal,
+                    },
+                  })
+                }
+              />
+            </>
+          )}
+          {spec.definition.mode === "through_three_points" && (
+            <div className="muted-text">
+              三点: {formatPoint3Summary(spec.definition.origin)} / {formatPoint3Summary(spec.definition.x_point)} / {formatPoint3Summary(spec.definition.xy_point)}
+            </div>
+          )}
+        </div>
+      )}
+
+      {spec.feature === "curve_3d" && (
+        <div className="explain-list">
+          <div className="muted-text">
+            类型: {spec.definition.kind}
+            {spec.parent_frame ? ` · 父坐标系: ${spec.parent_frame}` : ""}
+          </div>
+          {(spec.definition.kind === "spline_interpolate" || spec.definition.kind === "polyline") && (
+            <>
+              <div className="muted-text">控制点数: {spec.definition.points.length}</div>
+              <label className="fd-check-inline">
+                <input
+                  type="checkbox"
+                  aria-label="闭合曲线"
+                  checked={Boolean(spec.definition.closed)}
+                  onChange={(event) => {
+                    if (spec.definition.kind === "spline_interpolate" || spec.definition.kind === "polyline") {
+                      emitSpec({
+                        ...spec,
+                        definition: { ...spec.definition, closed: event.target.checked },
+                      });
+                    }
+                  }}
+                />
+                <span>闭合曲线</span>
+              </label>
+            </>
+          )}
+          {spec.definition.kind === "helix" && (
+            <>
+              {spec.definition.radius.source === "literal" && (
+                <ScalarSpecField
+                  key={`${node.id}:helix-r:${spec.definition.radius.value}`}
+                  label="半径"
+                  unit={"unit" in spec.definition.radius ? spec.definition.radius.unit : "mm"}
+                  value={spec.definition.radius.value}
+                  min={0.01}
+                  onCommit={(nextVal) => {
+                    const def = spec.definition as Extract<Curve3DDef, { kind: "helix" }>;
+                    emitSpec({
+                      ...spec,
+                      definition: {
+                        ...def,
+                        radius: { source: "literal", dimension: "length", value: nextVal, unit: "mm" },
+                      },
+                    });
+                  }}
+                />
+              )}
+              {spec.definition.pitch.source === "literal" && (
+                <ScalarSpecField
+                  key={`${node.id}:helix-p:${spec.definition.pitch.value}`}
+                  label="螺距"
+                  unit={"unit" in spec.definition.pitch ? spec.definition.pitch.unit : "mm"}
+                  value={spec.definition.pitch.value}
+                  min={0.01}
+                  onCommit={(nextVal) => {
+                    const def = spec.definition as Extract<Curve3DDef, { kind: "helix" }>;
+                    emitSpec({
+                      ...spec,
+                      definition: {
+                        ...def,
+                        pitch: { source: "literal", dimension: "length", value: nextVal, unit: "mm" },
+                      },
+                    });
+                  }}
+                />
+              )}
+              <ScalarSpecField
+                key={`${node.id}:helix-turns:${spec.definition.turns}`}
+                label="圈数"
+                value={spec.definition.turns}
+                min={0.01}
+                onCommit={(nextVal) => {
+                  const def = spec.definition as Extract<Curve3DDef, { kind: "helix" }>;
+                  emitSpec({ ...spec, definition: { ...def, turns: nextVal } });
+                }}
+              />
+              <label className="fd-check-inline">
+                <input
+                  type="checkbox"
+                  aria-label="左旋"
+                  checked={Boolean(spec.definition.left_handed)}
+                  onChange={(event) => {
+                    const def = spec.definition as Extract<Curve3DDef, { kind: "helix" }>;
+                    emitSpec({
+                      ...spec,
+                      definition: { ...def, left_handed: event.target.checked },
+                    });
+                  }}
+                />
+                <span>左旋</span>
+              </label>
+            </>
+          )}
+        </div>
+      )}
+    </section>
+  );
+}
+
+function Vec3SpecFields({
+  labelPrefix,
+  unit,
+  value,
+  onCommit,
+}: {
+  readonly labelPrefix: string;
+  readonly unit: string;
+  readonly value: Vec3;
+  readonly onCommit: (next: Vec3) => void;
+}) {
+  return (
+    <>
+      {(["X", "Y", "Z"] as const).map((axis, idx) => (
+        <ScalarSpecField
+          key={axis}
+          label={`${labelPrefix} ${axis}`}
+          unit={unit}
+          value={value[idx] ?? 0}
+          onCommit={(nextScalar) => {
+            const next: [number, number, number] = [value[0], value[1], value[2]];
+            next[idx] = nextScalar;
+            onCommit(next);
+          }}
+        />
+      ))}
+    </>
+  );
+}
+
+function ScalarSpecField({
+  label,
+  unit,
+  value,
+  min,
+  max,
+  onCommit,
+}: {
+  readonly label: string;
+  readonly unit?: string;
+  readonly value: number;
+  readonly min?: number;
+  readonly max?: number;
+  readonly onCommit: (next: number) => void;
+}) {
+  const [draft, setDraft] = useState(String(value));
+  return (
+    <label className="ai-config-field">
+      <span>{label}</span>
+      <input
+        className="text-input"
+        aria-label={label}
+        value={draft}
+        onChange={(event) => setDraft(event.target.value)}
+        onBlur={() => {
+          const parsed = Number(draft);
+          if (
+            !Number.isFinite(parsed) ||
+            (min !== undefined && parsed < min) ||
+            (max !== undefined && parsed > max)
+          ) {
+            setDraft(String(value));
+            return;
+          }
+          if (parsed !== value) onCommit(parsed);
+        }}
+        onKeyDown={(event) => {
+          if (event.key === "Enter") {
+            event.preventDefault();
+            event.currentTarget.blur();
+          }
+        }}
+      />
+      {unit ? <span className="mini-badge">{unit}</span> : null}
+    </label>
+  );
 }

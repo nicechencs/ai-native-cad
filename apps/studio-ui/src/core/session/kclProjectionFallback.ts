@@ -2,8 +2,8 @@
  * LOCAL VIEW-PROJECTION FALLBACK ONLY — NOT AN AUTHORITATIVE CAD WRITE PATH.
  *
  * When the Studio UI has no active backend connection (`cad-cli` / Live-Attach),
- * this module provides best-effort regex projection of parameter edits into the
- * local KCL text buffer and extracts numeric literals from KCL declarations back
+ * this module provides best-effort projection of edits into the local KCL text
+ * buffer and extracts numeric literals from KCL declarations back
  * into `CanonicalGraph` parameters.
  *
  * Authoritative CAD writes MUST be translated to `CadApiSemanticCommand[]` via
@@ -30,6 +30,24 @@ export function projectParameterIntoKcl(source: string, parameter: ParameterDef)
     return `${source.replace(/\s*$/, "")}\n${line}\n`;
   }
   return source.replace(declaration, `$1$2$3${literal}`);
+}
+
+/** Project a state edit into a canonical KCL 2.0 view without re-emitting unrelated source. */
+export function projectSuppressionIntoKcl(source: string, nodeId: string, suppressed: boolean): string {
+  if (!/^@ir_schema\(/m.test(source)) return source;
+  const binding = new RegExp(`^([ \\t]*)let[ \\t]+(?:${escapeRegExp(nodeId)}|${escapeRegExp(JSON.stringify(nodeId))})[ \\t]*=`, "m");
+  const declaration = binding.exec(source);
+  if (!declaration) return source;
+  const prefix = source.slice(0, declaration.index);
+  // The emitter attaches one state annotation to a node, before its other metadata.
+  const attached = /(?:^[ \t]*@(?:name|kernel|meta|suppressed|stale|failed)\b[^\r\n]*\r?\n)+(?![\s\S])/m.exec(prefix);
+  const start = attached?.index ?? declaration.index;
+  const metadata = (attached?.[0] ?? "").replace(
+    suppressed ? /^[ \t]*@(?:suppressed|stale|failed)\b[^\r\n]*\r?\n/gm : /^[ \t]*@suppressed\b[^\r\n]*\r?\n/gm,
+    "",
+  );
+  const eol = source.includes("\r\n") ? "\r\n" : "\n";
+  return `${source.slice(0, start)}${suppressed ? `${declaration[1]}@suppressed${eol}` : ""}${metadata}${source.slice(declaration.index)}`;
 }
 
 /**

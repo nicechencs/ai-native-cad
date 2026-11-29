@@ -5,7 +5,12 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
-cad-syntax.workspace = true
 cad-hir.workspace = true
+cad-observe.workspace = true
+cad-syntax.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+
+[dev-dependencies]
+cad-observe = { workspace = true, features = ["sink"] }
+tracing-subscriber.workspace = true

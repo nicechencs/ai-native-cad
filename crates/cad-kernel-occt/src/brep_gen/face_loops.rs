@@ -30,11 +30,13 @@ pub(super) fn circle_strictly_inside_face(
             return false;
         }
     }
-    // Check 8 samples on the circle boundary lie inside outer_2d
-    for k in 0..8 {
-        let th = 2.0 * std::f64::consts::PI * (k as f64) / 8.0;
-        let sx = c2[0] + (radius - 1e-3).max(0.0) * th.cos();
-        let sy = c2[1] + (radius - 1e-3).max(0.0) * th.sin();
+    // Check 32 samples on the circle boundary lie inside outer_2d
+    let r_sample = (radius - cad_math::tolerance::LINEAR_TOLERANCE_MM).max(0.5 * radius);
+    const ANGLES: usize = 32;
+    for k in 0..ANGLES {
+        let th = 2.0 * std::f64::consts::PI * (k as f64) / (ANGLES as f64);
+        let sx = c2[0] + r_sample * th.cos();
+        let sy = c2[1] + r_sample * th.sin();
         if !point_in_polygon_2d(sx, sy, &outer_2d) {
             return false;
         }

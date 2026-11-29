@@ -11,6 +11,7 @@ from typing import Final
 IR_SCHEMA_VERSION: Final[int] = 1
 CONTAINER_FORMAT_VERSION: Final[int] = 1
 VERIFICATION_REPORT_SCHEMA_VERSION: Final[int] = 1
+TELEMETRY_ENVELOPE_SCHEMA_VERSION: Final[int] = 1
 
 CLI_EXIT_CODES: Final[MappingProxyType[str, int]] = MappingProxyType(
     {
@@ -89,3 +90,179 @@ RUNTIME_CODES: Final[tuple[str, ...]] = (
     "R016_IO_ERROR",
 )
 RUNTIME_CODE_SET: Final[frozenset[str]] = frozenset(RUNTIME_CODES)
+
+IR_TYPES: Final[frozenset[str]] = frozenset((
+    'scalar',
+    'int',
+    'bool',
+    'string',
+    'length',
+    'angle',
+    'force',
+    'pressure',
+    'mass',
+    'density',
+    'vec2_length',
+    'vec3_length',
+    'vec3_dir',
+    'solid',
+    'surface',
+    'subd',
+    'scalar_field',
+    'vector_field',
+    'sketch',
+    'assembly',
+    'component',
+    'topo_ref',
+    'blob_ref',
+    'external_ref',
+    'point3',
+    'frame',
+    'plane',
+    'curve_3d',
+))
+
+UNIT_NODE_KINDS: Final[frozenset[str]] = frozenset((
+    'sketch_2d',
+    'datum_point',
+    'datum_frame',
+    'datum_plane',
+    'curve_3d',
+    'transform',
+    'primitive_box',
+    'primitive_cylinder',
+    'extrude',
+    'revolve',
+    'sweep',
+    'loft_guided',
+    'shell',
+    'fillet',
+    'chamfer',
+    'draft',
+    'mirror',
+    'pattern_linear',
+    'pattern_polar',
+    'boolean_union',
+    'boolean_subtract',
+    'boolean_intersect',
+    'hole',
+    'sheet_metal_base_flange',
+    'sheet_metal_edge_flange',
+    'sheet_metal_curl',
+    'direct_face_edit',
+    'surface_boundary',
+    'surface_trim',
+    'surface_knit_to_solid',
+    'subd_from_blob',
+    'subd_to_nurbs',
+    'field_sdf',
+    'field_ramp',
+    'field_from_fea_blob',
+    'implicit_smooth_blend',
+    'implicit_lattice_infill',
+    'std_lib_call',
+    'import_asset',
+    'assembly_component',
+    'assembly_mate',
+    'tag_faces',
+    'assert_gate',
+))
+
+LENGTH_UNITS: Final[frozenset[str]] = frozenset((
+    'mm',
+    'm',
+    'in',
+    'um',
+    'cm',
+    'ft',
+))
+
+SEMANTIC_COMMAND_NAMES: Final[frozenset[str]] = frozenset((
+    'upsert_parameter',
+    'set_feature_input',
+    'remove_parameter',
+    'set_design_contract',
+    'create_datum_point',
+    'create_datum_frame',
+    'create_datum_plane',
+    'create_curve_3d',
+    'transform_solid',
+    'create_sketch',
+    'upsert_sketch_entities',
+    'upsert_sketch_constraints',
+    'create_primitive_box',
+    'create_primitive_cylinder',
+    'extrude_sketch',
+    'revolve_sketch',
+    'sweep_profile',
+    'loft_sections',
+    'create_hole',
+    'fillet_edges',
+    'chamfer_edges',
+    'shell_solid',
+    'draft_faces',
+    'pattern_feature',
+    'mirror_feature',
+    'boolean_solids',
+    'direct_face_edit',
+    'insert_component',
+    'add_mate',
+    'rename_node',
+    'set_node_suppressed',
+    'delete_node',
+    'reorder_feature',
+    'tag_topology',
+    'add_design_assertion',
+    'create_sheet_metal_base_flange',
+    'add_sheet_metal_flange',
+    'add_sheet_metal_curl',
+    'inspect_document_summary',
+    'slice_context',
+    'query_topology',
+    'explain_entity',
+    'validate_document',
+))
+
+TELEMETRY_RUN_MODES: Final[tuple[str, ...]] = (
+    "online",
+    "intranet-relay",
+    "airgapped",
+)
+DEFAULT_TELEMETRY_RUN_MODE: Final[str] = "online"
+
+TELEMETRY_ENV_VARS: Final[MappingProxyType[str, str]] = MappingProxyType(
+    {
+        "AICAD_TELEMETRY": "AICAD_TELEMETRY",
+        "DO_NOT_TRACK": "DO_NOT_TRACK",
+        "AICAD_OFFLINE": "AICAD_OFFLINE",
+        "AICAD_TELEMETRY_ENDPOINT": "AICAD_TELEMETRY_ENDPOINT",
+        "AICAD_LOG": "AICAD_LOG",
+        "AICAD_LOG_DIR": "AICAD_LOG_DIR",
+        "AICAD_TRACE_ID": "AICAD_TRACE_ID",
+        "AICAD_PARENT_SPAN_ID": "AICAD_PARENT_SPAN_ID",
+    }
+)
+
+OBSERVE_LIMITS: Final[MappingProxyType[str, int]] = MappingProxyType(
+    {
+        "MAX_LOG_MESSAGE_CHARS": 512,
+        "MAX_DIAGNOSTIC_CODE_CHARS": 128,
+        "DEFAULT_LOG_MAX_BYTES": 10485760,
+        "DEFAULT_LOG_KEEP_FILES": 5,
+        "DEFAULT_LOG_DIR_QUOTA_BYTES": 62914560,
+        "DEFAULT_LOG_CHANNEL_CAPACITY": 4096,
+        "SPOOL_MAX_BYTES_DEFAULT": 4194304,
+        "SPOOL_TTL_SECONDS_DEFAULT": 172800,
+        "CIRCUIT_BREAKER_FAILURE_THRESHOLD": 3,
+        "CIRCUIT_BREAKER_COOLDOWN_SECONDS": 900,
+    }
+)
+
+REDACTION_TOKENS: Final[MappingProxyType[str, str]] = MappingProxyType(
+    {
+        "GENERIC": "<redacted>",
+        "BEARER": "Bearer <redacted>",
+        "URL": "<redacted-url>",
+        "PATH": "<redacted-path>",
+    }
+)

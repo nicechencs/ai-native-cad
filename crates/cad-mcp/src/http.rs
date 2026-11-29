@@ -56,24 +56,38 @@ impl HttpSecurityConfig {
     where
         F: FnOnce(&mut McpServer, &str, &str),
     {
-        stream.set_read_timeout(Some(Duration::from_secs(5)))?;
-        stream.set_write_timeout(Some(Duration::from_secs(5)))?;
-        match self.read_authorized_http_body(stream)? {
-            Ok(body) => {
-                let response = dispatch_authorized_body(server, &body);
-                stream.write_all(response.as_bytes())?;
-                stream.flush()?;
-                on_response(server, &body, &response);
-                Ok(())
+        let res = (|| -> std::io::Result<()> {
+            stream.set_read_timeout(Some(Duration::from_secs(5)))?;
+            stream.set_write_timeout(Some(Duration::from_secs(5)))?;
+            match read_authorized_http_request(stream, self)? {
+                Ok(req) => {
+                    let response =
+                        dispatch_authorized_body(server, &req.body, req.approval_token.as_deref());
+                    stream.write_all(response.as_bytes())?;
+                    stream.flush()?;
+                    on_response(server, &req.body, &response);
+                    Ok(())
+                }
+                Err(response) => {
+                    stream.write_all(response.as_bytes())?;
+                    stream.flush()?;
+                    let _ = stream.shutdown(std::net::Shutdown::Write);
+                    drain_peer_before_close(stream);
+                    Ok(())
+                }
             }
-            Err(response) => {
-                stream.write_all(response.as_bytes())?;
-                stream.flush()?;
-                let _ = stream.shutdown(std::net::Shutdown::Write);
-                drain_peer_before_close(stream);
-                Ok(())
-            }
+        })();
+        if let Err(err) = &res {
+            cad_observe::tracing::error!(
+                component = "cad-mcp.http",
+                operation = "serve_http_connection",
+                code = cad_observe::codes::R016_IO_ERROR,
+                error_type = "IoError",
+                "{}",
+                cad_observe::sanitize_message(&err.to_string())
+            );
         }
+        res
     }
 }
 
@@ -175,6 +189,7 @@ pub fn handle_http_request(
         }
     };
     let head = String::from_utf8_lossy(head_bytes);
+    let approval_token = header_value(&head, "x-aicad-approval-token");
     let expected_len = match validate_headers(config, &head) {
         Ok(len) => len,
         Err(response) => return response,
@@ -194,15 +209,19 @@ pub fn handle_http_request(
         }
     };
     let body = String::from_utf8_lossy(sliced);
-    dispatch_authorized_body(server, &body)
+    dispatch_authorized_body(server, &body, approval_token.as_deref())
 }
 
-fn dispatch_authorized_body(server: &mut McpServer, body: &str) -> String {
+fn dispatch_authorized_body(
+    server: &mut McpServer,
+    body: &str,
+    approval_token: Option<&str>,
+) -> String {
     let payload = body.trim();
     if payload.is_empty() {
         return http_response(400, "{\"error\":\"empty_body\"}");
     }
-    match server.handle_message(payload) {
+    match server.handle_http_message(payload, approval_token) {
         Some(json) => http_response(200, &json),
         None => http_response(202, ""),
     }
@@ -234,10 +253,22 @@ fn validate_headers(config: &HttpSecurityConfig, head: &str) -> Result<Option<us
     }
 }
 
+struct AuthorizedHttpRequest {
+    body: String,
+    approval_token: Option<String>,
+}
+
 fn read_authorized_http_body<R: Read>(
     stream: &mut R,
     config: &HttpSecurityConfig,
 ) -> std::io::Result<Result<String, String>> {
+    read_authorized_http_request(stream, config).map(|res| res.map(|req| req.body))
+}
+
+fn read_authorized_http_request<R: Read>(
+    stream: &mut R,
+    config: &HttpSecurityConfig,
+) -> std::io::Result<Result<AuthorizedHttpRequest, String>> {
     let mut buf = Vec::new();
     let mut tmp = [0_u8; 2048];
     let header_end = loop {
@@ -273,6 +304,7 @@ fn read_authorized_http_body<R: Read>(
     };
 
     let head = String::from_utf8_lossy(&buf[..header_end]);
+    let approval_token = header_value(&head, "x-aicad-approval-token");
     let expected_len = match validate_headers(config, &head) {
         Ok(Some(len)) => len,
         Ok(None) => {
@@ -299,7 +331,10 @@ fn read_authorized_http_body<R: Read>(
     }
 
     let body = String::from_utf8_lossy(&buf[header_end..target_total]).into_owned();
-    Ok(Ok(body))
+    Ok(Ok(AuthorizedHttpRequest {
+        body,
+        approval_token,
+    }))
 }
 
 fn bearer_matches(config: &HttpSecurityConfig, authorization: Option<&str>) -> bool {
@@ -390,6 +425,24 @@ fn http_response(status: u16, body: &str) -> String {
         431 => "Request Header Fields Too Large",
         _ => "Error",
     };
+    if status >= 400 {
+        let error_type = match status {
+            401 => "Http401Unauthorized",
+            403 => "Http403ForbiddenOrigin",
+            405 => "Http405MethodNotAllowed",
+            411 => "Http411LengthRequired",
+            413 => "Http413PayloadTooLarge",
+            431 => "Http431HeadersTooLarge",
+            _ => "Http400BadRequest",
+        };
+        cad_observe::tracing::warn!(
+            component = "cad-mcp.http",
+            operation = "validate_http_request",
+            error_type,
+            native_status = i64::from(status),
+            "rejected MCP HTTP request ({status} {reason})"
+        );
+    }
     format!(
         "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()

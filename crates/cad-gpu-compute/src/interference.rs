@@ -6,7 +6,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::lbvh::{LbvhTree, TriRef, cross, dot, sub};
+use crate::lbvh::{Aabb3, LbvhTree, TriRef, cross, dot, parallel_worker_count, sub};
 use crate::roi::RoiAnchor;
 
 const ROUNDING_TOLERANCE: f64 = 16.0 * f64::EPSILON;
@@ -37,6 +37,59 @@ impl InterferenceReport {
     }
 }
 
+/// Screens instance bounds for possible interference before exact solid checks.
+///
+/// Each `(instance_id, bounds)` is a finite world-space AABB, padded on both
+/// sides by `chord_margin_mm` (typically twice the tessellation chord error).
+/// Touching padded boxes are included. Output pairs are canonical, sorted, and
+/// deduplicated; a candidate alone does not establish interference. Negative
+/// and NaN margins are treated as zero.
+#[must_use]
+pub fn broadphase_candidate_pairs_with_margin(
+    instances: &[(u32, Aabb3)],
+    chord_margin_mm: f64,
+) -> Vec<(u32, u32)> {
+    let margin = chord_margin_mm.max(0.0);
+    // The existing LBVH builds over triangle AABBs. Two opposite corners
+    // represent each padded instance box exactly; no triangle tests are used.
+    let proxies: Vec<_> = instances
+        .iter()
+        .map(|&(instance_id, bounds)| {
+            let padded = bounds.expand(margin);
+            let (min, max) = if margin > 0.0 {
+                (
+                    padded.min.map(|v| v.next_down().max(-f64::MAX)),
+                    padded.max.map(|v| v.next_up().min(f64::MAX)),
+                )
+            } else {
+                (padded.min, padded.max)
+            };
+            TriRef {
+                instance_id,
+                face_slot_id: 0,
+                a: min,
+                b: max,
+                c: min,
+            }
+        })
+        .collect();
+    let tree = LbvhTree::build(&proxies);
+    let mut candidates = Vec::new();
+    for (i, instance) in proxies.iter().enumerate() {
+        for j in tree.query_aabb(&instance.aabb()) {
+            if j > i {
+                let (a, b) = (instance.instance_id, proxies[j].instance_id);
+                if a != b {
+                    candidates.push((a.min(b), a.max(b)));
+                }
+            }
+        }
+    }
+    candidates.sort_unstable();
+    candidates.dedup();
+    candidates
+}
+
 /// Runs the LBVH broad phase followed by exact triangle narrow phase tests.
 ///
 /// Reports the closest triangle witness per distinct instance/face pair, sorted
@@ -53,43 +106,111 @@ pub fn check_assembly_interference(tris: &[TriRef], min_clearance_mm: f64) -> In
     let local_tris = anchor.rebase_triangles(tris);
     let tree = LbvhTree::build(&local_tris);
     let bounds: Vec<_> = local_tris.iter().map(TriRef::aabb).collect();
-    let mut pairs = Vec::new();
-
-    for (index_a, tri_a) in local_tris.iter().enumerate() {
-        let query_box = bounds[index_a].expand(clearance);
-        for index_b in tree.query_aabb(&query_box) {
-            if index_b <= index_a {
-                continue;
-            }
-            let tri_b = &local_tris[index_b];
-            if tri_a.instance_id == tri_b.instance_id {
-                continue;
-            }
-            let lower_bound = bounds[index_a].min_distance_sq(&bounds[index_b]);
-            if lower_bound > 0.0 && lower_bound >= clearance * clearance {
-                continue;
-            }
-
-            let penetrating = lower_bound == 0.0 && triangles_intersect(tri_a, tri_b);
-            let distance = if penetrating {
-                0.0
-            } else {
-                triangle_distance_sq(tri_a, tri_b).max(lower_bound).sqrt()
-            };
-            if penetrating || distance < clearance {
-                let (instance_a, face_a, instance_b, face_b) = canonical_pair(tri_a, tri_b);
-                pairs.push(InterferencePair {
-                    instance_a,
-                    instance_b,
-                    face_a,
-                    face_b,
-                    min_distance_mm: distance,
-                    penetrating,
-                });
+    let workers = parallel_worker_count(local_tris.len());
+    let mut pairs = if workers <= 1 {
+        let mut pairs = Vec::new();
+        for (index_a, tri_a) in local_tris.iter().enumerate() {
+            let query_box = bounds[index_a].expand(clearance);
+            for index_b in tree.query_aabb(&query_box) {
+                if index_b <= index_a {
+                    continue;
+                }
+                if let Some(pair) = eval_interference_pair(
+                    tri_a,
+                    &local_tris[index_b],
+                    &bounds[index_a],
+                    &bounds[index_b],
+                    clearance,
+                ) {
+                    pairs.push(pair);
+                }
             }
         }
-    }
+        pairs
+    } else {
+        let chunk_size = local_tris.len().div_ceil(workers);
+        std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(workers);
+            for chunk_idx in 0..workers {
+                let start = chunk_idx * chunk_size;
+                if start >= local_tris.len() {
+                    break;
+                }
+                let end = (start + chunk_size).min(local_tris.len());
+                let local_tris_ref = &local_tris;
+                let tree_ref = &tree;
+                let bounds_ref = &bounds;
+                handles.push(scope.spawn(move || {
+                    let mut local_pairs = Vec::new();
+                    for index_a in start..end {
+                        let tri_a = &local_tris_ref[index_a];
+                        let query_box = bounds_ref[index_a].expand(clearance);
+                        for index_b in tree_ref.query_aabb(&query_box) {
+                            if index_b <= index_a {
+                                continue;
+                            }
+                            if let Some(pair) = eval_interference_pair(
+                                tri_a,
+                                &local_tris_ref[index_b],
+                                &bounds_ref[index_a],
+                                &bounds_ref[index_b],
+                                clearance,
+                            ) {
+                                local_pairs.push(pair);
+                            }
+                        }
+                    }
+                    local_pairs
+                }));
+            }
+            let mut all_pairs = Vec::new();
+            for handle in handles {
+                all_pairs.extend(handle.join().expect("interference worker panicked"));
+            }
+            all_pairs
+        })
+    };
 
+    finalize_interference_pairs(&mut pairs);
+    InterferenceReport { pairs }
+}
+
+pub(crate) fn eval_interference_pair(
+    tri_a: &TriRef,
+    tri_b: &TriRef,
+    bounds_a: &Aabb3,
+    bounds_b: &Aabb3,
+    clearance: f64,
+) -> Option<InterferencePair> {
+    if tri_a.instance_id == tri_b.instance_id {
+        return None;
+    }
+    let lower_bound = bounds_a.min_distance_sq(bounds_b);
+    if lower_bound > 0.0 && lower_bound >= clearance * clearance {
+        return None;
+    }
+    let penetrating = lower_bound == 0.0 && triangles_intersect(tri_a, tri_b);
+    let distance = if penetrating {
+        0.0
+    } else {
+        triangle_distance_sq(tri_a, tri_b).max(lower_bound).sqrt()
+    };
+    if penetrating || distance < clearance {
+        let (instance_a, face_a, instance_b, face_b) = canonical_pair(tri_a, tri_b);
+        Some(InterferencePair {
+            instance_a,
+            instance_b,
+            face_a,
+            face_b,
+            min_distance_mm: distance,
+            penetrating,
+        })
+    } else {
+        None
+    }
+}
+
+pub(crate) fn finalize_interference_pairs(pairs: &mut Vec<InterferencePair>) {
     pairs.sort_by(|left, right| {
         (left.instance_a, left.instance_b, left.face_a, left.face_b)
             .cmp(&(
@@ -107,7 +228,67 @@ pub fn check_assembly_interference(tris: &[TriRef], min_clearance_mm: f64) -> In
             && left.face_a == right.face_a
             && left.face_b == right.face_b
     });
+}
 
+#[cfg(feature = "wgpu-compute")]
+pub(crate) fn check_interference_candidates(
+    local_tris: &[TriRef],
+    candidate_pairs: &[[u32; 4]],
+    min_clearance_mm: f64,
+) -> InterferenceReport {
+    let clearance = min_clearance_mm.max(0.0);
+    let bounds: Vec<_> = local_tris.iter().map(TriRef::aabb).collect();
+    let workers = parallel_worker_count(candidate_pairs.len());
+    let mut pairs = if workers <= 1 {
+        candidate_pairs
+            .iter()
+            .filter_map(|pair| {
+                let tri_a = local_tris.get(pair[0] as usize)?;
+                let tri_b = local_tris.get(pair[1] as usize)?;
+                eval_interference_pair(
+                    tri_a,
+                    tri_b,
+                    &bounds[pair[0] as usize],
+                    &bounds[pair[1] as usize],
+                    clearance,
+                )
+            })
+            .collect()
+    } else {
+        let chunk_size = candidate_pairs.len().div_ceil(workers);
+        std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(workers);
+            for chunk in candidate_pairs.chunks(chunk_size) {
+                let bounds_ref = &bounds;
+                handles.push(scope.spawn(move || {
+                    chunk
+                        .iter()
+                        .filter_map(|pair| {
+                            let ia = pair[0] as usize;
+                            let ib = pair[1] as usize;
+                            eval_interference_pair(
+                                local_tris.get(ia)?,
+                                local_tris.get(ib)?,
+                                &bounds_ref[ia],
+                                &bounds_ref[ib],
+                                clearance,
+                            )
+                        })
+                        .collect::<Vec<_>>()
+                }));
+            }
+            let mut all = Vec::new();
+            for handle in handles {
+                all.extend(
+                    handle
+                        .join()
+                        .expect("interference candidate worker panicked"),
+                );
+            }
+            all
+        })
+    };
+    finalize_interference_pairs(&mut pairs);
     InterferenceReport { pairs }
 }
 

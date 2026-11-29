@@ -1,5 +1,5 @@
 /**
- * Zero-copy `CMS2` WebGPU viewport renderer for Horizon 2 (`H2-E02` Phase 2).
+ * Zero-copy `CMS2` WebGPU viewport renderer (WebGPU backend).
  *
  * Design highlights:
  * - Consumes `DecodedCompactScene` directly from `cms2Decoder.ts` without expanding
@@ -27,6 +27,16 @@ import {
 } from "../sync/cms2Decoder.ts";
 import type { ProjectionMode } from "../core/viewport/displayState.ts";
 import type { SourceSpan, Vec3 } from "../types/scene.ts";
+import {
+  SHADE,
+  VIEWPORT_PALETTE,
+  shaderFloat,
+  shaderVec3,
+  stageFog,
+  wgslBackLight,
+  wgslFrontLight,
+  wgslShadePrelude,
+} from "../ui/theme/viewportPalette.ts";
 
 // ---------------------------------------------------------------------------
 // Alignment & Binary Layout Constants (WebGPU Spec Invariants)
@@ -102,8 +112,17 @@ export interface WebGpuQueueLike {
   onSubmittedWorkDone?(): Promise<void>;
 }
 
+export interface WebGpuDeviceLimitsLike {
+  readonly maxStorageBuffersInVertexStage?: number;
+  readonly maxStorageBuffersPerShaderStage?: number;
+  readonly maxBufferSize?: number;
+  readonly maxStorageBufferBindingSize?: number;
+  readonly minStorageBufferOffsetAlignment?: number;
+}
+
 export interface WebGpuDeviceLike {
   readonly queue: WebGpuQueueLike;
+  readonly limits?: WebGpuDeviceLimitsLike;
   readonly lost?: Promise<{ readonly reason?: string; readonly message?: string }>;
   createShaderModule(descriptor: { readonly label?: string; readonly code: string }): unknown;
   createBindGroupLayout(descriptor: Record<string, unknown>): unknown;
@@ -153,6 +172,270 @@ const GPU_TEXTURE_USAGE = {
 } as const;
 
 const GPU_MAP_MODE_READ = 0x0001;
+
+export const DEFAULT_MEGA_PAGE_BYTES = 128 * 1024 * 1024;
+
+export interface PagedMegaBufferAllocatorOptions {
+  readonly pageBytes?: number;
+  readonly maxBudgetBytes?: number;
+  readonly device?: Pick<WebGpuDeviceLike, "createBuffer">;
+  readonly usage?: number;
+  readonly allowOversizedPages?: boolean;
+  readonly evictOnAllocate?: boolean;
+}
+
+export interface MegaBufferAllocation {
+  readonly pageIndex: number;
+  readonly buffer: WebGpuBufferLike | null;
+  readonly byteOffset: number;
+  readonly byteLength: number;
+}
+
+export interface MegaBufferStats {
+  readonly pageCount: number;
+  readonly usedBytes: number;
+  readonly freeBytes: number;
+  readonly maxBudgetBytes: number;
+  readonly evictionCount: number;
+  readonly allocationCount: number;
+}
+
+interface MegaBufferBlock {
+  byteOffset: number;
+  byteLength: number;
+}
+
+interface MegaBufferPage {
+  readonly index: number;
+  readonly buffer: WebGpuBufferLike | null;
+  readonly byteLength: number;
+  readonly freeBlocks: MegaBufferBlock[];
+}
+
+/** Sub-allocates GPU pages within a hard cap on resident page bytes. */
+export class PagedMegaBufferAllocator {
+  private readonly pageBytes: number;
+  private readonly maxBudgetBytes: number;
+  private readonly options: PagedMegaBufferAllocatorOptions;
+  private readonly pages = new Map<number, MegaBufferPage>();
+  private readonly allocations = new Map<string, MegaBufferAllocation>();
+  private nextPageIndex = 0;
+  private usedBytes = 0;
+  private residentBytes = 0;
+  private evictionCount = 0;
+
+  constructor(options: PagedMegaBufferAllocatorOptions = {}) {
+    this.pageBytes = options.pageBytes ?? DEFAULT_MEGA_PAGE_BYTES;
+    this.maxBudgetBytes = options.maxBudgetBytes ?? 4 * DEFAULT_MEGA_PAGE_BYTES;
+    this.options = options;
+    if (!Number.isSafeInteger(this.pageBytes) || this.pageBytes <= 0 ||
+        !Number.isSafeInteger(this.maxBudgetBytes) || this.maxBudgetBytes < 0) {
+      throw new RangeError("Invalid mega-buffer page size or byte budget");
+    }
+  }
+
+  /** Reuse a key's allocation or evict least-recently-used keys when a new slot needs space. */
+  allocate(key: string, byteLength: number, alignment = WEBGPU_UNIFORM_ALIGN_BYTES): MegaBufferAllocation {
+    this.validateRequest(byteLength, alignment);
+    if (byteLength === 0) throw new RangeError("Mega-buffer allocations must contain at least one byte");
+    const existing = this.allocations.get(key);
+    if (existing) {
+      if (existing.byteLength !== byteLength || existing.byteOffset % alignment !== 0) {
+        throw new Error(`Free mega-buffer allocation ${key} before changing its size or alignment`);
+      }
+      this.touch(key);
+      return existing;
+    }
+
+    const pageBytes = this.pageSizeFor(byteLength);
+    if (this.options.evictOnAllocate !== false) this.evictToFit(byteLength, alignment);
+    let slot = this.findSlot(byteLength, alignment);
+    if (!slot) {
+      this.releaseEmptyPages(pageBytes);
+      if (this.residentBytes + pageBytes > this.maxBudgetBytes) {
+        throw new RangeError("Mega-buffer has no free space within the byte budget");
+      }
+      const index = this.nextPageIndex++;
+      const buffer = this.options.device?.createBuffer({
+        label: `cms2-mega-page-${index}`,
+        size: pageBytes,
+        usage: this.options.usage ?? (GPU_BUFFER_USAGE.VERTEX | GPU_BUFFER_USAGE.INDEX | GPU_BUFFER_USAGE.STORAGE | GPU_BUFFER_USAGE.COPY_DST),
+      }) ?? null;
+      const page = { index, buffer, byteLength: pageBytes, freeBlocks: [{ byteOffset: 0, byteLength: pageBytes }] };
+      this.pages.set(index, page);
+      this.residentBytes += pageBytes;
+      slot = { page, blockIndex: 0, byteOffset: 0 };
+    }
+
+    const { page, blockIndex, byteOffset } = slot;
+    const block = page.freeBlocks[blockIndex];
+    const before = byteOffset - block.byteOffset;
+    const after = block.byteLength - before - byteLength;
+    const remainder: MegaBufferBlock[] = [];
+    if (before > 0) remainder.push({ byteOffset: block.byteOffset, byteLength: before });
+    if (after > 0) remainder.push({ byteOffset: byteOffset + byteLength, byteLength: after });
+    page.freeBlocks.splice(blockIndex, 1, ...remainder);
+
+    const allocation = { pageIndex: page.index, buffer: page.buffer, byteOffset, byteLength };
+    this.allocations.set(key, allocation);
+    this.usedBytes += byteLength;
+    return allocation;
+  }
+
+  touch(key: string): void {
+    const allocation = this.allocations.get(key);
+    if (!allocation) return;
+    this.allocations.delete(key);
+    this.allocations.set(key, allocation);
+  }
+
+  free(key: string): void {
+    const allocation = this.allocations.get(key);
+    if (!allocation) return;
+    this.allocations.delete(key);
+    this.usedBytes -= allocation.byteLength;
+    const blocks = this.pages.get(allocation.pageIndex)!.freeBlocks;
+    const { byteOffset, byteLength } = allocation;
+    const following = blocks.findIndex((block) => block.byteOffset > byteOffset);
+    const index = following < 0 ? blocks.length : following;
+    const prev = blocks[index - 1];
+    const next = blocks[index];
+    const joinsPrev = prev && prev.byteOffset + prev.byteLength === byteOffset;
+    const joinsNext = next && byteOffset + byteLength === next.byteOffset;
+    blocks.splice(joinsPrev ? index - 1 : index, Number(Boolean(joinsPrev)) + Number(Boolean(joinsNext)), {
+      byteOffset: joinsPrev ? prev.byteOffset : byteOffset,
+      byteLength: byteLength + (joinsPrev ? prev.byteLength : 0) + (joinsNext ? next.byteLength : 0),
+    });
+  }
+
+  /** Make room for a default-aligned allocation, or release empty pages when no bytes are requested. */
+  evictToBudget(requiredBytes = 0): string[] {
+    this.validateRequest(requiredBytes, WEBGPU_UNIFORM_ALIGN_BYTES);
+    if (requiredBytes > 0) return this.evictToFit(requiredBytes, WEBGPU_UNIFORM_ALIGN_BYTES);
+    this.releaseEmptyPages();
+    return [];
+  }
+
+  stats(): MegaBufferStats {
+    return {
+      pageCount: this.pages.size,
+      usedBytes: this.usedBytes,
+      freeBytes: this.residentBytes - this.usedBytes,
+      maxBudgetBytes: this.maxBudgetBytes,
+      evictionCount: this.evictionCount,
+      allocationCount: this.allocations.size,
+    };
+  }
+
+  dispose(): void {
+    for (const page of this.pages.values()) page.buffer?.destroy();
+    this.pages.clear();
+    this.allocations.clear();
+    this.usedBytes = 0;
+    this.residentBytes = 0;
+  }
+
+  private pageSizeFor(byteLength: number): number {
+    return this.options.allowOversizedPages ? Math.max(this.pageBytes, Math.ceil(byteLength / 4) * 4) : this.pageBytes;
+  }
+
+  private validateRequest(byteLength: number, alignment: number): void {
+    const pageBytes = this.pageSizeFor(byteLength);
+    if (!Number.isSafeInteger(byteLength) || byteLength < 0 || byteLength > pageBytes ||
+        (byteLength > 0 && pageBytes > this.maxBudgetBytes)) {
+      throw new RangeError("Mega-buffer request does not fit in a page within the byte budget");
+    }
+    if (!Number.isSafeInteger(alignment) || alignment <= 0 || 2 ** Math.floor(Math.log2(alignment)) !== alignment) {
+      throw new RangeError("Mega-buffer alignment must be a positive power of two");
+    }
+  }
+
+  private findSlot(byteLength: number, alignment: number) {
+    for (const page of this.pages.values()) {
+      for (const [blockIndex, block] of page.freeBlocks.entries()) {
+        const byteOffset = Math.ceil(block.byteOffset / alignment) * alignment;
+        if (byteOffset - block.byteOffset <= block.byteLength - byteLength) return { page, blockIndex, byteOffset };
+      }
+    }
+    return undefined;
+  }
+
+  private releaseEmptyPages(requiredPageBytes = Infinity): void {
+    if (this.residentBytes + requiredPageBytes <= this.maxBudgetBytes) return;
+    for (const [index, page] of this.pages) {
+      if (page.freeBlocks[0]?.byteLength !== page.byteLength) continue;
+      page.buffer?.destroy();
+      this.pages.delete(index);
+      this.residentBytes -= page.byteLength;
+      if (this.residentBytes + requiredPageBytes <= this.maxBudgetBytes) break;
+    }
+  }
+
+  private evictToFit(byteLength: number, alignment: number): string[] {
+    const evicted: string[] = [];
+    const pageBytes = this.pageSizeFor(byteLength);
+    if (this.residentBytes + pageBytes <= this.maxBudgetBytes || this.findSlot(byteLength, alignment)) return evicted;
+    this.releaseEmptyPages(pageBytes);
+    for (const key of this.allocations.keys()) {
+      if (this.residentBytes + pageBytes <= this.maxBudgetBytes) break;
+      this.free(key);
+      this.evictionCount += 1;
+      evicted.push(key);
+      if (this.findSlot(byteLength, alignment)) break;
+      this.releaseEmptyPages(pageBytes);
+    }
+    return evicted;
+  }
+}
+
+/** Tracks changed packed instance slots. The returned byte ranges are sorted and disjoint. */
+export class InstanceTransformDirtyTracker {
+  private ranges: Array<[start: number, end: number]> = [];
+
+  markInstanceDirty(index: number): void {
+    this.markInstanceRangeDirty(index, 1);
+  }
+
+  markInstanceRangeDirty(start: number, count: number): void {
+    if (!Number.isSafeInteger(start) || !Number.isSafeInteger(count) || start < 0 || count < 0 ||
+        !Number.isSafeInteger(start + count)) {
+      throw new RangeError("Invalid dirty instance range");
+    }
+    if (count === 0) return;
+    const last = this.ranges.at(-1);
+    if (last && start >= last[0] && start <= last[1]) {
+      last[1] = Math.max(last[1], start + count);
+    } else {
+      this.ranges.push([start, start + count]);
+    }
+  }
+
+  markAllDirty(count: number): void {
+    this.ranges.length = 0;
+    this.markInstanceRangeDirty(0, count);
+  }
+
+  hasDirtyRanges(): boolean {
+    return this.ranges.length > 0;
+  }
+
+  flushCoalescedRanges(strideBytes: number): Array<[byteOffset: number, byteLength: number]> {
+    if (!Number.isSafeInteger(strideBytes) || strideBytes <= 0) throw new RangeError("Invalid instance stride");
+    const result: Array<[number, number]> = [];
+    for (const [start, end] of this.ranges.sort((a, b) => a[0] - b[0])) {
+      const byteOffset = start * strideBytes;
+      const byteEnd = end * strideBytes;
+      const last = result.at(-1);
+      if (last && byteOffset <= last[0] + last[1]) {
+        last[1] = Math.max(last[1], byteEnd - last[0]);
+      } else {
+        result.push([byteOffset, byteEnd - byteOffset]);
+      }
+    }
+    this.ranges.length = 0;
+    return result;
+  }
+}
 
 // ---------------------------------------------------------------------------
 // Public Renderer Contracts
@@ -268,10 +551,17 @@ export type Cms2RenderPassKind =
   | "wboit-composite"
   | "gpu-pick-1px";
 
+export interface PrototypeDrawBucket {
+  readonly prototypeIndex: number;
+  readonly firstSlot: number;
+  readonly instanceCount: number;
+}
+
 export interface Cms2RenderPassDescriptor {
   readonly kind: Cms2RenderPassKind;
   readonly drawCalls: number;
   readonly instanceIndices: readonly number[];
+  readonly buckets?: readonly PrototypeDrawBucket[];
   readonly scissorRect?: {
     readonly x: number;
     readonly y: number;
@@ -284,9 +574,12 @@ export interface Cms2RenderPassDescriptor {
 export interface Cms2RenderPlan {
   readonly prototypes: readonly Cms2PrototypeUploadPlan[];
   readonly frameUniforms: Float32Array;
-  readonly instanceUniforms: ArrayBuffer;
+  readonly instanceUniforms: Uint8Array;
   readonly instanceStrideBytes: number;
   readonly instanceCount: number;
+  readonly opaqueBuckets: readonly PrototypeDrawBucket[];
+  readonly wboitBuckets: readonly PrototypeDrawBucket[];
+  readonly pickBuckets: readonly PrototypeDrawBucket[];
   readonly passes: readonly Cms2RenderPassDescriptor[];
   readonly stats: {
     readonly drawCalls: number;
@@ -297,16 +590,43 @@ export interface Cms2RenderPlan {
   };
 }
 
+export interface Cms2RenderScratch {
+  readonly frameUniforms: Float32Array;
+  instanceBuffer: ArrayBuffer;
+  instanceF32: Float32Array;
+  instanceU32: Uint32Array;
+  instanceCapacityBytes: number;
+}
+
+export function createCms2RenderScratch(initialInstanceCapacity = 64): Cms2RenderScratch {
+  const capacityBytes = Math.max(1, initialInstanceCapacity) * INSTANCE_UNIFORM_STRIDE_BYTES;
+  const instanceBuffer = new ArrayBuffer(capacityBytes);
+  return {
+    frameUniforms: new Float32Array(FRAME_UNIFORM_BYTES / 4),
+    instanceBuffer,
+    instanceF32: new Float32Array(instanceBuffer),
+    instanceU32: new Uint32Array(instanceBuffer),
+    instanceCapacityBytes: capacityBytes,
+  };
+}
+
 export interface Cms2WebgpuRenderer {
   readonly backend: "webgpu";
-  updateScene(scene: DecodedCompactScene): boolean;
+  updateScene(scene: DecodedCompactScene & { readonly prototypeContentHashes?: readonly bigint[] }): boolean;
   render(camera: Cms2CameraState, state?: Cms2FrameState): Cms2RenderPlan | null;
   pickPixel(
     camera: Cms2CameraState,
     pixelX: number,
     pixelY: number,
     state?: Cms2FrameState,
+    options?: Cms2PixelPickOptions,
   ): Promise<Cms2PickResult | null>;
+  getMemoryStats(): {
+    vertex: MegaBufferStats;
+    index: MegaBufferStats;
+    edge: MegaBufferStats;
+    reusedPrototypeUploads: number;
+  };
   dispose(): void;
 }
 
@@ -458,6 +778,24 @@ export interface RteInstanceTransform {
   readonly rotationF64: Mat3F64;
 }
 
+function computeRteTransformF64(
+  prototype: Pick<DecodedPartPrototype, "anchor_mm">,
+  instance: { readonly origin_mm: Vec3; readonly rotation_deg: Vec3 },
+  cameraTargetMm: Vec3,
+  explodeOffsetMm: Vec3,
+): Pick<RteInstanceTransform, "translationF64" | "rotationF64"> {
+  const rotationF64 = rotationMatrixDegF64(instance.rotation_deg);
+  const [ax, ay, az] = mulMat3F64(rotationF64, ...prototype.anchor_mm);
+  return {
+    rotationF64,
+    translationF64: [
+      instance.origin_mm[0] - cameraTargetMm[0] + ax + explodeOffsetMm[0],
+      instance.origin_mm[1] - cameraTargetMm[1] + ay + explodeOffsetMm[1],
+      instance.origin_mm[2] - cameraTargetMm[2] + az + explodeOffsetMm[2],
+    ],
+  };
+}
+
 /**
  * Computes the camera-relative RTE instance transform in `f64` before casting to `f32`
  * uniforms, preserving sub-micrometer precision even at `100,000+ mm` world offsets.
@@ -468,12 +806,7 @@ export function computeRteInstanceTransform(
   cameraTargetMm: Vec3,
   explodeOffsetMm: Vec3 = [0, 0, 0],
 ): RteInstanceTransform {
-  const rot = rotationMatrixDegF64(instance.rotation_deg);
-  const [ax, ay, az] = mulMat3F64(rot, prototype.anchor_mm[0], prototype.anchor_mm[1], prototype.anchor_mm[2]);
-
-  const txF64 = instance.origin_mm[0] - cameraTargetMm[0] + ax + explodeOffsetMm[0];
-  const tyF64 = instance.origin_mm[1] - cameraTargetMm[1] + ay + explodeOffsetMm[1];
-  const tzF64 = instance.origin_mm[2] - cameraTargetMm[2] + az + explodeOffsetMm[2];
+  const { rotationF64: rot, translationF64 } = computeRteTransformF64(prototype, instance, cameraTargetMm, explodeOffsetMm);
   const translationF32 = restoreCameraRelativeTranslation(prototype, instance, cameraTargetMm, explodeOffsetMm);
 
   // Column-major 4x4 matrix: col0, col1, col2, col3
@@ -494,7 +827,7 @@ export function computeRteInstanceTransform(
   return {
     modelRte,
     normalCols,
-    translationF64: [txF64, tyF64, tzF64],
+    translationF64,
     translationF32,
     rotationF64: rot,
   };
@@ -533,15 +866,15 @@ export function buildWebGpuProjectionMatrix(camera: Cms2CameraState): WebGpuProj
   // Camera basis rows:
   // right  (x1):  cosY * dx - sinY * dy
   // up     (z2):  sinY*sinP * dx + cosY*sinP * dy + cosP * dz
-  // toward (y2):  sinY*cosP * dx + cosY*cosP * dy - sinP * dz  (larger = nearer)
+  // depth  (y2):  sinY*cosP * dx + cosY*cosP * dy - sinP * dz  (larger = farther; toward-eye = -rz)
   const rx0 = cosY, rx1 = -sinY, rx2 = 0;
   const ry0 = sinY * sinP, ry1 = cosY * sinP, ry2 = cosP;
   const rz0 = sinY * cosP, rz1 = cosY * cosP, rz2 = -sinP;
 
   const normalViewCols = new Float32Array([
-    rx0, ry0, rz0, 0,
-    rx1, ry1, rz1, 0,
-    rx2, ry2, rz2, 0,
+    rx0, ry0, -rz0, 0,
+    rx1, ry1, -rz1, 0,
+    rx2, ry2, -rz2, 0,
   ]);
 
   const sx = (2 * zoom) / width;
@@ -557,21 +890,21 @@ export function buildWebGpuProjectionMatrix(camera: Cms2CameraState): WebGpuProj
     const R = Math.min(dist * 0.85, safeRadius * 2.2);
     const wNear = 1 - R * invDist;
     const wFar = 1 + R * invDist;
-    // Map y2 = +R (near) -> ndcZ = 0.04, y2 = -R (far) -> ndcZ = 0.96
+    // Map y2 = -R (near) -> ndcZ = 0.04, y2 = +R (far) -> ndcZ = 0.96, clipW = 1 + invDist * y2
     const zNear = 0.04 * wNear;
     const zFar = 0.96 * wFar;
-    const za = (zNear - zFar) / (2 * R);
+    const za = (zFar - zNear) / (2 * R);
     const zb = (zNear + zFar) / 2;
 
     viewProjF64 = new Float64Array([
-      sx * rx0 - tx * invDist * rz0, sy * ry0 - ty * invDist * rz0, za * rz0, -invDist * rz0,
-      sx * rx1 - tx * invDist * rz1, sy * ry1 - ty * invDist * rz1, za * rz1, -invDist * rz1,
-      sx * rx2 - tx * invDist * rz2, sy * ry2 - ty * invDist * rz2, za * rz2, -invDist * rz2,
+      sx * rx0 + tx * invDist * rz0, sy * ry0 + ty * invDist * rz0, za * rz0, invDist * rz0,
+      sx * rx1 + tx * invDist * rz1, sy * ry1 + ty * invDist * rz1, za * rz1, invDist * rz1,
+      sx * rx2 + tx * invDist * rz2, sy * ry2 + ty * invDist * rz2, za * rz2, invDist * rz2,
       tx, ty, zb, 1,
     ]);
   } else {
     const depthRange = Math.max(1, safeRadius * 2.5);
-    const za = -0.5 / depthRange;
+    const za = 0.5 / depthRange;
     const zb = 0.5;
     viewProjF64 = new Float64Array([
       sx * rx0, sy * ry0, za * rz0, 0,
@@ -584,6 +917,61 @@ export function buildWebGpuProjectionMatrix(camera: Cms2CameraState): WebGpuProj
   const viewProj = Float32Array.from(viewProjF64);
   if (!viewProj.every(Number.isFinite)) return null;
   return { viewProj, viewProjF64, normalViewCols };
+}
+
+/**
+ * Unprojects a pixel `(pixelX, pixelY)` with WebGPU NDC depth `depthNdc in [0, 1]`
+ * back into world-space `f64` millimetres using the exact inverse of `buildWebGpuProjectionMatrix`.
+ */
+export function unprojectCms2Pixel(
+  camera: Cms2CameraState,
+  pixelX: number,
+  pixelY: number,
+  depthNdc: number,
+): readonly [number, number, number] {
+  const { yaw, pitch, zoom, panX, panY, cx, cy, projection, modelRadius, center } = camera;
+  if (
+    ![yaw, pitch, zoom, panX, panY, cx, cy, modelRadius, pixelX, pixelY, depthNdc].every(Number.isFinite) ||
+    zoom <= 0
+  ) {
+    return [center[0], center[1], center[2]];
+  }
+  const safeRadius = Math.max(10, modelRadius);
+  let y2: number;
+  let scale: number;
+  if (projection === "perspective") {
+    const dist = Math.max(240, safeRadius * 4.2);
+    const invDist = 1 / dist;
+    const R = Math.min(dist * 0.85, safeRadius * 2.2);
+    const wNear = 1 - R * invDist;
+    const wFar = 1 + R * invDist;
+    const zNear = 0.04 * wNear;
+    const zFar = 0.96 * wFar;
+    const za = (zFar - zNear) / (2 * R);
+    const zb = (zNear + zFar) / 2;
+    const denom = za - depthNdc * invDist;
+    y2 = Math.abs(denom) > 1e-12 ? (depthNdc - zb) / denom : 0;
+    scale = zoom / Math.max(1e-6, 1 + y2 * invDist);
+  } else {
+    const depthRange = Math.max(1, safeRadius * 2.5);
+    const za = 0.5 / depthRange;
+    const zb = 0.5;
+    y2 = (depthNdc - zb) / za;
+    scale = zoom;
+  }
+
+  const x1 = (pixelX - (cx + panX)) / scale;
+  const z2 = ((cy + panY) - pixelY) / scale;
+  const cosY = Math.cos(yaw);
+  const sinY = Math.sin(yaw);
+  const cosP = Math.cos(pitch);
+  const sinP = Math.sin(pitch);
+
+  const y1 = y2 * cosP + z2 * sinP;
+  const dz = -y2 * sinP + z2 * cosP;
+  const dx = x1 * cosY + y1 * sinY;
+  const dy = -x1 * sinY + y1 * cosY;
+  return [center[0] + dx, center[1] + dy, center[2] + dz];
 }
 
 // ---------------------------------------------------------------------------
@@ -690,11 +1078,92 @@ export function computeWboitWeight(depthNdc: number, alpha: number): number {
 // Deterministic CPU Fallback Picker on `DecodedCompactScene`
 // ---------------------------------------------------------------------------
 
-export interface PickCompactSceneOptions {
-  readonly sectionPlane?: Cms2SectionPlaneConfig;
-  readonly explodeFactor?: number;
+interface Cms2PixelPickOptions {
   readonly pickMode?: "all" | "face" | "edge";
   readonly edgeTolerancePx?: number;
+}
+
+export interface PickCompactSceneOptions extends Cms2PixelPickOptions {
+  readonly sectionPlane?: Cms2SectionPlaneConfig;
+  readonly explodeFactor?: number;
+}
+
+interface PickBounds {
+  readonly center: Vec3;
+  readonly halfExtent: Vec3;
+}
+
+const prototypePickBounds = new WeakMap<DecodedPartPrototype, PickBounds | null>();
+
+function getPrototypePickBounds(proto: DecodedPartPrototype): PickBounds | null {
+  const cached = prototypePickBounds.get(proto);
+  if (cached !== undefined) return cached;
+
+  const min = [Infinity, Infinity, Infinity];
+  const max = [-Infinity, -Infinity, -Infinity];
+  const includePoint = (data: Float32Array, offset: number) => {
+    for (let axis = 0; axis < 3; axis += 1) {
+      const coordinate = data[offset + axis];
+      if (!Number.isFinite(coordinate)) continue;
+      min[axis] = Math.min(min[axis], coordinate);
+      max[axis] = Math.max(max[axis], coordinate);
+    }
+  };
+  for (let i = 0; i < proto.vertexCount; i += 1) includePoint(proto.vertexData, i * 8);
+  for (let i = 0; i < proto.edgeSegmentCount; i += 1) {
+    includePoint(proto.edgeData, i * 8);
+    includePoint(proto.edgeData, i * 8 + 4);
+  }
+  const bounds: PickBounds | null = min.every(Number.isFinite) ? {
+    center: [(min[0] + max[0]) / 2, (min[1] + max[1]) / 2, (min[2] + max[2]) / 2],
+    halfExtent: [(max[0] - min[0]) / 2, (max[1] - min[1]) / 2, (max[2] - min[2]) / 2],
+  } : null;
+  prototypePickBounds.set(proto, bounds);
+  return bounds;
+}
+
+function intersectsPickBounds(
+  bounds: PickBounds,
+  transform: Pick<RteInstanceTransform, "translationF64" | "rotationF64">,
+  rayStart: Vec3,
+  rayDelta: Vec3,
+  viewProj: Float64Array,
+  edgeToleranceMm: number,
+): boolean {
+  const rotation = transform.rotationF64;
+  const center = mulMat3F64(rotation, ...bounds.center);
+  const [hx, hy, hz] = bounds.halfExtent;
+  // Transform the local box into a world-axis-aligned box in camera-relative coordinates.
+  const extent = [
+    Math.abs(rotation[0]) * hx + Math.abs(rotation[1]) * hy + Math.abs(rotation[2]) * hz,
+    Math.abs(rotation[3]) * hx + Math.abs(rotation[4]) * hy + Math.abs(rotation[5]) * hz,
+    Math.abs(rotation[6]) * hx + Math.abs(rotation[7]) * hy + Math.abs(rotation[8]) * hz,
+  ];
+  const [tx, ty, tz] = transform.translationF64;
+  const worldCenter = [center[0] + tx, center[1] + ty, center[2] + tz];
+  // Screen-space edge tolerance grows with clip W in perspective.
+  const maxW = 1 +
+    viewProj[3] * worldCenter[0] + Math.abs(viewProj[3]) * extent[0] +
+    viewProj[7] * worldCenter[1] + Math.abs(viewProj[7]) * extent[1] +
+    viewProj[11] * worldCenter[2] + Math.abs(viewProj[11]) * extent[2];
+  const edgePadding = edgeToleranceMm * Math.max(0, maxW);
+  let enter = 0;
+  let exit = 1;
+  for (let axis = 0; axis < 3; axis += 1) {
+    const radius = extent[axis] * (1 + 4e-6) + edgePadding + 1e-9;
+    const offset = worldCenter[axis] - rayStart[axis];
+    const delta = rayDelta[axis];
+    if (delta === 0) {
+      if (Math.abs(offset) > radius) return false;
+      continue;
+    }
+    const a = (offset - radius) / delta;
+    const b = (offset + radius) / delta;
+    enter = Math.max(enter, Math.min(a, b));
+    exit = Math.min(exit, Math.max(a, b));
+    if (enter > exit) return false;
+  }
+  return true;
 }
 
 function mulMat4F64(
@@ -753,6 +1222,10 @@ export function pickCompactScenePixel(
   const explodeFactor = options.explodeFactor ?? 0;
   const pickMode = options.pickMode ?? "all";
   const edgeTolerancePx = options.edgeTolerancePx ?? 4;
+  const relativeCamera: Cms2CameraState = { ...camera, center: [0, 0, 0] };
+  const rayStart = unprojectCms2Pixel(relativeCamera, px, py, 0);
+  const rayEnd = unprojectCms2Pixel(relativeCamera, px, py, 1);
+  const rayDelta: Vec3 = [rayEnd[0] - rayStart[0], rayEnd[1] - rayStart[1], rayEnd[2] - rayStart[2]];
 
   let bestFace: Cms2PickResult | null = null;
   let bestEdge: Cms2PickResult | null = null;
@@ -762,8 +1235,12 @@ export function pickCompactScenePixel(
     const proto = scene.prototypes[instance.prototype_index];
     if (!proto) continue;
 
+    const bounds = getPrototypePickBounds(proto);
+    if (!bounds) continue;
     const explode = instanceExplodeOffset(instIdx, explodeFactor);
-    const rte = computeRteInstanceTransform(proto, instance, camera.center, explode);
+    const rte = computeRteTransformF64(proto, instance, camera.center, explode);
+    const edgeToleranceMm = pickMode !== "face" && proto.edgeSegmentCount > 0 ? edgeTolerancePx / camera.zoom : 0;
+    if (!intersectsPickBounds(bounds, rte, rayStart, rayDelta, proj.viewProjF64, edgeToleranceMm)) continue;
     const [tx, ty, tz] = rte.translationF64;
     const rot = rte.rotationF64;
 
@@ -940,7 +1417,11 @@ export function pickCompactScenePixel(
 // Modular WGSL Shader Builders (4 CAD Pipeline Passes)
 // ---------------------------------------------------------------------------
 
-const WGSL_SHARED_UNIFORMS = /* wgsl */ `
+export interface WgslShaderBuildOptions {
+  readonly useStorageInstancing?: boolean;
+}
+
+const WGSL_SHARED_STRUCTS = /* wgsl */ `
 struct FrameUniforms {
   view_proj: mat4x4<f32>,
   normal_view_col0: vec4<f32>,
@@ -965,17 +1446,21 @@ struct InstanceUniforms {
   back_color: vec4<f32>,
   highlight_color: vec4<f32>,
   edge_color: vec4<f32>,
-  ids: vec4<u32>,            // x = instanceIdOneBased, y = selectedFaceSlot (0xffffffff=none), z = hoveredFaceSlot, w = flags
+  ids: vec4<u32>,            // x = instanceIdOneBased, y = selectedFaceSlot (0xffffffff=none), z = hoveredFaceSlot, w bit 0 = whole instance selected
   edge_selection: vec4<u32>, // x = selectedEdgeSlot, y = hoveredEdgeSlot, z = wboitMode, w = reserved
   wboit_tint: vec4<f32>,     // rgb = tint, a = opacity
   _pad0: vec4<f32>,
   _pad1: vec4<f32>,
 };
+`;
 
+function buildSharedUniformHeader(useStorageInstancing: boolean): string {
+  if (useStorageInstancing) {
+    return `${WGSL_SHARED_STRUCTS}
 @group(0) @binding(0) var<uniform> frame: FrameUniforms;
-@group(1) @binding(0) var<uniform> inst: InstanceUniforms;
+@group(1) @binding(0) var<storage, read> instances: array<InstanceUniforms>;
 
-fn normal_to_view(local_normal: vec3<f32>) -> vec3<f32> {
+fn normal_to_view(inst: InstanceUniforms, local_normal: vec3<f32>) -> vec3<f32> {
   let world_n = normalize(
     inst.normal_col0.xyz * local_normal.x +
     inst.normal_col1.xyz * local_normal.y +
@@ -988,13 +1473,292 @@ fn normal_to_view(local_normal: vec3<f32>) -> vec3<f32> {
   );
 }
 `;
+  }
+  return `${WGSL_SHARED_STRUCTS}
+@group(0) @binding(0) var<uniform> frame: FrameUniforms;
+@group(1) @binding(0) var<uniform> inst: InstanceUniforms;
+
+fn normal_to_view(inst_val: InstanceUniforms, local_normal: vec3<f32>) -> vec3<f32> {
+  let world_n = normalize(
+    inst_val.normal_col0.xyz * local_normal.x +
+    inst_val.normal_col1.xyz * local_normal.y +
+    inst_val.normal_col2.xyz * local_normal.z
+  );
+  return normalize(
+    frame.normal_view_col0.xyz * world_n.x +
+    frame.normal_view_col1.xyz * world_n.y +
+    frame.normal_view_col2.xyz * world_n.z
+  );
+}
+`;
+}
+
+export type CullFrustumPlane = readonly [x: number, y: number, z: number, d: number];
+export type CullInstanceBounds =
+  | { readonly min: Vec3; readonly max: Vec3 }
+  | { readonly center: Vec3; readonly radius: number };
+
+/**
+ * Return visible input indices in order. Planes point inward (`dot(n, p) + d >= 0`).
+ * Projected radius uses distance to the camera, with a bounding sphere for AABBs.
+ */
+export function cullVisibleInstances(
+  boundsOrSpheres: readonly CullInstanceBounds[],
+  frustumPlanes: readonly CullFrustumPlane[],
+  cameraEye: Vec3,
+  viewportHeightPx: number,
+  tanHalfFov: number,
+  minScreenRadiusPx: number,
+): number[] {
+  const viewportScale = viewportHeightPx / (2 * tanHalfFov);
+  const visible: number[] = [];
+  for (const [index, bounds] of boundsOrSpheres.entries()) {
+    const center: Vec3 = "center" in bounds ? bounds.center : [
+      (bounds.min[0] + bounds.max[0]) / 2,
+      (bounds.min[1] + bounds.max[1]) / 2,
+      (bounds.min[2] + bounds.max[2]) / 2,
+    ];
+    const halfExtents: Vec3 | null = "min" in bounds ? [
+      (bounds.max[0] - bounds.min[0]) / 2,
+      (bounds.max[1] - bounds.min[1]) / 2,
+      (bounds.max[2] - bounds.min[2]) / 2,
+    ] : null;
+    const radius = "radius" in bounds ? bounds.radius : Math.hypot(...halfExtents!);
+    if (frustumPlanes.some(([x, y, z, d]) => {
+      const support = halfExtents
+        ? Math.abs(x) * halfExtents[0] + Math.abs(y) * halfExtents[1] + Math.abs(z) * halfExtents[2]
+        : radius * Math.hypot(x, y, z);
+      return x * center[0] + y * center[1] + z * center[2] + d + support < 0;
+    })) continue;
+
+    const distance = Math.hypot(center[0] - cameraEye[0], center[1] - cameraEye[1], center[2] - cameraEye[2]);
+    if (radius * viewportScale / Math.max(distance, 1e-6) >= minScreenRadiusPx) visible.push(index);
+  }
+  return visible;
+}
+
+/**
+ * Cull one indexed draw's instances. Dispatch ceil(inputCount / 64) workgroups.
+ * The host initializes the indirect draw fields and clears instance_count before dispatch.
+ * The output list needs room for every input, and its GPU order is unspecified.
+ */
+export function buildFrustumCullWgsl(): string {
+  return /* wgsl */ `
+struct CullUniforms {
+  planes: array<vec4<f32>, 6>,
+  camera_eye: vec3<f32>,
+  viewport_scale: f32, // viewportHeightPx / (2 * tanHalfFov)
+  min_screen_radius_px: f32,
+};
+
+struct InstanceBounds {
+  center_radius: vec4<f32>, // negative radius selects AABB mode
+  half_extents: vec4<f32>, // xyz for AABB mode
+};
+
+struct DrawIndexedIndirect {
+  index_count: u32,
+  instance_count: atomic<u32>,
+  first_index: u32,
+  base_vertex: i32,
+  first_instance: u32,
+};
+
+@group(0) @binding(0) var<uniform> cull: CullUniforms;
+@group(0) @binding(1) var<storage, read> bounds: array<InstanceBounds>;
+@group(0) @binding(2) var<storage, read_write> indirect: DrawIndexedIndirect;
+@group(0) @binding(3) var<storage, read_write> visible_instances: array<u32>;
+
+@compute @workgroup_size(64)
+fn frustum_cull(@builtin(global_invocation_id) id: vec3<u32>) {
+  if (id.x >= arrayLength(&bounds)) { return; }
+  let instance = bounds[id.x];
+  let center = instance.center_radius.xyz;
+  let half_extents = instance.half_extents.xyz;
+  let is_aabb = instance.center_radius.w < 0.0;
+  let radius = select(instance.center_radius.w, length(half_extents), is_aabb);
+
+  for (var i = 0u; i < 6u; i += 1u) {
+    let plane = cull.planes[i];
+    let support = select(radius * length(plane.xyz), dot(abs(plane.xyz), half_extents), is_aabb);
+    if (dot(plane.xyz, center) + plane.w + support < 0.0) { return; }
+  }
+
+  let camera_distance = max(distance(center, cull.camera_eye), 1e-6);
+  if (radius * cull.viewport_scale / camera_distance < cull.min_screen_radius_px) { return; }
+  let slot = atomicAdd(&indirect.instance_count, 1u);
+  visible_instances[slot] = id.x;
+}
+`;
+}
 
 /**
  * Pass 1: Opaque CAD 3-point matte shaded solid pass + screen-space anti-aliased wide crease edges.
  * Consumes 32-byte `CadVertex` and 32-byte `CadEdgeSegment` buffers directly without expansion.
  */
-export function buildOpaqueCadWgsl(): string {
-  return `${WGSL_SHARED_UNIFORMS}
+export function buildOpaqueCadWgsl(options: WgslShaderBuildOptions = {}): string {
+  const useStorage = options.useStorageInstancing ?? true;
+  const header = buildSharedUniformHeader(useStorage);
+  if (useStorage) {
+    return `${header}
+
+struct CadVertexInput {
+  @location(0) position: vec3<f32>,
+  @location(1) face_slot_id: u32,
+  @location(2) normal: vec3<f32>,
+  @location(3) flags: u32,
+};
+
+struct SolidVertexOut {
+  @builtin(position) clip_pos: vec4<f32>,
+  @location(0) view_normal: vec3<f32>,
+  @location(1) rte_pos: vec3<f32>,
+  @location(2) @interpolate(flat) face_slot_id: u32,
+  @location(3) @interpolate(flat) flags: u32,
+  @location(4) @interpolate(flat) instance_slot: u32,
+};
+
+@vertex
+fn vs_solid(in: CadVertexInput, @builtin(instance_index) inst_idx: u32) -> SolidVertexOut {
+  let inst = instances[inst_idx];
+  let rte_world = inst.model_rte * vec4<f32>(in.position, 1.0);
+  var out: SolidVertexOut;
+  out.clip_pos = frame.view_proj * rte_world;
+  out.view_normal = normal_to_view(inst, in.normal);
+  out.rte_pos = rte_world.xyz;
+  out.face_slot_id = in.face_slot_id;
+  out.flags = in.flags;
+  out.instance_slot = inst_idx;
+  return out;
+}
+
+@fragment
+fn fs_solid(in: SolidVertexOut, @builtin(front_facing) is_front: bool) -> @location(0) vec4<f32> {
+  if (frame.params.x > 0.5) {
+    if (dot(in.rte_pos, frame.section_plane_rte.xyz) > frame.section_plane_rte.w) {
+      discard;
+    }
+  }
+  let inst = instances[in.instance_slot];
+
+  var N = normalize(in.view_normal);
+  if (!is_front) {
+    N = -N;
+  }
+
+  ${wgslShadePrelude()}
+
+  var albedo = inst.base_color.rgb;
+  let is_selected = (in.face_slot_id == inst.ids.y) || ((inst.ids.w & 1u) != 0u);
+  let is_hovered = in.face_slot_id == inst.ids.z;
+  let is_exact_interface = (in.flags & 1u) != 0u;
+
+  if (is_selected) {
+    albedo = mix(albedo, inst.highlight_color.rgb, ${shaderFloat(SHADE.selectionMix)});
+  } else if (is_hovered) {
+    albedo = mix(albedo, vec3<f32>(${shaderVec3(VIEWPORT_PALETTE.hover)}), ${shaderFloat(SHADE.hoverMix)});
+  } else if (is_exact_interface) {
+    albedo = mix(albedo, vec3<f32>(${shaderVec3(VIEWPORT_PALETTE.semantic)}), ${shaderFloat(SHADE.semanticMix)});
+  }
+
+  var lit: vec3<f32>;
+  if (!is_front) {
+    var back_albedo = inst.back_color.rgb;
+    if (is_selected) {
+      back_albedo = mix(back_albedo, inst.highlight_color.rgb, ${shaderFloat(SHADE.selectionBackMix)});
+    } else if (is_hovered) {
+      back_albedo = mix(back_albedo, vec3<f32>(${shaderVec3(VIEWPORT_PALETTE.hover)}), ${shaderFloat(SHADE.hoverBackMix)});
+    }
+    ${wgslBackLight()}
+  } else {
+    ${wgslFrontLight()}
+  }
+
+  let depth_norm = clamp(in.clip_pos.z, 0.0, 1.0);
+  lit = mix(lit, frame.fog_color.rgb, depth_norm * frame.params.z);
+  return vec4<f32>(clamp(lit, vec3<f32>(0.0), vec3<f32>(1.0)), inst.base_color.a);
+}
+
+struct EdgeSegmentStorage {
+  point_a: vec3<f32>,
+  edge_slot_id: u32,
+  point_b: vec3<f32>,
+  style_flags: u32,
+};
+
+@group(2) @binding(0) var<storage, read> edges: array<EdgeSegmentStorage>;
+
+struct EdgeVertexOut {
+  @builtin(position) clip_pos: vec4<f32>,
+  @location(0) rte_pos: vec3<f32>,
+  @location(1) edge_dist: f32,
+  @location(2) @interpolate(flat) edge_slot_id: u32,
+  @location(3) @interpolate(flat) instance_slot: u32,
+};
+
+@vertex
+fn vs_edge(@builtin(vertex_index) vid: u32, @builtin(instance_index) inst_idx: u32) -> EdgeVertexOut {
+  let seg_idx = vid / 6u;
+  let corner = vid % 6u;
+  let seg = edges[seg_idx];
+  let inst = instances[inst_idx];
+
+  let rte_a = inst.model_rte * vec4<f32>(seg.point_a, 1.0);
+  let rte_b = inst.model_rte * vec4<f32>(seg.point_b, 1.0);
+  let clip_a = frame.view_proj * rte_a;
+  let clip_b = frame.view_proj * rte_b;
+
+  let ndc_a = clip_a.xy / max(abs(clip_a.w), 1e-6);
+  let ndc_b = clip_b.xy / max(abs(clip_b.w), 1e-6);
+  let dir_px = (ndc_b - ndc_a) * frame.viewport.xy * 0.5;
+  let len_px = max(length(dir_px), 1e-4);
+  let normal_px = vec2<f32>(-dir_px.y, dir_px.x) / len_px;
+
+  var end_t = 0.0;
+  var side = -1.0;
+  if (corner == 1u || corner == 4u) { end_t = 0.0; side = 1.0; }
+  else if (corner == 2u || corner == 3u) { end_t = 1.0; side = -1.0; }
+  else if (corner == 5u) { end_t = 1.0; side = 1.0; }
+
+  let is_hi = seg.edge_slot_id == inst.edge_selection.x || seg.edge_slot_id == inst.edge_selection.y;
+  let half_width_px = select(frame.params.y, frame.params.y * 1.85, is_hi) * 0.5 + 0.75;
+
+  var clip_p = mix(clip_a, clip_b, end_t);
+  let offset_ndc = normal_px * side * half_width_px * 2.0 * frame.viewport.zw;
+  clip_p.x = clip_p.x + offset_ndc.x * clip_p.w;
+  clip_p.y = clip_p.y + offset_ndc.y * clip_p.w;
+  clip_p.z = clip_p.z - 0.00045 * abs(clip_p.w);
+
+  var out: EdgeVertexOut;
+  out.clip_pos = clip_p;
+  out.rte_pos = mix(rte_a.xyz, rte_b.xyz, end_t);
+  out.edge_dist = side;
+  out.edge_slot_id = seg.edge_slot_id;
+  out.instance_slot = inst_idx;
+  return out;
+}
+
+@fragment
+fn fs_edge(in: EdgeVertexOut) -> @location(0) vec4<f32> {
+  if (frame.params.x > 0.5) {
+    if (dot(in.rte_pos, frame.section_plane_rte.xyz) > frame.section_plane_rte.w) {
+      discard;
+    }
+  }
+  let inst = instances[in.instance_slot];
+  let aa = 1.0 - smoothstep(0.55, 1.0, abs(in.edge_dist));
+  var color = inst.edge_color.rgb;
+  if (in.edge_slot_id == inst.edge_selection.x) {
+    color = inst.highlight_color.rgb;
+  } else if (in.edge_slot_id == inst.edge_selection.y) {
+    color = vec3<f32>(0.42, 0.71, 0.98);
+  }
+  return vec4<f32>(color, inst.edge_color.a * aa);
+}
+`;
+  }
+
+  return `${header}
 
 struct CadVertexInput {
   @location(0) position: vec3<f32>,
@@ -1016,7 +1780,7 @@ fn vs_solid(in: CadVertexInput) -> SolidVertexOut {
   let rte_world = inst.model_rte * vec4<f32>(in.position, 1.0);
   var out: SolidVertexOut;
   out.clip_pos = frame.view_proj * rte_world;
-  out.view_normal = normal_to_view(in.normal);
+  out.view_normal = normal_to_view(inst, in.normal);
   out.rte_pos = rte_world.xyz;
   out.face_slot_id = in.face_slot_id;
   out.flags = in.flags;
@@ -1036,40 +1800,32 @@ fn fs_solid(in: SolidVertexOut, @builtin(front_facing) is_front: bool) -> @locat
     N = -N;
   }
 
-  let V = vec3<f32>(0.0, 0.0, 1.0);
-  let L1 = normalize(vec3<f32>(0.45, 0.62, 0.72));
-  let L2 = normalize(vec3<f32>(-0.68, -0.32, 0.42));
-  let L3 = normalize(vec3<f32>(0.0, -0.85, 0.35));
-
-  let wrap1 = max(0.0, (dot(N, L1) + 0.22) / 1.22);
-  let diff2 = max(dot(N, L2), 0.0);
-  let bounce = max(dot(N, L3), 0.0);
-  let H1 = normalize(L1 + V);
-  let spec1 = pow(max(dot(N, H1), 0.0), 42.0);
-  let rim = pow(1.0 - max(dot(N, V), 0.0), 2.6);
+  ${wgslShadePrelude()}
 
   var albedo = inst.base_color.rgb;
-  let is_selected = in.face_slot_id == inst.ids.y;
+  let is_selected = (in.face_slot_id == inst.ids.y) || ((inst.ids.w & 1u) != 0u);
   let is_hovered = in.face_slot_id == inst.ids.z;
   let is_exact_interface = (in.flags & 1u) != 0u;
 
   if (is_selected) {
-    albedo = mix(albedo, inst.highlight_color.rgb, 0.68);
+    albedo = mix(albedo, inst.highlight_color.rgb, ${shaderFloat(SHADE.selectionMix)});
   } else if (is_hovered) {
-    albedo = mix(albedo, vec3<f32>(0.36, 0.78, 0.98), 0.42);
+    albedo = mix(albedo, vec3<f32>(${shaderVec3(VIEWPORT_PALETTE.hover)}), ${shaderFloat(SHADE.hoverMix)});
   } else if (is_exact_interface) {
-    albedo = mix(albedo, vec3<f32>(0.24, 0.62, 0.88), 0.18);
+    albedo = mix(albedo, vec3<f32>(${shaderVec3(VIEWPORT_PALETTE.semantic)}), ${shaderFloat(SHADE.semanticMix)});
   }
 
   var lit: vec3<f32>;
   if (!is_front) {
-    let lum = 0.26 + 0.48 * wrap1 + 0.14 * diff2;
-    lit = inst.back_color.rgb * lum + vec3<f32>(0.75, 0.62, 0.52) * rim * 0.08;
+    var back_albedo = inst.back_color.rgb;
+    if (is_selected) {
+      back_albedo = mix(back_albedo, inst.highlight_color.rgb, ${shaderFloat(SHADE.selectionBackMix)});
+    } else if (is_hovered) {
+      back_albedo = mix(back_albedo, vec3<f32>(${shaderVec3(VIEWPORT_PALETTE.hover)}), ${shaderFloat(SHADE.hoverBackMix)});
+    }
+    ${wgslBackLight()}
   } else {
-    let lum = 0.24 + 0.62 * wrap1 + 0.18 * diff2 + 0.06 * bounce;
-    let specular = vec3<f32>(0.95, 0.98, 1.0) * spec1 * 0.18;
-    let rim_glow = vec3<f32>(0.62, 0.78, 0.96) * rim * 0.18;
-    lit = albedo * lum + specular + rim_glow;
+    ${wgslFrontLight()}
   }
 
   let depth_norm = clamp(in.clip_pos.z, 0.0, 1.0);
@@ -1104,7 +1860,6 @@ fn vs_edge(in: EdgeSegmentInput, @builtin(vertex_index) vid: u32) -> EdgeVertexO
   let len_px = max(length(dir_px), 1e-4);
   let normal_px = vec2<f32>(-dir_px.y, dir_px.x) / len_px;
 
-  // 6-vertex quad strip: (0,1,2) and (2,1,3)
   var end_t = 0.0;
   var side = -1.0;
   if (vid == 1u || vid == 4u) { end_t = 0.0; side = 1.0; }
@@ -1118,7 +1873,6 @@ fn vs_edge(in: EdgeSegmentInput, @builtin(vertex_index) vid: u32) -> EdgeVertexO
   let offset_ndc = normal_px * side * half_width_px * 2.0 * frame.viewport.zw;
   clip_p.x = clip_p.x + offset_ndc.x * clip_p.w;
   clip_p.y = clip_p.y + offset_ndc.y * clip_p.w;
-  // View-space depth bias preventing Z-fighting with coplanar faces
   clip_p.z = clip_p.z - 0.00045 * abs(clip_p.w);
 
   var out: EdgeVertexOut;
@@ -1136,12 +1890,12 @@ fn fs_edge(in: EdgeVertexOut) -> @location(0) vec4<f32> {
       discard;
     }
   }
-  let aa = 1.0 - smoothstep(0.6, 1.0, abs(in.edge_dist));
+  let aa = 1.0 - smoothstep(0.55, 1.0, abs(in.edge_dist));
   var color = inst.edge_color.rgb;
   if (in.edge_slot_id == inst.edge_selection.x) {
     color = inst.highlight_color.rgb;
   } else if (in.edge_slot_id == inst.edge_selection.y) {
-    color = vec3<f32>(0.36, 0.78, 0.98);
+    color = vec3<f32>(0.42, 0.71, 0.98);
   }
   return vec4<f32>(color, inst.edge_color.a * aa);
 }
@@ -1151,8 +1905,29 @@ fn fs_edge(in: EdgeVertexOut) -> @location(0) vec4<f32> {
 /**
  * Pass 2: Hardware two-sided stencil section-cap mask + 45° ISO mechanical cross-hatch fill.
  */
-export function buildStencilSectionCapWgsl(): string {
-  return `${WGSL_SHARED_UNIFORMS}
+export function buildStencilSectionCapWgsl(options: WgslShaderBuildOptions = {}): string {
+  const useStorage = options.useStorageInstancing ?? true;
+  const header = buildSharedUniformHeader(useStorage);
+  const vsStencil = useStorage
+    ? `@vertex
+fn vs_stencil_mask(in: CapVertexInput, @builtin(instance_index) inst_idx: u32) -> StencilOut {
+  let inst = instances[inst_idx];
+  let rte_world = inst.model_rte * vec4<f32>(in.position, 1.0);
+  var out: StencilOut;
+  out.clip_pos = frame.view_proj * rte_world;
+  out.rte_pos = rte_world.xyz;
+  return out;
+}`
+    : `@vertex
+fn vs_stencil_mask(in: CapVertexInput) -> StencilOut {
+  let rte_world = inst.model_rte * vec4<f32>(in.position, 1.0);
+  var out: StencilOut;
+  out.clip_pos = frame.view_proj * rte_world;
+  out.rte_pos = rte_world.xyz;
+  return out;
+}`;
+
+  return `${header}
 
 struct CapVertexInput {
   @location(0) position: vec3<f32>,
@@ -1163,14 +1938,7 @@ struct StencilOut {
   @location(0) rte_pos: vec3<f32>,
 };
 
-@vertex
-fn vs_stencil_mask(in: CapVertexInput) -> StencilOut {
-  let rte_world = inst.model_rte * vec4<f32>(in.position, 1.0);
-  var out: StencilOut;
-  out.clip_pos = frame.view_proj * rte_world;
-  out.rte_pos = rte_world.xyz;
-  return out;
-}
+${vsStencil}
 
 @fragment
 fn fs_stencil_mask(in: StencilOut) {
@@ -1216,8 +1984,122 @@ fn fs_cap_hatch(@builtin(position) frag_coord: vec4<f32>) -> @location(0) vec4<f
  * Pass 3: 1-Pixel GPU ID Picking pass writing `rgba32uint`
  * `(instanceIdOneBased, packedKindAndSlot, flags, bitcast<u32>(ndcDepth))`.
  */
-export function buildGpuPickWgsl(): string {
-  return `${WGSL_SHARED_UNIFORMS}
+export function buildGpuPickWgsl(options: WgslShaderBuildOptions = {}): string {
+  const useStorage = options.useStorageInstancing ?? true;
+  const header = buildSharedUniformHeader(useStorage);
+  if (useStorage) {
+    return `${header}
+
+struct PickVertexInput {
+  @location(0) position: vec3<f32>,
+  @location(1) face_slot_id: u32,
+  @location(2) normal: vec3<f32>,
+  @location(3) flags: u32,
+};
+
+struct PickVertexOut {
+  @builtin(position) clip_pos: vec4<f32>,
+  @location(0) rte_pos: vec3<f32>,
+  @location(1) @interpolate(flat) slot_id: u32,
+  @location(2) @interpolate(flat) flags: u32,
+  @location(3) @interpolate(flat) instance_id_one_based: u32,
+};
+
+@vertex
+fn vs_pick_face(in: PickVertexInput, @builtin(instance_index) inst_idx: u32) -> PickVertexOut {
+  let inst = instances[inst_idx];
+  let rte_world = inst.model_rte * vec4<f32>(in.position, 1.0);
+  var out: PickVertexOut;
+  out.clip_pos = frame.view_proj * rte_world;
+  out.rte_pos = rte_world.xyz;
+  out.slot_id = in.face_slot_id & 0x7fffffffu;
+  out.flags = in.flags;
+  out.instance_id_one_based = inst.ids.x;
+  return out;
+}
+
+@fragment
+fn fs_pick_face(in: PickVertexOut) -> @location(0) vec4<u32> {
+  if (frame.params.x > 0.5) {
+    if (dot(in.rte_pos, frame.section_plane_rte.xyz) > frame.section_plane_rte.w) {
+      discard;
+    }
+  }
+  return vec4<u32>(
+    in.instance_id_one_based,
+    in.slot_id,
+    in.flags,
+    bitcast<u32>(in.clip_pos.z),
+  );
+}
+
+struct EdgeSegmentStorage {
+  point_a: vec3<f32>,
+  edge_slot_id: u32,
+  point_b: vec3<f32>,
+  style_flags: u32,
+};
+
+@group(2) @binding(0) var<storage, read> edges: array<EdgeSegmentStorage>;
+
+@vertex
+fn vs_pick_edge(@builtin(vertex_index) vid: u32, @builtin(instance_index) inst_idx: u32) -> PickVertexOut {
+  let seg_idx = vid / 6u;
+  let corner = vid % 6u;
+  let seg = edges[seg_idx];
+  let inst = instances[inst_idx];
+
+  let rte_a = inst.model_rte * vec4<f32>(seg.point_a, 1.0);
+  let rte_b = inst.model_rte * vec4<f32>(seg.point_b, 1.0);
+  let clip_a = frame.view_proj * rte_a;
+  let clip_b = frame.view_proj * rte_b;
+
+  let ndc_a = clip_a.xy / max(abs(clip_a.w), 1e-6);
+  let ndc_b = clip_b.xy / max(abs(clip_b.w), 1e-6);
+  let dir_px = (ndc_b - ndc_a) * frame.viewport.xy * 0.5;
+  let len_px = max(length(dir_px), 1e-4);
+  let normal_px = vec2<f32>(-dir_px.y, dir_px.x) / len_px;
+
+  var end_t = 0.0;
+  var side = -1.0;
+  if (corner == 1u || corner == 4u) { end_t = 0.0; side = 1.0; }
+  else if (corner == 2u || corner == 3u) { end_t = 1.0; side = -1.0; }
+  else if (corner == 5u) { end_t = 1.0; side = 1.0; }
+
+  let half_width_px = max(3.5, frame.params.y * 2.0);
+  var clip_p = mix(clip_a, clip_b, end_t);
+  let offset_ndc = normal_px * side * half_width_px * 2.0 * frame.viewport.zw;
+  clip_p.x = clip_p.x + offset_ndc.x * clip_p.w;
+  clip_p.y = clip_p.y + offset_ndc.y * clip_p.w;
+  clip_p.z = clip_p.z - 0.001 * abs(clip_p.w);
+
+  var out: PickVertexOut;
+  out.clip_pos = clip_p;
+  out.rte_pos = mix(rte_a.xyz, rte_b.xyz, end_t);
+  out.slot_id = (seg.edge_slot_id & 0x7fffffffu) | 0x80000000u;
+  out.flags = seg.style_flags;
+  out.instance_id_one_based = inst.ids.x;
+  return out;
+}
+
+@fragment
+fn fs_pick_edge(in: PickVertexOut) -> @location(0) vec4<u32> {
+  if (frame.params.x > 0.5) {
+    if (dot(in.rte_pos, frame.section_plane_rte.xyz) > frame.section_plane_rte.w) {
+      discard;
+    }
+  }
+  return vec4<u32>(
+    in.instance_id_one_based,
+    in.slot_id,
+    in.flags,
+    bitcast<u32>(in.clip_pos.z),
+  );
+}
+`;
+  }
+
+  return `${header}
 
 struct PickVertexInput {
   @location(0) position: vec3<f32>,
@@ -1285,7 +2167,6 @@ fn vs_pick_edge(in: PickEdgeInput, @builtin(vertex_index) vid: u32) -> PickVerte
   else if (vid == 2u || vid == 3u) { end_t = 1.0; side = -1.0; }
   else if (vid == 5u) { end_t = 1.0; side = 1.0; }
 
-  // 4px pick halo for effortless edge clicking
   let half_width_px = max(3.5, frame.params.y * 2.0);
   var clip_p = mix(clip_a, clip_b, end_t);
   let offset_ndc = normal_px * side * half_width_px * 2.0 * frame.viewport.zw;
@@ -1322,20 +2203,70 @@ fn fs_pick_edge(in: PickVertexOut) -> @location(0) vec4<u32> {
  * Pass 4: Weighted Blended Order-Independent Transparency (WBOIT) accum + composite pass
  * for AI `ChangePreview` translucent ghost/diff overlays without CPU triangle sorting.
  */
-export function buildWboitOverlayWgsl(): string {
-  return `${WGSL_SHARED_UNIFORMS}
+export function buildWboitOverlayWgsl(options: WgslShaderBuildOptions = {}): string {
+  const useStorage = options.useStorageInstancing ?? true;
+  const header = buildSharedUniformHeader(useStorage);
+  const wboitBody = useStorage
+    ? `
+struct WboitVertexOut {
+  @builtin(position) clip_pos: vec4<f32>,
+  @location(0) view_normal: vec3<f32>,
+  @location(1) rte_pos: vec3<f32>,
+  @location(2) @interpolate(flat) instance_slot: u32,
+};
+
+@vertex
+fn vs_wboit(in: WboitVertexInput, @builtin(instance_index) inst_idx: u32) -> WboitVertexOut {
+  let inst = instances[inst_idx];
+  let rte_world = inst.model_rte * vec4<f32>(in.position, 1.0);
+  var out: WboitVertexOut;
+  out.clip_pos = frame.view_proj * rte_world;
+  out.view_normal = normal_to_view(inst, in.normal);
+  out.rte_pos = rte_world.xyz;
+  out.instance_slot = inst_idx;
+  return out;
+}
+
+@fragment
+fn fs_wboit(in: WboitVertexOut, @builtin(front_facing) is_front: bool) -> WboitFragOut {
+  if (frame.params.x > 0.5) {
+    if (dot(in.rte_pos, frame.section_plane_rte.xyz) > frame.section_plane_rte.w) {
+      discard;
+    }
+  }
+  let inst = instances[in.instance_slot];`
+    : `
+struct WboitVertexOut {
+  @builtin(position) clip_pos: vec4<f32>,
+  @location(0) view_normal: vec3<f32>,
+  @location(1) rte_pos: vec3<f32>,
+};
+
+@vertex
+fn vs_wboit(in: WboitVertexInput) -> WboitVertexOut {
+  let rte_world = inst.model_rte * vec4<f32>(in.position, 1.0);
+  var out: WboitVertexOut;
+  out.clip_pos = frame.view_proj * rte_world;
+  out.view_normal = normal_to_view(inst, in.normal);
+  out.rte_pos = rte_world.xyz;
+  return out;
+}
+
+@fragment
+fn fs_wboit(in: WboitVertexOut, @builtin(front_facing) is_front: bool) -> WboitFragOut {
+  if (frame.params.x > 0.5) {
+    if (dot(in.rte_pos, frame.section_plane_rte.xyz) > frame.section_plane_rte.w) {
+      discard;
+    }
+  }`;
+
+  return `${header}
 
 struct WboitVertexInput {
   @location(0) position: vec3<f32>,
   @location(1) face_slot_id: u32,
   @location(2) normal: vec3<f32>,
   @location(3) flags: u32,
-};
-
-struct WboitVertexOut {
-  @builtin(position) clip_pos: vec4<f32>,
-  @location(0) view_normal: vec3<f32>,
-  @location(1) rte_pos: vec3<f32>,
 };
 
 struct WboitFragOut {
@@ -1350,24 +2281,7 @@ fn wboit_weight(depth_ndc: f32, alpha: f32) -> f32 {
   let depth_term = pow(1.0 - z * 0.9, 3.0);
   return clamp(alpha_term * 2500.0 * depth_term, 1e-2, 3e3);
 }
-
-@vertex
-fn vs_wboit(in: WboitVertexInput) -> WboitVertexOut {
-  let rte_world = inst.model_rte * vec4<f32>(in.position, 1.0);
-  var out: WboitVertexOut;
-  out.clip_pos = frame.view_proj * rte_world;
-  out.view_normal = normal_to_view(in.normal);
-  out.rte_pos = rte_world.xyz;
-  return out;
-}
-
-@fragment
-fn fs_wboit(in: WboitVertexOut, @builtin(front_facing) is_front: bool) -> WboitFragOut {
-  if (frame.params.x > 0.5) {
-    if (dot(in.rte_pos, frame.section_plane_rte.xyz) > frame.section_plane_rte.w) {
-      discard;
-    }
-  }
+${wboitBody}
   var N = normalize(in.view_normal);
   if (!is_front) {
     N = -N;
@@ -1376,7 +2290,11 @@ fn fs_wboit(in: WboitVertexOut, @builtin(front_facing) is_front: bool) -> WboitF
   let fresnel = pow(1.0 - max(dot(N, V), 0.0), 2.0);
   let shade = 0.45 + 0.45 * max(dot(N, normalize(vec3<f32>(0.45, 0.62, 0.72))), 0.0) + 0.25 * fresnel;
   let alpha = clamp(inst.wboit_tint.a * (0.75 + 0.45 * fresnel), 0.05, 0.92);
-  let color = clamp(inst.wboit_tint.rgb * shade, vec3<f32>(0.0), vec3<f32>(1.0));
+  var albedo = inst.wboit_tint.rgb;
+  if ((inst.ids.w & 1u) != 0u) {
+    albedo = mix(albedo, inst.highlight_color.rgb, ${shaderFloat(SHADE.selectionMix)});
+  }
+  let color = clamp(albedo * shade, vec3<f32>(0.0), vec3<f32>(1.0));
   let w = wboit_weight(in.clip_pos.z, alpha);
 
   var out: WboitFragOut;
@@ -1428,6 +2346,89 @@ const WBOIT_DEFAULT_COLORS: Record<WboitChangePreviewKind, readonly [number, num
   modified: [0.96, 0.72, 0.18],
 };
 
+const defaultRenderScratch = createCms2RenderScratch();
+
+function ensureScratchInstanceCapacity(scratch: Cms2RenderScratch, requiredBytes: number): void {
+  if (requiredBytes <= scratch.instanceCapacityBytes) return;
+  let nextBytes = Math.max(INSTANCE_UNIFORM_STRIDE_BYTES, scratch.instanceCapacityBytes);
+  while (nextBytes < requiredBytes) {
+    nextBytes *= 2;
+  }
+  scratch.instanceBuffer = new ArrayBuffer(nextBytes);
+  scratch.instanceF32 = new Float32Array(scratch.instanceBuffer);
+  scratch.instanceU32 = new Uint32Array(scratch.instanceBuffer);
+  scratch.instanceCapacityBytes = nextBytes;
+}
+
+function packInstanceRteIntoF32(
+  f32View: Float32Array,
+  wordBase: number,
+  prototype: Pick<DecodedPartPrototype, "anchor_mm">,
+  instance: { readonly origin_mm: Vec3; readonly rotation_deg: Vec3 },
+  cameraTargetMm: Vec3,
+  explodeOffsetMm: Vec3,
+): void {
+  const degToRad = Math.PI / 180;
+  const rx = instance.rotation_deg[0] * degToRad;
+  const ry = instance.rotation_deg[1] * degToRad;
+  const rz = instance.rotation_deg[2] * degToRad;
+  const sx = Math.sin(rx), cx = Math.cos(rx);
+  const sy = Math.sin(ry), cy = Math.cos(ry);
+  const sz = Math.sin(rz), cz = Math.cos(rz);
+
+  const m00 = cz * cy;
+  const m01 = cz * sy * sx - sz * cx;
+  const m02 = cz * sy * cx + sz * sx;
+  const m10 = sz * cy;
+  const m11 = sz * sy * sx + cz * cx;
+  const m12 = sz * sy * cx - cz * sx;
+  const m20 = -sy;
+  const m21 = cy * sx;
+  const m22 = cy * cx;
+
+  const ax = m00 * prototype.anchor_mm[0] + m01 * prototype.anchor_mm[1] + m02 * prototype.anchor_mm[2];
+  const ay = m10 * prototype.anchor_mm[0] + m11 * prototype.anchor_mm[1] + m12 * prototype.anchor_mm[2];
+  const az = m20 * prototype.anchor_mm[0] + m21 * prototype.anchor_mm[1] + m22 * prototype.anchor_mm[2];
+
+  const tx = Math.fround(instance.origin_mm[0] - cameraTargetMm[0] + ax + explodeOffsetMm[0]);
+  const ty = Math.fround(instance.origin_mm[1] - cameraTargetMm[1] + ay + explodeOffsetMm[1]);
+  const tz = Math.fround(instance.origin_mm[2] - cameraTargetMm[2] + az + explodeOffsetMm[2]);
+
+  // 0..15: column-major model_rte (64B)
+  f32View[wordBase] = m00; f32View[wordBase + 1] = m10; f32View[wordBase + 2] = m20; f32View[wordBase + 3] = 0;
+  f32View[wordBase + 4] = m01; f32View[wordBase + 5] = m11; f32View[wordBase + 6] = m21; f32View[wordBase + 7] = 0;
+  f32View[wordBase + 8] = m02; f32View[wordBase + 9] = m12; f32View[wordBase + 10] = m22; f32View[wordBase + 11] = 0;
+  f32View[wordBase + 12] = tx; f32View[wordBase + 13] = ty; f32View[wordBase + 14] = tz; f32View[wordBase + 15] = 1;
+
+  // 16..27: column-major normal_col0..2 (48B)
+  f32View[wordBase + 16] = m00; f32View[wordBase + 17] = m10; f32View[wordBase + 18] = m20; f32View[wordBase + 19] = 0;
+  f32View[wordBase + 20] = m01; f32View[wordBase + 21] = m11; f32View[wordBase + 22] = m21; f32View[wordBase + 23] = 0;
+  f32View[wordBase + 24] = m02; f32View[wordBase + 25] = m12; f32View[wordBase + 26] = m22; f32View[wordBase + 27] = 0;
+}
+
+function buildPrototypeBuckets(
+  scene: DecodedCompactScene,
+  sortedInstanceIndices: readonly number[],
+  firstSlotOffset: number,
+): PrototypeDrawBucket[] {
+  const buckets: PrototypeDrawBucket[] = [];
+  let cursor = 0;
+  while (cursor < sortedInstanceIndices.length) {
+    const prototypeIndex = scene.instances[sortedInstanceIndices[cursor]].prototype_index;
+    const firstSlot = firstSlotOffset + cursor;
+    let count = 1;
+    while (
+      cursor + count < sortedInstanceIndices.length &&
+      scene.instances[sortedInstanceIndices[cursor + count]].prototype_index === prototypeIndex
+    ) {
+      count += 1;
+    }
+    buckets.push({ prototypeIndex, firstSlot, instanceCount: count });
+    cursor += count;
+  }
+  return buckets;
+}
+
 /**
  * Packs `FrameUniforms` into a 256-byte `Float32Array` aligned to WebGPU uniform rules.
  * Converts the world-space section plane into camera-relative RTE coordinates in `f64`.
@@ -1436,8 +2437,10 @@ export function packFrameUniforms(
   camera: Cms2CameraState,
   proj: WebGpuProjectionMatrices,
   state: Cms2FrameState = {},
+  out?: Float32Array,
 ): Float32Array {
-  const buf = new Float32Array(FRAME_UNIFORM_BYTES / 4);
+  const buf = out && out.length >= FRAME_UNIFORM_BYTES / 4 ? out : new Float32Array(FRAME_UNIFORM_BYTES / 4);
+  buf.fill(0);
   // 0..15: view_proj (64B)
   buf.set(proj.viewProj, 0);
   // 16..27: normal_view_col0..2 (48B)
@@ -1459,7 +2462,7 @@ export function packFrameUniforms(
   // 32..35: params (16B)
   buf[32] = sp && sp.enabled ? 1 : 0;
   buf[33] = state.edgeWidthPx ?? 1.5;
-  buf[34] = state.fogStrength ?? 0.08;
+  buf[34] = state.fogStrength ?? SHADE.fog;
   buf[35] = sp?.hatchSpacingPx ?? 8.0;
 
   // 36..39: viewport (16B)
@@ -1469,7 +2472,8 @@ export function packFrameUniforms(
   buf[39] = 1 / camera.height;
 
   // 40..43: fog_color (16B)
-  const bg = state.backgroundColor ?? [0.09, 0.11, 0.14, 1.0];
+  const lightFog = stageFog("light");
+  const bg = state.backgroundColor ?? [lightFog[0], lightFog[1], lightFog[2], 0.0];
   buf[40] = bg[0];
   buf[41] = bg[1];
   buf[42] = bg[2];
@@ -1491,14 +2495,15 @@ export function packFrameUniforms(
 }
 
 /**
- * Plans zero-copy prototype uploads, 256-byte-aligned RTE instance uniforms, and
+ * Plans zero-copy prototype uploads, prototype-bucketed RTE instance uniforms, and
  * ordered multi-pass draw descriptors for a `DecodedCompactScene`.
  */
 export function planCms2RenderFrame(
   scene: DecodedCompactScene,
   camera: Cms2CameraState,
   state: Cms2FrameState = {},
-  pickPixelCoord?: { readonly x: number; readonly y: number },
+  pickPixelCoord?: { readonly x: number; readonly y: number; readonly includeFaces?: boolean },
+  scratch: Cms2RenderScratch = defaultRenderScratch,
 ): Cms2RenderPlan | null {
   const proj = buildWebGpuProjectionMatrix(camera);
   if (!proj) return null;
@@ -1519,60 +2524,92 @@ export function planCms2RenderFrame(
       proto.edgeBytes.buffer === proto.edgeData.buffer,
   }));
 
-  const frameUniforms = packFrameUniforms(camera, proj, state);
-  const instanceCount = scene.instances.length;
-  const instanceUniforms = new ArrayBuffer(Math.max(1, instanceCount) * INSTANCE_UNIFORM_STRIDE_BYTES);
-  const f32View = new Float32Array(instanceUniforms);
-  const u32View = new Uint32Array(instanceUniforms);
+  const frameUniforms = packFrameUniforms(camera, proj, state, scratch.frameUniforms);
 
   const wboitMap = new Map<number, WboitInstanceOverlay>();
   for (const overlay of state.wboitOverlays ?? []) {
     wboitMap.set(overlay.instanceIndex, overlay);
   }
 
-  const opaqueInstanceIndices: number[] = [];
-  const wboitInstanceIndices: number[] = [];
+  const opaqueRawIndices: number[] = [];
+  const wboitRawIndices: number[] = [];
   let totalTriangles = 0;
   let totalEdgeSegments = 0;
 
-  const explodeFactor = state.explodeFactor ?? 0;
-  const baseColor = state.baseColor ?? [0.68, 0.74, 0.81, 1.0];
-  const backColor = state.backColor ?? [0.42, 0.34, 0.30, 1.0];
-
-  for (let i = 0; i < instanceCount; i += 1) {
+  for (let i = 0; i < scene.instances.length; i += 1) {
     const inst = scene.instances[i];
     const proto = scene.prototypes[inst.prototype_index];
     if (!proto) continue;
+    if (wboitMap.has(i)) {
+      wboitRawIndices.push(i);
+    } else {
+      opaqueRawIndices.push(i);
+    }
+    totalTriangles += Math.floor(proto.indexCount / 3);
+    totalEdgeSegments += proto.edgeSegmentCount;
+  }
 
-    const explode = instanceExplodeOffset(i, explodeFactor);
-    const rte = computeRteInstanceTransform(proto, inst, camera.center, explode);
-    const wordBase = (i * INSTANCE_UNIFORM_STRIDE_BYTES) / 4;
+  const byPrototype = (a: number, b: number) =>
+    scene.instances[a].prototype_index - scene.instances[b].prototype_index || a - b;
+  opaqueRawIndices.sort(byPrototype);
+  wboitRawIndices.sort(byPrototype);
 
-    // 0..15: model_rte (64B)
-    f32View.set(rte.modelRte, wordBase);
-    // 16..27: normal_col0..2 (48B)
-    f32View.set(rte.normalCols, wordBase + 16);
+  const opaqueBuckets = buildPrototypeBuckets(scene, opaqueRawIndices, 0);
+  const wboitBuckets = buildPrototypeBuckets(scene, wboitRawIndices, opaqueRawIndices.length);
+  const pickBuckets = wboitBuckets.length === 0 ? opaqueBuckets : [...opaqueBuckets, ...wboitBuckets];
+
+  const packedInstanceCount = opaqueRawIndices.length + wboitRawIndices.length;
+  const usedBytes = Math.max(1, packedInstanceCount) * INSTANCE_UNIFORM_STRIDE_BYTES;
+  ensureScratchInstanceCapacity(scratch, usedBytes);
+  const f32View = scratch.instanceF32;
+  const u32View = scratch.instanceU32;
+  const instanceUniforms = new Uint8Array(scratch.instanceBuffer, 0, usedBytes);
+
+  const explodeFactor = state.explodeFactor ?? 0;
+  const baseColor = state.baseColor ?? [VIEWPORT_PALETTE.body[0], VIEWPORT_PALETTE.body[1], VIEWPORT_PALETTE.body[2], 1.0];
+  const backColor = state.backColor ?? [VIEWPORT_PALETTE.bodyBack[0], VIEWPORT_PALETTE.bodyBack[1], VIEWPORT_PALETTE.bodyBack[2], 1.0];
+
+  const packSlot = (slot: number, origIndex: number) => {
+    const inst = scene.instances[origIndex];
+    const proto = scene.prototypes[inst.prototype_index]!;
+    const explode = instanceExplodeOffset(origIndex, explodeFactor);
+    const wordBase = (slot * INSTANCE_UNIFORM_STRIDE_BYTES) / 4;
+
+    packInstanceRteIntoF32(f32View, wordBase, proto, inst, camera.center, explode);
+
     // 28..31: base_color (16B)
-    f32View.set(baseColor, wordBase + 28);
+    f32View[wordBase + 28] = baseColor[0];
+    f32View[wordBase + 29] = baseColor[1];
+    f32View[wordBase + 30] = baseColor[2];
+    f32View[wordBase + 31] = baseColor[3];
     // 32..35: back_color (16B)
-    f32View.set(backColor, wordBase + 32);
-    // 36..39: highlight_color (16B)
-    f32View.set([0.98, 0.64, 0.16, 1.0], wordBase + 36);
+    f32View[wordBase + 32] = backColor[0];
+    f32View[wordBase + 33] = backColor[1];
+    f32View[wordBase + 34] = backColor[2];
+    f32View[wordBase + 35] = backColor[3];
+    // 36..39: highlight_color (16B) — engineering blue selection highlight
+    f32View[wordBase + 36] = VIEWPORT_PALETTE.selection[0];
+    f32View[wordBase + 37] = VIEWPORT_PALETTE.selection[1];
+    f32View[wordBase + 38] = VIEWPORT_PALETTE.selection[2];
+    f32View[wordBase + 39] = 1.0;
     // 40..43: edge_color (16B)
-    f32View.set([0.12, 0.16, 0.22, 1.0], wordBase + 40);
+    f32View[wordBase + 40] = VIEWPORT_PALETTE.silhouette[0];
+    f32View[wordBase + 41] = VIEWPORT_PALETTE.silhouette[1];
+    f32View[wordBase + 42] = VIEWPORT_PALETTE.silhouette[2];
+    f32View[wordBase + 43] = SHADE.silhouetteAlphaDark;
 
     // 44..47: ids (u32 x 4 = 16B)
-    const isSelInst = state.selectedInstanceIndex === i;
-    const isHovInst = state.hoveredInstanceIndex === i;
-    u32View[wordBase + 44] = (i + 1) >>> 0;
+    const isSelInst = state.selectedInstanceIndex === origIndex;
+    const isHovInst = state.hoveredInstanceIndex === origIndex;
+    u32View[wordBase + 44] = (origIndex + 1) >>> 0;
     u32View[wordBase + 45] =
       isSelInst && state.selectedFaceSlot != null ? (state.selectedFaceSlot >>> 0) : 0xffff_ffff;
     u32View[wordBase + 46] =
       isHovInst && state.hoveredFaceSlot != null ? (state.hoveredFaceSlot >>> 0) : 0xffff_ffff;
-    u32View[wordBase + 47] = 0;
+    u32View[wordBase + 47] = isSelInst && state.selectedFaceSlot == null && state.selectedEdgeSlot == null ? 1 : 0;
 
     // 48..51: edge_selection (u32 x 4 = 16B)
-    const wboit = wboitMap.get(i);
+    const wboit = wboitMap.get(origIndex);
     u32View[wordBase + 48] =
       isSelInst && state.selectedEdgeSlot != null ? (state.selectedEdgeSlot >>> 0) : 0xffff_ffff;
     u32View[wordBase + 49] =
@@ -1587,76 +2624,113 @@ export function planCms2RenderFrame(
       f32View[wordBase + 53] = tint[1];
       f32View[wordBase + 54] = tint[2];
       f32View[wordBase + 55] = Math.min(1, Math.max(0.05, wboit.opacity));
-      wboitInstanceIndices.push(i);
     } else {
-      opaqueInstanceIndices.push(i);
+      f32View[wordBase + 52] = 0;
+      f32View[wordBase + 53] = 0;
+      f32View[wordBase + 54] = 0;
+      f32View[wordBase + 55] = 0;
     }
+  };
 
-    totalTriangles += Math.floor(proto.indexCount / 3);
-    totalEdgeSegments += proto.edgeSegmentCount;
+  for (let s = 0; s < opaqueRawIndices.length; s += 1) {
+    packSlot(s, opaqueRawIndices[s]);
   }
+  for (let s = 0; s < wboitRawIndices.length; s += 1) {
+    packSlot(opaqueRawIndices.length + s, wboitRawIndices[s]);
+  }
+
+  const countSolidBucketDraws = (buckets: readonly PrototypeDrawBucket[]): number => {
+    let draws = 0;
+    for (const bucket of buckets) {
+      if ((scene.prototypes[bucket.prototypeIndex]?.indexCount ?? 0) > 0 && bucket.instanceCount > 0) {
+        draws += 1;
+      }
+    }
+    return draws;
+  };
+  const countEdgeBucketDraws = (buckets: readonly PrototypeDrawBucket[]): number => {
+    let draws = 0;
+    for (const bucket of buckets) {
+      if ((scene.prototypes[bucket.prototypeIndex]?.edgeSegmentCount ?? 0) > 0 && bucket.instanceCount > 0) {
+        draws += 1;
+      }
+    }
+    return draws;
+  };
 
   const passes: Cms2RenderPassDescriptor[] = [];
   let totalDrawCalls = 0;
 
-  if (opaqueInstanceIndices.length > 0) {
+  if (opaqueRawIndices.length > 0) {
+    const solidDraws = countSolidBucketDraws(opaqueBuckets);
     passes.push({
       kind: "opaque-solid",
-      drawCalls: opaqueInstanceIndices.length,
-      instanceIndices: opaqueInstanceIndices,
+      drawCalls: solidDraws,
+      instanceIndices: opaqueRawIndices,
+      buckets: opaqueBuckets,
     });
-    totalDrawCalls += opaqueInstanceIndices.length;
+    totalDrawCalls += solidDraws;
   }
 
-  const stencilCapActive = Boolean(state.sectionPlane?.enabled && state.sectionPlane?.stencilCap && opaqueInstanceIndices.length > 0);
+  const stencilCapActive = Boolean(state.sectionPlane?.enabled && state.sectionPlane?.stencilCap && opaqueRawIndices.length > 0);
   if (stencilCapActive) {
+    const maskDraws = countSolidBucketDraws(opaqueBuckets);
     passes.push({
       kind: "stencil-cap-mask",
-      drawCalls: opaqueInstanceIndices.length,
-      instanceIndices: opaqueInstanceIndices,
+      drawCalls: maskDraws,
+      instanceIndices: opaqueRawIndices,
+      buckets: opaqueBuckets,
     });
     passes.push({
       kind: "stencil-cap-hatch",
       drawCalls: 1,
       instanceIndices: [],
     });
-    totalDrawCalls += opaqueInstanceIndices.length + 1;
+    totalDrawCalls += maskDraws + 1;
   }
 
-  if ((state.showEdges ?? true) && opaqueInstanceIndices.length > 0 && totalEdgeSegments > 0) {
+  if ((state.showEdges ?? true) && opaqueRawIndices.length > 0 && totalEdgeSegments > 0) {
+    const edgeDraws = countEdgeBucketDraws(opaqueBuckets);
     passes.push({
       kind: "opaque-edges",
-      drawCalls: opaqueInstanceIndices.length,
-      instanceIndices: opaqueInstanceIndices,
+      drawCalls: edgeDraws,
+      instanceIndices: opaqueRawIndices,
+      buckets: opaqueBuckets,
     });
-    totalDrawCalls += opaqueInstanceIndices.length;
+    totalDrawCalls += edgeDraws;
   }
 
-  if (wboitInstanceIndices.length > 0) {
+  if (wboitRawIndices.length > 0) {
+    const wboitDraws = countSolidBucketDraws(wboitBuckets);
     passes.push({
       kind: "wboit-accum",
-      drawCalls: wboitInstanceIndices.length,
-      instanceIndices: wboitInstanceIndices,
+      drawCalls: wboitDraws,
+      instanceIndices: wboitRawIndices,
+      buckets: wboitBuckets,
     });
     passes.push({
       kind: "wboit-composite",
       drawCalls: 1,
       instanceIndices: [],
     });
-    totalDrawCalls += wboitInstanceIndices.length + 1;
+    totalDrawCalls += wboitDraws + 1;
   }
 
   if (pickPixelCoord) {
     const clampedX = Math.max(0, Math.min(Math.floor(camera.width) - 1, Math.floor(pickPixelCoord.x)));
     const clampedY = Math.max(0, Math.min(Math.floor(camera.height) - 1, Math.floor(pickPixelCoord.y)));
+    const pickFaceDraws = pickPixelCoord.includeFaces === false ? 0 : countSolidBucketDraws(pickBuckets);
+    const pickEdgeDraws = (state.showEdges ?? true) ? countEdgeBucketDraws(pickBuckets) : 0;
+    const pickDraws = pickFaceDraws + pickEdgeDraws;
     passes.push({
       kind: "gpu-pick-1px",
-      drawCalls: instanceCount,
-      instanceIndices: Array.from({ length: instanceCount }, (_, idx) => idx),
+      drawCalls: pickDraws,
+      instanceIndices: [...opaqueRawIndices, ...wboitRawIndices],
+      buckets: pickBuckets,
       scissorRect: { x: clampedX, y: clampedY, width: 1, height: 1 },
       readbackBytesPerRow: PICK_STAGING_BYTES_PER_ROW,
     });
-    totalDrawCalls += instanceCount;
+    totalDrawCalls += pickDraws;
   }
 
   return {
@@ -1664,13 +2738,16 @@ export function planCms2RenderFrame(
     frameUniforms,
     instanceUniforms,
     instanceStrideBytes: INSTANCE_UNIFORM_STRIDE_BYTES,
-    instanceCount,
+    instanceCount: packedInstanceCount,
+    opaqueBuckets,
+    wboitBuckets,
+    pickBuckets,
     passes,
     stats: {
       drawCalls: totalDrawCalls,
       triangles: totalTriangles,
       edgeSegments: totalEdgeSegments,
-      wboitInstances: wboitInstanceIndices.length,
+      wboitInstances: wboitRawIndices.length,
       stencilCapActive,
     },
   };
@@ -1680,17 +2757,49 @@ export function planCms2RenderFrame(
 // Real WebGPU Multi-Pass Renderer Implementation
 // ---------------------------------------------------------------------------
 
+type GpuBufferSlice = MegaBufferAllocation & { readonly buffer: WebGpuBufferLike };
+
 interface UploadedGpuPrototype {
-  readonly vertexBuffer: WebGpuBufferLike;
-  readonly indexBuffer: WebGpuBufferLike;
-  readonly edgeBuffer: WebGpuBufferLike | null;
+  readonly vertex: GpuBufferSlice | null;
+  readonly index: GpuBufferSlice | null;
+  readonly edge: GpuBufferSlice | null;
+  readonly edgeBindGroup: unknown | null;
   readonly indexCount: number;
   readonly edgeSegmentCount: number;
 }
 
-export interface CreateCms2WebgpuRendererOptions {
+export interface Cms2WebgpuRendererOptions {
   readonly navigatorGpu?: WebGpuNavigatorGpuLike;
   readonly onDeviceLost?: (reason: string) => void;
+  readonly megaBufferPageBytes?: number;
+  /** Maximum resident page bytes per geometry allocator. */
+  readonly megaBufferMaxBudgetBytes?: number;
+}
+
+export interface CreateCms2WebgpuRendererOptions extends Cms2WebgpuRendererOptions {}
+
+function prototypeContentKey(proto: DecodedPartPrototype, hashOverride?: bigint): string {
+  const metadata = JSON.stringify([
+    proto.part_name, proto.anchor_mm, proto.vertexCount, proto.indexCount, proto.edgeSegmentCount,
+    proto.vertexBytes.byteLength, proto.indices.byteLength, proto.edgeBytes.byteLength,
+  ]);
+  if (hashOverride !== undefined) return `v2:${hashOverride}:${metadata}`;
+
+  // FNV-1a/64 over the packed words. Multiply by 2^40 + 435 using two u32 halves.
+  let high = 0xcbf29ce4;
+  let low = 0x84222325;
+  for (const words of [proto.vertexWords, proto.indices, proto.edgeWords]) {
+    for (let i = 0; i < words.length; i += 1) {
+      const word = words[i];
+      for (let shift = 0; shift < 32; shift += 8) {
+        low = (low ^ ((word >>> shift) & 0xff)) >>> 0;
+        const product = low * 435;
+        high = (Math.imul(high, 435) + (low << 8) + Math.floor(product / 0x1_0000_0000)) >>> 0;
+        low = product >>> 0;
+      }
+    }
+  }
+  return `v1:${high}:${low}:${metadata}`;
 }
 
 /**
@@ -1699,7 +2808,7 @@ export interface CreateCms2WebgpuRendererOptions {
  */
 export async function createCms2WebgpuRenderer(
   canvas: HTMLCanvasElement,
-  options: CreateCms2WebgpuRendererOptions = {},
+  options: Cms2WebgpuRendererOptions = {},
 ): Promise<Cms2WebgpuRenderer | null> {
   const gpu =
     options.navigatorGpu ??
@@ -1734,11 +2843,43 @@ export async function createCms2WebgpuRenderer(
     alphaMode: "premultiplied",
   });
 
+  const maxVertexStorageBuffers = device.limits?.maxStorageBuffersInVertexStage ?? 8;
+  const useStorageInstancing = maxVertexStorageBuffers >= 2;
+  const shaderOpts: WgslShaderBuildOptions = { useStorageInstancing };
+  const maxBufferSize = device.limits?.maxBufferSize ?? Infinity;
+  const maxBudgetBytes = options.megaBufferMaxBudgetBytes ?? 4 * DEFAULT_MEGA_PAGE_BYTES;
+  // Keep the initial footprint small for typical part previews. Larger prototypes get larger pages.
+  const requestedPageBytes = options.megaBufferPageBytes ?? 16 * 1024 * 1024;
+  if (!Number.isSafeInteger(requestedPageBytes) || requestedPageBytes <= 0 ||
+      !Number.isSafeInteger(maxBudgetBytes) || maxBudgetBytes < 0) {
+    context.unconfigure?.();
+    device.destroy();
+    return null;
+  }
+  const pageBytes = Math.max(4, Math.min(Math.ceil(requestedPageBytes / 4) * 4,
+    Math.floor(Math.min(maxBufferSize, maxBudgetBytes) / 4) * 4));
+  // Every resident slice can be referenced by the active scene, so keep it pinned.
+  const allocatorOptions = { device, pageBytes, maxBudgetBytes, allowOversizedPages: true, evictOnAllocate: false };
+  const vertexAllocator = new PagedMegaBufferAllocator({
+    ...allocatorOptions, usage: GPU_BUFFER_USAGE.VERTEX | GPU_BUFFER_USAGE.COPY_DST,
+  });
+  const indexAllocator = new PagedMegaBufferAllocator({
+    ...allocatorOptions, usage: GPU_BUFFER_USAGE.INDEX | GPU_BUFFER_USAGE.COPY_DST,
+  });
+  const edgeAllocator = new PagedMegaBufferAllocator({
+    ...allocatorOptions,
+    usage: GPU_BUFFER_USAGE.VERTEX | GPU_BUFFER_USAGE.COPY_DST | (useStorageInstancing ? GPU_BUFFER_USAGE.STORAGE : 0),
+  });
+  const edgeAlignment = useStorageInstancing
+    ? Math.max(WEBGPU_UNIFORM_ALIGN_BYTES, device.limits?.minStorageBufferOffsetAlignment ?? 0)
+    : 4;
+  const edgeBindingLimit = useStorageInstancing ? device.limits?.maxStorageBufferBindingSize ?? Infinity : Infinity;
+
   // Compile all 4 modular WGSL shader modules
-  const opaqueModule = device.createShaderModule({ label: "cms2-opaque-cad", code: buildOpaqueCadWgsl() });
-  const stencilCapModule = device.createShaderModule({ label: "cms2-stencil-cap", code: buildStencilSectionCapWgsl() });
-  const pickModule = device.createShaderModule({ label: "cms2-gpu-pick", code: buildGpuPickWgsl() });
-  const wboitModule = device.createShaderModule({ label: "cms2-wboit", code: buildWboitOverlayWgsl() });
+  const opaqueModule = device.createShaderModule({ label: "cms2-opaque-cad", code: buildOpaqueCadWgsl(shaderOpts) });
+  const stencilCapModule = device.createShaderModule({ label: "cms2-stencil-cap", code: buildStencilSectionCapWgsl(shaderOpts) });
+  const pickModule = device.createShaderModule({ label: "cms2-gpu-pick", code: buildGpuPickWgsl(shaderOpts) });
+  const wboitModule = device.createShaderModule({ label: "cms2-wboit", code: buildWboitOverlayWgsl(shaderOpts) });
 
   const frameBindGroupLayout = device.createBindGroupLayout({
     label: "cms2-frame-bgl",
@@ -1746,8 +2887,18 @@ export async function createCms2WebgpuRenderer(
   });
   const instanceBindGroupLayout = device.createBindGroupLayout({
     label: "cms2-instance-bgl",
-    entries: [{ binding: 0, visibility: 0x3, buffer: { type: "uniform", hasDynamicOffset: true } }],
+    entries: [
+      useStorageInstancing
+        ? { binding: 0, visibility: 0x3, buffer: { type: "read-only-storage" } }
+        : { binding: 0, visibility: 0x3, buffer: { type: "uniform", hasDynamicOffset: true } },
+    ],
   });
+  const edgeBindGroupLayout = useStorageInstancing
+    ? device.createBindGroupLayout({
+        label: "cms2-edge-bgl",
+        entries: [{ binding: 0, visibility: 0x1, buffer: { type: "read-only-storage" } }],
+      })
+    : null;
   const compositeBindGroupLayout = device.createBindGroupLayout({
     label: "cms2-wboit-composite-bgl",
     entries: [
@@ -1760,6 +2911,11 @@ export async function createCms2WebgpuRenderer(
   const sharedPipelineLayout = device.createPipelineLayout({
     bindGroupLayouts: [frameBindGroupLayout, instanceBindGroupLayout],
   });
+  const edgePipelineLayout = useStorageInstancing && edgeBindGroupLayout
+    ? device.createPipelineLayout({
+        bindGroupLayouts: [frameBindGroupLayout, instanceBindGroupLayout, edgeBindGroupLayout],
+      })
+    : sharedPipelineLayout;
   const compositePipelineLayout = device.createPipelineLayout({
     bindGroupLayouts: [compositeBindGroupLayout],
   });
@@ -1786,19 +2942,32 @@ export async function createCms2WebgpuRenderer(
     ],
   };
 
-  const solidPipeline = device.createRenderPipeline({
-    label: "cms2-solid-pipeline",
+  const solidPipelineCulled = device.createRenderPipeline({
+    label: "cms2-solid-pipeline-culled",
     layout: sharedPipelineLayout,
     vertex: { module: opaqueModule, entryPoint: "vs_solid", buffers: [cadVertexBufferLayout] },
     fragment: { module: opaqueModule, entryPoint: "fs_solid", targets: [{ format: presentationFormat }] },
-    primitive: { topology: "triangle-list", cullMode: "none" },
+    primitive: { topology: "triangle-list", cullMode: "back", frontFace: "ccw" },
+    depthStencil: { format: "depth24plus-stencil8", depthWriteEnabled: true, depthCompare: "less-equal" },
+  });
+
+  const solidPipelineUnculled = device.createRenderPipeline({
+    label: "cms2-solid-pipeline-unculled",
+    layout: sharedPipelineLayout,
+    vertex: { module: opaqueModule, entryPoint: "vs_solid", buffers: [cadVertexBufferLayout] },
+    fragment: { module: opaqueModule, entryPoint: "fs_solid", targets: [{ format: presentationFormat }] },
+    primitive: { topology: "triangle-list", cullMode: "none", frontFace: "ccw" },
     depthStencil: { format: "depth24plus-stencil8", depthWriteEnabled: true, depthCompare: "less-equal" },
   });
 
   const edgePipeline = device.createRenderPipeline({
     label: "cms2-edge-pipeline",
-    layout: sharedPipelineLayout,
-    vertex: { module: opaqueModule, entryPoint: "vs_edge", buffers: [edgeInstanceBufferLayout] },
+    layout: edgePipelineLayout,
+    vertex: {
+      module: opaqueModule,
+      entryPoint: "vs_edge",
+      buffers: useStorageInstancing ? [] : [edgeInstanceBufferLayout],
+    },
     fragment: {
       module: opaqueModule,
       entryPoint: "fs_edge",
@@ -1819,7 +2988,7 @@ export async function createCms2WebgpuRenderer(
     layout: sharedPipelineLayout,
     vertex: { module: stencilCapModule, entryPoint: "vs_stencil_mask", buffers: [cadVertexBufferLayout] },
     fragment: { module: stencilCapModule, entryPoint: "fs_stencil_mask", targets: [] },
-    primitive: { topology: "triangle-list", cullMode: "none" },
+    primitive: { topology: "triangle-list", cullMode: "none", frontFace: "ccw" },
     depthStencil: {
       format: "depth24plus-stencil8",
       depthWriteEnabled: false,
@@ -1855,8 +3024,12 @@ export async function createCms2WebgpuRenderer(
 
   const pickEdgePipeline = device.createRenderPipeline({
     label: "cms2-pick-edge-pipeline",
-    layout: sharedPipelineLayout,
-    vertex: { module: pickModule, entryPoint: "vs_pick_edge", buffers: [edgeInstanceBufferLayout] },
+    layout: edgePipelineLayout,
+    vertex: {
+      module: pickModule,
+      entryPoint: "vs_pick_edge",
+      buffers: useStorageInstancing ? [] : [edgeInstanceBufferLayout],
+    },
     fragment: { module: pickModule, entryPoint: "fs_pick_edge", targets: [{ format: "rgba32uint" }] },
     primitive: { topology: "triangle-list", cullMode: "none" },
     depthStencil: { format: "depth24plus-stencil8", depthWriteEnabled: true, depthCompare: "less-equal" },
@@ -1914,10 +3087,14 @@ export async function createCms2WebgpuRenderer(
     usage: GPU_BUFFER_USAGE.UNIFORM | GPU_BUFFER_USAGE.COPY_DST,
   });
 
+  const instanceBufferUsage =
+    (useStorageInstancing ? GPU_BUFFER_USAGE.STORAGE : GPU_BUFFER_USAGE.UNIFORM) |
+    GPU_BUFFER_USAGE.COPY_DST;
+
   let instanceUniformBuffer = device.createBuffer({
     label: "cms2-instance-uniforms",
     size: INSTANCE_UNIFORM_STRIDE_BYTES,
-    usage: GPU_BUFFER_USAGE.UNIFORM | GPU_BUFFER_USAGE.COPY_DST,
+    usage: instanceBufferUsage,
   });
   let instanceUniformCapacity = INSTANCE_UNIFORM_STRIDE_BYTES;
 
@@ -1932,13 +3109,26 @@ export async function createCms2WebgpuRenderer(
     entries: [{ binding: 0, resource: { buffer: frameUniformBuffer } }],
   });
 
-  let instanceBindGroup = device.createBindGroup({
-    layout: instanceBindGroupLayout,
-    entries: [{ binding: 0, resource: { buffer: instanceUniformBuffer, size: INSTANCE_UNIFORM_STRIDE_BYTES } }],
-  });
+  const createInstanceBindGroup = (buffer: WebGpuBufferLike) =>
+    device!.createBindGroup({
+      layout: instanceBindGroupLayout,
+      entries: [
+        useStorageInstancing
+          ? { binding: 0, resource: { buffer } }
+          : { binding: 0, resource: { buffer, size: INSTANCE_UNIFORM_STRIDE_BYTES } },
+      ],
+    });
+
+  let instanceBindGroup = createInstanceBindGroup(instanceUniformBuffer);
+  const renderScratch = createCms2RenderScratch();
+  const instanceDirtyTracker = new InstanceTransformDirtyTracker();
+  let uploadedInstanceWords = new Uint32Array(instanceUniformCapacity / 4);
+  let uploadedInstanceCount = 0;
 
   let currentScene: DecodedCompactScene | null = null;
   let uploadedPrototypes: UploadedGpuPrototype[] = [];
+  const residentPrototypes = new Map<string, UploadedGpuPrototype>();
+  let reusedPrototypeUploads = 0;
   let depthStencilTex: WebGpuTextureLike | null = null;
   let pickTex: WebGpuTextureLike | null = null;
   let wboitAccumTex: WebGpuTextureLike | null = null;
@@ -1948,8 +3138,11 @@ export async function createCms2WebgpuRenderer(
   let targetHeight = 0;
   let disposed = false;
   let deviceLost = false;
+  let pickQueue: Promise<unknown> = Promise.resolve();
 
   device.lost?.then((info) => {
+    // destroy() during cleanup also resolves lost; it is not a runtime loss.
+    if (disposed) return;
     deviceLost = true;
     options.onDeviceLost?.(info?.message ?? info?.reason ?? "WebGPU device lost");
   });
@@ -2003,100 +3196,210 @@ export async function createCms2WebgpuRenderer(
 
   function ensureInstanceBufferCapacity(requiredBytes: number): void {
     if (requiredBytes <= instanceUniformCapacity) return;
-    instanceUniformBuffer.destroy();
-    instanceUniformCapacity = alignTo(requiredBytes, WEBGPU_UNIFORM_ALIGN_BYTES);
-    instanceUniformBuffer = device!.createBuffer({
+    const capacity = alignTo(requiredBytes, WEBGPU_UNIFORM_ALIGN_BYTES);
+    const buffer = device!.createBuffer({
       label: "cms2-instance-uniforms",
-      size: instanceUniformCapacity,
-      usage: GPU_BUFFER_USAGE.UNIFORM | GPU_BUFFER_USAGE.COPY_DST,
+      size: capacity,
+      usage: instanceBufferUsage,
     });
-    instanceBindGroup = device!.createBindGroup({
-      layout: instanceBindGroupLayout,
-      entries: [{ binding: 0, resource: { buffer: instanceUniformBuffer, size: INSTANCE_UNIFORM_STRIDE_BYTES } }],
-    });
+    instanceUniformBuffer.destroy();
+    instanceUniformBuffer = buffer;
+    instanceUniformCapacity = capacity;
+    instanceBindGroup = createInstanceBindGroup(buffer);
+    uploadedInstanceWords = new Uint32Array(capacity / 4);
+    uploadedInstanceCount = 0;
   }
 
-  function releasePrototypes(): void {
-    for (const proto of uploadedPrototypes) {
-      proto.vertexBuffer.destroy();
-      proto.indexBuffer.destroy();
-      proto.edgeBuffer?.destroy();
+  function uploadFrameUniforms(plan: Cms2RenderPlan): void {
+    const { instanceUniforms, instanceStrideBytes } = plan;
+    ensureInstanceBufferCapacity(instanceUniforms.byteLength);
+    device!.queue.writeBuffer(frameUniformBuffer, 0, plan.frameUniforms);
+
+    // Compare the packed bytes shared by rendering and picking. Orbit changes the
+    // view matrix, while pan of the RTE origin, transforms and per-slot styling can change these bytes.
+    const instanceCount = instanceUniforms.byteLength / instanceStrideBytes;
+    const strideWords = instanceStrideBytes / 4;
+    const words = renderScratch.instanceU32;
+    const comparableCount = Math.min(instanceCount, uploadedInstanceCount);
+    for (let slot = 0; slot < comparableCount; slot += 1) {
+      const start = slot * strideWords;
+      for (let word = start; word < start + strideWords; word += 1) {
+        if (words[word] === uploadedInstanceWords[word]) continue;
+        instanceDirtyTracker.markInstanceDirty(slot);
+        break;
+      }
     }
-    uploadedPrototypes = [];
+    instanceDirtyTracker.markInstanceRangeDirty(comparableCount, instanceCount - comparableCount);
+    if (!instanceDirtyTracker.hasDirtyRanges()) return;
+
+    for (const [offset, length] of instanceDirtyTracker.flushCoalescedRanges(instanceStrideBytes)) {
+      device!.queue.writeBuffer(instanceUniformBuffer, offset, instanceUniforms.subarray(offset, offset + length));
+      uploadedInstanceWords.set(words.subarray(offset / 4, (offset + length) / 4), offset / 4);
+    }
+    uploadedInstanceCount = Math.max(instanceCount, uploadedInstanceCount);
+  }
+
+  function releasePrototype(key: string): void {
+    vertexAllocator.free(key);
+    indexAllocator.free(key);
+    edgeAllocator.free(key);
+    residentPrototypes.delete(key);
+  }
+
+  function uploadSlice(
+    allocator: PagedMegaBufferAllocator, key: string, bytes: ArrayBufferView, alignment: number,
+  ): GpuBufferSlice | null {
+    if (bytes.byteLength === 0) return null;
+    const allocation = allocator.allocate(key, bytes.byteLength, alignment);
+    const { buffer, byteOffset } = allocation;
+    if (!buffer) throw new Error("Missing GPU buffer for CMS2 upload");
+    device!.queue.writeBuffer(buffer, byteOffset, bytes);
+    return { ...allocation, buffer };
+  }
+
+  function encodeSolidBuckets(
+    pass: WebGpuRenderPassEncoderLike,
+    buckets: readonly PrototypeDrawBucket[],
+    instanceIndices: readonly number[],
+  ): void {
+    if (useStorageInstancing) {
+      pass.setBindGroup(1, instanceBindGroup);
+      for (const bucket of buckets) {
+        const gpuProto = uploadedPrototypes[bucket.prototypeIndex];
+        if (!gpuProto?.vertex || !gpuProto.index || gpuProto.indexCount === 0 || bucket.instanceCount === 0) continue;
+        pass.setVertexBuffer(0, gpuProto.vertex.buffer, gpuProto.vertex.byteOffset, gpuProto.vertex.byteLength);
+        pass.setIndexBuffer(gpuProto.index.buffer, "uint32", gpuProto.index.byteOffset, gpuProto.index.byteLength);
+        pass.drawIndexed(gpuProto.indexCount, bucket.instanceCount, 0, 0, bucket.firstSlot);
+      }
+      return;
+    }
+    let slotOffset = 0;
+    for (const bucket of buckets) {
+      const gpuProto = uploadedPrototypes[bucket.prototypeIndex];
+      if (!gpuProto?.vertex || !gpuProto.index || gpuProto.indexCount === 0) {
+        slotOffset += bucket.instanceCount;
+        continue;
+      }
+      pass.setVertexBuffer(0, gpuProto.vertex.buffer, gpuProto.vertex.byteOffset, gpuProto.vertex.byteLength);
+      pass.setIndexBuffer(gpuProto.index.buffer, "uint32", gpuProto.index.byteOffset, gpuProto.index.byteLength);
+      for (let k = 0; k < bucket.instanceCount; k += 1) {
+        const slot = bucket.firstSlot + k;
+        if (slot >= instanceIndices.length && slotOffset >= instanceIndices.length) break;
+        pass.setBindGroup(1, instanceBindGroup, [slot * INSTANCE_UNIFORM_STRIDE_BYTES]);
+        pass.drawIndexed(gpuProto.indexCount);
+        slotOffset += 1;
+      }
+    }
+  }
+
+  function encodeEdgeBuckets(
+    pass: WebGpuRenderPassEncoderLike,
+    buckets: readonly PrototypeDrawBucket[],
+  ): void {
+    if (useStorageInstancing) {
+      pass.setBindGroup(1, instanceBindGroup);
+      for (const bucket of buckets) {
+        const gpuProto = uploadedPrototypes[bucket.prototypeIndex];
+        if (!gpuProto?.edgeBindGroup || gpuProto.edgeSegmentCount === 0 || bucket.instanceCount === 0) continue;
+        pass.setBindGroup(2, gpuProto.edgeBindGroup);
+        pass.draw(6 * gpuProto.edgeSegmentCount, bucket.instanceCount, 0, bucket.firstSlot);
+      }
+      return;
+    }
+    for (const bucket of buckets) {
+      const gpuProto = uploadedPrototypes[bucket.prototypeIndex];
+      if (!gpuProto?.edge || gpuProto.edgeSegmentCount === 0) continue;
+      pass.setVertexBuffer(0, gpuProto.edge.buffer, gpuProto.edge.byteOffset, gpuProto.edge.byteLength);
+      for (let k = 0; k < bucket.instanceCount; k += 1) {
+        const slot = bucket.firstSlot + k;
+        pass.setBindGroup(1, instanceBindGroup, [slot * INSTANCE_UNIFORM_STRIDE_BYTES]);
+        pass.draw(6, gpuProto.edgeSegmentCount);
+      }
+    }
   }
 
   return {
     backend: "webgpu",
 
-    updateScene(scene: DecodedCompactScene): boolean {
+    updateScene(scene): boolean {
       if (disposed || deviceLost) return false;
-      releasePrototypes();
-      currentScene = scene;
-
-      for (const proto of scene.prototypes) {
-        const vSize = Math.max(4, alignTo(proto.vertexBytes.byteLength, 4));
-        const iSize = Math.max(4, alignTo(proto.indices.byteLength, 4));
-        const vertexBuffer = device!.createBuffer({
-          label: `cms2-vb-${proto.part_name}`,
-          size: vSize,
-          usage: GPU_BUFFER_USAGE.VERTEX | GPU_BUFFER_USAGE.COPY_DST,
-        });
-        if (proto.vertexBytes.byteLength > 0) {
-          device!.queue.writeBuffer(vertexBuffer, 0, proto.vertexBytes);
-        }
-
-        const indexBuffer = device!.createBuffer({
-          label: `cms2-ib-${proto.part_name}`,
-          size: iSize,
-          usage: GPU_BUFFER_USAGE.INDEX | GPU_BUFFER_USAGE.COPY_DST,
-        });
-        if (proto.indices.byteLength > 0) {
-          device!.queue.writeBuffer(indexBuffer, 0, proto.indices);
-        }
-
-        let edgeBuffer: WebGpuBufferLike | null = null;
-        if (proto.edgeBytes.byteLength > 0) {
-          const eSize = alignTo(proto.edgeBytes.byteLength, 4);
-          edgeBuffer = device!.createBuffer({
-            label: `cms2-eb-${proto.part_name}`,
-            size: eSize,
-            usage: GPU_BUFFER_USAGE.VERTEX | GPU_BUFFER_USAGE.COPY_DST,
-          });
-          device!.queue.writeBuffer(edgeBuffer, 0, proto.edgeBytes);
-        }
-
-        uploadedPrototypes.push({
-          vertexBuffer,
-          indexBuffer,
-          edgeBuffer,
-          indexCount: proto.indexCount,
-          edgeSegmentCount: proto.edgeSegmentCount,
-        });
+      const keys = scene.prototypes.map((proto, index) => prototypeContentKey(proto, scene.prototypeContentHashes?.[index]));
+      const nextKeys = new Set(keys);
+      for (const key of residentPrototypes.keys()) {
+        if (!nextKeys.has(key)) releasePrototype(key);
       }
+
+      currentScene = null;
+      uploadedPrototypes = [];
+      const nextPrototypes: UploadedGpuPrototype[] = [];
+      let reused = 0;
+      for (const [index, proto] of scene.prototypes.entries()) {
+        const key = keys[index];
+        const resident = residentPrototypes.get(key);
+        if (resident) {
+          vertexAllocator.touch(key);
+          indexAllocator.touch(key);
+          edgeAllocator.touch(key);
+          nextPrototypes.push(resident);
+          reused += 1;
+          continue;
+        }
+
+        if (Math.max(proto.vertexBytes.byteLength, proto.indices.byteLength, proto.edgeBytes.byteLength) > maxBufferSize ||
+            proto.edgeBytes.byteLength > edgeBindingLimit) return false;
+        try {
+          const vertex = uploadSlice(vertexAllocator, key, proto.vertexBytes, 4);
+          const index = uploadSlice(indexAllocator, key, proto.indices, 4);
+          const edge = uploadSlice(edgeAllocator, key, proto.edgeBytes, edgeAlignment);
+          const edgeBindGroup = edge && edgeBindGroupLayout ? device!.createBindGroup({
+            label: `cms2-ebg-${proto.part_name}`,
+            layout: edgeBindGroupLayout,
+            entries: [{ binding: 0, resource: { buffer: edge.buffer, offset: edge.byteOffset, size: edge.byteLength } }],
+          }) : null;
+          const uploaded = { vertex, index, edge, edgeBindGroup, indexCount: proto.indexCount, edgeSegmentCount: proto.edgeSegmentCount };
+          residentPrototypes.set(key, uploaded);
+          nextPrototypes.push(uploaded);
+        } catch (error) {
+          releasePrototype(key);
+          if (error instanceof RangeError) return false;
+          throw error;
+        }
+      }
+      uploadedPrototypes = nextPrototypes;
+      currentScene = scene;
+      reusedPrototypeUploads += reused;
       return true;
+    },
+
+    getMemoryStats() {
+      return {
+        vertex: vertexAllocator.stats(),
+        index: indexAllocator.stats(),
+        edge: edgeAllocator.stats(),
+        reusedPrototypeUploads,
+      };
     },
 
     render(camera: Cms2CameraState, state: Cms2FrameState = {}): Cms2RenderPlan | null {
       if (disposed || deviceLost || !currentScene) return null;
-      const plan = planCms2RenderFrame(currentScene, camera, state);
+      const plan = planCms2RenderFrame(currentScene, camera, state, undefined, renderScratch);
       if (!plan) return null;
 
-      ensureRenderTargets(camera.width, camera.height);
-      ensureInstanceBufferCapacity(plan.instanceUniforms.byteLength);
-
-      device!.queue.writeBuffer(frameUniformBuffer, 0, plan.frameUniforms);
-      device!.queue.writeBuffer(instanceUniformBuffer, 0, plan.instanceUniforms);
+      // The camera uses CSS pixels; the swapchain and matching attachments use backing pixels.
+      ensureRenderTargets(canvas.width, canvas.height);
+      uploadFrameUniforms(plan);
 
       const colorView = context.getCurrentTexture().createView();
       const depthView = depthStencilTex!.createView();
-      const bg = state.backgroundColor ?? [0.09, 0.11, 0.14, 1.0];
+      const lightFog = stageFog("light");
+  const bg = state.backgroundColor ?? [lightFog[0], lightFog[1], lightFog[2], 0.0];
       const encoder = device!.createCommandEncoder({ label: "cms2-frame-encoder" });
 
       // Pass 1: Opaque CAD Solid + Edges
       const mainPass = encoder.beginRenderPass({
         colorAttachments: [{
           view: colorView,
-          clearValue: { r: bg[0], g: bg[1], b: bg[2], a: bg[3] },
+          clearValue: { r: bg[0] * bg[3], g: bg[1] * bg[3], b: bg[2] * bg[3], a: bg[3] },
           loadOp: "clear",
           storeOp: "store",
         }],
@@ -2113,36 +3416,25 @@ export async function createCms2WebgpuRenderer(
 
       const opaquePass = plan.passes.find((p) => p.kind === "opaque-solid");
       if (opaquePass) {
+        const solidPipeline = state.sectionPlane?.enabled ? solidPipelineUnculled : solidPipelineCulled;
         mainPass.setPipeline(solidPipeline);
         mainPass.setBindGroup(0, frameBindGroup);
-        for (const instIdx of opaquePass.instanceIndices) {
-          const inst = currentScene.instances[instIdx];
-          const gpuProto = uploadedPrototypes[inst.prototype_index];
-          if (!gpuProto || gpuProto.indexCount === 0) continue;
-          mainPass.setBindGroup(1, instanceBindGroup, [instIdx * INSTANCE_UNIFORM_STRIDE_BYTES]);
-          mainPass.setVertexBuffer(0, gpuProto.vertexBuffer);
-          mainPass.setIndexBuffer(gpuProto.indexBuffer, "uint32");
-          mainPass.drawIndexed(gpuProto.indexCount);
-        }
+        encodeSolidBuckets(mainPass, plan.opaqueBuckets, opaquePass.instanceIndices);
       }
 
       // Pass 2: Hardware Stencil Section-Cap Mask + 45° ISO Hatch
       if (plan.stats.stencilCapActive && opaquePass) {
         mainPass.setPipeline(stencilMaskPipeline);
         mainPass.setBindGroup(0, frameBindGroup);
-        for (const instIdx of opaquePass.instanceIndices) {
-          const inst = currentScene.instances[instIdx];
-          const gpuProto = uploadedPrototypes[inst.prototype_index];
-          if (!gpuProto || gpuProto.indexCount === 0) continue;
-          mainPass.setBindGroup(1, instanceBindGroup, [instIdx * INSTANCE_UNIFORM_STRIDE_BYTES]);
-          mainPass.setVertexBuffer(0, gpuProto.vertexBuffer);
-          mainPass.setIndexBuffer(gpuProto.indexBuffer, "uint32");
-          mainPass.drawIndexed(gpuProto.indexCount);
-        }
+        encodeSolidBuckets(mainPass, plan.opaqueBuckets, opaquePass.instanceIndices);
         mainPass.setPipeline(capHatchPipeline);
         mainPass.setStencilReference?.(0);
         mainPass.setBindGroup(0, frameBindGroup);
-        mainPass.setBindGroup(1, instanceBindGroup, [0]);
+        if (useStorageInstancing) {
+          mainPass.setBindGroup(1, instanceBindGroup);
+        } else {
+          mainPass.setBindGroup(1, instanceBindGroup, [0]);
+        }
         mainPass.draw(3);
       }
 
@@ -2150,14 +3442,7 @@ export async function createCms2WebgpuRenderer(
       if (edgePass) {
         mainPass.setPipeline(edgePipeline);
         mainPass.setBindGroup(0, frameBindGroup);
-        for (const instIdx of edgePass.instanceIndices) {
-          const inst = currentScene.instances[instIdx];
-          const gpuProto = uploadedPrototypes[inst.prototype_index];
-          if (!gpuProto?.edgeBuffer || gpuProto.edgeSegmentCount === 0) continue;
-          mainPass.setBindGroup(1, instanceBindGroup, [instIdx * INSTANCE_UNIFORM_STRIDE_BYTES]);
-          mainPass.setVertexBuffer(0, gpuProto.edgeBuffer);
-          mainPass.draw(6, gpuProto.edgeSegmentCount);
-        }
+        encodeEdgeBuckets(mainPass, plan.opaqueBuckets);
       }
       mainPass.end();
 
@@ -2179,15 +3464,7 @@ export async function createCms2WebgpuRenderer(
         });
         accumPass.setPipeline(wboitAccumPipeline);
         accumPass.setBindGroup(0, frameBindGroup);
-        for (const instIdx of wboitPass.instanceIndices) {
-          const inst = currentScene.instances[instIdx];
-          const gpuProto = uploadedPrototypes[inst.prototype_index];
-          if (!gpuProto || gpuProto.indexCount === 0) continue;
-          accumPass.setBindGroup(1, instanceBindGroup, [instIdx * INSTANCE_UNIFORM_STRIDE_BYTES]);
-          accumPass.setVertexBuffer(0, gpuProto.vertexBuffer);
-          accumPass.setIndexBuffer(gpuProto.indexBuffer, "uint32");
-          accumPass.drawIndexed(gpuProto.indexCount);
-        }
+        encodeSolidBuckets(accumPass, plan.wboitBuckets, wboitPass.instanceIndices);
         accumPass.end();
 
         const compPass = encoder.beginRenderPass({
@@ -2208,91 +3485,109 @@ export async function createCms2WebgpuRenderer(
       pixelX: number,
       pixelY: number,
       state: Cms2FrameState = {},
+      options: Cms2PixelPickOptions = {},
     ): Promise<Cms2PickResult | null> {
-      if (!currentScene) return null;
-      if (disposed || deviceLost || !pickStagingBuffer.mapAsync || !pickStagingBuffer.getMappedRange) {
-        return pickCompactScenePixel(currentScene, camera, pixelX, pixelY, {
-          sectionPlane: state.sectionPlane,
-          explodeFactor: state.explodeFactor,
-        });
-      }
+      const scene = currentScene;
+      if (!scene) return null;
+      const pickMode = options.pickMode;
+      const pickState = pickMode === undefined ? state : {
+        ...state,
+        showEdges: pickMode !== "face",
+        edgeWidthPx: options.edgeTolerancePx === undefined ? state.edgeWidthPx : options.edgeTolerancePx / 2,
+      };
 
-      const plan = planCms2RenderFrame(currentScene, camera, state, { x: pixelX, y: pixelY });
-      if (!plan) return null;
-      const pickDesc = plan.passes.find((p) => p.kind === "gpu-pick-1px");
-      if (!pickDesc?.scissorRect) return null;
-
-      ensureRenderTargets(camera.width, camera.height);
-      ensureInstanceBufferCapacity(plan.instanceUniforms.byteLength);
-
-      device!.queue.writeBuffer(frameUniformBuffer, 0, plan.frameUniforms);
-      device!.queue.writeBuffer(instanceUniformBuffer, 0, plan.instanceUniforms);
-
-      const encoder = device!.createCommandEncoder({ label: "cms2-pick-encoder" });
-      const pass = encoder.beginRenderPass({
-        colorAttachments: [{
-          view: pickTex!.createView(),
-          clearValue: { r: 0, g: 0, b: 0, a: 0 },
-          loadOp: "clear",
-          storeOp: "store",
-        }],
-        depthStencilAttachment: {
-          view: depthStencilTex!.createView(),
-          depthClearValue: 1.0,
-          depthLoadOp: "clear",
-          depthStoreOp: "store",
-          stencilClearValue: 0,
-          stencilLoadOp: "clear",
-          stencilStoreOp: "store",
-        },
-      });
-      const { x, y, width, height } = pickDesc.scissorRect;
-      pass.setScissorRect?.(x, y, width, height);
-
-      pass.setPipeline(pickFacePipeline);
-      pass.setBindGroup(0, frameBindGroup);
-      for (let i = 0; i < currentScene.instances.length; i += 1) {
-        const inst = currentScene.instances[i];
-        const gpuProto = uploadedPrototypes[inst.prototype_index];
-        if (!gpuProto || gpuProto.indexCount === 0) continue;
-        pass.setBindGroup(1, instanceBindGroup, [i * INSTANCE_UNIFORM_STRIDE_BYTES]);
-        pass.setVertexBuffer(0, gpuProto.vertexBuffer);
-        pass.setIndexBuffer(gpuProto.indexBuffer, "uint32");
-        pass.drawIndexed(gpuProto.indexCount);
-      }
-
-      if (state.showEdges ?? true) {
-        pass.setPipeline(pickEdgePipeline);
-        pass.setBindGroup(0, frameBindGroup);
-        for (let i = 0; i < currentScene.instances.length; i += 1) {
-          const inst = currentScene.instances[i];
-          const gpuProto = uploadedPrototypes[inst.prototype_index];
-          if (!gpuProto?.edgeBuffer || gpuProto.edgeSegmentCount === 0) continue;
-          pass.setBindGroup(1, instanceBindGroup, [i * INSTANCE_UNIFORM_STRIDE_BYTES]);
-          pass.setVertexBuffer(0, gpuProto.edgeBuffer);
-          pass.draw(6, gpuProto.edgeSegmentCount);
+      const runGpuPick = async (): Promise<Cms2PickResult | null> => {
+        if (currentScene !== scene) return null;
+        if (disposed || deviceLost || !pickStagingBuffer.mapAsync || !pickStagingBuffer.getMappedRange) {
+          return pickCompactScenePixel(scene, camera, pixelX, pixelY, {
+            sectionPlane: state.sectionPlane,
+            explodeFactor: state.explodeFactor,
+            ...options,
+          });
         }
-      }
-      pass.end();
 
-      encoder.copyTextureToBuffer(
-        { texture: pickTex!, origin: [x, y, 0] },
-        { buffer: pickStagingBuffer, bytesPerRow: PICK_STAGING_BYTES_PER_ROW },
-        [1, 1, 1],
-      );
-      device!.queue.submit([encoder.finish()]);
+        const plan = planCms2RenderFrame(scene, camera, pickState, {
+          x: pixelX, y: pixelY, includeFaces: pickMode !== "edge",
+        }, renderScratch);
+        if (!plan) return null;
+        const pickDesc = plan.passes.find((p) => p.kind === "gpu-pick-1px");
+        if (!pickDesc?.scissorRect) return null;
 
-      await pickStagingBuffer.mapAsync(GPU_MAP_MODE_READ, 0, PICK_TEXEL_BYTES);
-      const mapped = new Uint32Array(pickStagingBuffer.getMappedRange(0, PICK_TEXEL_BYTES).slice(0));
-      pickStagingBuffer.unmap?.();
+        // The camera uses CSS pixels; the swapchain and matching attachments use backing pixels.
+        ensureRenderTargets(canvas.width, canvas.height);
+        uploadFrameUniforms(plan);
 
-      return resolvePickTexel(currentScene, mapped);
+        const encoder = device!.createCommandEncoder({ label: "cms2-pick-encoder" });
+        const pass = encoder.beginRenderPass({
+          colorAttachments: [{
+            view: pickTex!.createView(),
+            clearValue: { r: 0, g: 0, b: 0, a: 0 },
+            loadOp: "clear",
+            storeOp: "store",
+          }],
+          depthStencilAttachment: {
+            view: depthStencilTex!.createView(),
+            depthClearValue: 1.0,
+            depthLoadOp: "clear",
+            depthStoreOp: "store",
+            stencilClearValue: 0,
+            stencilLoadOp: "clear",
+            stencilStoreOp: "store",
+          },
+        });
+        const x = Math.max(0, Math.min(targetWidth - 1, Math.floor(pixelX * targetWidth / camera.width)));
+        const y = Math.max(0, Math.min(targetHeight - 1, Math.floor(pixelY * targetHeight / camera.height)));
+        pass.setScissorRect?.(x, y, 1, 1);
+
+        if (pickMode !== "edge") {
+          pass.setPipeline(pickFacePipeline);
+          pass.setBindGroup(0, frameBindGroup);
+          encodeSolidBuckets(pass, plan.pickBuckets, pickDesc.instanceIndices);
+        }
+        if (pickState.showEdges ?? true) {
+          pass.setPipeline(pickEdgePipeline);
+          pass.setBindGroup(0, frameBindGroup);
+          encodeEdgeBuckets(pass, plan.pickBuckets);
+        }
+        pass.end();
+
+        encoder.copyTextureToBuffer(
+          { texture: pickTex!, origin: [x, y, 0] },
+          { buffer: pickStagingBuffer, bytesPerRow: PICK_STAGING_BYTES_PER_ROW },
+          [1, 1, 1],
+        );
+        device!.queue.submit([encoder.finish()]);
+
+        let mappedCopy: Uint32Array;
+        await pickStagingBuffer.mapAsync(GPU_MAP_MODE_READ, 0, PICK_TEXEL_BYTES);
+        try {
+          if (disposed || currentScene !== scene) return null;
+          mappedCopy = new Uint32Array(pickStagingBuffer.getMappedRange(0, PICK_TEXEL_BYTES).slice(0));
+        } finally {
+          if (!disposed) {
+            pickStagingBuffer.unmap?.();
+          }
+        }
+
+        const decoded = decodePickTexel(mappedCopy);
+        if (!decoded) return null;
+        const worldPointMm = unprojectCms2Pixel(camera, pixelX, pixelY, decoded.depthNdc);
+        return resolvePickTexel(scene, mappedCopy, worldPointMm);
+      };
+
+      const task = pickQueue.then(runGpuPick, runGpuPick);
+      pickQueue = task.then(() => undefined, () => undefined);
+      return task;
     },
 
     dispose(): void {
       if (disposed) return;
       disposed = true;
-      releasePrototypes();
+      residentPrototypes.clear();
+      uploadedPrototypes = [];
+      vertexAllocator.dispose();
+      indexAllocator.dispose();
+      edgeAllocator.dispose();
       depthStencilTex?.destroy();
       pickTex?.destroy();
       wboitAccumTex?.destroy();

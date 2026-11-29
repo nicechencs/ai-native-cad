@@ -9,7 +9,9 @@ default = []
 occt-ffi = []
 
 [dependencies]
+cad-math.workspace = true
 cad-observe.workspace = true
+cad-stdlib.workspace = true
 cad-syntax.workspace = true
 serde.workspace = true
 serde_json.workspace = true

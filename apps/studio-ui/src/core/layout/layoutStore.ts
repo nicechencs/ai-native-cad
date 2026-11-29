@@ -1,5 +1,6 @@
 export type ThemeMode = "dark" | "light";
 export type LayoutPreset = "standard" | "code" | "ai" | "zen";
+export type InspectorDockSide = "right" | "left" | "swap";
 
 export interface RolePresetMeta {
   readonly id: LayoutPreset;
@@ -8,27 +9,27 @@ export interface RolePresetMeta {
   readonly shortcut?: string;
 }
 
-/** NX-inspired Role presets controlling panel visibility, widths, and viewport ratio. */
+/** Layout presets controlling panel visibility, widths, and viewport ratio. */
 export const ROLE_PRESETS: readonly RolePresetMeta[] = [
   {
     id: "standard",
-    label: "机械设计 (NX/Creo)",
-    description: "左侧导航树 + 右侧按需工具轨，最大化 3D 视口面积 (≥78%)",
+    label: "标准建模",
+    description: "左侧显示建模步骤，右侧面板按需展开，保留最大画布空间",
   },
   {
     id: "code",
-    label: "代码协同 (KCL)",
-    description: "加宽左侧 KCL 源码与特征树双轨编辑，收起右侧抽屉",
+    label: "代码编辑",
+    description: "加宽左侧建模代码编辑区，方便对照修改参数",
   },
   {
     id: "ai",
-    label: "AI 创作 (Copilot)",
-    description: "展开右侧 AI 副驾与候选分支预览，收起左侧导航释放画布",
+    label: "AI 辅助",
+    description: "展开右侧 AI 助手对话与效果预览，收起左侧树状面板",
   },
   {
     id: "zen",
-    label: "纯净审阅 (Zen)",
-    description: "折叠双侧停靠栏，全屏沉浸式 3D 模型与工程图审阅",
+    label: "全屏看图",
+    description: "隐藏两侧面板，专注查看 3D 模型或工程图",
     shortcut: "Ctrl+\\",
   },
 ] as const;
@@ -41,24 +42,28 @@ export interface WorkbenchLayoutPrefs {
   readonly rightOpen: boolean;
   readonly rightWidth: number;
   readonly activeRole: LayoutPreset;
+  readonly inspectorDockSide: InspectorDockSide;
 }
 
-const STORAGE_KEY = "ai_native_cad_studio_layout_v3";
+const STORAGE_KEY = "ai_native_cad_studio_layout_v4";
+const LEGACY_STORAGE_KEY_V3 = "ai_native_cad_studio_layout_v3";
 
 /**
  * NX/Creo viewport-first default:
+ * - Light Studio Blueprint theme by default
  * - Left Resource Navigator docked open (280px)
  * - Right AI / Inspector / Export docked as a slim 38px on-demand rail (rightOpen: false)
  * -> Keeps >= 78% viewport width on 1440px+ screens.
  */
 export const DEFAULT_LAYOUT_PREFS: WorkbenchLayoutPrefs = {
-  theme: "dark",
+  theme: "light",
   leftOpen: true,
   leftPinned: true,
   leftWidth: 280,
   rightOpen: false,
   rightWidth: 340,
   activeRole: "standard",
+  inspectorDockSide: "right",
 };
 
 export const NARROW_VIEWPORT_BREAKPOINT_PX = 1280;
@@ -71,13 +76,18 @@ export function clampRightWidth(width: number): number {
   return Math.max(260, Math.min(540, Math.round(width)));
 }
 
-export function loadLayoutPrefs(): WorkbenchLayoutPrefs {
-  if (typeof window === "undefined") {
+export function loadLayoutPrefs(
+  storage?: Pick<Storage, "getItem">,
+): WorkbenchLayoutPrefs {
+  const store = storage ?? (typeof window !== "undefined" ? window.localStorage : undefined);
+  if (!store) {
     return DEFAULT_LAYOUT_PREFS;
   }
   try {
-    const raw = window.localStorage.getItem(STORAGE_KEY);
+    const rawV4 = store.getItem(STORAGE_KEY);
+    const raw = rawV4 ?? store.getItem(LEGACY_STORAGE_KEY_V3);
     if (!raw) return DEFAULT_LAYOUT_PREFS;
+    const isMigratingFromV3 = !rawV4;
     const parsed = JSON.parse(raw) as Partial<WorkbenchLayoutPrefs>;
     const activeRole: LayoutPreset =
       parsed.activeRole === "standard" ||
@@ -86,14 +96,28 @@ export function loadLayoutPrefs(): WorkbenchLayoutPrefs {
       parsed.activeRole === "zen"
         ? parsed.activeRole
         : DEFAULT_LAYOUT_PREFS.activeRole;
+    const inspectorDockSide: InspectorDockSide =
+      parsed.inspectorDockSide === "left" ||
+      parsed.inspectorDockSide === "swap" ||
+      parsed.inspectorDockSide === "right"
+        ? parsed.inspectorDockSide
+        : DEFAULT_LAYOUT_PREFS.inspectorDockSide;
+    const leftOpen = typeof parsed.leftOpen === "boolean" ? parsed.leftOpen : DEFAULT_LAYOUT_PREFS.leftOpen;
+    const rightOpen = typeof parsed.rightOpen === "boolean" ? parsed.rightOpen : DEFAULT_LAYOUT_PREFS.rightOpen;
+    const theme: ThemeMode = isMigratingFromV3
+      ? DEFAULT_LAYOUT_PREFS.theme
+      : parsed.theme === "dark"
+        ? "dark"
+        : "light";
     return {
-      theme: parsed.theme === "light" ? "light" : "dark",
-      leftOpen: typeof parsed.leftOpen === "boolean" ? parsed.leftOpen : DEFAULT_LAYOUT_PREFS.leftOpen,
+      theme,
+      leftOpen: inspectorDockSide === "left" && rightOpen ? false : leftOpen,
       leftPinned: typeof parsed.leftPinned === "boolean" ? parsed.leftPinned : DEFAULT_LAYOUT_PREFS.leftPinned,
       leftWidth: typeof parsed.leftWidth === "number" ? clampLeftWidth(parsed.leftWidth) : DEFAULT_LAYOUT_PREFS.leftWidth,
-      rightOpen: typeof parsed.rightOpen === "boolean" ? parsed.rightOpen : DEFAULT_LAYOUT_PREFS.rightOpen,
+      rightOpen,
       rightWidth: typeof parsed.rightWidth === "number" ? clampRightWidth(parsed.rightWidth) : DEFAULT_LAYOUT_PREFS.rightWidth,
       activeRole,
+      inspectorDockSide,
     };
   } catch {
     return DEFAULT_LAYOUT_PREFS;
@@ -152,6 +176,41 @@ export function applyPresetToPrefs(
 }
 
 /**
+ * Toggle merging the AI / Properties / Export drawer onto the left side rail
+ * (or restoring it to the right side). When docked on the left, leftOpen and
+ * rightOpen remain mutually exclusive so the left dock never stacks two panes.
+ */
+export function toggleInspectorLeftSide(
+  prefs: WorkbenchLayoutPrefs,
+): WorkbenchLayoutPrefs {
+  if (prefs.inspectorDockSide === "left") {
+    return {
+      ...prefs,
+      inspectorDockSide: "right",
+      leftOpen: true,
+    };
+  }
+  return {
+    ...prefs,
+    inspectorDockSide: "left",
+    leftOpen: false,
+    rightOpen: true,
+  };
+}
+
+/**
+ * Swap the left Model Navigator and right AI / Properties dock sides across the viewport.
+ */
+export function toggleSwapDocks(
+  prefs: WorkbenchLayoutPrefs,
+): WorkbenchLayoutPrefs {
+  return {
+    ...prefs,
+    inspectorDockSide: prefs.inspectorDockSide === "swap" ? "right" : "swap",
+  };
+}
+
+/**
  * Prevent both docks from crushing the 3D viewport on narrow screens (< 1280px).
  */
 export function enforceResponsiveDockBudget(
@@ -159,6 +218,15 @@ export function enforceResponsiveDockBudget(
   viewportWidth: number,
   justOpened: "left" | "right",
 ): WorkbenchLayoutPrefs {
+  if (prefs.inspectorDockSide === "left") {
+    if (justOpened === "right" && prefs.rightOpen && prefs.leftOpen) {
+      return { ...prefs, leftOpen: false };
+    }
+    if (justOpened === "left" && prefs.leftOpen && prefs.rightOpen) {
+      return { ...prefs, rightOpen: false };
+    }
+    return prefs;
+  }
   if (viewportWidth >= NARROW_VIEWPORT_BREAKPOINT_PX) return prefs;
   if (justOpened === "right" && prefs.rightOpen && prefs.leftOpen) {
     return { ...prefs, leftOpen: false };

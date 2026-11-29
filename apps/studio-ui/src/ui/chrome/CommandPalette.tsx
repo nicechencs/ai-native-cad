@@ -1,10 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import {
-  isCommandEnabled,
-  searchCommands,
-  type CommandContext,
-  type CommandDefinition,
-} from "../../core/commands/commandRegistry.ts";
+import { isCommandEnabled, searchCommands, type CommandContext, type CommandDefinition } from "../../core/commands/commandRegistry.ts";
+import { useModalFocusTrap } from "../../hooks/useModalFocusTrap.ts";
 import type { CanonicalGraph } from "../../types/graphIr.ts";
 import { CadIcon, type CadIconName } from "../icons/CadIcons.tsx";
 
@@ -39,6 +35,13 @@ export function CommandPalette({
   const [query, setQuery] = useState("");
   const [activeIndex, setActiveIndex] = useState(0);
   const inputRef = useRef<HTMLInputElement>(null);
+  const dialogRef = useRef<HTMLDivElement>(null);
+  const listRef = useRef<HTMLDivElement>(null);
+  const keyboardNavRef = useRef(false);
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
+
+  useModalFocusTrap({ open, dialogRef, initialFocusRef: inputRef });
 
   const entries = useMemo<readonly FinderEntry[]>(() => {
     const cmdEntries: FinderEntry[] = searchCommands(commands, query, context).map((cmd) => ({
@@ -76,12 +79,29 @@ export function CommandPalette({
     setQuery("");
     setActiveIndex(0);
     const frame = window.requestAnimationFrame(() => inputRef.current?.focus());
-    return () => window.cancelAnimationFrame(frame);
+    const handleWindowKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        event.preventDefault();
+        onCloseRef.current();
+      }
+    };
+    window.addEventListener("keydown", handleWindowKeyDown);
+    return () => {
+      window.cancelAnimationFrame(frame);
+      window.removeEventListener("keydown", handleWindowKeyDown);
+    };
   }, [open]);
 
   useEffect(() => {
     setActiveIndex(0);
   }, [query]);
+
+  useEffect(() => {
+    if (!open || !keyboardNavRef.current) return;
+    keyboardNavRef.current = false;
+    const activeEl = listRef.current?.querySelector<HTMLElement>(".palette-item.is-selected");
+    activeEl?.scrollIntoView?.({ block: "nearest" });
+  }, [open, activeIndex]);
 
   if (!open) return null;
 
@@ -105,10 +125,12 @@ export function CommandPalette({
 
   return (
     <div
+      ref={dialogRef}
+      tabIndex={-1}
       className="modal-backdrop"
       role="dialog"
       aria-modal="true"
-      aria-label="全局命令面板 (Command Finder)"
+      aria-label="全局命令与特征搜索"
       onMouseDown={(event) => {
         if (event.target === event.currentTarget) onClose();
       }}
@@ -120,18 +142,21 @@ export function CommandPalette({
             ref={inputRef}
             type="text"
             className="palette-input"
-            placeholder="Command Finder：搜索命令、特征节点或参数（如 拉伸 / 孔 / fillet / iso / flange_od）…"
+            placeholder="搜索工具、零件特征或尺寸参数…"
             value={query}
             onChange={(event) => setQuery(event.target.value)}
             onKeyDown={(event) => {
               if (event.key === "Escape") {
                 event.preventDefault();
+                event.stopPropagation();
                 onClose();
               } else if (event.key === "ArrowDown") {
                 event.preventDefault();
+                keyboardNavRef.current = true;
                 setActiveIndex((prev) => (entries.length ? (prev + 1) % entries.length : 0));
               } else if (event.key === "ArrowUp") {
                 event.preventDefault();
+                keyboardNavRef.current = true;
                 setActiveIndex((prev) =>
                   entries.length ? (prev - 1 + entries.length) % entries.length : 0,
                 );
@@ -144,7 +169,7 @@ export function CommandPalette({
           <kbd className="shortcut-kbd">Esc</kbd>
         </div>
 
-        <div className="palette-list" role="listbox" aria-label="匹配命令列表">
+        <div ref={listRef} className="palette-list" role="listbox" aria-label="匹配命令列表">
           {entries.length === 0 ? (
             <div className="palette-empty">未找到匹配命令或特征，可按 / 在底部命令行输入 /ai 指令。</div>
           ) : (
@@ -234,8 +259,8 @@ export function CommandPalette({
 
         <div className="palette-footer">
           <span>↑↓ 选择</span>
-          <span>Enter 执行 / 定位</span>
-          <span>支持搜索 Ribbon 路径、特征节点与参数</span>
+          <span>Enter 执行 / 跳转</span>
+          <span>支持搜索工具、建模步骤与参数</span>
           <span>Esc 关闭</span>
         </div>
       </div>

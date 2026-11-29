@@ -22,6 +22,7 @@ __pycache__/
 .mypy_cache/
 .ruff_cache/
 *.egg-info/
+runtime/
 
 # C++ / CMake / Prebuilt OCCT (LGPL-2.1 dynamic runtime)
 build/

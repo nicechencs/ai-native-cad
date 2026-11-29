@@ -205,13 +205,18 @@ pub struct ImportArgumentHover {
 }
 
 /// Converts a literal quantity with an optional unit suffix into canonical units (`mm`, `deg`, `N`, `MPa`).
-pub fn convert_quantity(value: f64, unit: Option<&str>) -> Result<(f64, DimType, &'static str), String> {
+pub fn convert_quantity(
+    value: f64,
+    unit: Option<&str>,
+) -> Result<(f64, DimType, &'static str), String> {
     match unit {
         None => Ok((value, DimType::F64, "")),
+        Some("um") => Ok((value * 0.001, DimType::Length, "mm")),
         Some("mm") => Ok((value, DimType::Length, "mm")),
         Some("cm") => Ok((value * 10.0, DimType::Length, "mm")),
         Some("m") => Ok((value * 1000.0, DimType::Length, "mm")),
         Some("in") => Ok((value * 25.4, DimType::Length, "mm")),
+        Some("ft") => Ok((value * 304.8, DimType::Length, "mm")),
         Some("deg") => Ok((value, DimType::Angle, "deg")),
         Some("rad") => Ok((value.to_degrees(), DimType::Angle, "deg")),
         Some("N") => Ok((value, DimType::Force, "N")),

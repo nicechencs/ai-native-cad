@@ -26,7 +26,7 @@ export function ExplainModelPanel({
   );
   if (!model.nodeId && !model.parameterName) {
     return (
-      <section className="panel-card explain-model-panel" aria-label="模型解释">
+      <section className="panel-card inspector-section explain-model-panel" aria-label="模型解释">
         <h3 className="panel-card-title">模型解释</h3>
         <p className="workbench-panel-empty">选择特征或尺寸后，可以查看公式、上游节点、契约条款和拓扑血缘。</p>
       </section>
@@ -34,7 +34,7 @@ export function ExplainModelPanel({
   }
 
   return (
-    <section className="panel-card explain-model-panel" aria-label="模型解释">
+    <section className="panel-card inspector-section explain-model-panel" aria-label="模型解释">
       <header className="panel-card-header">
         <h3 className="panel-card-title">模型解释</h3>
         <span className="mini-badge">{model.nodeName ?? model.parameterName}</span>

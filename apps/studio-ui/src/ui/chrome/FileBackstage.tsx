@@ -1,72 +1,153 @@
-import { useEffect, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from "react";
 import {
   isCommandEnabled,
   type CommandContext,
   type CommandDefinition,
 } from "../../core/commands/commandRegistry.ts";
-import {
-  NAVIGATION_PRESETS,
-  type NavigationPresetId,
-} from "../../core/viewport/navigationPreset.ts";
 import { MATERIAL_PRESETS } from "../../data/demoWorkbenchState.ts";
 import type { DesktopUpdaterController } from "../../hooks/useDesktopUpdater.ts";
 import type { MaterialPreset } from "../../types/scene.ts";
 import { CadIcon, type CadIconName } from "../icons/CadIcons.tsx";
+import { SETTINGS_MENU_ITEMS, type LiveAttachControl } from "./SettingsModal.tsx";
 
-type BackstageSection = "document" | "export" | "prepare" | "preferences";
+export type BackstageSection = "document" | "export" | "prepare" | "settings";
+type SubmenuKey = "import" | "export" | "prepare" | "settings";
 
 export interface FileBackstageProps {
   readonly open: boolean;
+  readonly initialSection?: BackstageSection;
   readonly onClose: () => void;
   readonly documentName: string;
   readonly partName: string;
   readonly activeBranch: string;
   readonly activeProjectPath: string | null;
+  readonly liveAttachControl?: LiveAttachControl;
   readonly commandMap: ReadonlyMap<string, CommandDefinition>;
   readonly context: CommandContext;
   readonly onExecute: (commandId: string) => void;
   readonly selectedMaterial: MaterialPreset;
   readonly onSelectMaterial: (material: MaterialPreset) => void;
-  readonly navigationPreset: NavigationPresetId;
-  readonly onChangeNavigationPreset: (preset: NavigationPresetId) => void;
   readonly units: string;
   readonly updater?: DesktopUpdaterController;
 }
 
 /**
- * Creo / NX style File Backstage panel.
- * Replaces putting file/export/demo reset commands inside a normal modeling ribbon tab.
+ * Compact File dropdown menu with right-side flyout submenus for Import, Export,
+ * Material/Checks, and Settings.
  */
 export function FileBackstage({
   open,
+  initialSection = "document",
   onClose,
-  documentName,
-  partName,
-  activeBranch,
-  activeProjectPath,
+  liveAttachControl,
   commandMap,
   context,
   onExecute,
   selectedMaterial,
   onSelectMaterial,
-  navigationPreset,
-  onChangeNavigationPreset,
   units,
   updater,
 }: FileBackstageProps) {
-  const [section, setSection] = useState<BackstageSection>("document");
+  const [activeSubmenu, setActiveSubmenu] = useState<SubmenuKey | null>(null);
+  const [submenuFlip, setSubmenuFlip] = useState<{ readonly left: boolean; readonly up: boolean }>({ left: false, up: false });
+  const [anchor, setAnchor] = useState({ top: 40, left: 12 });
+  const menuRef = useRef<HTMLDivElement>(null);
+  const submenuRef = useRef<HTMLDivElement>(null);
+  const submenuTriggerRefs = useRef<Record<SubmenuKey, HTMLButtonElement | null>>({
+    import: null,
+    export: null,
+    prepare: null,
+    settings: null,
+  });
+
+  useEffect(() => {
+    if (!open) return;
+    setActiveSubmenu(
+      initialSection === "export" || initialSection === "prepare" || initialSection === "settings"
+        ? initialSection
+        : null,
+    );
+  }, [initialSection, open]);
+
+  useLayoutEffect(() => {
+    if (!open) return;
+    const place = () => {
+      const button = document.querySelector(".ribbon-file-btn");
+      const margin = 8;
+      const width = Math.min(248, window.innerWidth - margin * 2);
+      if (!(button instanceof HTMLElement)) return;
+      const rect = button.getBoundingClientRect();
+      const left = Math.min(Math.max(margin, rect.left), window.innerWidth - width - margin);
+      setAnchor({ top: Math.round(rect.bottom + 4), left: Math.round(left) });
+    };
+    place();
+    window.addEventListener("resize", place);
+    return () => window.removeEventListener("resize", place);
+  }, [open]);
+
+  useLayoutEffect(() => {
+    if (!open || !activeSubmenu) {
+      setSubmenuFlip({ left: false, up: false });
+      return;
+    }
+    const measure = () => {
+      const sub = submenuRef.current;
+      if (!sub) return;
+      const wrap = sub.parentElement;
+      const wrapRect = wrap?.getBoundingClientRect();
+      const subRect = sub.getBoundingClientRect();
+      const margin = 8;
+      const naturalRight = wrapRect ? wrapRect.right + 4 + subRect.width : subRect.right;
+      const naturalBottom = wrapRect ? wrapRect.top - 5 + subRect.height : subRect.bottom;
+      const flipLeft = naturalRight > window.innerWidth - margin;
+      const flipUp = naturalBottom > window.innerHeight - margin;
+      setSubmenuFlip((prev) =>
+        prev.left === flipLeft && prev.up === flipUp ? prev : { left: flipLeft, up: flipUp },
+      );
+    };
+    measure();
+    window.addEventListener("resize", measure);
+    return () => window.removeEventListener("resize", measure);
+  }, [open, activeSubmenu]);
+
+  useEffect(() => {
+    if (!open) return;
+    const menu = menuRef.current;
+    if (menu && !menu.contains(document.activeElement)) {
+      menu.focus({ preventScroll: true });
+    }
+  }, [open]);
 
   useEffect(() => {
     if (!open) return;
     const handleKeyDown = (event: KeyboardEvent) => {
       if (event.key === "Escape") {
         event.preventDefault();
-        onClose();
+        event.stopPropagation();
+        if (activeSubmenu !== null) {
+          const prevSubmenu = activeSubmenu;
+          setActiveSubmenu(null);
+          window.requestAnimationFrame(() => {
+            submenuTriggerRefs.current[prevSubmenu]?.focus();
+          });
+        } else {
+          onClose();
+        }
       }
     };
-    window.addEventListener("keydown", handleKeyDown);
-    return () => window.removeEventListener("keydown", handleKeyDown);
-  }, [open, onClose]);
+    const handlePointerDown = (event: PointerEvent) => {
+      const target = event.target;
+      if (!(target instanceof Element)) return;
+      if (target.closest(".file-backstage, .ribbon-file-btn")) return;
+      onClose();
+    };
+    window.addEventListener("keydown", handleKeyDown, { capture: true });
+    window.addEventListener("pointerdown", handlePointerDown);
+    return () => {
+      window.removeEventListener("keydown", handleKeyDown, { capture: true });
+      window.removeEventListener("pointerdown", handlePointerDown);
+    };
+  }, [open, activeSubmenu, onClose]);
 
   if (!open) return null;
 
@@ -75,7 +156,15 @@ export function FileBackstage({
     onExecute(commandId);
   };
 
-  const renderActionCard = (commandId: string, title: string, desc: string, icon: CadIconName, primary = false) => {
+  const renderActionCard = (
+    commandId: string,
+    title: string,
+    desc: string,
+    icon: CadIconName,
+    primary = false,
+    clearSubmenu = true,
+    badgeText?: string,
+  ) => {
     const cmd = commandMap.get(commandId);
     const enabled = cmd ? isCommandEnabled(cmd, context) : true;
     const reason = cmd && !enabled ? cmd.disabledReason?.(context) : undefined;
@@ -83,255 +172,294 @@ export function FileBackstage({
       <button
         key={commandId}
         type="button"
-        className={`backstage-action-card${primary ? " is-primary" : ""}`}
+        className={`file-menu-item${primary ? " is-primary" : ""}`}
         disabled={!enabled}
         title={reason ?? desc}
+        onMouseEnter={clearSubmenu ? () => setActiveSubmenu(null) : undefined}
         onClick={() => runCmd(commandId)}
       >
-        <span className="backstage-action-icon">
-          <CadIcon name={icon} size={18} />
+        <span className="file-menu-item-icon">
+          <CadIcon name={icon} size={14} />
         </span>
-        <span className="backstage-action-body">
-          <strong>{title}</strong>
-          <span>{reason ?? desc}</span>
-        </span>
-        {cmd?.shortcut ? <kbd className="shortcut-kbd">{cmd.shortcut}</kbd> : null}
+        <span className="file-menu-item-label">{title}</span>
+        {badgeText ? <span className="mini-badge is-ok">{badgeText}</span> : null}
+        {cmd?.shortcut ? <kbd className="file-menu-kbd">{cmd.shortcut}</kbd> : null}
       </button>
     );
   };
 
+  const submenuFlipClass = `${submenuFlip.left ? " is-flip-left" : ""}${submenuFlip.up ? " is-flip-up" : ""}`;
+
+  const openSubmenu = (key: SubmenuKey) => {
+    setActiveSubmenu(key);
+  };
+
+  const handleMenuKeyDown = (event: ReactKeyboardEvent<HTMLDivElement>) => {
+    if (event.target instanceof HTMLSelectElement && (event.key === "ArrowDown" || event.key === "ArrowUp")) {
+      return;
+    }
+    const targetEl = event.target instanceof HTMLElement ? event.target : null;
+    const inSubmenu = targetEl?.closest(".file-submenu") !== null;
+
+    if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+      event.preventDefault();
+      const items = inSubmenu
+        ? Array.from(submenuRef.current?.querySelectorAll<HTMLElement>("button:not(:disabled)") ?? [])
+        : Array.from(menuRef.current?.querySelectorAll<HTMLButtonElement>("button:not(:disabled)") ?? []).filter(
+            (el) => el.closest(".file-submenu") === null,
+          );
+      if (items.length === 0) return;
+      const currentIdx = targetEl ? items.indexOf(targetEl) : -1;
+      const delta = event.key === "ArrowDown" ? 1 : -1;
+      const nextIdx =
+        currentIdx < 0
+          ? delta > 0
+            ? 0
+            : items.length - 1
+          : (currentIdx + delta + items.length) % items.length;
+      items[nextIdx]?.focus();
+      return;
+    }
+
+    if (event.key === "ArrowRight") {
+      const submenuKey = targetEl?.getAttribute("data-submenu") as SubmenuKey | null;
+      if (submenuKey) {
+        event.preventDefault();
+        setActiveSubmenu(submenuKey);
+        window.requestAnimationFrame(() => {
+          const first = submenuRef.current?.querySelector<HTMLElement>("button:not(:disabled), select:not(:disabled)");
+          first?.focus();
+        });
+      }
+      return;
+    }
+
+    if (event.key === "ArrowLeft") {
+      if (activeSubmenu !== null) {
+        event.preventDefault();
+        const prev = activeSubmenu;
+        setActiveSubmenu(null);
+        submenuTriggerRefs.current[prev]?.focus();
+      }
+      return;
+    }
+
+    if (event.key === "Escape") {
+      event.preventDefault();
+      event.stopPropagation();
+      if (activeSubmenu !== null) {
+        const prev = activeSubmenu;
+        setActiveSubmenu(null);
+        submenuTriggerRefs.current[prev]?.focus();
+      } else {
+        onClose();
+      }
+    }
+  };
+
+  const hasUpdate = updater?.state.status === "available";
+  const primarySettings = SETTINGS_MENU_ITEMS.filter((item) => item.section === "primary");
+  const advancedSettings = SETTINGS_MENU_ITEMS.filter((item) => item.section === "advanced");
+  const metaSettings = SETTINGS_MENU_ITEMS.filter((item) => item.section === "meta");
+
   return (
     <div
-      className="backstage-backdrop"
+      ref={menuRef}
+      tabIndex={-1}
+      className="file-backstage file-menu-dropdown"
       role="dialog"
-      aria-modal="true"
-      aria-label="文件后台菜单"
-      onMouseDown={(event) => {
-        if (event.target === event.currentTarget) onClose();
-      }}
+      aria-label="文件菜单"
+      style={{ top: anchor.top, left: anchor.left }}
+      onKeyDown={handleMenuKeyDown}
     >
-      <div className="file-backstage">
-        <nav className="backstage-nav" aria-label="文件后台分类">
-          <button
-            type="button"
-            className="backstage-back-btn"
-            onClick={onClose}
-            title="返回 3D 工作台 (Esc)"
-          >
-            <CadIcon name="close" size={14} />
-            <span>返回工作台</span>
-          </button>
+      {renderActionCard("file.newPart", "新建零件 (.aicad)", "创建新的单零件参数化工程文档（支持撤销）", "cube")}
+      {renderActionCard("file.newAssembly", "新建装配体 (.aicad)", "创建新的多组件装配体工程并启用装配树（支持撤销）", "assembly")}
+      {renderActionCard("file.openAicad", "打开项目 (.aicad)…", "打开 .aicad 工程容器（含零件/装配结构、历史步骤与分支）", "fileMenu")}
+      {renderActionCard("file.saveAicad", "保存项目 (.aicad)", "将当前零件/装配体、历史记录和分支保存为 .aicad 工程文件", "save", true)}
 
-          <div className="backstage-doc-summary">
-            <strong>{partName || documentName}</strong>
-            <span>{activeProjectPath ?? documentName}</span>
-            <span className="mini-badge">分支 {activeBranch}</span>
+      <div className="file-menu-sep" role="separator" />
+
+      <div
+        className="file-menu-submenu-wrap"
+        onMouseEnter={() => setActiveSubmenu("import")}
+      >
+        <button
+          ref={(el) => {
+            submenuTriggerRefs.current.import = el;
+          }}
+          type="button"
+          data-submenu="import"
+          className={`file-menu-item has-submenu${activeSubmenu === "import" ? " is-open" : ""}`}
+          aria-haspopup="menu"
+          aria-expanded={activeSubmenu === "import"}
+          onClick={() => openSubmenu("import")}
+        >
+          <span className="file-menu-item-icon"><CadIcon name="assetImport" size={14} /></span>
+          <span className="file-menu-item-label">导入文件</span>
+          <span className="file-menu-chevron"><CadIcon name="chevronRight" size={12} /></span>
+        </button>
+        {activeSubmenu === "import" && (
+          <div ref={submenuRef} className={`file-submenu${submenuFlipClass}`} role="menu" aria-label="导入文件">
+            {renderActionCard("file.importAsset", "导入 3D 模型…", "支持 STEP / IGES / BREP / STL / 3MF / OBJ / GLB", "assetImport", true, false)}
+            {renderActionCard("file.loadSource", "导入建模脚本 (.kcl)…", "从本地导入 KCL 建模代码到当前工程（支持撤销）", "code", false, false)}
+            {renderActionCard("model.importProfileImage", "导入 2D 截面图片…", "从 PNG / JPG / SVG 提取轮廓并拉伸生成 3D 零件", "sketch", false, false)}
           </div>
-
-          <button
-            type="button"
-            className={`backstage-nav-item${section === "document" ? " is-active" : ""}`}
-            onClick={() => setSection("document")}
-          >
-            <CadIcon name="fileMenu" size={15} />
-            <span>文档与互操作</span>
-          </button>
-          <button
-            type="button"
-            className={`backstage-nav-item${section === "export" ? " is-active" : ""}`}
-            onClick={() => setSection("export")}
-          >
-            <CadIcon name="export" size={15} />
-            <span>工程交付导出</span>
-          </button>
-          <button
-            type="button"
-            className={`backstage-nav-item${section === "prepare" ? " is-active" : ""}`}
-            onClick={() => setSection("prepare")}
-          >
-            <CadIcon name="properties" size={15} />
-            <span>模型准备与材料</span>
-          </button>
-          <button
-            type="button"
-            className={`backstage-nav-item${section === "preferences" ? " is-active" : ""}`}
-            onClick={() => setSection("preferences")}
-          >
-            <CadIcon name="mouse" size={15} />
-            <span>键鼠与工作台偏好</span>
-            {updater?.state.status === "available" && (
-              <span className="mini-badge is-ok" style={{ marginLeft: "auto" }}>有更新</span>
-            )}
-          </button>
-        </nav>
-
-        <div className="backstage-content">
-          {section === "document" && (
-            <section className="backstage-section">
-              <h3>工程文档与代码视图</h3>
-              <p className="backstage-desc">
-                统一管理 .aicad 工程、.kcl 双向声明式源码以及外部 3D B-Rep / 网格资产导入。
-              </p>
-              <div className="backstage-grid">
-                {renderActionCard("file.loadSource", "载入 KCL 源码…", "从本地打开 .kcl 文件并投影至当前工程", "code")}
-                {renderActionCard("file.downloadSource", "保存 / 下载 KCL 源码", "导出当前 1:1 声明式 KCL 源码视图", "export", true)}
-                {renderActionCard("file.openAicad", "打开 .aicad 工程…", "打开本地 .aicad 工程并恢复完整多体与建模历史", "code")}
-                {renderActionCard("file.saveAicad", "保存 .aicad 工程", "原地保存当前工程图并保留 oplog 与建模分支历史", "export")}
-                {renderActionCard("file.importAsset", "导入外部 3D 资产…", "支持 STEP / IGES / BREP / STL / 3MF / OBJ / GLB", "assetImport")}
-                {renderActionCard("model.regenerate", "重建与 L0–L4 验证", "重新评估特征图并刷新五层三值工程门禁", "refresh")}
-                {renderActionCard("file.resetDemo", "载入默认样板（法兰轴承座）", "将当前工程重置为默认参数化机械样板（可撤销）", "cube")}
-              </div>
-            </section>
-          )}
-
-          {section === "export" && (
-            <section className="backstage-section">
-              <h3>工程交付与交换格式导出</h3>
-              <p className="backstage-desc">
-                基于 OCCT 7.9+ 单一权威几何内核生成精确 B-Rep 交付物，支持 STEP AP242（含 PMI / XCAF）、精确 HLR 工程图与增材 3MF。
-              </p>
-              <div className="backstage-grid">
-                {renderActionCard("export.step", "导出 STEP AP242 (含 PMI)", "工业精确 B-Rep 实体与装配 XCAF 交换格式", "export", true)}
-                {renderActionCard("export.drawing", "导出 2D 关联工程图 SVG", "带隐藏线消除 (HLR) 与尺寸标注的矢量工程图", "drawing2d")}
-                {renderActionCard("export.dxf", "导出 DXF 工程轮廓", "用于激光切割 / CNC 轮廓加工的 2D DXF", "drawing2d")}
-                {renderActionCard("export.3mf", "导出 3MF 增材制造模型", "带精确拓扑与单位信息的 3D 打印封装格式", "cube")}
-                {renderActionCard("export.mesh", "导出 Scene-Mesh JSON", "包含面/边/血缘标签的轻量化场景网格快照", "code")}
-                {renderActionCard("panel.openExport", "打开右侧导出与日志面板", "查看实时导出日志与属性保留边界说明", "sidebarRight")}
-              </div>
-            </section>
-          )}
-
-          {section === "prepare" && (
-            <section className="backstage-section">
-              <h3>模型准备（对标 Creo File › Prepare）</h3>
-              <p className="backstage-desc">
-                配置工程单位制、单一事实源（schemas/materials.json）材料牌号与设计契约审查。
-              </p>
-              <div className="backstage-prepare-card">
-                <div className="backstage-prepare-row">
-                  <span>工程长度单位</span>
-                  <strong className="tabular-nums">{units}（公制标准）</strong>
-                </div>
-                <label className="backstage-prepare-field">
-                  <span>工程材料牌号（单一事实源 SSOT）</span>
-                  <select
-                    className="select-input"
-                    value={selectedMaterial.id}
-                    onChange={(event) => {
-                      const found = MATERIAL_PRESETS.find((item) => item.id === event.target.value);
-                      if (found) onSelectMaterial(found);
-                    }}
-                  >
-                    {MATERIAL_PRESETS.map((mat) => (
-                      <option key={mat.id} value={mat.id}>
-                        {mat.id} — {mat.name}（{mat.density_g_cm3} g/cm³ · 屈服 {mat.yield_strength_mpa} MPa）
-                      </option>
-                    ))}
-                  </select>
-                </label>
-                <div className="backstage-grid">
-                  {renderActionCard("panel.openChecks", "审查设计契约与 L0–L4 诊断", "核查 Keep-In 包络、载荷、公差接口与三值门禁", "shieldCheck")}
-                  {renderActionCard("panel.openProperties", "查看质量特性与参数表", "打开右侧属性检查器查看体积、质量与参数公式", "properties")}
-                </div>
-              </div>
-            </section>
-          )}
-
-          {section === "preferences" && (
-            <section className="backstage-section">
-              <h3>鼠标导航习惯与工作台偏好</h3>
-              <p className="backstage-desc">
-                默认遵循 Siemens NX / PTC Creo 工业 CAD 肌肉记忆（中键旋转 + 左键点选/框选 + 中键确认），也可随时切换至 SolidWorks 或 Web 触控板模式。
-              </p>
-              <div className="backstage-preset-list">
-                {NAVIGATION_PRESETS.map((preset) => {
-                  const active = navigationPreset === preset.id;
-                  return (
-                    <button
-                      key={preset.id}
-                      type="button"
-                      className={`backstage-preset-card${active ? " is-active" : ""}`}
-                      aria-pressed={active}
-                      onClick={() => onChangeNavigationPreset(preset.id)}
-                    >
-                      <div className="backstage-preset-head">
-                        <strong>{preset.label}</strong>
-                        {active && <span className="mini-badge is-ok">当前启用</span>}
-                      </div>
-                      <p>{preset.description}</p>
-                      <div className="backstage-preset-hints">
-                        <span>旋转: {preset.orbitHint}</span>
-                        <span>平移: {preset.panHint}</span>
-                        <span>缩放: {preset.zoomHint}</span>
-                        <span>选择: {preset.selectHint}</span>
-                      </div>
-                    </button>
-                  );
-                })}
-              </div>
-              <div className="backstage-grid" style={{ marginTop: 12 }}>
-                {renderActionCard("theme.toggle", "切换深色工业 / 浅色蓝图主题", "在深色工程暗房与浅色蓝图模式间即时切换", "sun")}
-                {renderActionCard("help.shortcuts", "打开快捷键与命令行速查", "查看全部工业键位、径向手势与 / 快捷命令语法", "keyboard")}
-              </div>
-
-              {updater && (
-                <div className="backstage-updater-card" style={{ marginTop: 16 }}>
-                  <div className="backstage-preset-head">
-                    <strong>软件版本与自动更新（Tauri v2 签名校验）</strong>
-                    <span
-                      className={`mini-badge${
-                        updater.state.status === "available" || updater.state.status === "installed"
-                          ? " is-ok"
-                          : updater.state.status === "error"
-                            ? " badge-err"
-                            : ""
-                      }`}
-                    >
-                      {updater.state.supported
-                        ? updater.state.currentVersion
-                          ? `v${updater.state.currentVersion}`
-                          : "桌面端"
-                        : "浏览器模式"}
-                    </span>
-                  </div>
-                  <p className="backstage-updater-msg">{updater.state.message}</p>
-                  {updater.state.releaseNotes && updater.state.status === "available" && (
-                    <pre className="backstage-updater-notes">{updater.state.releaseNotes}</pre>
-                  )}
-                  {updater.state.status === "downloading" && (
-                    <div className="backstage-updater-progress" role="progressbar" aria-valuenow={updater.state.progressPercent ?? 0} aria-valuemin={0} aria-valuemax={100}>
-                      <div
-                        className="backstage-updater-progress-bar"
-                        style={{ width: `${updater.state.progressPercent ?? 15}%` }}
-                      />
-                    </div>
-                  )}
-                  <div className="backstage-updater-actions">
-                    <button
-                      type="button"
-                      className="btn-secondary"
-                      disabled={!updater.state.supported || updater.state.busy}
-                      onClick={() => void updater.checkForUpdates()}
-                    >
-                      {updater.state.status === "checking" ? "正在检查更新…" : "检查更新"}
-                    </button>
-                    {updater.state.status === "available" && (
-                      <button
-                        type="button"
-                        className="btn-primary"
-                        disabled={updater.state.busy}
-                        onClick={() => void updater.installUpdate()}
-                      >
-                        下载并安装 v{updater.state.availableVersion}
-                      </button>
-                    )}
-                  </div>
-                </div>
-              )}
-            </section>
-          )}
-        </div>
+        )}
       </div>
+
+      <div
+        className="file-menu-submenu-wrap"
+        onMouseEnter={() => setActiveSubmenu("export")}
+      >
+        <button
+          ref={(el) => {
+            submenuTriggerRefs.current.export = el;
+          }}
+          type="button"
+          data-submenu="export"
+          className={`file-menu-item has-submenu${activeSubmenu === "export" ? " is-open" : ""}`}
+          aria-haspopup="menu"
+          aria-expanded={activeSubmenu === "export"}
+          onClick={() => openSubmenu("export")}
+        >
+          <span className="file-menu-item-icon"><CadIcon name="export" size={14} /></span>
+          <span className="file-menu-item-label">导出文件</span>
+          <span className="file-menu-chevron"><CadIcon name="chevronRight" size={12} /></span>
+        </button>
+        {activeSubmenu === "export" && (
+          <div ref={submenuRef} className={`file-submenu${submenuFlipClass}`} role="menu" aria-label="导出文件">
+            {renderActionCard("export.step", "导出 3D 通用格式 (STEP)", "工业级精确实体格式，可导入各类 CAD 和加工软件", "export", true, false)}
+            {renderActionCard("export.drawing", "导出 2D 工程图 (SVG)", "带尺寸标注与隐藏线消除的平面工程图纸", "drawing2d", false, false)}
+            {renderActionCard("export.dxf", "导出切割轮廓 (DXF)", "适用于激光切割或数控铣削的 2D 轮廓文件", "drawing2d", false, false)}
+            {renderActionCard("export.3mf", "导出 3D 打印模型 (3MF)", "包含尺寸单位的 3D 打印专用封装格式", "cube", false, false)}
+            {renderActionCard("export.mesh", "导出轻量化网格 (JSON)", "用于网页预览或轻量几何分析的网格数据", "code", false, false)}
+            <div className="file-menu-sep" role="separator" />
+            {renderActionCard("file.downloadSource", "导出建模脚本 (.kcl)", "将当前工程的 KCL 文本投影导出为脚本文件", "code", false, false)}
+            <div className="file-menu-sep" role="separator" />
+            {renderActionCard("panel.openExport", "导出交付件弹窗…", "查看各格式导出状态与结果日志", "export", false, false)}
+          </div>
+        )}
+      </div>
+
+      <div className="file-menu-sep" role="separator" />
+
+      <div
+        className="file-menu-submenu-wrap"
+        onMouseEnter={() => setActiveSubmenu("prepare")}
+      >
+        <button
+          ref={(el) => {
+            submenuTriggerRefs.current.prepare = el;
+          }}
+          type="button"
+          data-submenu="prepare"
+          className={`file-menu-item has-submenu${activeSubmenu === "prepare" ? " is-open" : ""}`}
+          aria-haspopup="menu"
+          aria-expanded={activeSubmenu === "prepare"}
+          onClick={() => openSubmenu("prepare")}
+        >
+          <span className="file-menu-item-icon"><CadIcon name="properties" size={14} /></span>
+          <span className="file-menu-item-label">材料与检查</span>
+          <span className="file-menu-chevron"><CadIcon name="chevronRight" size={12} /></span>
+        </button>
+        {activeSubmenu === "prepare" && (
+          <div ref={submenuRef} className={`file-submenu file-submenu-wide${submenuFlipClass}`} role="menu" aria-label="材料与检查">
+            <div className="file-submenu-section">
+              <div className="file-submenu-meta">
+                <span>长度单位</span>
+                <strong className="tabular-nums">{units}（毫米）</strong>
+              </div>
+              <label className="file-submenu-field">
+                <span>零件材料</span>
+                <select
+                  className="select-input"
+                  value={selectedMaterial.id}
+                  onChange={(event) => {
+                    const found = MATERIAL_PRESETS.find((item) => item.id === event.target.value);
+                    if (found) onSelectMaterial(found);
+                  }}
+                >
+                  {MATERIAL_PRESETS.map((mat) => (
+                    <option key={mat.id} value={mat.id}>
+                      {mat.id} — {mat.name}（{mat.density_g_cm3} g/cm³）
+                    </option>
+                  ))}
+                </select>
+              </label>
+            </div>
+            <div className="file-menu-sep" role="separator" />
+            {renderActionCard("panel.openChecks", "查看问题与设计规则", "检查模型是否闭合、尺寸是否在允许范围内", "shieldCheck", false, false)}
+            {renderActionCard("panel.openProperties", "查看重量与尺寸参数", "打开右侧面板查看体积、重量估算和参数列表", "properties", false, false)}
+          </div>
+        )}
+      </div>
+
+      <div
+        className="file-menu-submenu-wrap"
+        onMouseEnter={() => setActiveSubmenu("settings")}
+      >
+        <button
+          ref={(el) => {
+            submenuTriggerRefs.current.settings = el;
+          }}
+          type="button"
+          data-submenu="settings"
+          className={`file-menu-item has-submenu${activeSubmenu === "settings" ? " is-open" : ""}`}
+          aria-haspopup="menu"
+          aria-expanded={activeSubmenu === "settings"}
+          onClick={() => openSubmenu("settings")}
+        >
+          <span className="file-menu-item-icon"><CadIcon name="settings" size={14} /></span>
+          <span className="file-menu-item-label">设置</span>
+          {hasUpdate && <span className="mini-badge is-ok">有更新</span>}
+          <span className="file-menu-chevron"><CadIcon name="chevronRight" size={12} /></span>
+        </button>
+        {activeSubmenu === "settings" && (
+          <div ref={submenuRef} className={`file-submenu${submenuFlipClass}`} role="menu" aria-label="设置菜单">
+            {primarySettings.map((item) =>
+              renderActionCard(item.commandId, item.label, item.description, item.icon, false, false),
+            )}
+            <div className="file-menu-sep" role="separator" />
+            {liveAttachControl?.supported && (
+              <button
+                type="button"
+                className="file-menu-item"
+                disabled={!liveAttachControl.projectPath || liveAttachControl.busy}
+                title={liveAttachControl.projectPath ? "让命令行或 AI 工具实时同步当前已保存的项目" : "请先打开或保存 .aicad 项目文件"}
+                onClick={() => void liveAttachControl.toggle()}
+              >
+                <span className="file-menu-item-icon"><CadIcon name="code" size={14} /></span>
+                <span className="file-menu-item-label">
+                  {liveAttachControl.attached ? "断开本机工具连接" : "允许本机工具实时连接"}
+                </span>
+              </button>
+            )}
+            {liveAttachControl?.supported && liveAttachControl.error && (
+              <p className="file-menu-error" role="alert">实时连接失败：{liveAttachControl.error}</p>
+            )}
+            {advancedSettings.map((item) =>
+              renderActionCard(item.commandId, item.label, item.description, item.icon, false, false),
+            )}
+            <div className="file-menu-sep" role="separator" />
+            {metaSettings.map((item) =>
+              renderActionCard(
+                item.commandId,
+                item.label,
+                item.description,
+                item.icon,
+                false,
+                false,
+                item.showUpdateBadge && hasUpdate ? "有更新" : undefined,
+              ),
+            )}
+          </div>
+        )}
+      </div>
+
+      <div className="file-menu-sep" role="separator" />
+
+      {renderActionCard("model.regenerate", "重新生成并检查", "重新计算模型并更新质量检查结果", "refresh")}
+      {renderActionCard("file.resetDemo", "恢复示例模型（法兰轴承座）", "重置为内置的示例机械零件（支持撤销）", "cube")}
     </div>
   );
 }

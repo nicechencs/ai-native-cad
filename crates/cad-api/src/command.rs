@@ -6,13 +6,15 @@
 
 use std::collections::BTreeMap;
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, de};
 
 use cad_ir::{
-    AngleUnit, BooleanOpKind, ComponentSourceSpec, DesignAssertionKind, DimInput, DirectFaceEditOp,
-    FastenerHoleStandard, FeatureBodyOp, HoleDepthSpec, HoleProfileSpec, IntInput, IrType, IrValue,
-    LengthUnit, LinearPatternAxisSpec, MateKindSpec, NodeId, Quantity, SketchConstraint2D,
-    SketchEntity2D, SketchPlaneSpec, SketchProfileLoop, SweepPathSpec,
+    AngleUnit, BooleanOpKind, ComponentSourceSpec, Curve3DDef, DatumFrameDef, DatumPlaneDef,
+    DesignAssertionKind, DimInput, DirectFaceEditOp, FastenerHoleStandard, FeatureBodyOp,
+    FlangeHoleSpec, HoleDepthSpec, HoleProfileSpec, IntInput, IrType, IrValue, LengthUnit,
+    LinearPatternAxisSpec, MateKindSpec, NodeId, Quantity, SheetMetalBendPosition,
+    SheetMetalBendSide, SheetMetalReliefSpec, SketchConstraint2D, SketchEntity2D, SketchPlaneSpec,
+    SketchProfileLoop, SweepPathSpec, TransformSpec,
 };
 
 use crate::error::SemanticApiError;
@@ -29,6 +31,106 @@ const fn default_true() -> bool {
     true
 }
 
+/// Structured engineering material payload accepted by [`DesignContract::material`],
+/// matching `schemas/design-contract.schema.json`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DesignContractMaterial {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub yield_strength_mpa: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub elastic_modulus_gpa: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub density_g_cm3: Option<f64>,
+}
+
+fn validate_positive_material_prop(value: Option<f64>, field: &str) -> Result<(), String> {
+    if let Some(num) = value
+        && (!num.is_finite() || num <= 0.0)
+    {
+        return Err(format!("material.{field} must be a finite number > 0"));
+    }
+    Ok(())
+}
+
+fn normalize_material_name(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("design contract material name cannot be empty".to_owned());
+    }
+    Ok(trimmed.to_owned())
+}
+
+fn deserialize_contract_material<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    struct MaterialVisitor;
+
+    impl<'de> de::Visitor<'de> for MaterialVisitor {
+        type Value = Option<String>;
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str("null, a non-empty material string, or a material object with `name`")
+        }
+
+        fn visit_none<E>(self) -> Result<Self::Value, E>
+        where
+            E: de::Error,
+        {
+            Ok(None)
+        }
+
+        fn visit_unit<E>(self) -> Result<Self::Value, E>
+        where
+            E: de::Error,
+        {
+            Ok(None)
+        }
+
+        fn visit_some<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+        where
+            D: Deserializer<'de>,
+        {
+            deserializer.deserialize_any(self)
+        }
+
+        fn visit_str<E>(self, value: &str) -> Result<Self::Value, E>
+        where
+            E: de::Error,
+        {
+            normalize_material_name(value)
+                .map(Some)
+                .map_err(de::Error::custom)
+        }
+
+        fn visit_string<E>(self, value: String) -> Result<Self::Value, E>
+        where
+            E: de::Error,
+        {
+            self.visit_str(&value)
+        }
+
+        fn visit_map<A>(self, map: A) -> Result<Self::Value, A::Error>
+        where
+            A: de::MapAccess<'de>,
+        {
+            let spec =
+                DesignContractMaterial::deserialize(de::value::MapAccessDeserializer::new(map))?;
+            let name = normalize_material_name(&spec.name).map_err(de::Error::custom)?;
+            validate_positive_material_prop(spec.yield_strength_mpa, "yield_strength_mpa")
+                .map_err(de::Error::custom)?;
+            validate_positive_material_prop(spec.elastic_modulus_gpa, "elastic_modulus_gpa")
+                .map_err(de::Error::custom)?;
+            validate_positive_material_prop(spec.density_g_cm3, "density_g_cm3")
+                .map_err(de::Error::custom)?;
+            Ok(Some(name))
+        }
+    }
+
+    deserializer.deserialize_any(MaterialVisitor)
+}
+
 /// Engineering contract stored on the document.
 ///
 /// `CanonicalGraph` has no document-level metadata map, so the compiler keeps
@@ -39,12 +141,26 @@ pub struct DesignContract {
     pub part_name: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub summary: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_contract_material"
+    )]
     pub material: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub manufacturing_method: Option<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub attributes: BTreeMap<String, String>,
+}
+
+impl DesignContract {
+    /// Returns the trimmed material designation/name if set and non-empty.
+    pub fn material_name(&self) -> Option<&str> {
+        self.material
+            .as_deref()
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+    }
 }
 
 /// Clearance fit passed to `cad-stdlib` for standard fastener holes.
@@ -86,6 +202,8 @@ pub enum PatternDefinition {
         spacing: DimInput,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         second_direction: Option<LinearPatternAxisSpec>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        frame: Option<NodeId>,
     },
     Polar {
         #[serde(default)]
@@ -94,14 +212,26 @@ pub enum PatternDefinition {
         axis_direction: [f64; 3],
         count: IntInput,
         total_angle: DimInput,
+        /// Optional placement radius in millimetres.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        radius: Option<f64>,
+        /// Optional start angle in degrees.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        start_angle: Option<f64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        frame: Option<NodeId>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        axis_point: Option<NodeId>,
     },
 }
 
-/// Sweep path: another sketch, or an explicit polyline in millimetres.
+/// Sweep path: another sketch, a 3D curve node, or an explicit polyline in millimetres.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "path", rename_all = "snake_case")]
 pub enum SweepPathInput {
     Sketch { node_id: NodeId },
+    #[serde(rename = "curve_3d")]
+    Curve3D { node_id: NodeId },
     Polyline { points_mm: Vec<[f64; 3]> },
 }
 
@@ -109,6 +239,9 @@ impl SweepPathInput {
     pub(crate) fn to_spec(&self) -> SweepPathSpec {
         match self {
             Self::Sketch { node_id } => SweepPathSpec::Sketch {
+                node_id: node_id.clone(),
+            },
+            Self::Curve3D { node_id } => SweepPathSpec::Curve3D {
                 node_id: node_id.clone(),
             },
             Self::Polyline { points_mm } => SweepPathSpec::Polyline {
@@ -292,6 +425,10 @@ pub struct RevolveSketch {
     pub operation: FeatureBodyOp,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target: Option<NodeId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub axis_frame: Option<NodeId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub axis_point: Option<NodeId>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -304,6 +441,10 @@ pub struct SweepProfile {
     pub path: SweepPathInput,
     #[serde(default)]
     pub keep_normal: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub twist_angle: Option<DimInput>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub end_scale: Option<f64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -420,7 +561,7 @@ pub struct BooleanSolids {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub node_id: Option<NodeId>,
     pub name: String,
-    // Aliases catch common LLM/schema guesses from TES-1-P1-C4 without
+    // Aliases catch common LLM/schema guesses from external callers without
     // loosening deny_unknown_fields for unrelated keys.
     #[serde(alias = "operation")]
     pub op: BooleanOpKind,
@@ -454,6 +595,10 @@ pub struct InsertComponent {
     pub rotation_deg: [f64; 3],
     #[serde(default)]
     pub grounded: bool,
+    #[serde(default)]
+    pub placeholder_envelope: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub placeholder_note: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -524,6 +669,140 @@ pub struct AddDesignAssertion {
     pub kind: DesignAssertionKind,
 }
 
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CreateSheetMetalBaseFlange {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node_id: Option<NodeId>,
+    pub name: String,
+    pub sketch: NodeId,
+    pub thickness: DimInput,
+    pub default_bend_radius: DimInput,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub k_factor: Option<f64>,
+    #[serde(default)]
+    pub relief: SheetMetalReliefSpec,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AddSheetMetalFlange {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node_id: Option<NodeId>,
+    pub name: String,
+    pub solid: NodeId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub edge_ref: Option<String>,
+    pub bend_line_start_mm: [f64; 3],
+    pub bend_line_end_mm: [f64; 3],
+    pub sheet_normal: [f64; 3],
+    pub outward_dir: [f64; 3],
+    #[serde(default)]
+    pub bend_side: SheetMetalBendSide,
+    #[serde(default)]
+    pub bend_position: SheetMetalBendPosition,
+    pub angle: DimInput,
+    pub flange_length: DimInput,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inner_radius: Option<DimInput>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub k_factor: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_offset: Option<DimInput>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub end_offset: Option<DimInput>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relief: Option<SheetMetalReliefSpec>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub holes: Vec<FlangeHoleSpec>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile_2d: Option<Vec<[f64; 2]>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AddSheetMetalCurl {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node_id: Option<NodeId>,
+    pub name: String,
+    pub solid: NodeId,
+    pub edge_start_mm: [f64; 3],
+    pub edge_end_mm: [f64; 3],
+    pub sheet_normal: [f64; 3],
+    pub outward_dir: [f64; 3],
+    #[serde(default)]
+    pub bend_side: SheetMetalBendSide,
+    pub inner_radius: DimInput,
+    pub sweep_angle: DimInput,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lead_in: Option<DimInput>,
+    #[serde(default)]
+    pub symmetric_u_crimp: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub k_factor: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relief: Option<SheetMetalReliefSpec>,
+}
+
+/// Create a datum point in world coordinates or relative to a parent frame.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CreateDatumPoint {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node_id: Option<NodeId>,
+    pub name: String,
+    pub position_mm: [f64; 3],
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_frame: Option<NodeId>,
+}
+
+/// Create a datum frame in world coordinates or relative to a parent frame.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CreateDatumFrame {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node_id: Option<NodeId>,
+    pub name: String,
+    pub definition: DatumFrameDef,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_frame: Option<NodeId>,
+}
+
+/// Create a datum plane in 3D space.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CreateDatumPlane {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node_id: Option<NodeId>,
+    pub name: String,
+    pub definition: DatumPlaneDef,
+}
+
+/// Create a parametric 3D curve in world coordinates or relative to a parent frame.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CreateCurve3D {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node_id: Option<NodeId>,
+    pub name: String,
+    pub definition: Curve3DDef,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_frame: Option<NodeId>,
+}
+
+/// Apply a rigid transform to a solid.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TransformSolid {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node_id: Option<NodeId>,
+    pub name: String,
+    pub solid: NodeId,
+    pub transform: TransformSpec,
+    #[serde(default)]
+    pub copy: bool,
+}
+
 /// One high-level CAD intent. A batch of these compiles into a single [`cad_ir::GraphPatch`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(
@@ -537,6 +816,12 @@ pub enum SemanticCommand {
     SetFeatureInput(SetFeatureInput),
     RemoveParameter(RemoveParameter),
     SetDesignContract(SetDesignContract),
+    CreateDatumPoint(CreateDatumPoint),
+    CreateDatumFrame(CreateDatumFrame),
+    CreateDatumPlane(CreateDatumPlane),
+    #[serde(rename = "create_curve_3d")]
+    CreateCurve3D(CreateCurve3D),
+    TransformSolid(TransformSolid),
     CreateSketch(CreateSketch),
     UpsertSketchEntities(UpsertSketchEntities),
     UpsertSketchConstraints(UpsertSketchConstraints),
@@ -563,6 +848,9 @@ pub enum SemanticCommand {
     ReorderFeature(ReorderFeature),
     TagTopology(TagTopologyCommand),
     AddDesignAssertion(AddDesignAssertion),
+    CreateSheetMetalBaseFlange(CreateSheetMetalBaseFlange),
+    AddSheetMetalFlange(AddSheetMetalFlange),
+    AddSheetMetalCurl(AddSheetMetalCurl),
 }
 
 impl SemanticCommand {
@@ -572,6 +860,11 @@ impl SemanticCommand {
             Self::SetFeatureInput(_) => "set_feature_input",
             Self::RemoveParameter(_) => "remove_parameter",
             Self::SetDesignContract(_) => "set_design_contract",
+            Self::CreateDatumPoint(_) => "create_datum_point",
+            Self::CreateDatumFrame(_) => "create_datum_frame",
+            Self::CreateDatumPlane(_) => "create_datum_plane",
+            Self::CreateCurve3D(_) => "create_curve_3d",
+            Self::TransformSolid(_) => "transform_solid",
             Self::CreateSketch(_) => "create_sketch",
             Self::UpsertSketchEntities(_) => "upsert_sketch_entities",
             Self::UpsertSketchConstraints(_) => "upsert_sketch_constraints",
@@ -598,6 +891,9 @@ impl SemanticCommand {
             Self::ReorderFeature(_) => "reorder_feature",
             Self::TagTopology(_) => "tag_topology",
             Self::AddDesignAssertion(_) => "add_design_assertion",
+            Self::CreateSheetMetalBaseFlange(_) => "create_sheet_metal_base_flange",
+            Self::AddSheetMetalFlange(_) => "add_sheet_metal_flange",
+            Self::AddSheetMetalCurl(_) => "add_sheet_metal_curl",
         }
     }
 }

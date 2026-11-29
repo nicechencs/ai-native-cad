@@ -2,33 +2,48 @@
 
 **English** | [简体中文](../zh/getting-started.md) | [Docs Index](../README.md)
 
-This guide covers cloning the repository, building `cad-cli`, optionally enabling the authoritative OpenCASCADE (OCCT) B-Rep kernel, launching the Web and Tauri desktop workbenches, and creating portable release bundles.
+This guide walks you through building `cad-cli`, optionally enabling the high-precision OpenCASCADE (`OCCT`) kernel, launching the web and desktop workbenches, and installing the Python SDK.
 
 ---
 
 ## 1. Prerequisites
 
-| Tool | Minimum Version | Purpose |
+| Tool | Minimum Version | What It Is Used For |
 | :--- | :--- | :--- |
-| **Rust Toolchain** | Rust 2024 Edition (`cargo` / `rustc`) | Builds all 26 Rust crates, `cad-cli`, and the Tauri desktop host |
-| **Node.js & pnpm** | Node.js `>= 22`, `pnpm >= 9` (do not use `npm`) | Builds and serves the React 19 Studio Workbench |
-| **Python** | Python `>= 3.12` | Runs the `aicad` Python SDK, built-in `cad-agent`, and codegen helpers |
-| **CMake + C++20 Compiler + OCCT 7.9+** (Optional) | CMake 3.24+, MSVC / Clang / GCC | Enables `--features occt-ffi` authoritative B-Rep, STEP/IGES/BREP exchange, and exact HLR |
+| **Rust Toolchain** | Rust 2024 Edition (`cargo` / `rustc`) | Builds the core crates, `cad-cli`, and the Tauri desktop backend |
+| **Node.js & pnpm** | Node.js `>= 22`, `pnpm >= 9` (do not use `npm`) | Builds and runs the React 19 Studio Workbench UI |
+| **Python** | Python `>= 3.12` | Runs the `aicad` Python SDK, built-in `cad-agent`, and helper scripts |
+| **CMake + C++20 + OCCT 7.9+** (Optional) | CMake 3.22+, MSVC / Clang / GCC | Enables exact B-Rep modeling, STEP/IGES exchange, and exact hidden-line drawings |
+
+### Unified Developer CLI (`pnpm cad` / `scripts/dev.py`)
+
+The repository root includes a zero-dependency cross-platform CLI entrypoint at `scripts/dev.py` (also exposed as `pnpm cad <subcommand>`, with `--dry-run` support on every command):
+
+```sh
+pnpm cad list                                  # List all subcommands and examples
+pnpm cad check                                 # Run workspace checks (cargo check + pnpm typecheck)
+pnpm cad build [--target all|rust|cli|ui|desktop] [--release]
+pnpm cad dev [--target web|web-hot|desktop]    # Launch the web or desktop workbench
+pnpm cad package [--cli-only] [--without-occt] [--dry-run]
+pnpm cad clean [--all] [--dry-run]             # Clean rebuildable caches and temporary outputs
+```
+
+If you prefer calling Python directly, replace `pnpm cad` with `python -X utf8 scripts/dev.py`.
 
 ---
 
-## 2. Track A: Zero-C++ Pure Rust Quick Start
+## 2. Track A: Quick Start (Pure Rust, No C++ Needed)
 
-You can build and run the compiler, runtime, container CLI, and mesh importers without installing CMake or OCCT (`AnalyticKernel` + `cad-mesh-io`):
+To try parametric modeling, CLI checks, and common mesh imports (`3MF` / `STL` / `OBJ` / `glTF`) right away, build the default workspace:
 
 ```sh
-# 1. Build the entire Rust workspace
+# 1. Build all Rust crates
 cargo build --workspace --locked
 
-# 2. Check a golden mounting plate (syntax, units, watertightness, bounding box)
+# 2. Check a sample mounting plate (syntax, units, watertightness, bounding box)
 cargo run -p cad-cli -- check examples/mvp-tier1-plates/01_mounting_plate.kcl --json
 
-# 3. Export STEP, SceneMesh JSON, 1:1 millimetre DXF, and 2D engineering drawing SVG
+# 3. Export STEP, SceneMesh JSON, 1:1 mm DXF, and 2D drawing SVG for an assembly
 cargo run -p cad-cli -- build examples/mvp-tier3-advanced/13_bearing_housing_assembly.kcl \
   --out-step tmp_out/bearing_asm.step \
   --out-mesh tmp_out/bearing_asm.mesh.json \
@@ -36,48 +51,54 @@ cargo run -p cad-cli -- build examples/mvp-tier3-advanced/13_bearing_housing_ass
   --out-drawing tmp_out/bearing_asm.drawing.svg \
   --json
 
-# 4. Export a single component from an assembly
+# 4. Export a single part from an assembly
 cargo run -p cad-cli -- build examples/mvp-tier3-advanced/13_bearing_housing_assembly.kcl \
   --component comp_0_HousingBase \
   --out-step tmp_out/housing_base.step \
   --json
 
-# 5. Inspect and compile external 3MF / STL mesh fixtures
+# 5. Inspect and build an external 3MF mesh fixture
 cargo run -p cad-cli -- inspect examples/mvp-tier4-import/assets/custom_rel.3mf --json
 cargo run -p cad-cli -- build examples/mvp-tier4-import/custom_rel.kcl \
   --workspace-root examples/mvp-tier4-import \
   --out-mesh tmp_out/custom_rel.mesh.json \
   --json
 
-# 6. Inspect a V2 .aicad example project and project it to .kcl 2.0
+# 6. Inspect an .aicad starter project and export its .kcl script view
 cargo run -p cad-cli -- project inspect examples/aicad-projects/01_mounting_plate.aicad --json
 cargo run -p cad-cli -- project emit-kcl examples/aicad-projects/01_mounting_plate.aicad
+
+# 7. Check OS/GPU/OCCT runtime, log storage, and privacy gate status
+cargo run -p cad-cli -- doctor --json
 ```
+
+> **Optional compile-time telemetry stripping**: `cad-cli` (`default = ["wgpu-renderer", "wgpu-compute", "telemetry"]`) and the desktop host include `cad-telemetry` by default (strictly opt-in and off unless enabled). To strip network/spool telemetry in `cad-cli` while preserving GPU rendering and compute, build with `--no-default-features --features wgpu-renderer,wgpu-compute` (passing `--no-default-features` alone strips all default features including `telemetry`; `doctor`, `export-summary`, and local logs remain functional in both cases).
 
 ---
 
-## 3. Track B: Authoritative OCCT B-Rep Kernel (`--features occt-ffi`)
+## 3. Track B: Enable the High-Precision OCCT Kernel (`--features occt-ffi`)
 
-Authoritative STEP AP242 / IGES / BREP import and export, exact fillet/chamfer/shell, exact B-Rep interference checks, and L4 STEP round-trip verification require building `cpp/occt-bridge` against OpenCASCADE 7.9+ shared libraries.
+Exact STEP AP242 / IGES / BREP import and export, complex fillets/chamfers/shells, exact B-Rep booleans, and L4 STEP round-trip checks require building `cpp/occt-bridge` against OpenCASCADE 7.9+ shared libraries.
 
-### Windows (PowerShell + Visual Studio Developer Environment + `micromamba`/`conda`)
+### Windows (PowerShell + Visual Studio Developer Environment + `micromamba` or `conda`)
 
 ```powershell
-# 1. Fetch prebuilt OCCT shared libraries (preview first, then download)
+# 1. Fetch prebuilt OCCT shared libraries (preview plan first, then download)
 ./scripts/fetch-occt-prebuilt.ps1 -DryRun
 ./scripts/fetch-occt-prebuilt.ps1
 
-# 2. Build the C++20 OCCT C-ABI bridge
+# 2. Build the C++ bridge (automatically copies OCCT runtime DLLs to output directories)
 cmake -S cpp/occt-bridge -B build/occt-bridge
 cmake --build build/occt-bridge --config Release
 
-# 3. Build native cad-cli into a dedicated target dir (keeps default pure-Rust target intact)
-$env:OCCT_BRIDGE_LIB_DIR = (Resolve-Path build/occt-bridge/Release).Path
-$env:PATH = "$env:OCCT_BRIDGE_LIB_DIR;$(Resolve-Path cpp/occt-prebuilt/Library/bin);$(Resolve-Path cpp/occt-prebuilt);$env:PATH"
+# Optional manual sync into a custom folder:
+# python scripts/sync-occt-runtime.py --dest <release_dir>
+
+# 3. Build native cad-cli into a separate target directory (auto-stages OCCT DLLs)
 cargo build -p cad-cli --features occt-ffi --target-dir target/occt-ffi --locked
 
-# 4. Run via the bootstrap launcher (configures DLL search path & diagnoses missing deps)
-./scripts/run-cad-cli-occt.ps1 -- doctor-agent --json
+# 4. Verify setup and inspect a STEP file
+./target/occt-ffi/debug/cad-cli.exe doctor-agent --json
 ./scripts/run-cad-cli-occt.ps1 -- inspect examples/mvp-tier4-import/assets/nema17_mm.step --json
 ```
 
@@ -89,20 +110,19 @@ cargo build -p cad-cli --features occt-ffi --target-dir target/occt-ffi --locked
 cmake -S cpp/occt-bridge -B build/occt-bridge -DCMAKE_BUILD_TYPE=Release
 cmake --build build/occt-bridge --parallel
 
-export OCCT_BRIDGE_LIB_DIR="$PWD/build/occt-bridge"
 cargo build -p cad-cli --features occt-ffi --target-dir target/occt-ffi --locked
 
-./scripts/run-cad-cli-occt.sh -- doctor-agent --json
-./scripts/run-cad-cli-occt.sh -- inspect examples/mvp-tier4-import/assets/nema17_mm.step --json
+./target/occt-ffi/debug/cad-cli doctor-agent --json
+./scripts/run-cad-cli-occt.sh inspect examples/mvp-tier4-import/assets/nema17_mm.step --json
 ```
 
-> **Troubleshooting**: On Windows, exit code `-1073741515` (`0xC0000135`) means `occt_bridge.dll` or a transitive OCCT runtime DLL (including prefix-root DLLs such as `zlib.dll` under `cpp/occt-prebuilt/`) is missing from `PATH`. Always launch through `./scripts/run-cad-cli-occt.ps1` / `.sh`.
+> **Troubleshooting missing libraries**: With `--features occt-ffi`, the build script automatically locates and stages required OCCT runtime libraries into the active Cargo output directory while keeping OCCT dynamically linked (LGPL-2.1). You can override paths via `OCCT_BRIDGE_LIB_DIR` or `OCCT_RUNTIME_BIN_DIR` (or disable auto-steps with `AICAD_STAGE_OCCT_RUNTIME=0` / `AICAD_AUTO_BUILD_OCCT_BRIDGE=0`). If running directly on Windows fails with `0xC0000135`, launch via `./scripts/run-cad-cli-occt.ps1` to diagnose missing DLLs.
 
 ---
 
-## 4. Launch the Studio Workbench (Web & Tauri Desktop)
+## 4. Launch the Studio Workbench (Web & Desktop)
 
-### Web Workbench (Connected to Local `cad-cli`)
+### Web Workbench (Connected to Local Compiler)
 
 ```sh
 pnpm install
@@ -111,15 +131,17 @@ pnpm build
 pnpm dev:server
 ```
 
-Open `http://127.0.0.1:5173`. To back the web server with the OCCT-enabled CLI, set `CAD_CLI_BIN` to `target/occt-ffi/debug/cad-cli(.exe)` with OCCT shared libraries on the loader path.
+Open `http://127.0.0.1:5173/` to use the built React Studio UI (open `/legacy` for the legacy page; if `pnpm build` has not been run yet, `/` also shows the legacy page).
 
-Hot-reload frontend development (two terminals):
+To use the OCCT-enabled CLI in the web workbench, set `CAD_CLI_BIN` to `target/occt-ffi/debug/cad-cli(.exe)` and make sure OCCT shared libraries are on your loader path.
+
+For frontend hot-reload development, use two terminals:
 
 ```powershell
-# PowerShell Terminal 1: API server
+# PowerShell Terminal 1: compiler API server
 $env:PORT = '4173'; pnpm dev:server
 
-# PowerShell Terminal 2: Vite frontend with /api proxy
+# PowerShell Terminal 2: Vite dev server with /api proxy
 $env:CAD_STUDIO_API_PROXY = 'http://127.0.0.1:4173'; pnpm dev
 ```
 
@@ -129,38 +151,28 @@ PORT=4173 pnpm dev:server
 CAD_STUDIO_API_PROXY=http://127.0.0.1:4173 pnpm dev
 ```
 
-### Tauri v2 Desktop Workbench
+### Tauri Desktop Workbench
 
-The desktop app links `cad-runtime` in-process over native IPC (including STEP/3MF/DXF/SVG exports and the Live-Attach IPC host) without running the Node server:
+The desktop app runs the Rust engine in-process (including STEP / 3MF / DXF / SVG exports and Live-Attach AI support) and does not need a Node server.
+
+- **Windows x64 one-click build (with OCCT)**: Double-click `build.cmd` in the repository root. It builds the desktop app and `cad-cli.exe` with native OCCT and places binaries, DLLs, and a portable ZIP under `dist/build/`. If prebuilt OCCT is missing, it fetches it using `micromamba` or `conda` on `PATH`; missing build tools stop the build instead of falling back to pure Rust.
+- **Pure-Rust desktop build** or **portable archive script**:
 
 ```sh
-# Build pure-Rust desktop binary
+# Build pure-Rust desktop app
 pnpm build:desktop
 
-# Or create a portable release bundle (includes OCCT by default; pass -WithoutOcct / --without-occt for pure Rust)
+# (Optional) Bundle a standalone Python 3.12 runtime so the built-in AI assistant needs no system Python
+python scripts/fetch-python-standalone.py
+
+# Preview or build a portable archive (includes OCCT by default; auto-bundles standalone Python if staged)
 ./scripts/package-release.ps1 -DryRun
 ./scripts/package-release.ps1 -WithoutOcct
 ```
 
-On Linux and macOS, use `./scripts/package-release.sh` (`--dry-run`, `--cli-only`, `--without-occt`).
+On Linux and macOS, use `./scripts/package-release.sh` (`--dry-run`, `--cli-only`, `--without-occt`, `--with-python`, `--without-python`).
 
-### Automated GitHub Actions Releases, Formal Installers & Signed Auto-Updates (Windows / Linux / macOS)
-
-The repository includes `.github/workflows/release.yml` (**Release Installers & Portable Bundles**), which produces both **formal auto-updating installers** and **portable archives** (bundling the Tauri desktop app, `cad-cli`, authoritative OCCT 7.9+ shared libraries, `services/cad-agent`, and `SHA256SUMS.txt`):
-- **Formal Installers (Tauri v2 Signed Auto-Updates)**:
-  - Windows x64: NSIS installer (`*-setup.exe` + `.sig`)
-  - macOS arm64: `.dmg` disk image + `.app.tar.gz` updater archive (+ `.sig`)
-  - Linux x64: `.AppImage` (+ `.sig`)
-  - Inside the desktop workbench, open **File › Preferences › Software Version & Auto-Update** to check and install signed updates from GitHub Releases (`latest.json`). Minisign cryptographic verification is enforced before installation, and upgrades atomically update the workbench, `cad-cli`, OCCT shared libraries, and `services/cad-agent`.
-- **Portable Archives**: Windows x64 (`.zip`), Linux x64 (`.tar.gz`), and macOS arm64 (`.tar.gz`) for unpack-and-run usage.
-- **Tag-driven Releases**: Pushing a `v*` tag (for example `git tag v0.2.0 && git push origin v0.2.0`) builds all three platforms, smoke-verifies each packaged `cad-cli` in an isolated library path, and publishes a GitHub Release with `latest.json` and `SHA256SUMS.txt`.
-- **Maintainer One-Time Signing Setup**:
-  1. Generate a Tauri minisign keypair: `pnpm dlx @tauri-apps/cli@^2 signer generate -w ~/.tauri/ai-native-cad.key`
-  2. Add these Repository Secrets under **Settings › Secrets and variables › Actions**:
-     - `TAURI_SIGNING_PRIVATE_KEY`: full contents of `~/.tauri/ai-native-cad.key`
-     - `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`: key password (optional if blank)
-     - `TAURI_SIGNING_PUBLIC_KEY`: full contents of `~/.tauri/ai-native-cad.key.pub`
-  3. Push the next `v*` tag to emit signed installers, `.sig` files, and `latest.json` (when secrets are absent, unsigned installers and portable bundles still build cleanly).
+> **Offline & Privacy Environment Fuses**: Both the Desktop app and `dev-server.mjs` respect `AICAD_OFFLINE=1` (forces `airgapped` mode), `AICAD_TELEMETRY=0`, and `DO_NOT_TRACK=1`, and store logs and telemetry state under per-user app data directories (overridable via `AICAD_LOG_DIR` and `AICAD_TELEMETRY_DIR`). See [Studio Workbench Guide](workbench-guide.md#6-privacy-diagnostics--offline-run-modes).
 
 ---
 
@@ -170,10 +182,21 @@ The repository includes `.github/workflows/release.yml` (**Release Installers & 
 # Install the official Python SDK (aicad)
 python -m pip install -e packages/python-sdk
 
-# Run the three end-to-end SDK scripts (requires a built cad-cli)
+# Run the three end-to-end scripts (requires a built cad-cli)
 python -X utf8 examples/developer-platform/01_inspect_and_measure.py
 python -X utf8 examples/developer-platform/02_parametric_commit_and_verify.py
 python -X utf8 examples/developer-platform/03_branch_preview_and_promote.py
 ```
 
-Continue with the [Studio Workbench Guide](workbench-guide.md) and the [AI Ecosystem, MCP & Python SDK Guide](agent-and-mcp-guide.md).
+`cad-agent` uses `aicad` for profile verification. For local agent development, install both packages in editable mode from the repository root:
+
+```sh
+python -m pip install -e packages/python-sdk -e services/cad-agent
+```
+
+---
+
+## Next Steps
+
+- Learn the UI and shortcuts: [Studio Workbench Guide](workbench-guide.md)
+- Connect external AI agents or script with Python: [AI Ecosystem, MCP & Python SDK Guide](agent-and-mcp-guide.md)

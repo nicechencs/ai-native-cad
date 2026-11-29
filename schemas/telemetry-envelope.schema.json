@@ -1,0 +1,273 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://ai-native-cad.dev/schemas/telemetry-envelope.schema.json",
+  "title": "Telemetry Envelope and Plaintext Usage Summary",
+  "description": "Anonymous telemetry rollup envelope and plaintext usage-summary contract. Structurally excludes prompts, file paths, model IP, raw command args, and per-op timestamps.",
+  "oneOf": [
+    { "$ref": "#/$defs/telemetry_rollup_envelope" },
+    { "$ref": "#/$defs/usage_summary_document" }
+  ],
+  "$defs": {
+    "safe_id": {
+      "type": "string",
+      "pattern": "^[0-9A-Za-z_-]{8,64}$"
+    },
+    "safe_token": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_.-]{1,64}$"
+    },
+    "app_version": {
+      "type": "string",
+      "pattern": "^[0-9A-Za-z_.+-]{1,32}$"
+    },
+    "run_mode": {
+      "type": "string",
+      "enum": ["online", "intranet-relay", "airgapped"]
+    },
+    "counter_map": {
+      "type": "object",
+      "propertyNames": {
+        "type": "string",
+        "pattern": "^[A-Za-z0-9_.-]{1,64}$"
+      },
+      "additionalProperties": {
+        "type": "integer",
+        "minimum": 0
+      }
+    },
+    "safe_id_array": {
+      "type": "array",
+      "maxItems": 64,
+      "items": {
+        "$ref": "#/$defs/safe_token"
+      }
+    },
+    "otlp_scope": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["service_name", "service_version"],
+      "properties": {
+        "service_name": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_.-]{1,64}$"
+        },
+        "service_version": {
+          "$ref": "#/$defs/app_version"
+        },
+        "instrumentation_scope": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_.-]{1,64}$"
+        }
+      }
+    },
+    "active_rhythm": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["active_buckets", "idle_buckets", "edit_burst_count"],
+      "properties": {
+        "active_buckets": { "type": "integer", "minimum": 0 },
+        "idle_buckets": { "type": "integer", "minimum": 0 },
+        "edit_burst_count": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "command_habits": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "counts_by_id",
+        "source_counts",
+        "disabled_hits",
+        "undo_within_30s_count"
+      ],
+      "properties": {
+        "counts_by_id": { "$ref": "#/$defs/counter_map" },
+        "source_counts": { "$ref": "#/$defs/counter_map" },
+        "disabled_hits": { "type": "integer", "minimum": 0 },
+        "undo_within_30s_count": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "preferences_snapshot": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "mouse_preset": { "$ref": "#/$defs/safe_token" },
+        "selection_rule": { "$ref": "#/$defs/safe_token" },
+        "layout_preset": { "$ref": "#/$defs/safe_token" },
+        "theme": { "$ref": "#/$defs/safe_token" },
+        "custom_shortcut_commands": { "$ref": "#/$defs/safe_id_array" },
+        "radial_menu_commands": { "$ref": "#/$defs/safe_id_array" }
+      }
+    },
+    "ai_mcp_habits": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "generate_count",
+        "edit_count",
+        "point_select_count",
+        "preview_accept_count",
+        "preview_discard_count",
+        "repair_rounds_histogram",
+        "tri_verdict_counts",
+        "mcp_tool_counts"
+      ],
+      "properties": {
+        "generate_count": { "type": "integer", "minimum": 0 },
+        "edit_count": { "type": "integer", "minimum": 0 },
+        "point_select_count": { "type": "integer", "minimum": 0 },
+        "preview_accept_count": { "type": "integer", "minimum": 0 },
+        "preview_discard_count": { "type": "integer", "minimum": 0 },
+        "repair_rounds_histogram": { "$ref": "#/$defs/counter_map" },
+        "tri_verdict_counts": { "$ref": "#/$defs/counter_map" },
+        "mcp_tool_counts": { "$ref": "#/$defs/counter_map" }
+      }
+    },
+    "interop_habits": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "import_counts_by_format",
+        "export_counts_by_format",
+        "duration_buckets",
+        "cancel_counts"
+      ],
+      "properties": {
+        "import_counts_by_format": { "$ref": "#/$defs/counter_map" },
+        "export_counts_by_format": { "$ref": "#/$defs/counter_map" },
+        "duration_buckets": { "$ref": "#/$defs/counter_map" },
+        "cancel_counts": { "$ref": "#/$defs/counter_map" }
+      }
+    },
+    "session_rollup": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "session_duration_bucket",
+        "active_rhythm",
+        "commands",
+        "ai_mcp_habits",
+        "interop"
+      ],
+      "properties": {
+        "session_duration_bucket": {
+          "type": "string",
+          "enum": ["<1m", "1-5m", "5-15m", "15-60m", ">60m"]
+        },
+        "active_rhythm": { "$ref": "#/$defs/active_rhythm" },
+        "commands": { "$ref": "#/$defs/command_habits" },
+        "preferences_snapshot": { "$ref": "#/$defs/preferences_snapshot" },
+        "ai_mcp_habits": { "$ref": "#/$defs/ai_mcp_habits" },
+        "interop": { "$ref": "#/$defs/interop_habits" }
+      }
+    },
+    "environment_info": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "os",
+        "arch",
+        "cpu_cores_bucket",
+        "gpu_backend",
+        "occt_available",
+        "gpu_fallback_count",
+        "model_scale_bucket"
+      ],
+      "properties": {
+        "os": {
+          "type": "string",
+          "enum": ["windows", "macos", "linux", "other"]
+        },
+        "arch": {
+          "type": "string",
+          "enum": ["x86_64", "aarch64", "other"]
+        },
+        "cpu_cores_bucket": {
+          "type": "string",
+          "enum": ["1-2", "3-4", "5-8", "9-16", "17+"]
+        },
+        "gpu_backend": {
+          "type": "string",
+          "enum": ["vulkan", "dx12", "metal", "gl", "webgpu", "cpu", "unknown"]
+        },
+        "occt_available": { "type": "boolean" },
+        "gpu_fallback_count": { "type": "integer", "minimum": 0 },
+        "model_scale_bucket": {
+          "type": "string",
+          "enum": ["empty", "small", "medium", "large", "xlarge"]
+        }
+      }
+    },
+    "diagnostic_counts": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "error_events",
+        "warn_events",
+        "crash_summaries",
+        "dropped_log_events"
+      ],
+      "properties": {
+        "error_events": { "type": "integer", "minimum": 0 },
+        "warn_events": { "type": "integer", "minimum": 0 },
+        "crash_summaries": { "type": "integer", "minimum": 0 },
+        "dropped_log_events": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "telemetry_rollup_envelope": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schema_version",
+        "envelope_kind",
+        "install_id",
+        "run_mode",
+        "app_version",
+        "session_rollup",
+        "environment",
+        "counts"
+      ],
+      "properties": {
+        "schema_version": { "type": "integer", "const": 1 },
+        "envelope_kind": { "type": "string", "const": "telemetry_rollup" },
+        "install_id": { "$ref": "#/$defs/safe_id" },
+        "run_mode": { "$ref": "#/$defs/run_mode" },
+        "app_version": { "$ref": "#/$defs/app_version" },
+        "otlp_scope": { "$ref": "#/$defs/otlp_scope" },
+        "session_rollup": { "$ref": "#/$defs/session_rollup" },
+        "environment": { "$ref": "#/$defs/environment_info" },
+        "counts": { "$ref": "#/$defs/diagnostic_counts" }
+      }
+    },
+    "usage_summary_document": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schema_version",
+        "envelope_kind",
+        "install_id",
+        "run_mode",
+        "app_version",
+        "sessions_total",
+        "commands",
+        "ai_mcp_habits",
+        "interop",
+        "environment"
+      ],
+      "properties": {
+        "schema_version": { "type": "integer", "const": 1 },
+        "envelope_kind": { "type": "string", "const": "usage_summary" },
+        "install_id": { "$ref": "#/$defs/safe_id" },
+        "run_mode": { "$ref": "#/$defs/run_mode" },
+        "app_version": { "$ref": "#/$defs/app_version" },
+        "sessions_total": { "type": "integer", "minimum": 0 },
+        "active_rhythm": { "$ref": "#/$defs/active_rhythm" },
+        "commands": { "$ref": "#/$defs/command_habits" },
+        "preferences_snapshot": { "$ref": "#/$defs/preferences_snapshot" },
+        "ai_mcp_habits": { "$ref": "#/$defs/ai_mcp_habits" },
+        "interop": { "$ref": "#/$defs/interop_habits" },
+        "environment": { "$ref": "#/$defs/environment_info" },
+        "counts": { "$ref": "#/$defs/diagnostic_counts" }
+      }
+    }
+  }
+}

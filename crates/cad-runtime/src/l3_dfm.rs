@@ -5,18 +5,21 @@
 //! FEA solver, emitting deterministic `VerificationCheck` entries with
 //! structured machine-readable repair hints.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use cad_api::{CanonicalGraph, DesignContract, NodeId, inspect_document_summary};
 use cad_gpu_compute::{
-    DfmAnalysisRequest, DfmConfig, DfmGateSummary, DfmRepairHint, DfmRepairKind, KeepOutZone,
-    TriRef, run_dfm_gate,
+    Aabb3, DfmAnalysisRequest, DfmConfig, DfmGateSummary, DfmRepairHint, DfmRepairKind,
+    GpuComputeBackend, KeepOutShape, KeepOutZone, TriRef, broadphase_candidate_pairs_with_margin,
+    run_dfm_gate,
 };
 use cad_ir::{
-    DesignAssertionKind, DimInput, FeatureSpec, IrValue, TriVerdict, VerificationCheck,
-    VerificationLayer, resolve_formula_values,
+    DesignAssertionKind, DimInput, FeatureSpec, IrValue, KernelIdentity, TriVerdict,
+    VerificationCheck, VerificationLayer, resolve_formula_values,
 };
-use cad_kernel_occt::SolidShape;
+use cad_kernel_occt::{
+    ExactDistanceExtrema, GeometryKernel, KernelPayload, OcctImportOptions, SolidShape,
+};
 use serde_json::{Value, json};
 
 const DEFAULT_MIN_WALL_MM: f64 = 0.05;
@@ -32,6 +35,24 @@ struct ContractDfmRequirements {
     keep_out_parse_error: Option<String>,
     min_clearance_mm: Option<f64>,
     manufacturing_method: Option<String>,
+    dfm_parse_errors: Vec<(String, String)>,
+    unverified_dfm_subkeys: Vec<String>,
+    has_dfm_constraints_attr: bool,
+}
+
+pub(crate) struct L3ChecksOutput {
+    pub(crate) checks: Vec<VerificationCheck>,
+    pub(crate) verified_attrs: BTreeSet<String>,
+    pub(crate) unverified_subkeys: Vec<String>,
+}
+
+impl ContractDfmRequirements {
+    fn uses_two_mold_halves(&self) -> bool {
+        self.manufacturing_method.as_deref().is_some_and(|method| {
+            let method = method.to_ascii_uppercase();
+            method.contains("MOLD") || method.contains("CAST")
+        })
+    }
 }
 
 /// Evaluates all L3 manufacturability, Keep-Out, multi-body interference, and
@@ -40,11 +61,15 @@ pub(crate) fn evaluate_l3_checks(
     graph: &CanonicalGraph,
     terminal_solids: &[(&NodeId, &SolidShape)],
     fea_blob_declared: bool,
-) -> Vec<VerificationCheck> {
+    kernel: &dyn GeometryKernel,
+    kernel_identity: &KernelIdentity,
+) -> L3ChecksOutput {
     let summary = inspect_document_summary(graph);
     let design_contract = summary.design_contract.as_ref();
     let req = extract_requirements(graph, design_contract);
     let mut checks = Vec::new();
+    let mut verified_attrs = BTreeSet::new();
+    let unverified_subkeys = req.unverified_dfm_subkeys.clone();
 
     if terminal_solids.is_empty() {
         if let Some(fea_check) =
@@ -61,7 +86,32 @@ pub(crate) fn evaluate_l3_checks(
             )
             .with_evidence("min_wall_mm", req.min_wall_thickness_mm),
         );
-        return checks;
+        if let Some(ref parse_err) = req.keep_out_parse_error {
+            checks.push(
+                VerificationCheck::new(
+                    "L3_KEEPOUT",
+                    VerificationLayer::L3ManufacturabilityPhysics,
+                    TriVerdict::Unknown,
+                    format!("declared keep_out_zones could not be parsed: {parse_err}"),
+                )
+                .with_evidence("parse_error", parse_err.clone()),
+            );
+        } else if !req.keep_out_zones.is_empty() {
+            checks.push(
+                VerificationCheck::new(
+                    "L3_KEEPOUT",
+                    VerificationLayer::L3ManufacturabilityPhysics,
+                    TriVerdict::Unknown,
+                    "no evaluated solid for L3 Keep-Out check",
+                )
+                .with_evidence("checked_zone_count", req.keep_out_zones.len() as u64),
+            );
+        }
+        return L3ChecksOutput {
+            checks,
+            verified_attrs,
+            unverified_subkeys,
+        };
     }
 
     let (triangles, face_labels, instance_labels) = build_triangle_scene(terminal_solids);
@@ -80,12 +130,64 @@ pub(crate) fn evaluate_l3_checks(
             )
             .with_evidence("min_wall_mm", req.min_wall_thickness_mm),
         );
-        return checks;
+        if let Some(ref parse_err) = req.keep_out_parse_error {
+            checks.push(
+                VerificationCheck::new(
+                    "L3_KEEPOUT",
+                    VerificationLayer::L3ManufacturabilityPhysics,
+                    TriVerdict::Unknown,
+                    format!("declared keep_out_zones could not be parsed: {parse_err}"),
+                )
+                .with_evidence("parse_error", parse_err.clone()),
+            );
+        } else if !req.keep_out_zones.is_empty() {
+            checks.push(
+                VerificationCheck::new(
+                    "L3_KEEPOUT",
+                    VerificationLayer::L3ManufacturabilityPhysics,
+                    TriVerdict::Unknown,
+                    "evaluated solids have no non-degenerate triangles for L3 Keep-Out check",
+                )
+                .with_evidence("checked_zone_count", req.keep_out_zones.len() as u64),
+            );
+        }
+        if terminal_solids.len() >= 2 || req.min_clearance_mm.is_some() {
+            checks.push(build_interference_check(
+                terminal_solids,
+                None,
+                req.min_clearance_mm.unwrap_or(0.0),
+                kernel,
+                kernel_identity,
+            ));
+        }
+        return L3ChecksOutput {
+            checks,
+            verified_attrs,
+            unverified_subkeys,
+        };
     }
 
     if let Some(fea_check) =
         crate::l3_fea::evaluate_design_contract_fea(design_contract, &triangles, fea_blob_declared)
     {
+        if fea_check.status != TriVerdict::Unknown {
+            for key in [
+                "fea_config",
+                "structural_fea",
+                "min_safety_factor",
+                "max_allowable_von_mises_mpa",
+                "allowable_stress_mpa",
+                "fea_max_voxels_per_axis",
+                "max_voxels_per_axis",
+                "constraints",
+                "fixed_supports",
+                "boundary_conditions",
+                "loads",
+                "fea_required",
+            ] {
+                verified_attrs.insert(key.to_owned());
+            }
+        }
         checks.push(fea_check);
     }
 
@@ -106,8 +208,42 @@ pub(crate) fn evaluate_l3_checks(
         request.check_multi_body_interference = terminal_solids.len() >= 2;
     }
 
-    let summary = run_dfm_gate(&request);
-    checks.push(build_dfm_check(&summary, &req));
+    let summary = if req.uses_two_mold_halves() {
+        GpuComputeBackend::shared_auto().evaluate_rolling_sphere_dfm_gate(&request)
+    } else {
+        run_dfm_gate(&request)
+    };
+    let dfm_check = build_dfm_check(&summary, &req);
+    let dfm_decisive = dfm_check.status != TriVerdict::Unknown;
+    if dfm_decisive {
+        let has_err = |k: &str| req.dfm_parse_errors.iter().any(|(err_k, _)| err_k == k);
+        for key in [
+            "min_wall_thickness_mm",
+            "min_wall_mm",
+            "min_draft_angle_deg",
+            "pull_dir",
+            "accessible_axes",
+            "tool_axes",
+        ] {
+            if !has_err(key) {
+                verified_attrs.insert(key.to_owned());
+            }
+        }
+        if req.has_dfm_constraints_attr
+            && req.unverified_dfm_subkeys.is_empty()
+            && !has_err("dfm_constraints")
+            && !has_err("min_wall_thickness_mm")
+            && !has_err("min_wall_mm")
+            && !has_err("min_draft_angle_deg")
+            && !has_err("pull_dir")
+            && !has_err("accessible_axes")
+            && !has_err("tool_axes")
+            && !has_err("min_clearance_mm")
+        {
+            verified_attrs.insert("dfm_constraints".to_owned());
+        }
+    }
+    checks.push(dfm_check);
 
     if let Some(ref parse_err) = req.keep_out_parse_error {
         checks.push(
@@ -120,18 +256,39 @@ pub(crate) fn evaluate_l3_checks(
             .with_evidence("parse_error", parse_err.clone()),
         );
     } else if !req.keep_out_zones.is_empty() {
-        checks.push(build_keepout_check(&summary, req.keep_out_zones.len()));
+        let keepout_check = build_keepout_check(&summary, req.keep_out_zones.len());
+        if keepout_check.status != TriVerdict::Unknown {
+            verified_attrs.insert("keep_out_zones".to_owned());
+        }
+        checks.push(keepout_check);
+    } else if design_contract.is_some_and(|c| c.attributes.contains_key("keep_out_zones")) {
+        verified_attrs.insert("keep_out_zones".to_owned());
     }
 
     if terminal_solids.len() >= 2 || req.min_clearance_mm.is_some() {
-        checks.push(build_interference_check(
-            &summary,
-            terminal_solids.len(),
+        let interference_check = build_interference_check(
+            terminal_solids,
+            Some((&summary, &request.triangles)),
             req.min_clearance_mm.unwrap_or(0.0),
-        ));
+            kernel,
+            kernel_identity,
+        );
+        if interference_check.status != TriVerdict::Unknown
+            && !req
+                .dfm_parse_errors
+                .iter()
+                .any(|(err_k, _)| err_k == "min_clearance_mm")
+        {
+            verified_attrs.insert("min_clearance_mm".to_owned());
+        }
+        checks.push(interference_check);
     }
 
-    checks
+    L3ChecksOutput {
+        checks,
+        verified_attrs,
+        unverified_subkeys,
+    }
 }
 
 /// Evaluates an explicit `L2_MIN_WALL` assertion using the ROI-rebased ray-beam
@@ -196,10 +353,12 @@ pub(crate) fn evaluate_min_wall_check(
     }
 }
 
-fn build_dfm_check(
-    summary: &DfmGateSummary,
-    req: &ContractDfmRequirements,
-) -> VerificationCheck {
+fn build_dfm_check(summary: &DfmGateSummary, req: &ContractDfmRequirements) -> VerificationCheck {
+    let analysis = if req.uses_two_mold_halves() {
+        "two-half mold DFM"
+    } else {
+        "ray-beam DFM"
+    };
     let dfm_hints: Vec<&DfmRepairHint> = summary
         .repair_hints
         .iter()
@@ -216,7 +375,7 @@ fn build_dfm_check(
     let (status, message) = if summary.face_count == 0 {
         (
             TriVerdict::Unknown,
-            "ray-beam DFM had no non-degenerate faces to evaluate".to_owned(),
+            format!("{analysis} had no non-degenerate faces to evaluate"),
         )
     } else if !summary.dfm_report.is_clear() {
         let mut reasons = Vec::new();
@@ -236,6 +395,12 @@ fn build_dfm_check(
                 summary.draft_violation_face_count, req.min_draft_angle_deg
             ));
         }
+        if summary.dfm_report.undercut_count > 0 {
+            reasons.push(format!(
+                "{} undercut sample(s)",
+                summary.dfm_report.undercut_count
+            ));
+        }
         if summary.inaccessible_face_count > 0 {
             reasons.push(format!(
                 "{} tool-accessibility violation(s)",
@@ -244,13 +409,26 @@ fn build_dfm_check(
         }
         (
             TriVerdict::Fail,
-            format!("ray-beam DFM failed: {}", reasons.join("; ")),
+            format!("{analysis} failed: {}", reasons.join("; ")),
+        )
+    } else if !req.dfm_parse_errors.is_empty() {
+        let details: Vec<String> = req
+            .dfm_parse_errors
+            .iter()
+            .map(|(k, v)| format!("{k}: {v}"))
+            .collect();
+        (
+            TriVerdict::Unknown,
+            format!(
+                "{analysis} cannot pass due to invalid DFM constraint attribute(s): {}",
+                details.join("; ")
+            ),
         )
     } else {
         (
             TriVerdict::Pass,
             format!(
-                "ray-beam DFM passed across {} face(s) at min_wall={:.4} mm (backend={})",
+                "{analysis} passed across {} face(s) at min_wall={:.4} mm (backend={})",
                 summary.face_count, req.min_wall_thickness_mm, summary.backend
             ),
         )
@@ -275,8 +453,12 @@ fn build_dfm_check(
     .with_evidence(
         "inaccessible_face_count",
         summary.inaccessible_face_count as u64,
-    );
+    )
+    .with_evidence("undercut_count", summary.dfm_report.undercut_count as u64);
 
+    if let Some(thickness) = summary.dfm_report.rolling_sphere_min_thickness_mm {
+        check = check.with_evidence("rolling_sphere_min_thickness_mm", thickness);
+    }
     if let Some(min_wall) = summary.min_measured_wall_mm {
         check = check.with_evidence("min_measured_wall_mm", min_wall);
     }
@@ -288,6 +470,9 @@ fn build_dfm_check(
     }
     if !dfm_hints.is_empty() {
         check = check.with_evidence("repair_hints", json!(dfm_hints));
+    }
+    if !req.dfm_parse_errors.is_empty() {
+        check = check.with_evidence("parse_errors", json!(req.dfm_parse_errors));
     }
     check
 }
@@ -306,6 +491,7 @@ fn build_keepout_check(summary: &DfmGateSummary, checked_zone_count: usize) -> V
             TriVerdict::Pass,
             format!("all {checked_zone_count} keep-out zone(s) are clear (exact full-triangle LBVH)"),
         )
+        .with_evidence("backend", summary.backend.clone())
         .with_evidence("checked_zone_count", checked_zone_count as u64)
         .with_evidence("violation_count", 0u64)
         .with_evidence("roi_origin_mm", json!(summary.roi_origin_mm))
@@ -326,6 +512,7 @@ fn build_keepout_check(summary: &DfmGateSummary, checked_zone_count: usize) -> V
                 zones.join(", ")
             ),
         )
+        .with_evidence("backend", summary.backend.clone())
         .with_evidence("checked_zone_count", checked_zone_count as u64)
         .with_evidence("violation_count", summary.keepout_violation_count as u64)
         .with_evidence("violations", json!(summary.keepout_report.violations))
@@ -334,50 +521,223 @@ fn build_keepout_check(summary: &DfmGateSummary, checked_zone_count: usize) -> V
 }
 
 fn build_interference_check(
-    summary: &DfmGateSummary,
-    instance_count: usize,
+    solids: &[(&NodeId, &SolidShape)],
+    mesh: Option<(&DfmGateSummary, &[TriRef])>,
     min_clearance_mm: f64,
+    kernel: &dyn GeometryKernel,
+    kernel_identity: &KernelIdentity,
 ) -> VerificationCheck {
-    let interference_hints: Vec<&DfmRepairHint> = summary
-        .repair_hints
+    let exact_supported = kernel.capabilities().exact_interference && kernel_identity.authoritative;
+    let native: BTreeSet<u32> = solids
         .iter()
-        .filter(|hint| hint.kind == DfmRepairKind::ResolveBodyInterference)
+        .enumerate()
+        .filter(|(_, (_, solid))| {
+            exact_supported && solid.exact_brep && matches!(solid.payload, KernelPayload::Occt(_))
+        })
+        .map(|(id, _)| id as u32)
         .collect();
-
-    if summary.interference_report.is_clear() {
-        VerificationCheck::new(
-            "L3_INTERFERENCE",
-            VerificationLayer::L3ManufacturabilityPhysics,
-            TriVerdict::Pass,
-            format!(
-                "multi-body LBVH interference clear across {instance_count} body(ies) (min_clearance={min_clearance_mm:.4} mm)"
-            ),
-        )
-        .with_evidence("instance_count", instance_count as u64)
-        .with_evidence("min_clearance_mm", min_clearance_mm)
-        .with_evidence("pair_count", 0u64)
-    } else {
-        let penetrating = summary
-            .interference_report
-            .pairs
+    let mesh_pairs = mesh.map_or(&[][..], |(summary, _)| {
+        summary.interference_report.pairs.as_slice()
+    });
+    let mut candidates = interference_candidates(
+        solids,
+        mesh.map_or(&[], |(_, triangles)| triangles),
+        &native,
+        kernel,
+        min_clearance_mm,
+    );
+    candidates.extend(
+        mesh_pairs
             .iter()
-            .filter(|pair| pair.penetrating)
-            .count();
-        VerificationCheck::new(
-            "L3_INTERFERENCE",
-            VerificationLayer::L3ManufacturabilityPhysics,
+            .map(|pair| (pair.instance_a, pair.instance_b)),
+    );
+    let candidate_count = candidates.len();
+    candidates.retain(|(a, b)| native.contains(a) && native.contains(b));
+    // Even when conservative bounds clear every pair, measure a native pair
+    // so that a Pass carries a B-Rep witness.
+    if candidates.is_empty() {
+        let mut ids = native.iter().copied();
+        if let (Some(a), Some(b)) = (ids.next(), ids.next()) {
+            candidates.insert((a, b));
+        }
+    }
+
+    let mut confirmed = BTreeSet::new();
+    let mut exact_pairs = Vec::new();
+    let mut repair_hints = Vec::new();
+    let mut witness: Option<(bool, ExactDistanceExtrema)> = None;
+    for &(a, b) in &candidates {
+        let (node_a, solid_a) = solids[a as usize];
+        let (node_b, solid_b) = solids[b as usize];
+        let Ok(Some(result)) = kernel.measure_exact_distance_extrema(solid_a, solid_b) else {
+            continue;
+        };
+        if !result.min_distance_mm.is_finite()
+            || result.min_distance_mm < 0.0
+            || !result.penetration_volume_mm3.is_finite()
+            || result.penetration_volume_mm3 < 0.0
+            || !result
+                .witness_a_mm
+                .into_iter()
+                .chain(result.witness_b_mm)
+                .all(f64::is_finite)
+        {
+            continue;
+        }
+        let failed = result.intersects || result.min_distance_mm < min_clearance_mm;
+        confirmed.insert((a, b));
+        exact_pairs.push(json!({
+            "instance_a": a, "instance_b": b, "node_a": node_a, "node_b": node_b,
+            "min_distance_mm": result.min_distance_mm, "intersects": result.intersects,
+            "witness_a_mm": result.witness_a_mm, "witness_b_mm": result.witness_b_mm,
+            "penetration_volume_mm3": result.penetration_volume_mm3, "exact_confirmed": true,
+        }));
+        if witness.is_none_or(|(was_failed, previous)| {
+            (failed && !was_failed)
+                || (failed == was_failed && result.min_distance_mm < previous.min_distance_mm)
+        }) {
+            witness = Some((failed, result));
+        }
+        if failed {
+            repair_hints.push(json!({
+                "kind": DfmRepairKind::ResolveBodyInterference,
+                "code": "DFM_BODY_INTERFERENCE",
+                "instance_id": a, "instance_a": a, "instance_b": b,
+                "node_a": node_a, "node_b": node_b,
+                "measured_value": result.min_distance_mm, "required_value": min_clearance_mm,
+                "unit": "mm", "recommended_direction": "increase_body_clearance",
+                "message": if result.intersects {
+                    "Separate or boolean-resolve intersecting bodies."
+                } else {
+                    "Increase separation to meet the required clearance."
+                },
+            }));
+        }
+    }
+
+    let exact_violations = repair_hints.len();
+    let mut mesh_violations = Vec::new();
+    if let Some((summary, _)) = mesh {
+        // The DFM gate emits one interference repair hint per face pair in report order.
+        let mesh_hints = summary
+            .repair_hints
+            .iter()
+            .filter(|hint| hint.kind == DfmRepairKind::ResolveBodyInterference);
+        for (pair, hint) in mesh_pairs.iter().zip(mesh_hints) {
+            if pair.penetrating && !confirmed.contains(&(pair.instance_a, pair.instance_b)) {
+                mesh_violations.push(pair);
+                repair_hints.push(json!(hint));
+            }
+        }
+    }
+    let exact_confirmed =
+        native.len() >= 2 && native.len() == solids.len() && confirmed.len() == candidates.len();
+    let (status, message) = if exact_violations > 0 || !mesh_violations.is_empty() {
+        (
             TriVerdict::Fail,
             format!(
-                "multi-body LBVH interference detected {} pair(s) ({penetrating} penetrating) below clearance {min_clearance_mm:.4} mm",
-                summary.interference_pair_count
+                "interference or insufficient clearance in {exact_violations} exact B-Rep pair(s), with LBVH mesh penetration in {} unconfirmed face pair(s)",
+                mesh_violations.len(),
             ),
         )
-        .with_evidence("instance_count", instance_count as u64)
-        .with_evidence("min_clearance_mm", min_clearance_mm)
-        .with_evidence("pair_count", summary.interference_pair_count as u64)
-        .with_evidence("pairs", json!(summary.interference_report.pairs))
-        .with_evidence("repair_hints", json!(interference_hints))
+    } else if exact_confirmed {
+        (
+            TriVerdict::Pass,
+            format!(
+                "exact B-Rep interference check passed at required clearance {min_clearance_mm:.4} mm",
+            ),
+        )
+    } else {
+        let message = if !exact_supported {
+            "analytic mesh broadphase only, no exact B-Rep confirmation"
+        } else {
+            "incomplete exact B-Rep confirmation: native operands or exact measurements are unavailable"
+        };
+        (TriVerdict::Unknown, message.to_owned())
+    };
+
+    let mut check = VerificationCheck::new(
+        "L3_INTERFERENCE",
+        VerificationLayer::L3ManufacturabilityPhysics,
+        status,
+        message,
+    )
+    .with_evidence("instance_count", solids.len() as u64)
+    .with_evidence("min_clearance_mm", min_clearance_mm)
+    .with_evidence("candidate_pair_count", candidate_count as u64)
+    .with_evidence(
+        "pair_count",
+        (exact_violations + mesh_violations.len()) as u64,
+    )
+    .with_evidence("exact_confirmed", exact_confirmed)
+    .with_evidence("repair_hints", json!(repair_hints));
+    if let Some((summary, _)) = mesh {
+        check = check.with_evidence("backend", summary.backend.clone());
     }
+    if !mesh_violations.is_empty() {
+        check = check.with_evidence("pairs", json!(mesh_violations));
+    }
+    if let Some((_, result)) = witness {
+        check = check
+            .with_evidence("min_distance_mm", result.min_distance_mm)
+            .with_evidence("intersects", result.intersects)
+            .with_evidence("witness_a_mm", json!(result.witness_a_mm))
+            .with_evidence("witness_b_mm", json!(result.witness_b_mm))
+            .with_evidence("penetration_volume_mm3", result.penetration_volume_mm3)
+            .with_evidence("exact_pairs", json!(exact_pairs));
+    }
+    check
+}
+
+fn interference_candidates(
+    solids: &[(&NodeId, &SolidShape)],
+    triangles: &[TriRef],
+    native: &BTreeSet<u32>,
+    kernel: &dyn GeometryKernel,
+    min_clearance_mm: f64,
+) -> BTreeSet<(u32, u32)> {
+    let mut bounds = BTreeMap::<u32, Aabb3>::new();
+    for tri in triangles {
+        let bbox = tri.aabb();
+        if bbox.min.into_iter().chain(bbox.max).all(f64::is_finite) {
+            let existing = bounds.entry(tri.instance_id).or_insert(bbox);
+            for axis in 0..3 {
+                existing.min[axis] = existing.min[axis].min(bbox.min[axis]);
+                existing.max[axis] = existing.max[axis].max(bbox.max[axis]);
+            }
+        }
+    }
+    let mut missing_native_bounds = Vec::new();
+    for &id in native {
+        let bbox = kernel.check_solid(solids[id as usize].1).bbox_mm;
+        if bbox.is_valid() {
+            // Native bounds cover curved surfaces even when tessellation is absent or coarse.
+            bounds.insert(
+                id,
+                Aabb3 {
+                    min: bbox.min,
+                    max: bbox.max,
+                },
+            );
+        } else {
+            missing_native_bounds.push(id);
+        }
+    }
+    let chord_tol = OcctImportOptions::default().linear_deflection_mm;
+    let body_bounds: Vec<_> = bounds.into_iter().collect();
+    let mut candidates: BTreeSet<_> =
+        broadphase_candidate_pairs_with_margin(&body_bounds, 2.0 * chord_tol + min_clearance_mm)
+            .into_iter()
+            .collect();
+    for a in missing_native_bounds {
+        candidates.extend(
+            native
+                .iter()
+                .filter(|&&b| a != b)
+                .map(|&b| (a.min(b), a.max(b))),
+        );
+    }
+    candidates
 }
 
 pub(crate) fn build_triangle_scene(
@@ -467,13 +827,11 @@ fn extract_requirements(
 
     if req.min_draft_angle_deg > 0.0 && req.pull_dir == [0.0, 0.0, 0.0] {
         req.pull_dir = [0.0, 0.0, 1.0];
-    } else if req.pull_dir != [0.0, 0.0, 0.0] && req.min_draft_angle_deg == 0.0 {
-        if req.manufacturing_method.as_deref().is_some_and(|m| {
-            let upper = m.to_ascii_uppercase();
-            upper.contains("MOLD") || upper.contains("CAST")
-        }) {
-            req.min_draft_angle_deg = 1.0;
-        }
+    } else if req.pull_dir != [0.0, 0.0, 0.0]
+        && req.min_draft_angle_deg == 0.0
+        && req.uses_two_mold_halves()
+    {
+        req.min_draft_angle_deg = 1.0;
     }
 
     req
@@ -489,61 +847,170 @@ fn apply_design_contract(
 
     // 1. Optional nested `dfm_constraints` JSON object (matches schemas/design-contract.schema.json).
     if let Some(raw_dfm) = attrs.get("dfm_constraints")
-        && let Ok(Value::Object(map)) = serde_json::from_str::<Value>(raw_dfm)
+        && !raw_dfm.trim().is_empty()
     {
-        if let Some(mm) = map.get("min_wall_thickness_mm").and_then(Value::as_f64)
-            && mm.is_finite()
-            && mm > 0.0
-        {
-            *explicit_min_wall = Some(explicit_min_wall.map_or(mm, |cur| cur.max(mm)));
+        req.has_dfm_constraints_attr = true;
+        match serde_json::from_str::<Value>(raw_dfm) {
+            Ok(Value::Object(map)) => {
+                for (key, val) in &map {
+                    match key.as_str() {
+                        "min_wall_thickness_mm" | "min_wall_mm" => {
+                            if let Some(mm) = val.as_f64()
+                                && mm.is_finite()
+                                && mm > 0.0
+                            {
+                                *explicit_min_wall =
+                                    Some(explicit_min_wall.map_or(mm, |cur| cur.max(mm)));
+                            } else {
+                                req.dfm_parse_errors.push((
+                                    key.clone(),
+                                    "must be a finite positive number".to_owned(),
+                                ));
+                            }
+                        }
+                        "min_draft_angle_deg" => {
+                            if let Some(deg) = val.as_f64()
+                                && deg.is_finite()
+                                && deg >= 0.0
+                            {
+                                req.min_draft_angle_deg = req.min_draft_angle_deg.max(deg);
+                            } else {
+                                req.dfm_parse_errors.push((
+                                    key.clone(),
+                                    "must be a finite non-negative number".to_owned(),
+                                ));
+                            }
+                        }
+                        "pull_dir" => {
+                            if let Some(pull) = parse_axis_value(val).filter(|a| nonzero_axis(*a)) {
+                                req.pull_dir = pull;
+                            } else {
+                                req.dfm_parse_errors.push((
+                                    key.clone(),
+                                    "must be a non-zero 3D axis vector or axis token".to_owned(),
+                                ));
+                            }
+                        }
+                        "accessible_axes" | "tool_axes" => {
+                            if let Some(axes) = parse_axes_value(val)
+                                .filter(|list| !list.is_empty() && list.iter().copied().all(nonzero_axis))
+                            {
+                                req.tool_axes = axes;
+                            } else {
+                                req.dfm_parse_errors.push((
+                                    key.clone(),
+                                    "must be a non-empty array of non-zero 3D axes".to_owned(),
+                                ));
+                            }
+                        }
+                        "min_clearance_mm" => {
+                            if let Some(clearance) = val.as_f64()
+                                && clearance.is_finite()
+                                && clearance >= 0.0
+                            {
+                                req.min_clearance_mm =
+                                    Some(req.min_clearance_mm.map_or(clearance, |cur| cur.max(clearance)));
+                            } else {
+                                req.dfm_parse_errors.push((
+                                    key.clone(),
+                                    "must be a finite non-negative number".to_owned(),
+                                ));
+                            }
+                        }
+                        other => {
+                            req.unverified_dfm_subkeys
+                                .push(format!("dfm_constraints.{other}"));
+                        }
+                    }
+                }
+            }
+            _ => {
+                req.dfm_parse_errors.push((
+                    "dfm_constraints".to_owned(),
+                    "must be a valid JSON object".to_owned(),
+                ));
+            }
         }
-        if let Some(deg) = map.get("min_draft_angle_deg").and_then(Value::as_f64)
-            && deg.is_finite()
-            && deg >= 0.0
-        {
-            req.min_draft_angle_deg = req.min_draft_angle_deg.max(deg);
-        }
-        if let Some(pull) = map.get("pull_dir").and_then(parse_axis_value) {
-            req.pull_dir = pull;
-        }
-        if let Some(axes) = map
-            .get("accessible_axes")
-            .or_else(|| map.get("tool_axes"))
-            .and_then(parse_axes_value)
-        {
-            req.tool_axes = axes;
-        }
-        if let Some(clearance) = map.get("min_clearance_mm").and_then(Value::as_f64)
-            && clearance.is_finite()
-            && clearance >= 0.0
-        {
-            req.min_clearance_mm =
-                Some(req.min_clearance_mm.map_or(clearance, |cur| cur.max(clearance)));
-        }
+    } else if attrs.contains_key("dfm_constraints") {
+        req.has_dfm_constraints_attr = true;
+        req.dfm_parse_errors.push((
+            "dfm_constraints".to_owned(),
+            "must not be empty".to_owned(),
+        ));
     }
 
     // 2. Direct flat attributes on `DesignContract.attributes`.
-    if let Some(mm) = parse_positive_f64_attr(attrs, "min_wall_thickness_mm")
-        .or_else(|| parse_positive_f64_attr(attrs, "min_wall_mm"))
-    {
-        *explicit_min_wall = Some(explicit_min_wall.map_or(mm, |cur| cur.max(mm)));
+    for wall_key in ["min_wall_thickness_mm", "min_wall_mm"] {
+        if let Some(raw) = attrs.get(wall_key) {
+            if let Some(mm) = raw
+                .trim()
+                .parse::<f64>()
+                .ok()
+                .filter(|v| v.is_finite() && *v > 0.0)
+            {
+                *explicit_min_wall = Some(explicit_min_wall.map_or(mm, |cur| cur.max(mm)));
+            } else {
+                req.dfm_parse_errors.push((
+                    wall_key.to_owned(),
+                    "must be a finite positive number".to_owned(),
+                ));
+            }
+        }
     }
-    if let Some(deg) = parse_nonneg_f64_attr(attrs, "min_draft_angle_deg") {
-        req.min_draft_angle_deg = req.min_draft_angle_deg.max(deg);
+    if let Some(raw) = attrs.get("min_draft_angle_deg") {
+        if let Some(deg) = raw
+            .trim()
+            .parse::<f64>()
+            .ok()
+            .filter(|v| v.is_finite() && *v >= 0.0)
+        {
+            req.min_draft_angle_deg = req.min_draft_angle_deg.max(deg);
+        } else {
+            req.dfm_parse_errors.push((
+                "min_draft_angle_deg".to_owned(),
+                "must be a finite non-negative number".to_owned(),
+            ));
+        }
     }
-    if let Some(raw_pull) = attrs.get("pull_dir")
-        && let Some(axis) = parse_axis_str_or_json(raw_pull)
-    {
-        req.pull_dir = axis;
+    if let Some(raw_pull) = attrs.get("pull_dir") {
+        if let Some(axis) = parse_axis_str_or_json(raw_pull).filter(|a| nonzero_axis(*a)) {
+            req.pull_dir = axis;
+        } else {
+            req.dfm_parse_errors.push((
+                "pull_dir".to_owned(),
+                "must be a non-zero 3D axis vector or axis token".to_owned(),
+            ));
+        }
     }
-    if let Some(raw_axes) = attrs.get("accessible_axes").or_else(|| attrs.get("tool_axes"))
-        && let Some(axes) = parse_axes_str_or_json(raw_axes)
-    {
-        req.tool_axes = axes;
+    for axes_key in ["accessible_axes", "tool_axes"] {
+        if let Some(raw_axes) = attrs.get(axes_key) {
+            if let Some(axes) = parse_axes_str_or_json(raw_axes)
+                .filter(|list| !list.is_empty() && list.iter().copied().all(nonzero_axis))
+            {
+                req.tool_axes = axes;
+            } else {
+                req.dfm_parse_errors.push((
+                    axes_key.to_owned(),
+                    "must be a non-empty array of non-zero 3D axes".to_owned(),
+                ));
+            }
+        }
     }
-    if let Some(clearance) = parse_nonneg_f64_attr(attrs, "min_clearance_mm") {
-        req.min_clearance_mm =
-            Some(req.min_clearance_mm.map_or(clearance, |cur| cur.max(clearance)));
+    if let Some(raw) = attrs.get("min_clearance_mm") {
+        if let Some(clearance) = raw
+            .trim()
+            .parse::<f64>()
+            .ok()
+            .filter(|v| v.is_finite() && *v >= 0.0)
+        {
+            req.min_clearance_mm =
+                Some(req.min_clearance_mm.map_or(clearance, |cur| cur.max(clearance)));
+        } else {
+            req.dfm_parse_errors.push((
+                "min_clearance_mm".to_owned(),
+                "must be a finite non-negative number".to_owned(),
+            ));
+        }
     }
 
     // 3. Keep-Out zones JSON array.
@@ -553,6 +1020,10 @@ fn apply_design_contract(
             Err(err) => req.keep_out_parse_error = Some(err),
         }
     }
+}
+
+fn nonzero_axis(axis: [f64; 3]) -> bool {
+    axis.into_iter().all(f64::is_finite) && (axis[0] != 0.0 || axis[1] != 0.0 || axis[2] != 0.0)
 }
 
 fn declared_assertion_min_wall(graph: &CanonicalGraph) -> Option<f64> {
@@ -592,16 +1063,6 @@ fn length_mm(graph: &CanonicalGraph, dim: &DimInput) -> Option<f64> {
         }
         DimInput::NodeOutput { .. } => None,
     }
-}
-
-fn parse_positive_f64_attr(attrs: &BTreeMap<String, String>, key: &str) -> Option<f64> {
-    let value: f64 = attrs.get(key)?.trim().parse().ok()?;
-    (value.is_finite() && value > 0.0).then_some(value)
-}
-
-fn parse_nonneg_f64_attr(attrs: &BTreeMap<String, String>, key: &str) -> Option<f64> {
-    let value: f64 = attrs.get(key)?.trim().parse().ok()?;
-    (value.is_finite() && value >= 0.0).then_some(value)
 }
 
 fn parse_axis_token(raw: &str) -> Option<[f64; 3]> {
@@ -682,13 +1143,90 @@ fn parse_keep_out_zones(raw: &str) -> Result<Vec<KeepOutZone>, String> {
         .ok_or_else(|| "keep_out_zones must be a JSON array".to_owned())?;
     let mut zones = Vec::with_capacity(items.len());
     for (idx, item) in items.iter().enumerate() {
-        if let Ok(direct) = serde_json::from_value::<KeepOutZone>(item.clone()) {
-            zones.push(direct);
-            continue;
+        let zone = if let Ok(direct) = serde_json::from_value::<KeepOutZone>(item.clone()) {
+            if let KeepOutShape::Box { min_mm, max_mm } = direct.shape
+                && !(0..3).all(|i| {
+                    min_mm[i].is_finite() && max_mm[i].is_finite() && min_mm[i] < max_mm[i]
+                })
+            {
+                return Err(format!(
+                    "keep_out_zones[{idx}] `{}` has invalid or inverted box bounds (require min_mm < max_mm)",
+                    direct.zone_id
+                ));
+            }
+            direct
+        } else {
+            parse_schema_keep_out_zone(item, idx)?
+        };
+        if zone.aabb().is_none() {
+            return Err(format!(
+                "keep_out_zones[{idx}] `{}` has invalid or non-positive dimensions",
+                zone.zone_id
+            ));
         }
-        zones.push(parse_schema_keep_out_zone(item, idx)?);
+        zones.push(zone);
     }
     Ok(zones)
+}
+
+fn parse_positive_finite_f64(value: &Value) -> Option<f64> {
+    value.as_f64().filter(|v| v.is_finite() && *v > 0.0)
+}
+
+fn parse_optional_vec3(
+    obj: &serde_json::Map<String, Value>,
+    keys: &[&str],
+    index: usize,
+    shape_label: &str,
+) -> Result<Option<[f64; 3]>, String> {
+    let mut chosen: Option<[f64; 3]> = None;
+    for key in keys {
+        if let Some(val) = obj.get(*key).filter(|v| !v.is_null()) {
+            let parsed = parse_vec3_value(val).ok_or_else(|| {
+                format!("keep_out_zones[{index}] {shape_label} has invalid `{key}`")
+            })?;
+            if chosen.is_none() {
+                chosen = Some(parsed);
+            }
+        }
+    }
+    Ok(chosen)
+}
+
+fn parse_radius_or_diameter(
+    obj: &serde_json::Map<String, Value>,
+    index: usize,
+    shape_label: &str,
+) -> Result<f64, String> {
+    let radius_opt = if let Some(val) = obj.get("radius_mm").filter(|v| !v.is_null()) {
+        Some(parse_positive_finite_f64(val).ok_or_else(|| {
+            format!("keep_out_zones[{index}] {shape_label} has invalid `radius_mm`")
+        })?)
+    } else {
+        None
+    };
+    let diameter_opt = if let Some(val) = obj.get("diameter_mm").filter(|v| !v.is_null()) {
+        Some(parse_positive_finite_f64(val).ok_or_else(|| {
+            format!("keep_out_zones[{index}] {shape_label} has invalid `diameter_mm`")
+        })?)
+    } else {
+        None
+    };
+    match (radius_opt, diameter_opt) {
+        (Some(r), Some(d)) => {
+            if (r * 2.0 - d).abs() > 1.0e-3 * d.max(1.0) {
+                return Err(format!(
+                    "keep_out_zones[{index}] {shape_label} has conflicting `radius_mm` and `diameter_mm`"
+                ));
+            }
+            Ok(r)
+        }
+        (Some(r), None) => Ok(r),
+        (None, Some(d)) => Ok(d * 0.5),
+        (None, None) => Err(format!(
+            "keep_out_zones[{index}] {shape_label} missing radius_mm/diameter_mm"
+        )),
+    }
 }
 
 fn parse_schema_keep_out_zone(item: &Value, index: usize) -> Result<KeepOutZone, String> {
@@ -714,67 +1252,105 @@ fn parse_schema_keep_out_zone(item: &Value, index: usize) -> Result<KeepOutZone,
 
     let mut zone = match kind.as_str() {
         "box" | "aabb" => {
-            let (min_mm, max_mm) = if let (Some(min_v), Some(max_v)) = (
-                obj.get("min_mm").or_else(|| obj.get("min")).and_then(parse_vec3_value),
-                obj.get("max_mm").or_else(|| obj.get("max")).and_then(parse_vec3_value),
-            ) {
-                (min_v, max_v)
-            } else if let Some(bbox) = obj.get("bbox_mm").and_then(Value::as_object) {
+            let min_opt = parse_optional_vec3(obj, &["min_mm", "min"], index, "box")?;
+            let max_opt = parse_optional_vec3(obj, &["max_mm", "max"], index, "box")?;
+            let bbox_opt = if let Some(bbox_val) = obj.get("bbox_mm").filter(|v| !v.is_null()) {
+                let bbox = bbox_val.as_object().ok_or_else(|| {
+                    format!("keep_out_zones[{index}] box `bbox_mm` must be an object")
+                })?;
                 let min_v = bbox
                     .get("min")
+                    .filter(|v| !v.is_null())
                     .and_then(parse_vec3_value)
                     .ok_or_else(|| format!("keep_out_zones[{index}] invalid bbox_mm.min"))?;
                 let max_v = bbox
                     .get("max")
+                    .filter(|v| !v.is_null())
                     .and_then(parse_vec3_value)
                     .ok_or_else(|| format!("keep_out_zones[{index}] invalid bbox_mm.max"))?;
-                (min_v, max_v)
+                Some((min_v, max_v))
             } else {
-                let origin = obj
-                    .get("origin_mm")
-                    .and_then(parse_vec3_value)
-                    .ok_or_else(|| format!("keep_out_zones[{index}] box missing origin_mm or min_mm/max_mm"))?;
-                let size = obj
-                    .get("size_mm")
-                    .and_then(parse_vec3_value)
-                    .ok_or_else(|| format!("keep_out_zones[{index}] box missing size_mm"))?;
-                (
-                    origin,
-                    [origin[0] + size[0], origin[1] + size[1], origin[2] + size[2]],
-                )
+                None
+            };
+            let origin_opt = parse_optional_vec3(obj, &["origin_mm"], index, "box")?;
+            let size_opt = parse_optional_vec3(obj, &["size_mm"], index, "box")?;
+            if let Some(size) = size_opt
+                && !(0..3).all(|i| size[i].is_finite() && size[i] > 0.0)
+            {
+                return Err(format!(
+                    "keep_out_zones[{index}] box `size_mm` must have finite positive components"
+                ));
+            }
+
+            let (min_mm, max_mm) = match (min_opt, max_opt, bbox_opt, origin_opt, size_opt) {
+                (Some(min_v), Some(max_v), _, _, _) => {
+                    if !(0..3).all(|i| min_v[i].is_finite() && max_v[i].is_finite() && min_v[i] < max_v[i]) {
+                        return Err(format!(
+                            "keep_out_zones[{index}] box has invalid or inverted bounds (require min_mm < max_mm)"
+                        ));
+                    }
+                    (min_v, max_v)
+                }
+                (Some(_), None, _, _, _) | (None, Some(_), _, _, _) => {
+                    return Err(format!(
+                        "keep_out_zones[{index}] box requires both `min_mm` and `max_mm`"
+                    ));
+                }
+                (None, None, Some((min_v, max_v)), _, _) => {
+                    if !(0..3).all(|i| min_v[i].is_finite() && max_v[i].is_finite() && min_v[i] < max_v[i]) {
+                        return Err(format!(
+                            "keep_out_zones[{index}] box `bbox_mm` has invalid or inverted bounds (require min < max)"
+                        ));
+                    }
+                    (min_v, max_v)
+                }
+                (None, None, None, Some(origin), Some(size)) => {
+                    let max_v = [origin[0] + size[0], origin[1] + size[1], origin[2] + size[2]];
+                    if !(0..3).all(|i| max_v[i].is_finite() && origin[i] < max_v[i]) {
+                        return Err(format!(
+                            "keep_out_zones[{index}] box `origin_mm` + `size_mm` produces invalid bounds"
+                        ));
+                    }
+                    (origin, max_v)
+                }
+                (None, None, None, Some(_), None) => {
+                    return Err(format!("keep_out_zones[{index}] box missing size_mm"));
+                }
+                (None, None, None, None, _) => {
+                    return Err(format!(
+                        "keep_out_zones[{index}] box missing origin_mm or min_mm/max_mm"
+                    ));
+                }
             };
             KeepOutZone::box_mm(zone_id, min_mm, max_mm)
         }
         "sphere" => {
-            let center = obj
-                .get("center_mm")
-                .or_else(|| obj.get("origin_mm"))
-                .and_then(parse_vec3_value)
-                .ok_or_else(|| format!("keep_out_zones[{index}] sphere missing origin_mm/center_mm"))?;
-            let radius = obj
-                .get("radius_mm")
-                .and_then(Value::as_f64)
-                .or_else(|| obj.get("diameter_mm").and_then(Value::as_f64).map(|d| d * 0.5))
-                .ok_or_else(|| format!("keep_out_zones[{index}] sphere missing radius_mm/diameter_mm"))?;
+            let center = parse_optional_vec3(obj, &["center_mm", "origin_mm"], index, "sphere")?
+                .ok_or_else(|| {
+                    format!("keep_out_zones[{index}] sphere missing origin_mm/center_mm")
+                })?;
+            let radius = parse_radius_or_diameter(obj, index, "sphere")?;
             KeepOutZone::sphere_mm(zone_id, center, radius)
         }
         "cylinder" => {
-            let origin = obj
-                .get("origin_mm")
-                .and_then(parse_vec3_value)
+            let origin = parse_optional_vec3(obj, &["origin_mm"], index, "cylinder")?
                 .ok_or_else(|| format!("keep_out_zones[{index}] cylinder missing origin_mm"))?;
-            let axis = obj
-                .get("axis")
-                .and_then(parse_axis_value)
-                .unwrap_or([0.0, 0.0, 1.0]);
-            let radius = obj
-                .get("radius_mm")
-                .and_then(Value::as_f64)
-                .or_else(|| obj.get("diameter_mm").and_then(Value::as_f64).map(|d| d * 0.5))
-                .ok_or_else(|| format!("keep_out_zones[{index}] cylinder missing radius_mm/diameter_mm"))?;
+            let axis = match obj.get("axis").filter(|v| !v.is_null()) {
+                Some(val) => parse_axis_value(val)
+                    .filter(|a| nonzero_axis(*a))
+                    .ok_or_else(|| format!("keep_out_zones[{index}] cylinder has invalid `axis`"))?,
+                None => [0.0, 0.0, 1.0],
+            };
+            let radius = parse_radius_or_diameter(obj, index, "cylinder")?;
             let height = obj
                 .get("height_mm")
-                .and_then(Value::as_f64)
+                .filter(|v| !v.is_null())
+                .map(|val| {
+                    parse_positive_finite_f64(val).ok_or_else(|| {
+                        format!("keep_out_zones[{index}] cylinder has invalid `height_mm`")
+                    })
+                })
+                .transpose()?
                 .ok_or_else(|| format!("keep_out_zones[{index}] cylinder missing height_mm"))?;
             KeepOutZone::cylinder_mm(zone_id, origin, axis, radius, height)
         }

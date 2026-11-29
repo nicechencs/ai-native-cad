@@ -10,9 +10,12 @@ use crate::{BlobHandle, IrError, IrType, NodeId, ParamId, Quantity, TopoRefExpr,
 pub type SketchEntityId = String;
 
 /// Standard orthogonal datum planes for sketching.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum DatumPlane {
+    #[default]
     Xy,
     Xz,
     Yz,
@@ -25,6 +28,10 @@ pub enum DatumPlane {
 pub enum SketchDimValue {
     Literal(Quantity),
     Param { param_id: ParamId },
+    /// A reference dimension measures the solution instead of applying a target.
+    /// Its retained nominal value is serialized by the owning constraint.
+    #[serde(skip)]
+    Driven(Box<SketchDimValue>),
 }
 
 impl SketchDimValue {
@@ -46,14 +53,34 @@ impl SketchDimValue {
         }
     }
 
+    /// Set the role of a dimensional constraint without changing its nominal value.
+    pub fn with_driven(self, driven: bool) -> Self {
+        match (self, driven) {
+            (Self::Driven(value), false) => value.with_driven(false),
+            (value @ Self::Driven(_), true) | (value, false) => value,
+            (value, true) => Self::Driven(Box::new(value)),
+        }
+    }
+
+    pub const fn is_driven(&self) -> bool {
+        matches!(self, Self::Driven(_))
+    }
+
+    pub fn nominal_value(&self) -> &Self {
+        match self {
+            Self::Driven(value) => value.nominal_value(),
+            value => value,
+        }
+    }
+
     pub fn referenced_param(&self) -> Option<&ParamId> {
         match self {
-            Self::Literal(_) => None,
+            Self::Literal(_) | Self::Driven(_) => None,
             Self::Param { param_id } => Some(param_id),
         }
     }
 
-    fn validate_expected_type(
+    pub(crate) fn validate_expected_type(
         &self,
         node_id: &NodeId,
         expected: IrType,
@@ -76,6 +103,7 @@ impl SketchDimValue {
                 }
                 Ok(())
             }
+            Self::Driven(value) => value.validate_expected_type(node_id, expected, context),
             Self::Param { param_id } => {
                 if param_id.0.trim().is_empty() {
                     return Err(IrError::EmptyId { entity: "parameter" });
@@ -87,7 +115,7 @@ impl SketchDimValue {
 }
 
 /// Sketch plane specification: a datum plane with optional normal offset,
-/// a persistent topological face reference, or a custom 3D frame.
+/// a persistent topological face reference, a datum frame reference, or a custom 3D frame.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum SketchPlaneSpec {
@@ -98,6 +126,16 @@ pub enum SketchPlaneSpec {
     },
     FaceRef {
         face: TopoRefExpr,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        offset: Option<SketchDimValue>,
+    },
+    FrameRef {
+        frame: NodeId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        offset: Option<SketchDimValue>,
+    },
+    PlaneRef {
+        plane: NodeId,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         offset: Option<SketchDimValue>,
     },
@@ -135,6 +173,67 @@ impl SketchPlaneSpec {
             face: face.into(),
             offset: None,
         }
+    }
+
+    pub fn frame_ref(frame: impl Into<NodeId>) -> Self {
+        Self::FrameRef {
+            frame: frame.into(),
+            offset: None,
+        }
+    }
+
+    pub fn frame_ref_with_offset(frame: impl Into<NodeId>, offset: SketchDimValue) -> Self {
+        Self::FrameRef {
+            frame: frame.into(),
+            offset: Some(offset),
+        }
+    }
+
+    pub fn plane_ref(plane: impl Into<NodeId>) -> Self {
+        Self::PlaneRef {
+            plane: plane.into(),
+            offset: None,
+        }
+    }
+
+    pub fn plane_ref_with_offset(plane: impl Into<NodeId>, offset: SketchDimValue) -> Self {
+        Self::PlaneRef {
+            plane: plane.into(),
+            offset: Some(offset),
+        }
+    }
+
+    pub(crate) fn referenced_param(&self) -> Option<&ParamId> {
+        match self {
+            Self::Datum { offset, .. }
+            | Self::FaceRef { offset, .. }
+            | Self::FrameRef { offset, .. }
+            | Self::PlaneRef { offset, .. } => offset.as_ref()?.referenced_param(),
+            Self::Custom { .. } => None,
+        }
+    }
+
+    pub(crate) fn validate_frame_ref(&self, node_id: &NodeId) -> Result<(), IrError> {
+        match self {
+            Self::FrameRef { frame, offset } => {
+                if frame.0.trim().is_empty() {
+                    return Err(IrError::EmptyId { entity: "frame" });
+                }
+                if let Some(dim) = offset {
+                    dim.validate_expected_type(node_id, IrType::Length, "sketch plane offset")?;
+                }
+            }
+            Self::PlaneRef { plane, offset } => {
+                if plane.0.trim().is_empty() {
+                    return Err(IrError::EmptyId { entity: "plane" });
+                }
+                if let Some(dim) = offset {
+                    dim.validate_expected_type(node_id, IrType::Length, "sketch plane offset")?;
+                }
+            }
+            _ => {}
+        }
+        Ok(())
     }
 }
 
@@ -307,6 +406,12 @@ pub enum SketchConstraint2D {
         point: SketchPointRef,
         line: SketchEntityId,
     },
+    PointOnCircle {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        name: Option<String>,
+        point: SketchPointRef,
+        circle: SketchEntityId,
+    },
     Horizontal {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         name: Option<String>,
@@ -318,6 +423,12 @@ pub enum SketchConstraint2D {
         entity: SketchEntityId,
     },
     Parallel {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        name: Option<String>,
+        a: SketchEntityId,
+        b: SketchEntityId,
+    },
+    Collinear {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         name: Option<String>,
         a: SketchEntityId,
@@ -359,18 +470,21 @@ pub enum SketchConstraint2D {
         name: Option<String>,
         a: SketchPointRef,
         b: SketchPointRef,
+        #[serde(flatten, with = "constraint_dimension")]
         value: SketchDimValue,
     },
     Radius {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         name: Option<String>,
         entity: SketchEntityId,
+        #[serde(flatten, with = "constraint_dimension")]
         value: SketchDimValue,
     },
     Diameter {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         name: Option<String>,
         entity: SketchEntityId,
+        #[serde(flatten, with = "constraint_dimension")]
         value: SketchDimValue,
     },
     Angle {
@@ -378,8 +492,53 @@ pub enum SketchConstraint2D {
         name: Option<String>,
         a: SketchEntityId,
         b: SketchEntityId,
+        #[serde(flatten, with = "constraint_dimension")]
         value: SketchDimValue,
     },
+}
+
+impl SketchConstraint2D {
+    /// The dimensional value and its driving or driven role, if any.
+    pub fn dimension(&self) -> Option<&SketchDimValue> {
+        match self {
+            Self::Distance { value, .. }
+            | Self::Radius { value, .. }
+            | Self::Diameter { value, .. }
+            | Self::Angle { value, .. } => Some(value),
+            _ => None,
+        }
+    }
+}
+
+// The role lives with the value in Rust, but remains a sibling field on the wire.
+mod constraint_dimension {
+    use super::{Deserialize, Serialize, SketchDimValue, is_false};
+    use serde::{Deserializer, Serializer};
+
+    #[derive(Serialize, Deserialize)]
+    struct Fields<T> {
+        value: T,
+        #[serde(default, skip_serializing_if = "is_false")]
+        driven: bool,
+    }
+
+    pub(super) fn serialize<S: Serializer>(
+        value: &SketchDimValue,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        Fields {
+            value: value.nominal_value(),
+            driven: value.is_driven(),
+        }
+        .serialize(serializer)
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<SketchDimValue, D::Error> {
+        let fields = Fields::<SketchDimValue>::deserialize(deserializer)?;
+        Ok(fields.value.with_driven(fields.driven))
+    }
 }
 
 /// First-class 2D parametric sketch document payload.
@@ -409,31 +568,12 @@ impl StructuredSketch2D {
         }
     }
 
-    /// Collect all [`ParamId`]s bound in the plane offset and dimensional constraints.
+    /// Collect all [`ParamId`]s driving the plane offset or dimensional constraints.
     pub fn referenced_params(&self) -> BTreeSet<ParamId> {
         let mut params = BTreeSet::new();
-        match &self.plane {
-            SketchPlaneSpec::Datum {
-                offset: Some(dim), ..
-            }
-            | SketchPlaneSpec::FaceRef {
-                offset: Some(dim), ..
-            } => {
-                if let Some(id) = dim.referenced_param() {
-                    params.insert(id.clone());
-                }
-            }
-            _ => {}
-        }
+        params.extend(self.plane.referenced_param().cloned());
         for constraint in &self.constraints {
-            let dim = match constraint {
-                SketchConstraint2D::Distance { value, .. }
-                | SketchConstraint2D::Radius { value, .. }
-                | SketchConstraint2D::Diameter { value, .. }
-                | SketchConstraint2D::Angle { value, .. } => Some(value),
-                _ => None,
-            };
-            if let Some(id) = dim.and_then(SketchDimValue::referenced_param) {
+            if let Some(id) = constraint.dimension().and_then(SketchDimValue::referenced_param) {
                 params.insert(id.clone());
             }
         }
@@ -470,6 +610,9 @@ impl StructuredSketch2D {
                 if let Some(dim) = offset {
                     dim.validate_expected_type(node_id, IrType::Length, "sketch plane offset")?;
                 }
+            }
+            SketchPlaneSpec::FrameRef { .. } | SketchPlaneSpec::PlaneRef { .. } => {
+                self.plane.validate_frame_ref(node_id)?
             }
             SketchPlaneSpec::Custom {
                 origin_mm,
@@ -628,15 +771,25 @@ impl StructuredSketch2D {
                     check_entity_exists(node_id, &entity_ids, &a.entity_id)?;
                     check_entity_exists(node_id, &entity_ids, &b.entity_id)?;
                 }
-                SketchConstraint2D::PointOnLine { point, line, .. } => {
+                SketchConstraint2D::PointOnLine {
+                    point,
+                    line: target,
+                    ..
+                }
+                | SketchConstraint2D::PointOnCircle {
+                    point,
+                    circle: target,
+                    ..
+                } => {
                     check_entity_exists(node_id, &entity_ids, &point.entity_id)?;
-                    check_entity_exists(node_id, &entity_ids, line)?;
+                    check_entity_exists(node_id, &entity_ids, target)?;
                 }
                 SketchConstraint2D::Horizontal { entity, .. }
                 | SketchConstraint2D::Vertical { entity, .. } => {
                     check_entity_exists(node_id, &entity_ids, entity)?;
                 }
                 SketchConstraint2D::Parallel { a, b, .. }
+                | SketchConstraint2D::Collinear { a, b, .. }
                 | SketchConstraint2D::Perpendicular { a, b, .. }
                 | SketchConstraint2D::Tangent { a, b, .. }
                 | SketchConstraint2D::Concentric { a, b, .. }
@@ -674,6 +827,10 @@ impl StructuredSketch2D {
 
         Ok(())
     }
+}
+
+const fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 fn check_entity_exists(

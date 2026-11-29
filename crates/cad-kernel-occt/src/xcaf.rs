@@ -5,7 +5,7 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
-use crate::{KernelError, KernelOperationError};
+use crate::{KernelError, KernelOperationError, SolidShape};
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 pub struct XcafAssemblyNode {
@@ -23,11 +23,35 @@ pub struct XcafAssemblyNode {
     pub color_rgba: Option<[f64; 4]>,
 }
 
-#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+#[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq)]
 pub struct XcafPmiItem {
     pub name: String,
     pub kind: String,
     pub value_text: String,
+    /// Zero-based occurrence index. The bridge defaults to the first part.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub part_index: Option<usize>,
+    /// Zero-based OCCT face index in the selected part.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub face_index: Option<usize>,
+    /// Selects the nearest feature in the unplaced part's millimetre coordinates.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub anchor_mm: Option<[f64; 3]>,
+    /// Datum identifiers or unambiguous names, in precedence order. The bridge
+    /// looks on the selected part first, then across the assembly. A reference
+    /// such as `A--B` is split if it has no exact match. An empty list lets
+    /// the bridge choose a default datum where one is required.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub datum_refs: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upper_tol: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lower_tol: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_text: Option<String>,
+    /// Marks a geometric tolerance zone as diametrical.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub diameter_zone: bool,
 }
 
 /// A box part to create in an exported XCAF document.
@@ -47,8 +71,8 @@ pub struct XcafExportPartSpec {
 pub struct XcafExportSpec {
     pub assembly_name: String,
     pub parts: Vec<XcafExportPartSpec>,
-    /// PMI on the first box. Dimensions are edge lengths and geometric tolerances are flatness.
-    /// Their values are decimal millimetres. Each datum value is a unique identifier.
+    /// PMI defaults to the first box. Dimension and geometric tolerance values
+    /// are decimal millimetres. Datum identifiers are unique within each part.
     pub pmi_items: Vec<XcafPmiItem>,
 }
 
@@ -130,13 +154,24 @@ pub fn serialize_xcaf_export_spec_json(spec: &XcafExportSpec) -> Result<String, 
         if index != 0 {
             json.push(',');
         }
-        json.push('{');
-        json.push_str("\"name\":");
+        json.push_str("{\"name\":");
         push_json_string(&mut json, &item.name);
         json.push_str(",\"kind\":");
         push_json_string(&mut json, &item.kind);
         json.push_str(",\"value_text\":");
         push_json_string(&mut json, &item.value_text);
+        push_pmi_option(&mut json, "part_index", item.part_index.as_ref())?;
+        push_pmi_option(&mut json, "face_index", item.face_index.as_ref())?;
+        push_pmi_option(&mut json, "anchor_mm", item.anchor_mm.as_ref())?;
+        if !item.datum_refs.is_empty() {
+            push_pmi_option(&mut json, "datum_refs", Some(&item.datum_refs))?;
+        }
+        push_pmi_option(&mut json, "upper_tol", item.upper_tol.as_ref())?;
+        push_pmi_option(&mut json, "lower_tol", item.lower_tol.as_ref())?;
+        push_pmi_option(&mut json, "display_text", item.display_text.as_ref())?;
+        if item.diameter_zone {
+            json.push_str(",\"diameter_zone\":true");
+        }
         json.push('}');
     }
     json.push_str("]}");
@@ -164,17 +199,95 @@ pub fn try_export_step_xcaf_metadata(
     }
 }
 
-fn validate_export_spec(spec: &XcafExportSpec) -> Result<(), KernelError> {
-    if spec.assembly_name.is_empty() || spec.assembly_name.contains('\0') {
+/// Export the actual B-Rep in an AP242 STEP assembly with PMI. Imported native
+/// components are emitted in their occurrence order and exact native groups in
+/// member order. A standalone shape is emitted as a single part.
+pub fn try_export_solid_step_xcaf(
+    path: &Path,
+    shape: &SolidShape,
+    assembly_name: &str,
+    pmi_items: &[XcafPmiItem],
+) -> Result<(), KernelOperationError> {
+    #[cfg(feature = "occt-ffi")]
+    {
+        crate::occt_ffi::export_solid_step_xcaf(path, shape, assembly_name, pmi_items)
+    }
+    #[cfg(not(feature = "occt-ffi"))]
+    {
+        let _ = (path, shape, assembly_name, pmi_items);
+        Err(KernelError::BackendUnavailable.into())
+    }
+}
+
+#[cfg(feature = "occt-ffi")]
+#[derive(Serialize)]
+pub(crate) struct XcafNativePart<'a> {
+    pub name: &'a str,
+    pub shape_handle: u64,
+    pub color_rgba: [f64; 4],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub transform_col_major: Option<[f64; 16]>,
+}
+
+#[cfg(feature = "occt-ffi")]
+pub(crate) fn export_native_parts_step_xcaf(
+    path: &Path,
+    assembly_name: &str,
+    parts: &[XcafNativePart<'_>],
+    pmi_items: &[XcafPmiItem],
+) -> Result<(), KernelOperationError> {
+    #[derive(Serialize)]
+    struct NativeSpec<'a> {
+        assembly_name: &'a str,
+        parts: &'a [XcafNativePart<'a>],
+        pmi_items: &'a [XcafPmiItem],
+    }
+    validate_export_header(assembly_name, parts.len())?;
+    validate_pmi(pmi_items, parts.len())?;
+    let json = export_json(&NativeSpec {
+        assembly_name,
+        parts,
+        pmi_items,
+    })?;
+    native::export_json_to_step(path, json)
+}
+
+fn push_pmi_option(
+    json: &mut String,
+    key: &str,
+    value: Option<&impl Serialize>,
+) -> Result<(), KernelError> {
+    if let Some(value) = value {
+        json.push(',');
+        push_json_string(json, key);
+        json.push(':');
+        json.push_str(&export_json(value)?);
+    }
+    Ok(())
+}
+
+fn export_json(value: &impl Serialize) -> Result<String, KernelError> {
+    serde_json::to_string(value).map_err(|error| {
+        KernelError::OperationFailed(format!("Invalid STEP XCAF export JSON: {error}"))
+    })
+}
+
+fn validate_export_header(assembly_name: &str, part_count: usize) -> Result<(), KernelError> {
+    if assembly_name.is_empty() || assembly_name.contains('\0') {
         return Err(KernelError::OperationFailed(
             "STEP XCAF export requires a non-empty assembly name without NUL bytes".into(),
         ));
     }
-    if spec.parts.is_empty() {
+    if part_count == 0 {
         return Err(KernelError::OperationFailed(
             "STEP XCAF export requires at least one part".into(),
         ));
     }
+    Ok(())
+}
+
+fn validate_export_spec(spec: &XcafExportSpec) -> Result<(), KernelError> {
+    validate_export_header(&spec.assembly_name, spec.parts.len())?;
     for part in &spec.parts {
         if part.name.is_empty() || part.name.contains('\0') {
             return Err(KernelError::OperationFailed(
@@ -205,8 +318,12 @@ fn validate_export_spec(spec: &XcafExportSpec) -> Result<(), KernelError> {
             ));
         }
     }
+    validate_pmi(&spec.pmi_items, spec.parts.len())
+}
+
+fn validate_pmi(items: &[XcafPmiItem], part_count: usize) -> Result<(), KernelError> {
     let mut datum_ids = HashSet::new();
-    for item in &spec.pmi_items {
+    for item in items {
         if item.name.is_empty() || item.name.contains('\0') {
             return Err(KernelError::OperationFailed(
                 "STEP XCAF PMI names must not be empty or contain NUL bytes".into(),
@@ -217,8 +334,42 @@ fn validate_export_spec(spec: &XcafExportSpec) -> Result<(), KernelError> {
                 "STEP XCAF PMI values must not be empty or contain NUL bytes".into(),
             ));
         }
+        if item.part_index.is_some_and(|index| index >= part_count) {
+            return Err(KernelError::OperationFailed(
+                "STEP XCAF PMI part_index is out of range".into(),
+            ));
+        }
+        if item
+            .anchor_mm
+            .iter()
+            .flatten()
+            .copied()
+            .chain(item.upper_tol)
+            .chain(item.lower_tol)
+            .any(|value| !value.is_finite())
+        {
+            return Err(KernelError::OperationFailed(
+                "STEP XCAF PMI anchors and tolerances must be finite".into(),
+            ));
+        }
         match item.kind.as_str() {
-            "dimension" | "geometric_tolerance" => {
+            "dimension"
+            | "geometric_tolerance"
+            | "flatness"
+            | "perpendicularity"
+            | "parallelism"
+            | "cylindricity"
+            | "circularity"
+            | "straightness"
+            | "position"
+            | "concentricity"
+            | "coaxiality"
+            | "angularity"
+            | "circular_runout"
+            | "total_runout"
+            | "profile_surface"
+            | "profile_line"
+            | "symmetry" => {
                 if !item
                     .value_text
                     .parse::<f64>()
@@ -230,12 +381,14 @@ fn validate_export_spec(spec: &XcafExportSpec) -> Result<(), KernelError> {
                 }
             }
             "datum" => {
-                if !datum_ids.insert(item.value_text.as_str()) {
-                    return Err(KernelError::OperationFailed(
-                        "STEP XCAF datum identifiers must be unique".into(),
-                    ));
+                let part_index = item.part_index.unwrap_or(0);
+                if !datum_ids.insert((part_index, item.value_text.as_str())) {
+                    return Err(KernelError::OperationFailed(format!(
+                        "STEP XCAF datum identifiers must be unique on part {part_index}"
+                    )));
                 }
             }
+            "roughness" | "note" => {}
             kind => {
                 return Err(KernelError::OperationFailed(format!(
                     "unsupported STEP XCAF PMI kind {kind:?}"
@@ -326,11 +479,11 @@ mod native {
     use crate::occt_ffi::OCCT_OK;
 
     unsafe extern "C" {
-        fn occt_bridge_import_step_xcaf_json(
+        fn occt_bridge_import_step_xcaf_detailed_json(
             step_path: *const c_char,
             out_json: *mut *mut c_char,
             err_buf: *mut c_char,
-            err_buf_len: usize,
+            err_cap: usize,
         ) -> c_int;
         fn occt_bridge_export_step_xcaf_json(
             step_path: *const c_char,
@@ -391,7 +544,7 @@ mod native {
         // SAFETY: The path is NUL-terminated, the out pointer is writable, and the
         // error buffer has the capacity passed to the bridge.
         let status = unsafe {
-            occt_bridge_import_step_xcaf_json(
+            occt_bridge_import_step_xcaf_detailed_json(
                 path.as_ptr(),
                 &mut out_json,
                 err_buf.as_mut_ptr().cast(),
@@ -416,8 +569,14 @@ mod native {
         path: &Path,
         spec: &XcafExportSpec,
     ) -> Result<(), KernelOperationError> {
+        export_json_to_step(path, serialize_xcaf_export_spec_json(spec)?)
+    }
+
+    pub(super) fn export_json_to_step(
+        path: &Path,
+        json: String,
+    ) -> Result<(), KernelOperationError> {
         let path = step_path(path)?;
-        let json = serialize_xcaf_export_spec_json(spec)?;
         let json = CString::new(json).map_err(|_| {
             KernelError::OperationFailed("STEP XCAF export JSON contains a NUL byte".into())
         })?;

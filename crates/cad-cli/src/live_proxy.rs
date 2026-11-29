@@ -27,19 +27,76 @@ pub(crate) struct LiveAttachTarget {
     token: String,
 }
 
-/// Attach when the workspace publishes a live, authenticated loopback host.
+/// Attach when the workspace publishes a live, authenticated loopback host
+/// matching any explicit `--project`.
 ///
-/// Any failed check returns `None` so the caller can open a headless project.
-pub(crate) fn try_attach(workspace: &Path) -> Option<LiveAttachTarget> {
-    let info = read_runtime_discovery(workspace).ok()?;
+/// Any failed check or project mismatch returns `None` so the caller can open
+/// a headless project.
+pub(crate) fn try_attach(workspace: &Path, project: Option<&Path>) -> Option<LiveAttachTarget> {
+    let info = match read_runtime_discovery(workspace) {
+        Ok(info) => info,
+        Err(err) => {
+            tracing::debug!(
+                component = "cad-cli",
+                operation = "live_attach_probe",
+                "runtime discovery absent or unreadable: {err}"
+            );
+            return None;
+        }
+    };
     if info.protocol_version != DISCOVERY_PROTOCOL_VERSION || discovery_pid_is_stale(&info) {
+        tracing::debug!(
+            component = "cad-cli",
+            operation = "live_attach_probe",
+            "ignoring stale or incompatible runtime discovery"
+        );
         return None;
     }
-    let endpoint = parse_loopback_endpoint(&info.ipc_endpoint)?;
-    let token = resolve_bearer_token(&info)?;
+    if !crate::runtime_host::discovery_matches_explicit_project(workspace, project, &info) {
+        tracing::debug!(
+            component = "cad-cli",
+            operation = "live_attach_probe",
+            "runtime discovery project does not match explicit --project"
+        );
+        return None;
+    }
+    let Some(endpoint) = parse_loopback_endpoint(&info.ipc_endpoint) else {
+        tracing::warn!(
+            component = "cad-cli",
+            operation = "live_attach_probe",
+            code = cad_observe::codes::R011_IPC_FAILED,
+            error_type = "InvalidDiscoveryEndpoint",
+            "runtime discovery endpoint is not a safe loopback URL"
+        );
+        return None;
+    };
+    let Some(token) = resolve_bearer_token(&info) else {
+        tracing::warn!(
+            component = "cad-cli",
+            operation = "live_attach_probe",
+            code = cad_observe::codes::R011_IPC_FAILED,
+            error_type = "MissingOrInvalidLiveToken",
+            "live-attach bearer token verification failed"
+        );
+        return None;
+    };
     if !probe_healthy(&endpoint, &token) {
+        tracing::warn!(
+            component = "cad-cli",
+            operation = "live_attach_probe",
+            code = cad_observe::codes::R011_IPC_FAILED,
+            error_type = "LiveAttachProbeFailed",
+            "live-attach loopback health probe failed on port {}",
+            endpoint.port
+        );
         return None;
     }
+    tracing::info!(
+        component = "cad-cli",
+        operation = "live_attach_probe",
+        "attached to live desktop loopback host on port {}",
+        endpoint.port
+    );
     Some(LiveAttachTarget {
         port: endpoint.port,
         path: endpoint.path,
@@ -49,6 +106,9 @@ pub(crate) fn try_attach(workspace: &Path) -> Option<LiveAttachTarget> {
 
 /// Forward each stdin JSON-RPC line to the desktop host until stdin reaches EOF.
 pub(crate) fn proxy_stdio(target: &LiveAttachTarget) -> std::io::Result<()> {
+    let span = tracing::info_span!("live_proxy", component = "cad-cli", operation = "proxy_stdio");
+    let _entered = span.enter();
+    tracing::info!("starting live-attach stdio proxy on port {}", target.port);
     eprintln!(
         "cad-cli mcp: live-attach http://127.0.0.1:{}{}",
         target.port, target.path
@@ -58,20 +118,47 @@ pub(crate) fn proxy_stdio(target: &LiveAttachTarget) -> std::io::Result<()> {
     let stdout = std::io::stdout();
     let mut writer = stdout.lock();
     let mut line = String::new();
+    let mut request_count: u64 = 0;
     loop {
         line.clear();
-        if reader.read_line(&mut line)? == 0 {
+        let read_res = reader.read_line(&mut line).inspect_err(|err| {
+            tracing::error!(
+                code = cad_observe::codes::R016_IO_ERROR,
+                error_type = "StdioReadError",
+                "{}",
+                cad_observe::sanitize_message(&err.to_string())
+            );
+        })?;
+        if read_res == 0 {
+            tracing::info!("live-attach stdio proxy finished after {request_count} requests");
             return Ok(());
         }
         let payload = line.trim();
         if payload.is_empty() {
             continue;
         }
-        let reply = post_json(target, payload, None)?;
-        if let Some(body) = response_body(&reply) {
-            writer.write_all(body.as_bytes())?;
-            writer.write_all(b"\n")?;
-            writer.flush()?;
+        request_count = request_count.saturating_add(1);
+        let reply = post_json(target, payload, None).inspect_err(|err| {
+            tracing::error!(
+                code = cad_observe::codes::R011_IPC_FAILED,
+                error_type = "LiveAttachPostError",
+                "{}",
+                cad_observe::sanitize_message(&err.to_string())
+            );
+        })?;
+        if let Some(body) = response_body(&reply)
+            && let Err(err) = writer
+                .write_all(body.as_bytes())
+                .and_then(|()| writer.write_all(b"\n"))
+                .and_then(|()| writer.flush())
+        {
+            tracing::error!(
+                code = cad_observe::codes::R016_IO_ERROR,
+                error_type = "StdioWriteError",
+                "{}",
+                cad_observe::sanitize_message(&err.to_string())
+            );
+            return Err(err);
         }
     }
 }

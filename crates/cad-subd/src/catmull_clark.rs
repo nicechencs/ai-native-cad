@@ -67,31 +67,86 @@ pub fn subdivide_once(cage: &SubDCage) -> Result<SubDCage, SubDError> {
         });
     }
 
-    let face_points = face_centroids(cage);
+    let parallel = cage.faces.len() >= 256;
+    let workers = if parallel {
+        std::thread::available_parallelism()
+            .map(usize::from)
+            .unwrap_or(4)
+            .max(1)
+    } else {
+        1
+    };
+
+    let face_points = face_centroids(cage, parallel, workers);
     let adjacency = vertex_adjacency(cage, &edges);
     let layout = IndexLayout::new(cage.vertices.len(), edges.len(), cage.faces.len())?;
 
-    let mut edge_points = Vec::with_capacity(edges.len());
+    let edge_list: Vec<(&(u32, u32), &Vec<usize>)> = edges.iter().collect();
+    let edge_points = if parallel && edge_list.len() >= 256 {
+        let chunk = edge_list.len().div_ceil(workers);
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = edge_list
+                .chunks(chunk)
+                .map(|chunk_edges| {
+                    let face_pts = &face_points;
+                    scope.spawn(move || {
+                        chunk_edges
+                            .iter()
+                            .map(|&(key, incident_faces)| {
+                                let (a, b) = *key;
+                                let boundary = incident_faces.len() == 1;
+                                let user_crease =
+                                    cage.edge_creases.get(key).copied().unwrap_or(0.0);
+                                edge_point(
+                                    cage.vertices[a as usize],
+                                    cage.vertices[b as usize],
+                                    incident_faces,
+                                    face_pts,
+                                    user_crease,
+                                    boundary,
+                                )
+                            })
+                            .collect::<Vec<_>>()
+                    })
+                })
+                .collect();
+            let mut pts = Vec::with_capacity(edge_list.len());
+            for handle in handles {
+                if let Ok(part) = handle.join() {
+                    pts.extend(part);
+                }
+            }
+            pts
+        })
+    } else {
+        edge_list
+            .iter()
+            .map(|&(key, incident_faces)| {
+                let (a, b) = *key;
+                let boundary = incident_faces.len() == 1;
+                let user_crease = cage.edge_creases.get(key).copied().unwrap_or(0.0);
+                edge_point(
+                    cage.vertices[a as usize],
+                    cage.vertices[b as usize],
+                    incident_faces,
+                    &face_points,
+                    user_crease,
+                    boundary,
+                )
+            })
+            .collect()
+    };
+
     let mut edge_slot: BTreeMap<(u32, u32), u32> = BTreeMap::new();
     let mut child_creases: BTreeMap<(u32, u32), f32> = BTreeMap::new();
-    for (slot, (&key, incident_faces)) in edges.iter().enumerate() {
-        let (a, b) = key;
-        let boundary = incident_faces.len() == 1;
-        let user_crease = cage.edge_creases.get(&key).copied().unwrap_or(0.0);
-        let point = edge_point(
-            cage.vertices[a as usize],
-            cage.vertices[b as usize],
-            incident_faces,
-            &face_points,
-            user_crease,
-            boundary,
-        );
+    for (slot, &(key, _)) in edge_list.iter().enumerate() {
+        let (a, b) = *key;
+        let user_crease = cage.edge_creases.get(key).copied().unwrap_or(0.0);
         let point_index = layout
             .edge_base
             .checked_add(fit_u32(slot)?)
             .ok_or(SubDError::InvalidCount)?;
-        edge_slot.insert(key, point_index);
-        edge_points.push(point);
+        edge_slot.insert(*key, point_index);
 
         let child = stored_child_crease(user_crease);
         if child > 0.0 {
@@ -101,13 +156,42 @@ pub fn subdivide_once(cage: &SubDCage) -> Result<SubDCage, SubDError> {
     }
 
     let mut vertices = Vec::with_capacity(layout.total);
-    for (index, vertex) in cage.vertices.iter().enumerate() {
-        vertices.push(moved_vertex(
-            *vertex,
-            &adjacency[index],
-            &face_points,
-            &cage.vertices,
-        ));
+    if parallel && cage.vertices.len() >= 256 {
+        let chunk = cage.vertices.len().div_ceil(workers);
+        let moved = std::thread::scope(|scope| {
+            let handles: Vec<_> = cage
+                .vertices
+                .chunks(chunk)
+                .zip(adjacency.chunks(chunk))
+                .map(|(v_chunk, adj_chunk)| {
+                    let face_pts = &face_points;
+                    scope.spawn(move || {
+                        v_chunk
+                            .iter()
+                            .zip(adj_chunk.iter())
+                            .map(|(&v, adj)| moved_vertex(v, adj, face_pts, &cage.vertices))
+                            .collect::<Vec<_>>()
+                    })
+                })
+                .collect();
+            let mut out = Vec::with_capacity(cage.vertices.len());
+            for handle in handles {
+                if let Ok(part) = handle.join() {
+                    out.extend(part);
+                }
+            }
+            out
+        });
+        vertices.extend(moved);
+    } else {
+        for (index, vertex) in cage.vertices.iter().enumerate() {
+            vertices.push(moved_vertex(
+                *vertex,
+                &adjacency[index],
+                &face_points,
+                &cage.vertices,
+            ));
+        }
     }
     vertices.extend(edge_points);
     vertices.extend(face_points);
@@ -151,18 +235,69 @@ pub fn to_triangle_mesh(cage: &SubDCage) -> SubDMesh {
     }
 
     let mut normals = vec![[0.0; 3]; vertex_count];
-    for triangle in &triangles {
-        let a = cage.vertices[triangle[0] as usize];
-        let b = cage.vertices[triangle[1] as usize];
-        let c = cage.vertices[triangle[2] as usize];
-        let weighted = cross(sub(b, a), sub(c, a));
-        for index in triangle {
-            let slot = &mut normals[*index as usize];
-            *slot = add(*slot, weighted);
+    if cage.faces.len() >= 256 && triangles.len() >= 256 {
+        let workers = triangles.len().min(
+            std::thread::available_parallelism()
+                .map(usize::from)
+                .unwrap_or(4)
+                .max(1),
+        );
+        let chunk = triangles.len().div_ceil(workers);
+        let face_normals: Vec<[f64; 3]> = std::thread::scope(|scope| {
+            let handles: Vec<_> = triangles
+                .chunks(chunk)
+                .map(|tri_chunk| {
+                    scope.spawn(move || {
+                        tri_chunk
+                            .iter()
+                            .map(|triangle| {
+                                let a = cage.vertices[triangle[0] as usize];
+                                let b = cage.vertices[triangle[1] as usize];
+                                let c = cage.vertices[triangle[2] as usize];
+                                cross(sub(b, a), sub(c, a))
+                            })
+                            .collect::<Vec<_>>()
+                    })
+                })
+                .collect();
+            let mut all = Vec::with_capacity(triangles.len());
+            for handle in handles {
+                if let Ok(part) = handle.join() {
+                    all.extend(part);
+                }
+            }
+            all
+        });
+        for (triangle, weighted) in triangles.iter().zip(face_normals) {
+            for index in triangle {
+                let slot = &mut normals[*index as usize];
+                *slot = add(*slot, weighted);
+            }
         }
-    }
-    for normal in &mut normals {
-        *normal = normalize(*normal);
+        let n_chunk = normals.len().div_ceil(workers).max(1);
+        std::thread::scope(|scope| {
+            for slice in normals.chunks_mut(n_chunk) {
+                scope.spawn(move || {
+                    for normal in slice {
+                        *normal = normalize(*normal);
+                    }
+                });
+            }
+        });
+    } else {
+        for triangle in &triangles {
+            let a = cage.vertices[triangle[0] as usize];
+            let b = cage.vertices[triangle[1] as usize];
+            let c = cage.vertices[triangle[2] as usize];
+            let weighted = cross(sub(b, a), sub(c, a));
+            for index in triangle {
+                let slot = &mut normals[*index as usize];
+                *slot = add(*slot, weighted);
+            }
+        }
+        for normal in &mut normals {
+            *normal = normalize(*normal);
+        }
     }
 
     let (bbox_min, bbox_max) = bounding_box(&cage.vertices);
@@ -202,17 +337,35 @@ impl IndexLayout {
     }
 }
 
-fn face_centroids(cage: &SubDCage) -> Vec<[f64; 3]> {
-    cage.faces
-        .iter()
-        .map(|face| {
-            let mut sum = [0.0; 3];
-            for index in face {
-                sum = add(sum, cage.vertices[*index as usize]);
+fn face_centroids(cage: &SubDCage, parallel: bool, workers: usize) -> Vec<[f64; 3]> {
+    let compute = |face: &Vec<u32>| -> [f64; 3] {
+        let mut sum = [0.0; 3];
+        for index in face {
+            sum = add(sum, cage.vertices[*index as usize]);
+        }
+        scale(sum, 1.0 / face.len() as f64)
+    };
+    if parallel {
+        let chunk = cage.faces.len().div_ceil(workers);
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = cage
+                .faces
+                .chunks(chunk)
+                .map(|face_chunk| {
+                    scope.spawn(move || face_chunk.iter().map(compute).collect::<Vec<_>>())
+                })
+                .collect();
+            let mut out = Vec::with_capacity(cage.faces.len());
+            for handle in handles {
+                if let Ok(part) = handle.join() {
+                    out.extend(part);
+                }
             }
-            scale(sum, 1.0 / face.len() as f64)
+            out
         })
-        .collect()
+    } else {
+        cage.faces.iter().map(compute).collect()
+    }
 }
 
 fn vertex_adjacency(cage: &SubDCage, edges: &BTreeMap<(u32, u32), Vec<usize>>) -> Vec<VertexAdj> {

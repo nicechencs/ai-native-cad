@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use cad_ir::{
-    CanonicalGraph, ContextSliceOptions, DesignAssertionKind, FeatureSpec, NodeId, ParamId,
+    CanonicalGraph, ContextSliceOptions, DesignAssertionKind, FeatureSpec, IrNode, NodeId, ParamId,
     compute_node_merkle_hashes, extract_context_slice, resolve_formula_values, validate_graph,
 };
 
@@ -11,7 +11,8 @@ use crate::checks::require_param;
 use crate::command::DesignContract;
 use crate::dto::{
     ContextSliceRequest, ContextSliceResult, DocumentSummary, EntityExplanation, ExplainTarget,
-    FeatureOutlineEntry, FormulaLink, ParameterSummary, ValidationSummary,
+    FeatureOutlineEntry, FormulaLink, InspectSummaryOptions, PagedDocumentSummary,
+    ParameterSummary, ValidationSummary,
 };
 use crate::error::SemanticApiError;
 use crate::walk::{
@@ -52,31 +53,17 @@ pub fn inspect_document_summary(graph: &CanonicalGraph) -> DocumentSummary {
         let Ok(spec) = node.try_feature_spec() else {
             continue;
         };
-        let entry = FeatureOutlineEntry {
-            node_id: id.clone(),
-            name: node.name.clone(),
-            feature: feature_label(&spec).to_owned(),
-            suppressed: is_suppressed(node),
-            merkle_hash: node_merkle.get(&id.0).cloned().unwrap_or_default(),
-        };
+        let entry = outline_entry(
+            id.clone(),
+            node,
+            &spec,
+            node_merkle.get(&id.0).cloned().unwrap_or_default(),
+        );
         if matches!(spec, FeatureSpec::ComponentInstance { .. }) {
             components.push(entry.clone());
         }
         feature_outline.push(entry);
     }
-
-    let validation = match validate_graph(graph) {
-        Ok(execution_order) => ValidationSummary {
-            valid: true,
-            execution_order,
-            message: None,
-        },
-        Err(err) => ValidationSummary {
-            valid: false,
-            execution_order: Vec::new(),
-            message: Some(err.to_string()),
-        },
-    };
 
     DocumentSummary {
         graph_id: graph.graph_id.clone(),
@@ -85,9 +72,141 @@ pub fn inspect_document_summary(graph: &CanonicalGraph) -> DocumentSummary {
         feature_outline,
         components,
         outputs: leaf_outputs(graph, &outline_ids),
-        validation,
+        validation: summarize_validation(graph, std::convert::identity),
         design_contract: read_design_contract(graph),
         node_merkle,
+    }
+}
+
+/// Inspect a page of graph nodes in lexical ID order. Only feature nodes on
+/// that page appear in `feature_outline` and `components`; enabled Merkle
+/// hashes are also restricted to the node page.
+///
+/// The same offset and limit independently select parameters (by key), declared
+/// graph outputs (not the legacy summary's inferred terminal features), and the
+/// optional topological execution order. Parameters report stored values rather
+/// than recomputing formulas for display. Validation still checks the entire
+/// graph. A zero limit returns empty collections without a continuation.
+pub fn inspect_document_summary_paged(
+    graph: &CanonicalGraph,
+    options: &InspectSummaryOptions,
+) -> PagedDocumentSummary {
+    let InspectSummaryOptions {
+        offset,
+        limit,
+        include_merkle,
+        include_execution_order,
+    } = *options;
+    let total_nodes = graph.nodes.len();
+    let end = offset.saturating_add(limit);
+    let total = total_nodes
+        .max(graph.parameters.len())
+        .max(graph.outputs.len());
+    let next_offset = (limit != 0 && end < total).then_some(end);
+
+    let parameters = graph
+        .parameters
+        .values()
+        .skip(offset)
+        .take(limit)
+        .map(|def| ParameterSummary {
+            name: def.name.0.clone(),
+            ir_type: def.ir_type,
+            value: def.value.clone(),
+            formula: def.formula.clone(),
+        })
+        .collect();
+
+    let mut hashes = if include_merkle && limit != 0 && offset < total_nodes {
+        compute_node_merkle_hashes(graph).unwrap_or_default()
+    } else {
+        BTreeMap::new()
+    };
+    let mut node_merkle = BTreeMap::new();
+    let mut feature_outline = Vec::new();
+    let mut components = Vec::new();
+    for (id, node) in graph.nodes.iter().skip(offset).take(limit) {
+        let node_id = NodeId::from(id.as_str());
+        let hash = hashes.remove(&node_id);
+        if let Some(hash) = &hash {
+            node_merkle.insert(id.clone(), hash.clone());
+        }
+        if id == CONTRACT_NODE_ID {
+            continue;
+        }
+        let Ok(spec) = node.try_feature_spec() else {
+            continue;
+        };
+        let entry = outline_entry(node_id, node, &spec, hash.unwrap_or_default());
+        if matches!(spec, FeatureSpec::ComponentInstance { .. }) {
+            components.push(entry.clone());
+        }
+        feature_outline.push(entry);
+    }
+
+    let validation = summarize_validation(graph, |order| {
+        if include_execution_order {
+            order.into_iter().skip(offset).take(limit).collect()
+        } else {
+            Vec::new()
+        }
+    });
+    PagedDocumentSummary {
+        summary: DocumentSummary {
+            graph_id: graph.graph_id.clone(),
+            units: graph.units,
+            parameters,
+            feature_outline,
+            components,
+            outputs: graph
+                .outputs
+                .iter()
+                .skip(offset)
+                .take(limit)
+                .cloned()
+                .collect(),
+            validation,
+            design_contract: read_design_contract(graph),
+            node_merkle,
+        },
+        offset,
+        limit,
+        total_nodes,
+        truncated: next_offset.is_some(),
+        next_offset,
+    }
+}
+
+fn outline_entry(
+    node_id: NodeId,
+    node: &IrNode,
+    spec: &FeatureSpec,
+    merkle_hash: String,
+) -> FeatureOutlineEntry {
+    FeatureOutlineEntry {
+        node_id,
+        name: node.name.clone(),
+        feature: feature_label(spec).to_owned(),
+        suppressed: is_suppressed(node),
+        merkle_hash,
+    }
+}
+
+fn summarize_validation(
+    graph: &CanonicalGraph,
+    select_order: impl FnOnce(Vec<NodeId>) -> Vec<NodeId>,
+) -> ValidationSummary {
+    match validate_graph(graph) {
+        Ok(execution_order) => ValidationSummary {
+            valid: true,
+            execution_order: select_order(execution_order),
+            message: None,
+        },
+        Err(err) => ValidationSummary {
+            valid: false,
+            execution_order: Vec::new(),
+            message: Some(err.to_string()),
+        },
     }
 }
 
@@ -237,7 +356,8 @@ fn parameter_chain(
     Ok(ordered)
 }
 
-fn read_design_contract(graph: &CanonicalGraph) -> Option<DesignContract> {
+/// Read the stored design contract without building a document summary.
+pub fn read_design_contract(graph: &CanonicalGraph) -> Option<DesignContract> {
     let node = graph.nodes.get(CONTRACT_NODE_ID)?;
     let FeatureSpec::DesignAssertion {
         kind: DesignAssertionKind::Custom { expression, .. },

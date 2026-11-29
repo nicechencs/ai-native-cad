@@ -25,7 +25,9 @@ pub enum KernelProviderKind {
 }
 
 /// Operations exposed by the provider. Exact paths may require native operands.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+/// `Default` reports the process-default provider's capabilities. Use [`Self::NONE`]
+/// when declaring capabilities for a provider that has no exact operations.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct KernelCapabilities {
     pub exact_boolean: bool,
     pub exact_fillet_chamfer: bool,
@@ -38,6 +40,31 @@ pub struct KernelCapabilities {
     pub exact_hlr: bool,
     pub exact_step_ap242: bool,
     pub exact_interference: bool,
+}
+
+impl KernelCapabilities {
+    /// No exact operations are available.
+    pub const NONE: Self = Self {
+        exact_boolean: false,
+        exact_fillet_chamfer: false,
+        exact_shell: false,
+        exact_sketch_features: false,
+        freeform_nurbs: false,
+        subd_to_nurbs: false,
+        exact_hlr: false,
+        exact_step_ap242: false,
+        exact_interference: false,
+    };
+}
+
+impl Default for KernelCapabilities {
+    fn default() -> Self {
+        #[cfg(feature = "occt-ffi")]
+        if loaded_occt_version().is_some() {
+            return OCCT_CAPABILITIES;
+        }
+        Self::NONE
+    }
 }
 
 /// Stable identity and operation support for one kernel instance.
@@ -54,15 +81,6 @@ pub struct BRepKernelMetadata {
 /// evaluator can receive a provider through `Box<dyn IBRepKernel>`.
 pub trait IBRepKernel: GeometryKernel + Send + Sync {
     fn metadata(&self) -> BRepKernelMetadata;
-
-    /// Whether this provider can produce authoritative geometry. Individual
-    /// results still depend on the operation and its input payloads.
-    fn supports_authoritative_delivery(&self) -> bool;
-
-    /// Convenience access to the provider's capability flags.
-    fn capabilities(&self) -> KernelCapabilities {
-        self.metadata().capabilities
-    }
 }
 
 /// Operations `OcctKernel` performs on native OCCT B-Rep handles.
@@ -76,10 +94,9 @@ pub(crate) const OCCT_CAPABILITIES: KernelCapabilities = KernelCapabilities {
     // BRepPrimAPI_MakeBox/MakeCylinder(gp_Ax2), MakePrism, MakeRevol,
     // BRepOffsetAPI_MakePipeShell and ThruSections through the bridge.
     exact_sketch_features: true,
-    // The bridge currently exposes B-spline descriptors for imported
-    // topology, but no NURBS construction operation in GeometryKernel.
-    freeform_nurbs: false,
-    subd_to_nurbs: false,
+    // B-spline lofts, fitted quad grids and sewn multi-patch shells or solids.
+    freeform_nurbs: true,
+    subd_to_nurbs: true,
     exact_hlr: true,
     exact_step_ap242: true,
     exact_interference: true,
@@ -93,6 +110,8 @@ const ANALYTIC_WITH_OCCT_CAPABILITIES: KernelCapabilities = KernelCapabilities {
     exact_fillet_chamfer: false,
     exact_shell: false,
     exact_sketch_features: false,
+    freeform_nurbs: false,
+    subd_to_nurbs: false,
     ..OCCT_CAPABILITIES
 };
 
@@ -159,15 +178,15 @@ pub(crate) fn loaded_occt_version() -> Option<&'static str> {
         .as_deref()
 }
 
-fn analytic_metadata() -> BRepKernelMetadata {
+pub(crate) fn analytic_metadata() -> BRepKernelMetadata {
     #[cfg(feature = "occt-ffi")]
     let capabilities = if loaded_occt_version().is_some() {
         ANALYTIC_WITH_OCCT_CAPABILITIES
     } else {
-        KernelCapabilities::default()
+        KernelCapabilities::NONE
     };
     #[cfg(not(feature = "occt-ffi"))]
-    let capabilities = KernelCapabilities::default();
+    let capabilities = KernelCapabilities::NONE;
 
     BRepKernelMetadata {
         provider: KernelProviderKind::AnalyticFallback,
@@ -176,36 +195,33 @@ fn analytic_metadata() -> BRepKernelMetadata {
     }
 }
 
+#[cfg(feature = "occt-ffi")]
+pub(crate) fn occt_metadata() -> BRepKernelMetadata {
+    match loaded_occt_version() {
+        Some(version) => BRepKernelMetadata {
+            provider: KernelProviderKind::Occt,
+            version: version.to_owned(),
+            capabilities: OCCT_CAPABILITIES,
+        },
+        // A mock bridge cannot back any exact operation.
+        None => BRepKernelMetadata {
+            provider: KernelProviderKind::Occt,
+            version: "unavailable".to_owned(),
+            capabilities: KernelCapabilities::NONE,
+        },
+    }
+}
+
 impl IBRepKernel for AnalyticKernel {
     fn metadata(&self) -> BRepKernelMetadata {
         analytic_metadata()
-    }
-
-    fn supports_authoritative_delivery(&self) -> bool {
-        false
     }
 }
 
 #[cfg(feature = "occt-ffi")]
 impl IBRepKernel for crate::OcctKernel {
     fn metadata(&self) -> BRepKernelMetadata {
-        match loaded_occt_version() {
-            Some(version) => BRepKernelMetadata {
-                provider: KernelProviderKind::Occt,
-                version: version.to_owned(),
-                capabilities: OCCT_CAPABILITIES,
-            },
-            // A mock bridge cannot back any exact operation.
-            None => BRepKernelMetadata {
-                provider: KernelProviderKind::Occt,
-                version: "unavailable".to_owned(),
-                capabilities: KernelCapabilities::default(),
-            },
-        }
-    }
-
-    fn supports_authoritative_delivery(&self) -> bool {
-        loaded_occt_version().is_some()
+        occt_metadata()
     }
 }
 

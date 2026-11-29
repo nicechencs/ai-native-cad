@@ -60,7 +60,9 @@ pub(crate) fn run(args: McpArgs) -> ExitCode {
 
 fn serve_stdio_transport(args: &McpArgs) -> ExitCode {
     if !args.headless {
-        if let Some(target) = crate::live_proxy::try_attach(&args.workspace) {
+        if let Some(target) =
+            crate::live_proxy::try_attach(&args.workspace, args.project.as_deref())
+        {
             return match crate::live_proxy::proxy_stdio(&target) {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(err) => fail(&HostError::new(
@@ -116,7 +118,47 @@ fn export_schema(format: &str) -> ExitCode {
     }
 }
 
+struct McpTelemetryGuard {
+    metrics: std::sync::Arc<cad_mcp::McpToolMetrics>,
+}
+
+impl McpTelemetryGuard {
+    fn new(metrics: std::sync::Arc<cad_mcp::McpToolMetrics>) -> Self {
+        Self { metrics }
+    }
+}
+
+impl Drop for McpTelemetryGuard {
+    fn drop(&mut self) {
+        flush_mcp_metrics_to_telemetry(&self.metrics);
+    }
+}
+
+fn flush_mcp_metrics_to_telemetry(metrics: &cad_mcp::McpToolMetrics) {
+    let snapshot = metrics.take_snapshot();
+    let total = snapshot
+        .tools
+        .iter()
+        .map(|tool| tool.ok.saturating_add(tool.err))
+        .fold(0_u64, u64::saturating_add);
+    if total == 0 {
+        return;
+    }
+    let env_info = crate::telemetry_cmd::detect_env_info();
+    let mut acc = cad_telemetry::SessionRollupAccumulator::new(env_info);
+    for tool in snapshot.tools {
+        let count = tool.ok.saturating_add(tool.err);
+        if count > 0 {
+            acc.record_mcp_tool_count(tool.name, count);
+        }
+    }
+    let client =
+        cad_telemetry::TelemetryClient::from_env(cad_telemetry::TelemetryPaths::resolve(None, None));
+    let _ = client.submit_rollup(&acc, env!("CARGO_PKG_VERSION"));
+}
+
 fn serve_stdio_session(server: &mut McpServer) -> ExitCode {
+    let _telemetry_guard = McpTelemetryGuard::new(server.tool_metrics());
     let stdin = std::io::stdin();
     let stdout = std::io::stdout();
     match serve_stdio(server, stdin.lock(), stdout.lock()) {
@@ -126,6 +168,7 @@ fn serve_stdio_session(server: &mut McpServer) -> ExitCode {
 }
 
 fn serve_http(server: &mut McpServer, args: &McpArgs) -> ExitCode {
+    let _telemetry_guard = McpTelemetryGuard::new(server.tool_metrics());
     let addr: SocketAddr = match args.bind.parse() {
         Ok(addr) => addr,
         Err(err) => {
@@ -197,6 +240,19 @@ fn bearer_token(flag: Option<&str>) -> Option<String> {
 }
 
 fn fail(err: &HostError) -> ExitCode {
+    let runtime_code = if err.code == "E_IO" {
+        cad_observe::codes::R016_IO_ERROR
+    } else {
+        cad_observe::codes::R011_IPC_FAILED
+    };
+    tracing::error!(
+        component = "cad-cli",
+        operation = "mcp",
+        code = runtime_code,
+        error_type = %err.code,
+        "{}",
+        cad_observe::sanitize_message(&err.message)
+    );
     eprintln!("error: {}: {}", err.code, err.message);
     ExitCode::from(1)
 }

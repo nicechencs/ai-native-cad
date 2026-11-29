@@ -8,6 +8,10 @@
 //! return `status = "unconfigured"` cleanly without crashing startup or making
 //! unverifiable network requests.
 
+use cad_observe::sanitize_message;
+use cad_telemetry::{
+    PrivacyEnv, PrivacyGate, RunMode, TelemetryPaths, TelemetrySettings, TelemetrySettingsStore,
+};
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter};
 use tauri_plugin_updater::UpdaterExt;
@@ -16,6 +20,18 @@ pub const APP_UPDATER_PROGRESS_EVENT: &str = "app-updater://progress";
 pub const DEFAULT_UPDATER_ENDPOINT: &str =
     "https://github.com/nicechencs/ai-native-cad/releases/latest/download/latest.json";
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct UpdaterGate {
+    pub suppressed: bool,
+    pub suppress_reason: Option<String>,
+    pub effective_run_mode: String,
+    pub updater_allowed: bool,
+}
+
+fn default_online_mode() -> String {
+    RunMode::Online.as_str().to_owned()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct AppUpdaterInfo {
@@ -23,12 +39,20 @@ pub struct AppUpdaterInfo {
     pub configured: bool,
     pub endpoint: String,
     pub message: String,
+    #[serde(default)]
+    pub suppressed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub suppress_reason: Option<String>,
+    #[serde(default = "default_online_mode")]
+    pub effective_run_mode: String,
+    #[serde(default = "default_true")]
+    pub updater_allowed: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct AppUpdateCheckResult {
-    /// One of: `"available"`, `"up_to_date"`, `"unconfigured"`, `"error"`.
+    /// One of: `"available"`, `"up_to_date"`, `"unconfigured"`, `"suppressed"`, `"error"`.
     pub status: String,
     pub current_version: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -41,6 +65,10 @@ pub struct AppUpdateCheckResult {
     pub download_url: Option<String>,
     pub configured: bool,
     pub message: String,
+    #[serde(default)]
+    pub suppressed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub suppress_reason: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -57,13 +85,17 @@ fn default_true() -> bool {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct AppUpdateInstallResult {
-    /// One of: `"installed"`, `"up_to_date"`, `"unconfigured"`.
+    /// One of: `"installed"`, `"up_to_date"`, `"unconfigured"`, `"suppressed"`.
     pub status: String,
     pub current_version: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub installed_version: Option<String>,
     pub restarted: bool,
     pub message: String,
+    #[serde(default)]
+    pub suppressed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub suppress_reason: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -109,14 +141,45 @@ pub(crate) fn extract_configured_endpoint(plugin_config: Option<&serde_json::Val
         .unwrap_or_else(|| DEFAULT_UPDATER_ENDPOINT.to_string())
 }
 
+pub(crate) fn evaluate_updater_gate(settings: &TelemetrySettings, env: &PrivacyEnv) -> UpdaterGate {
+    let effective = PrivacyGate::evaluate(settings, env);
+    let updater_allowed = effective.updater_allowed;
+    let suppressed = !updater_allowed;
+    let suppress_reason = if effective.offline_forced {
+        Some("已通过 AICAD_OFFLINE=1 强制离线，已禁止自动更新外网请求。".to_owned())
+    } else if effective.mode == RunMode::Airgapped {
+        Some("当前运行模式为离线（airgapped），已禁止自动更新外网请求。".to_owned())
+    } else if effective.mode == RunMode::IntranetRelay {
+        Some("当前运行模式为内网中继（intranet-relay），已禁止访问公网自动更新端点。".to_owned())
+    } else {
+        None
+    };
+    UpdaterGate {
+        suppressed,
+        suppress_reason,
+        effective_run_mode: effective.mode.as_str().to_owned(),
+        updater_allowed,
+    }
+}
+
+pub(crate) fn current_updater_gate() -> UpdaterGate {
+    let paths = TelemetryPaths::resolve(None, None);
+    let settings = TelemetrySettingsStore::load_or_default(&paths.settings_path).unwrap_or_default();
+    let env = PrivacyEnv::from_env();
+    evaluate_updater_gate(&settings, &env)
+}
+
 pub(crate) fn build_updater_info(
     current_version: &str,
     plugin_config: Option<&serde_json::Value>,
     compile_override: Option<&str>,
+    gate: &UpdaterGate,
 ) -> AppUpdaterInfo {
     let configured = extract_configured_pubkey(plugin_config, compile_override).is_some();
     let endpoint = extract_configured_endpoint(plugin_config);
-    let message = if configured {
+    let message = if let Some(reason) = gate.suppress_reason.as_ref().filter(|_| gate.suppressed) {
+        reason.clone()
+    } else if configured {
         format!("当前版本 v{current_version}，已启用签名自动更新。")
     } else {
         format!("当前版本 v{current_version}（未配置更新签名公钥，请使用官方签名安装包启用自动更新）。")
@@ -126,6 +189,10 @@ pub(crate) fn build_updater_info(
         configured,
         endpoint,
         message,
+        suppressed: gate.suppressed,
+        suppress_reason: gate.suppress_reason.clone(),
+        effective_run_mode: gate.effective_run_mode.clone(),
+        updater_allowed: gate.updater_allowed,
     }
 }
 
@@ -139,6 +206,50 @@ pub(crate) fn unconfigured_check_result(current_version: &str) -> AppUpdateCheck
         download_url: None,
         configured: false,
         message: "当前构建未嵌入更新签名公钥（开发版或未签名构建），无法验证远程更新包。".to_string(),
+        suppressed: false,
+        suppress_reason: None,
+    }
+}
+
+pub(crate) fn suppressed_check_result(
+    current_version: &str,
+    configured: bool,
+    gate: &UpdaterGate,
+) -> AppUpdateCheckResult {
+    let reason = gate
+        .suppress_reason
+        .clone()
+        .unwrap_or_else(|| "当前隐私或运行模式已禁止自动更新外网请求。".to_owned());
+    AppUpdateCheckResult {
+        status: "suppressed".to_string(),
+        current_version: current_version.to_string(),
+        available_version: None,
+        release_date: None,
+        release_notes: None,
+        download_url: None,
+        configured,
+        message: reason.clone(),
+        suppressed: true,
+        suppress_reason: Some(reason),
+    }
+}
+
+pub(crate) fn suppressed_install_result(
+    current_version: &str,
+    gate: &UpdaterGate,
+) -> AppUpdateInstallResult {
+    let reason = gate
+        .suppress_reason
+        .clone()
+        .unwrap_or_else(|| "当前隐私或运行模式已禁止自动更新外网请求。".to_owned());
+    AppUpdateInstallResult {
+        status: "suppressed".to_string(),
+        current_version: current_version.to_string(),
+        installed_version: None,
+        restarted: false,
+        message: reason.clone(),
+        suppressed: true,
+        suppress_reason: Some(reason),
     }
 }
 
@@ -157,7 +268,13 @@ fn updater_plugin_config(app: &AppHandle) -> Option<&serde_json::Value> {
 #[tauri::command]
 pub fn get_app_updater_info(app: AppHandle) -> AppUpdaterInfo {
     let version = app.package_info().version.to_string();
-    build_updater_info(&version, updater_plugin_config(&app), compile_time_pubkey())
+    let gate = current_updater_gate();
+    build_updater_info(
+        &version,
+        updater_plugin_config(&app),
+        compile_time_pubkey(),
+        &gate,
+    )
 }
 
 #[tauri::command]
@@ -165,17 +282,21 @@ pub async fn check_app_update(app: AppHandle) -> Result<AppUpdateCheckResult, St
     let current_version = app.package_info().version.to_string();
     let configured =
         extract_configured_pubkey(updater_plugin_config(&app), compile_time_pubkey()).is_some();
+    let gate = current_updater_gate();
+    if gate.suppressed {
+        return Ok(suppressed_check_result(&current_version, configured, &gate));
+    }
     if !configured {
         return Ok(unconfigured_check_result(&current_version));
     }
 
     let updater = app
         .updater()
-        .map_err(|err| format!("初始化自动更新器失败: {err}"))?;
+        .map_err(|err| sanitize_message(&format!("初始化自动更新器失败: {err}")))?;
     match updater
         .check()
         .await
-        .map_err(|err| format!("检查更新失败: {err}"))?
+        .map_err(|err| sanitize_message(&format!("检查更新失败: {err}")))?
     {
         Some(update) => {
             let release_date = update.date.map(|dt| dt.to_string());
@@ -190,6 +311,8 @@ pub async fn check_app_update(app: AppHandle) -> Result<AppUpdateCheckResult, St
                 download_url: Some(update.download_url.to_string()),
                 configured: true,
                 message,
+                suppressed: false,
+                suppress_reason: None,
             })
         }
         None => Ok(AppUpdateCheckResult {
@@ -201,6 +324,8 @@ pub async fn check_app_update(app: AppHandle) -> Result<AppUpdateCheckResult, St
             download_url: None,
             configured: true,
             message: format!("当前 v{current_version} 已是最新版本。"),
+            suppressed: false,
+            suppress_reason: None,
         }),
     }
 }
@@ -212,6 +337,10 @@ pub async fn install_app_update(
 ) -> Result<AppUpdateInstallResult, String> {
     let restart_after_install = request.unwrap_or_default().restart_after_install;
     let current_version = app.package_info().version.to_string();
+    let gate = current_updater_gate();
+    if gate.suppressed {
+        return Ok(suppressed_install_result(&current_version, &gate));
+    }
     let configured =
         extract_configured_pubkey(updater_plugin_config(&app), compile_time_pubkey()).is_some();
     if !configured {
@@ -221,16 +350,18 @@ pub async fn install_app_update(
             installed_version: None,
             restarted: false,
             message: "当前构建未嵌入更新签名公钥，无法安装自动更新。".to_string(),
+            suppressed: false,
+            suppress_reason: None,
         });
     }
 
     let updater = app
         .updater()
-        .map_err(|err| format!("初始化自动更新器失败: {err}"))?;
+        .map_err(|err| sanitize_message(&format!("初始化自动更新器失败: {err}")))?;
     let Some(update) = updater
         .check()
         .await
-        .map_err(|err| format!("检查更新失败: {err}"))?
+        .map_err(|err| sanitize_message(&format!("检查更新失败: {err}")))?
     else {
         return Ok(AppUpdateInstallResult {
             status: "up_to_date".to_string(),
@@ -238,6 +369,8 @@ pub async fn install_app_update(
             installed_version: None,
             restarted: false,
             message: format!("当前 v{current_version} 已是最新版本，无需安装。"),
+            suppressed: false,
+            suppress_reason: None,
         });
     };
 
@@ -279,7 +412,7 @@ pub async fn install_app_update(
             },
         )
         .await
-        .map_err(|err| format!("下载或安装更新失败: {err}"))?;
+        .map_err(|err| sanitize_message(&format!("下载或安装更新失败: {err}")))?;
 
     if restart_after_install {
         // On Windows NSIS installer exits & relaunches automatically; on macOS/Linux request a graceful restart.
@@ -293,5 +426,7 @@ pub async fn install_app_update(
         installed_version: Some(installed_version.clone()),
         restarted: restart_after_install,
         message: format!("已安装 v{installed_version}，应用将重启以生效。"),
+        suppressed: false,
+        suppress_reason: None,
     })
 }

@@ -407,7 +407,7 @@ text{font-family:Arial,sans-serif;fill:#142130;font-size:3.5px}
     svg
 }
 
-fn paper_size_mm(name: &str) -> (f64, f64) {
+pub(crate) fn paper_size_mm(name: &str) -> (f64, f64) {
     match name.trim().to_ascii_uppercase().as_str() {
         "A4" | "A4-LANDSCAPE" | "A4L" => (297.0, 210.0),
         "A4-PORTRAIT" | "A4P" => (210.0, 297.0),
@@ -934,7 +934,7 @@ fn xml_token(raw: &str) -> String {
     token
 }
 
-fn escape_xml(value: &str) -> String {
+pub(crate) fn escape_xml(value: &str) -> String {
     let mut out = String::with_capacity(value.len());
     for ch in value.chars() {
         match ch {

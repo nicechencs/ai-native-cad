@@ -51,6 +51,11 @@ struct FormatProbeResult {
     uint64_t estimated_instances = 0;
     bool supports_stage1_bom_stream = false;
     bool is_exact_brep = false;
+    std::string schema; // STEP FILE_SCHEMA declarations.
+    uint64_t facet_count = 0;
+    uint64_t entity_count = 0; // STEP data records or IGES directory entries.
+    uint32_t iges_unit_flag = 0;
+    std::vector<uint32_t> iges_entity_types; // Sorted, distinct IGES directory types.
 };
 
 struct Stage1PrototypeEntry {
@@ -58,6 +63,8 @@ struct Stage1PrototypeEntry {
     std::string prototype_name;
     ShapeHandle shape_handle = kInvalidShapeHandle;
     BoundingBox3d local_aabb{};
+    std::vector<uint8_t> native_brep; // Cold exact geometry for kernel hydration.
+    TriangleMesh mesh; // Already decoded geometry for mesh formats.
 };
 
 struct Stage1InstanceNode {
@@ -65,7 +72,7 @@ struct Stage1InstanceNode {
     uint32_t parent_index = std::numeric_limits<uint32_t>::max();
     uint32_t prototype_index = std::numeric_limits<uint32_t>::max();
     std::string name;
-    Transform3d transform{};
+    Transform3d transform{}; // Relative to the parent occurrence, or world space for a root.
     BoundingBox3d world_aabb{};
 };
 
@@ -98,6 +105,12 @@ struct CadFormatPluginAbiV1 {
 };
 }
 
+struct FormatExportOptions {
+    std::string product_name = "part";
+    TessellationParams tessellation{};
+    bool stl_binary = true;
+};
+
 class IFormatAdapter {
 public:
     virtual ~IFormatAdapter() = default;
@@ -121,7 +134,17 @@ public:
         ShapeHandle handle,
         const IBRepKernel& kernel,
         std::string_view out_path_utf8) const = 0;
+
+    virtual Status export_shape(
+        ShapeHandle handle,
+        const IBRepKernel& kernel,
+        std::string_view out_path_utf8,
+        const FormatExportOptions&) const {
+        return export_shape(handle, kernel, out_path_utf8);
+    }
 };
+
+Status import_step_shape(std::string_view path, IBRepKernel& kernel, ShapeHandle& out_handle);
 
 class PluginRegistry {
 public:
@@ -131,6 +154,8 @@ public:
     Status register_commercial_plugin_v1(const CadFormatPluginAbiV1& plugin);
 
     [[nodiscard]] std::shared_ptr<IFormatAdapter> find_by_extension(std::string_view ext) const;
+    [[nodiscard]] Status find_for_file(
+        std::string_view file_path_utf8, std::shared_ptr<IFormatAdapter>& out) const;
     [[nodiscard]] std::shared_ptr<IFormatAdapter> find_by_id(std::string_view adapter_id) const;
     [[nodiscard]] std::vector<FormatAdapterDescriptor> list_by_tier(AdapterTier tier) const;
     [[nodiscard]] std::vector<FormatAdapterDescriptor> list_all() const;

@@ -121,6 +121,7 @@ def save_aicad_sharded_directory(
     header["outputs"] = graph["outputs"]
 
     buckets: dict[str, dict[str, Any]] = {}
+    canonical_lower: dict[str, str] = {}
     for node_id in sorted(graph["nodes"]):
         node = graph["nodes"][node_id]
         metadata = node.get("metadata")
@@ -130,6 +131,14 @@ def save_aicad_sharded_directory(
             if isinstance(candidate, str):
                 raw_module = candidate
         shard_name = _checked_shard_name(raw_module if raw_module else _DEFAULT_GRAPH_SHARD)
+        lower_name = shard_name.lower()
+        existing = canonical_lower.get(lower_name)
+        if existing is not None and existing != shard_name:
+            raise ValueError(
+                f"case-insensitive shard collision between {existing!r} and {shard_name!r} "
+                f"(graphs/{lower_name}.ir.json)"
+            )
+        canonical_lower[lower_name] = shard_name
         buckets.setdefault(shard_name, {})[node_id] = node
 
     manifest: dict[str, Any] = {
@@ -272,8 +281,16 @@ def _inspect_directory(dir_path: Path) -> dict[str, Any]:
         _validate_ir_version_if_present(header, header_path)
         merged_nodes: dict[str, Any] = {}
         shard_names: list[str] = []
+        seen_shard_files: dict[str, str] = {}
         for shard_file in shard_files:
-            if shard_file.name.lower() == "00_header.ir.json":
+            lower_file = shard_file.name.lower()
+            prev_file = seen_shard_files.get(lower_file)
+            if prev_file is not None:
+                raise ValueError(
+                    f"case-insensitive shard file collision between {prev_file!r} and {shard_file.name!r}"
+                )
+            seen_shard_files[lower_file] = shard_file.name
+            if lower_file == "00_header.ir.json":
                 continue
             shard_doc = _load_json_dict(shard_file)
             shard_label = shard_doc.get("shard")

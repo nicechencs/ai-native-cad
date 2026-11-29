@@ -1,5 +1,5 @@
 use super::ViewKind;
-use cad_kernel_occt::{CheckReport, CurveType, SolidShape, SurfaceType};
+use cad_kernel_occt::{CheckReport, CurveType, GeometryKernel, SolidShape, SurfaceType};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
 
@@ -10,10 +10,51 @@ const EPS: f64 = 1e-7;
 /// do not share vertices exactly; a larger gap is still an open profile.
 const PROFILE_SNAP_MM: f64 = 0.05;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DxfProjectionKind {
+    /// 2D XY cut-profile projection of planar face loops and tessellated triangles (`render_dxf`).
+    CutProfileProjection,
+    /// 2D top-view HLR edge projection sampled as polylines (`render_dxf_view*`).
+    HlrPolylineProjection,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct DxfExportMetadata {
+    pub projection_kind: DxfProjectionKind,
+    /// Always `false`: DXF export emits discretized polylines (or snap-fitted circles), never exact B-Rep curves.
+    pub exact_curves: bool,
+    /// Honest fidelity label compatible with `cad-runtime` (`"APPROXIMATE"`).
+    pub geometry_fidelity: &'static str,
+    pub polyline_discretized: bool,
+    pub uses_mesh_projection: bool,
+    pub deflection_mm: f64,
+    pub snap_tolerance_mm: Option<f64>,
+    pub vertex_weld_mm: f64,
+    pub lwpolyline_count: usize,
+    pub circle_count: usize,
+    pub analytic_circle_count: usize,
+    pub fitted_circle_count: usize,
+    pub tessellated_face_count: usize,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct DxfExportOutput {
+    pub dxf: String,
+    pub metadata: DxfExportMetadata,
+}
+
 /// Exports a 1:1 XY cut projection in millimetres. Blind pockets and hidden edges
 /// are not through-cuts: the profiles bound the union of the projected solid faces.
 pub fn render_dxf(shape: &SolidShape, check: &CheckReport) -> Result<String, String> {
-    let profiles = projected_profiles(shape, ViewKind::Top)?;
+    render_dxf_with_metadata(shape, check).map(|out| out.dxf)
+}
+
+/// Exports a 1:1 XY cut projection in millimetres alongside factual discretization metadata.
+pub fn render_dxf_with_metadata(
+    shape: &SolidShape,
+    check: &CheckReport,
+) -> Result<DxfExportOutput, String> {
+    let (profiles, tessellated_face_count) = projected_profiles_with_stats(shape, ViewKind::Top)?;
     let edge_circles = shape.edges.iter().filter_map(|edge| {
         if edge.curve_type != CurveType::Circle {
             return None;
@@ -33,7 +74,10 @@ pub fn render_dxf(shape: &SolidShape, check: &CheckReport) -> Result<String, Str
         .filter_map(|ring| horizontal_circle(ring));
     let circles: Vec<_> = edge_circles.chain(wall_circles).collect();
 
-    let mut out = begin_file(false);
+    let mut lwpolyline_count = 0usize;
+    let mut analytic_circle_count = 0usize;
+    let mut fitted_circle_count = 0usize;
+    let mut body = String::new();
     for profile in profiles {
         let layer = if area(&profile) > 0.0 {
             "OUTLINE"
@@ -52,54 +96,138 @@ pub fn render_dxf(shape: &SolidShape, check: &CheckReport) -> Result<String, Str
             ..
         }) = analytic.or(fitted)
         {
+            if analytic.is_some() {
+                analytic_circle_count += 1;
+            } else {
+                fitted_circle_count += 1;
+            }
             let _ = write!(
-                out,
+                body,
                 "0\nCIRCLE\n100\nAcDbEntity\n8\n{layer}\n100\nAcDbCircle\n10\n{:.9}\n20\n{:.9}\n30\n0.0\n40\n{r:.9}\n",
                 c[0], c[1]
             );
         } else {
+            lwpolyline_count += 1;
             let _ = write!(
-                out,
+                body,
                 "0\nLWPOLYLINE\n100\nAcDbEntity\n8\n{layer}\n100\nAcDbPolyline\n90\n{}\n70\n1\n",
                 profile.len()
             );
             for [x, y] in profile {
-                let _ = write!(out, "10\n{x:.9}\n20\n{y:.9}\n");
+                let _ = write!(body, "10\n{x:.9}\n20\n{y:.9}\n");
             }
         }
     }
-    Ok(end_file(out, check))
+    let circle_count = analytic_circle_count + fitted_circle_count;
+    let metadata = DxfExportMetadata {
+        projection_kind: DxfProjectionKind::CutProfileProjection,
+        exact_curves: false,
+        geometry_fidelity: "APPROXIMATE",
+        polyline_discretized: lwpolyline_count > 0 || fitted_circle_count > 0,
+        uses_mesh_projection: tessellated_face_count > 0,
+        deflection_mm: PROFILE_SNAP_MM,
+        snap_tolerance_mm: Some(PROFILE_SNAP_MM),
+        vertex_weld_mm: VERTEX_WELD_MM,
+        lwpolyline_count,
+        circle_count,
+        analytic_circle_count,
+        fitted_circle_count,
+        tessellated_face_count,
+    };
+    let comment = format!(
+        "cad-render projection=cut_profile fidelity=APPROXIMATE exact_curves=false deflection_mm={:.4} snap_tol_mm={:.4} vertex_weld_mm={:.4} uses_mesh_projection={} lwpolyline_count={} circle_count={}",
+        metadata.deflection_mm,
+        PROFILE_SNAP_MM,
+        metadata.vertex_weld_mm,
+        metadata.uses_mesh_projection,
+        metadata.lwpolyline_count,
+        metadata.circle_count,
+    );
+    let mut out = begin_file(false, &comment);
+    out.push_str(&body);
+    Ok(DxfExportOutput {
+        dxf: end_file(out, check),
+        metadata,
+    })
 }
 
 /// Exports an orthographic native B-Rep engineering view of the XY plane,
 /// seen from +Z. `VISIBLE` is solid and `HIDDEN` is dashed. Use [`render_dxf`]
 /// for closed through-cut outlines; the engineering view is not a cut profile.
 pub fn render_dxf_view(shape: &SolidShape, check: &CheckReport) -> Result<String, String> {
-    let projection = super::hlr::project(shape, ViewKind::Top)?
-        .ok_or("exact DXF views require a native OCCT B-Rep; use --out-dxf for cut profiles")?;
-    let mut out = begin_file(true);
+    render_dxf_view_with_kernel(&*cad_kernel_occt::default_brep_kernel(), shape, check)
+}
+
+/// Exports the top-view HLR projection from the supplied kernel to DXF.
+/// Returns an error when the kernel has no HLR projection for the shape.
+pub fn render_dxf_view_with_kernel(
+    kernel: &dyn GeometryKernel,
+    shape: &SolidShape,
+    check: &CheckReport,
+) -> Result<String, String> {
+    render_dxf_view_with_metadata(kernel, shape, check).map(|out| out.dxf)
+}
+
+/// Exports the top-view HLR projection from the supplied kernel to DXF alongside
+/// factual discretization metadata.
+pub fn render_dxf_view_with_metadata(
+    kernel: &dyn GeometryKernel,
+    shape: &SolidShape,
+    check: &CheckReport,
+) -> Result<DxfExportOutput, String> {
+    let projection = super::hlr::project_with_kernel(kernel, shape, ViewKind::Top)?.ok_or(
+        "the kernel provides no HLR projection for this shape. Use --out-dxf for cut profiles",
+    )?;
+    let mut lwpolyline_count = 0usize;
+    let mut body = String::new();
     for (layer, paths) in [
         ("VISIBLE", projection.visible),
         ("HIDDEN", projection.hidden),
     ] {
         for path in paths {
+            lwpolyline_count += 1;
             // PLINEGEN (128) keeps the hidden dash pattern continuous through
             // the points generated when sampling a curved B-Rep edge.
             let _ = write!(
-                out,
+                body,
                 "0\nLWPOLYLINE\n100\nAcDbEntity\n8\n{layer}\n100\nAcDbPolyline\n90\n{}\n70\n128\n",
                 path.len()
             );
             for [x, y] in path {
-                let _ = write!(out, "10\n{x:.9}\n20\n{y:.9}\n");
+                let _ = write!(body, "10\n{x:.9}\n20\n{y:.9}\n");
             }
         }
     }
-    Ok(end_file(out, check))
+    let metadata = DxfExportMetadata {
+        projection_kind: DxfProjectionKind::HlrPolylineProjection,
+        exact_curves: false,
+        geometry_fidelity: "APPROXIMATE",
+        polyline_discretized: true,
+        uses_mesh_projection: false,
+        deflection_mm: super::hlr::DEFLECTION_MM,
+        snap_tolerance_mm: None,
+        vertex_weld_mm: super::hlr::MERGE_MM,
+        lwpolyline_count,
+        circle_count: 0,
+        analytic_circle_count: 0,
+        fitted_circle_count: 0,
+        tessellated_face_count: 0,
+    };
+    let comment = format!(
+        "cad-render projection=hlr_polyline fidelity=APPROXIMATE exact_curves=false deflection_mm={:.4} vertex_weld_mm={:.7} lwpolyline_count={}",
+        metadata.deflection_mm, metadata.vertex_weld_mm, metadata.lwpolyline_count,
+    );
+    let mut out = begin_file(true, &comment);
+    out.push_str(&body);
+    Ok(DxfExportOutput {
+        dxf: end_file(out, check),
+        metadata,
+    })
 }
 
-fn begin_file(hlr: bool) -> String {
+fn begin_file(hlr: bool, comment: &str) -> String {
     let mut out = String::new();
+    let _ = writeln!(out, "999\n{comment}");
     out.push_str("0\nSECTION\n2\nHEADER\n9\n$ACADVER\n1\nAC1015\n9\n$INSUNITS\n70\n4\n9\n$MEASUREMENT\n70\n1\n0\nENDSEC\n");
     let _ = write!(
         out,
@@ -232,11 +360,19 @@ pub(super) fn projected_profiles(
     shape: &SolidShape,
     view: ViewKind,
 ) -> Result<Vec<Vec<Point>>, String> {
+    projected_profiles_with_stats(shape, view).map(|(profiles, _)| profiles)
+}
+
+fn projected_profiles_with_stats(
+    shape: &SolidShape,
+    view: ViewKind,
+) -> Result<(Vec<Vec<Point>>, usize), String> {
     let project = |p| {
         let (x, y, _) = view.project(p);
         [x, y]
     };
     let mut regions = Vec::new();
+    let mut tessellated_face_count = 0usize;
     for face in &shape.faces {
         if face.surface_type == SurfaceType::Plane && face.outer_loop.len() >= 3 {
             if view.project(face.normal_hint).2.abs() <= EPS {
@@ -250,7 +386,11 @@ pub(super) fn projected_profiles(
                 .collect();
             regions.extend(Region::new(ring_points(&face.outer_loop), holes));
         } else {
-            for triangle in face.indices.as_chunks::<3>().0 {
+            let triangles = face.indices.as_chunks::<3>().0;
+            if !triangles.is_empty() {
+                tessellated_face_count += 1;
+            }
+            for triangle in triangles {
                 let points: Vec<_> = triangle
                     .iter()
                     .filter_map(|&i| {
@@ -421,7 +561,7 @@ pub(super) fn projected_profiles(
     if profiles.is_empty() {
         return Err("DXF projection has no closed XY profiles".into());
     }
-    Ok(profiles)
+    Ok((profiles, tessellated_face_count))
 }
 
 /// Collapse numerically coincident boundary vertices (within `tol_mm`, e.g. 0.1 µm)

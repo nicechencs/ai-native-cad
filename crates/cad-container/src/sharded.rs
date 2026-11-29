@@ -1,6 +1,6 @@
 //! Sharded Git-friendly graph directory serialization (`graphs/00_header.ir.json` + `graphs/<shard>.ir.json`).
 
-use std::collections::{BTreeMap, btree_map::Entry};
+use std::collections::{BTreeMap, BTreeSet, btree_map::Entry};
 
 use cad_ir::{
     BlobManifestEntry, CanonicalGraph, ExternalRefDef, IrError, IrNode, NodeId, ParameterDef,
@@ -60,6 +60,7 @@ pub fn split_graph_into_shards(
     };
 
     let mut buckets: BTreeMap<String, BTreeMap<String, IrNode>> = BTreeMap::new();
+    let mut canonical_lower: BTreeMap<String, String> = BTreeMap::new();
     for (node_id, node) in &graph.nodes {
         let raw_module = node
             .metadata
@@ -68,6 +69,19 @@ pub fn split_graph_into_shards(
             .filter(|s| !s.is_empty())
             .unwrap_or(DEFAULT_GRAPH_SHARD);
         let shard_name = checked_shard_name(raw_module)?;
+        let lower = shard_name.to_lowercase();
+        match canonical_lower.entry(lower.clone()) {
+            Entry::Vacant(slot) => {
+                slot.insert(shard_name.clone());
+            }
+            Entry::Occupied(existing) if existing.get() != &shard_name => {
+                return Err(ContainerError::UnsafePath(format!(
+                    "case-insensitive shard collision between `{}` and `{shard_name}` (`graphs/{lower}.ir.json`)",
+                    existing.get()
+                )));
+            }
+            Entry::Occupied(_) => {}
+        }
         buckets
             .entry(shard_name)
             .or_default()
@@ -105,7 +119,13 @@ pub fn merge_sharded_graph(
     manifest::validate_graph_schema_version(header.ir_schema_version.into())?;
 
     let mut merged_nodes = BTreeMap::new();
+    let mut seen_shard_paths = BTreeSet::new();
     for (shard_path, shard_json) in shard_jsons_in_lexical_order {
+        if !seen_shard_paths.insert(shard_path.to_lowercase()) {
+            return Err(ContainerError::UnsafePath(format!(
+                "duplicate or case-colliding shard path `{shard_path}`"
+            )));
+        }
         if shard_path.eq_ignore_ascii_case(SHARDED_ENTRY_GRAPH_PATH) {
             continue;
         }

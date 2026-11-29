@@ -1,5 +1,6 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
+import { useStudioModalFocus } from "../../ui/chrome/StudioOverlays.tsx";
 import type {
   AiConfigStatus,
   AiPresetId,
@@ -97,14 +98,8 @@ export function AiSettingsModal({
     setTestResult(null);
   }, [open, profiles, activeProfileId]);
 
-  useEffect(() => {
-    if (!open) return;
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === "Escape") onClose();
-    };
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
-  }, [open, onClose]);
+  const dialogRef = useRef<HTMLDivElement>(null);
+  useStudioModalFocus({ open, dialogRef, onEscape: onClose });
 
   const current = useMemo(
     () => drafts.find((item) => item.id === selectedId) ?? drafts[0] ?? null,
@@ -266,6 +261,8 @@ export function AiSettingsModal({
 
   return createPortal(
     <div
+      ref={dialogRef}
+      tabIndex={-1}
       className="modal-backdrop"
       role="dialog"
       aria-modal="true"

@@ -21,12 +21,19 @@ import os
 import platform
 import re
 import shutil
+import subprocess
 import sys
+import tomllib
 from pathlib import Path
 from typing import Iterable
 
 DEFAULT_GITHUB_REPO = "nicechencs/ai-native-cad"
 SEMVER_RE = re.compile(r"^[0-9]+\.[0-9]+\.[0-9]+(?:[-+][0-9A-Za-z.-]+)*$")
+TARGET_OS_ARCH_MAP = {
+    "windows": "windows-x64",
+    "macos": "macos-arm64",
+    "linux": "linux-x64",
+}
 
 
 def normalize_platform(raw: str | None) -> str:
@@ -63,18 +70,50 @@ def read_repo_version(repo_root: Path) -> str:
     return normalize_version(str(pkg["version"]))
 
 
-def resolve_cad_cli(repo_root: Path, profile: str, target_os: str, explicit: Path | None) -> Path:
+def strip_verbatim_prefix(raw: str | Path) -> str:
+    text = str(raw).strip()
+    if text.startswith("\\\\?\\UNC\\"):
+        return "\\\\" + text[len("\\\\?\\UNC\\"):]
+    if text.startswith("\\\\?\\"):
+        return text[len("\\\\?\\"):]
+    return text
+
+
+def _resolve_env_path(raw: str, repo_root: Path) -> Path:
+    path = Path(strip_verbatim_prefix(raw))
+    return path if path.is_absolute() else (repo_root / path)
+
+
+def resolve_cad_cli(
+    repo_root: Path,
+    profile: str,
+    target_os: str,
+    explicit: Path | None,
+    *,
+    with_occt: bool = False,
+) -> Path:
     if explicit is not None:
         if not explicit.is_file():
             raise FileNotFoundError(f"cad-cli binary not found: {explicit}")
         return explicit
     exe = ".exe" if target_os == "windows" else ""
-    candidate = repo_root / "target" / profile / f"cad-cli{exe}"
-    if not candidate.is_file():
-        raise FileNotFoundError(
-            f"Missing cad-cli binary at {candidate}. Build cad-cli before staging Tauri bundle."
-        )
-    return candidate
+    candidates: list[Path] = []
+    cargo_target = os.environ.get("CARGO_TARGET_DIR", "").strip()
+    if cargo_target:
+        target_root = _resolve_env_path(cargo_target, repo_root)
+        if with_occt:
+            candidates.append(target_root / "occt-ffi" / profile / f"cad-cli{exe}")
+        candidates.append(target_root / profile / f"cad-cli{exe}")
+    if with_occt:
+        candidates.append(repo_root / "target" / "occt-ffi" / profile / f"cad-cli{exe}")
+    repo_candidate = repo_root / "target" / profile / f"cad-cli{exe}"
+    candidates.append(repo_candidate)
+    for candidate in candidates:
+        if candidate.is_file():
+            return candidate
+    raise FileNotFoundError(
+        f"Missing cad-cli binary at {candidates[0]}. Build cad-cli before staging Tauri bundle."
+    )
 
 
 def resolve_occt_libraries(
@@ -83,21 +122,41 @@ def resolve_occt_libraries(
     target_os: str,
     bridge_lib_dir: Path | None = None,
 ) -> tuple[Path, list[Path]]:
+    env_runtime_bin = os.environ.get("OCCT_RUNTIME_BIN_DIR", "").strip()
+    env_occt_root = os.environ.get("OCCT_ROOT", "").strip()
+    raw_runtime_dirs: list[Path] = []
+    if env_runtime_bin:
+        raw_runtime_dirs.append(_resolve_env_path(env_runtime_bin, repo_root))
+    if env_occt_root:
+        occt_root = _resolve_env_path(env_occt_root, repo_root)
+        if target_os == "windows":
+            raw_runtime_dirs.extend([occt_root / "Library" / "bin", occt_root / "bin", occt_root])
+        else:
+            raw_runtime_dirs.extend([occt_root / "lib", occt_root / "bin", occt_root])
+
     if target_os == "windows":
         bridge_name = "occt_bridge.dll"
-        runtime_dirs = [
-            repo_root / "cpp" / "occt-prebuilt" / "Library" / "bin",
-            repo_root / "cpp" / "occt-prebuilt",
-        ]
+        if not raw_runtime_dirs:
+            raw_runtime_dirs = [
+                repo_root / "cpp" / "occt-prebuilt" / "Library" / "bin",
+                repo_root / "cpp" / "occt-prebuilt",
+            ]
         lib_matcher = lambda p: p.is_file() and p.name.lower().endswith(".dll")
     elif target_os == "macos":
         bridge_name = "libocct_bridge.dylib"
-        runtime_dirs = [repo_root / "cpp" / "occt-prebuilt" / "lib"]
+        if not raw_runtime_dirs:
+            raw_runtime_dirs = [repo_root / "cpp" / "occt-prebuilt" / "lib"]
         lib_matcher = lambda p: p.is_file() and p.name.endswith(".dylib")
     else:
         bridge_name = "libocct_bridge.so"
-        runtime_dirs = [repo_root / "cpp" / "occt-prebuilt" / "lib"]
+        if not raw_runtime_dirs:
+            raw_runtime_dirs = [repo_root / "cpp" / "occt-prebuilt" / "lib"]
         lib_matcher = lambda p: p.is_file() and (p.name.endswith(".so") or ".so." in p.name)
+
+    runtime_dirs: list[Path] = []
+    for directory in raw_runtime_dirs:
+        if directory not in runtime_dirs:
+            runtime_dirs.append(directory)
 
     profile_title = "Release" if profile == "release" else "Debug"
     candidate_dirs: list[Path] = []
@@ -105,7 +164,7 @@ def resolve_occt_libraries(
         candidate_dirs.append(bridge_lib_dir)
     env_dir = os.environ.get("OCCT_BRIDGE_LIB_DIR", "").strip()
     if env_dir:
-        candidate_dirs.append(Path(env_dir))
+        candidate_dirs.append(_resolve_env_path(env_dir, repo_root))
     candidate_dirs.extend(
         [
             repo_root / "build" / "occt-bridge" / profile_title,
@@ -169,10 +228,360 @@ def copy_cad_agent(repo_root: Path, dest_root: Path) -> Path:
     return dest_pkg
 
 
+def copy_python_sdk(repo_root: Path, dest_root: Path) -> Path:
+    src_pkg = repo_root / "packages" / "python-sdk" / "src" / "aicad"
+    if not (src_pkg / "__init__.py").is_file():
+        raise FileNotFoundError(f"aicad SDK package not found at {src_pkg / '__init__.py'}")
+    dest_pkg = dest_root / "packages" / "python-sdk" / "src" / "aicad"
+    shutil.copytree(
+        src_pkg,
+        dest_pkg,
+        ignore=shutil.ignore_patterns("__pycache__", "*.pyc", "*.pyo", ".pytest_cache"),
+        dirs_exist_ok=True,
+    )
+    pyproject = repo_root / "packages" / "python-sdk" / "pyproject.toml"
+    if pyproject.is_file():
+        shutil.copy2(pyproject, dest_root / "packages" / "python-sdk" / "pyproject.toml")
+    return dest_pkg
+
+
+def copy_materials_catalog(repo_root: Path, dest_root: Path) -> Path:
+    src_materials = repo_root / "schemas" / "materials.json"
+    if not src_materials.is_file():
+        raise FileNotFoundError(f"Materials catalog not found at {src_materials}")
+    dest_materials = dest_root / "schemas" / "materials.json"
+    dest_materials.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(src_materials, dest_materials)
+    return dest_materials
+
+
+def resolve_pdf_requirements(repo_root: Path) -> list[str]:
+    pyproject = repo_root / "services" / "cad-agent" / "pyproject.toml"
+    if pyproject.is_file():
+        try:
+            data = tomllib.loads(pyproject.read_text(encoding="utf-8"))
+            pdf_deps = data.get("project", {}).get("optional-dependencies", {}).get("pdf")
+            if isinstance(pdf_deps, list) and all(isinstance(item, str) and item.strip() for item in pdf_deps):
+                return [item.strip() for item in pdf_deps]
+        except Exception:
+            pass
+    return ["pymupdf>=1.24.0", "pillow>=10.0.0"]
+
+
+def _detect_bundled_python_version(python_dest: Path, target_os: str) -> tuple[str, bool]:
+    if target_os == "windows":
+        py_exe = python_dest / "python.exe"
+    else:
+        py3 = python_dest / "bin" / "python3"
+        py_exe = py3 if py3.is_file() else (python_dest / "bin" / "python")
+    if py_exe.is_file():
+        try:
+            if py_exe.stat().st_size >= 4096:
+                proc = subprocess.run(
+                    [str(py_exe), "-c", "import sys; print(f'{sys.version_info[0]}.{sys.version_info[1]}')"],
+                    capture_output=True,
+                    text=True,
+                    timeout=15,
+                    check=False,
+                )
+                ver = proc.stdout.strip()
+                if proc.returncode == 0 and re.fullmatch(r"\d+\.\d+", ver):
+                    return ver, True
+        except OSError:
+            pass
+    unix_lib = python_dest / "lib"
+    if unix_lib.is_dir():
+        for child in sorted(unix_lib.iterdir(), key=lambda p: p.name):
+            if child.is_dir() and re.fullmatch(r"python3\.\d+", child.name):
+                return child.name[len("python"):], False
+    return "3.12", False
+
+
+def _bundled_site_packages_dir(python_dest: Path, target_os: str, py_version: str) -> Path:
+    if target_os == "windows":
+        return python_dest / "Lib" / "site-packages"
+    return python_dest / "lib" / f"python{py_version}" / "site-packages"
+
+
+def _has_pdf_deps(site_dir: Path) -> bool:
+    has_fitz = (site_dir / "fitz").is_dir() or (site_dir / "fitz.py").is_file()
+    has_pil = (site_dir / "PIL").is_dir()
+    return has_fitz and has_pil
+
+
+def _write_bundle_pth(site_dir: Path, dest_root: Path) -> Path:
+    site_dir.mkdir(parents=True, exist_ok=True)
+    agent_rel = Path(os.path.relpath(dest_root / "services" / "cad-agent" / "src", site_dir)).as_posix()
+    sdk_rel = Path(os.path.relpath(dest_root / "packages" / "python-sdk" / "src", site_dir)).as_posix()
+    pth_path = site_dir / "aicad_bundle.pth"
+    pth_path.write_text(f"{agent_rel}\n{sdk_rel}\n", encoding="utf-8")
+    return pth_path
+
+
+def _pip_platform_for_os(target_os: str) -> str:
+    if target_os == "windows":
+        return "win_amd64"
+    if target_os == "macos":
+        return "macosx_14_0_arm64"
+    return "manylinux_2_28_x86_64"
+
+
+def _find_pip_python() -> str:
+    candidates = [sys.executable]
+    for name in ("python3", "python"):
+        found = shutil.which(name)
+        if found and found not in candidates:
+            candidates.append(found)
+    for candidate in candidates:
+        probe = subprocess.run(
+            [candidate, "-m", "pip", "--version"],
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=False,
+        )
+        if probe.returncode == 0:
+            return candidate
+    raise RuntimeError("No Python interpreter with pip available to stage [pdf] dependencies.")
+
+
+def stage_python_deps(
+    repo_root: Path,
+    dest_root: Path,
+    *,
+    target_os: str,
+    bundled_python: bool,
+    python_deps_dir: Path | None = None,
+    wheelhouse: Path | None = None,
+    skip_python_deps: bool = False,
+    require_python_deps: bool = False,
+) -> tuple[bool, str]:
+    if skip_python_deps and require_python_deps:
+        raise ValueError("Pass only one of --skip-python-deps or --require-python-deps.")
+    env_deps_dir = os.environ.get("CAD_PYTHON_DEPS_DIR", "").strip()
+    resolved_deps_dir = python_deps_dir
+    if resolved_deps_dir is None and env_deps_dir:
+        resolved_deps_dir = _resolve_env_path(env_deps_dir, repo_root)
+    elif resolved_deps_dir is not None and not resolved_deps_dir.is_absolute():
+        resolved_deps_dir = repo_root / resolved_deps_dir
+
+    env_wheelhouse = os.environ.get("CAD_PYTHON_WHEELHOUSE", "").strip()
+    resolved_wheelhouse = wheelhouse
+    if resolved_wheelhouse is None and env_wheelhouse:
+        resolved_wheelhouse = _resolve_env_path(env_wheelhouse, repo_root)
+    elif resolved_wheelhouse is not None and not resolved_wheelhouse.is_absolute():
+        resolved_wheelhouse = repo_root / resolved_wheelhouse
+    elif resolved_wheelhouse is None:
+        default_wh = repo_root / "runtime" / "python-wheelhouse"
+        if default_wh.is_dir() and any(default_wh.glob("*.whl")):
+            resolved_wheelhouse = default_wh
+
+    py_version = "3.12"
+    is_runnable_python = False
+    if bundled_python:
+        python_dest = dest_root / "python"
+        py_version, is_runnable_python = _detect_bundled_python_version(python_dest, target_os)
+        target_site = _bundled_site_packages_dir(python_dest, target_os, py_version)
+        _write_bundle_pth(target_site, dest_root)
+    else:
+        if skip_python_deps or (
+            resolved_deps_dir is None and resolved_wheelhouse is None and not require_python_deps
+        ):
+            return False, "skipped_no_python"
+        target_site = dest_root / "python-deps"
+
+    if skip_python_deps:
+        return False, "skipped_flag"
+
+    if resolved_deps_dir is not None:
+        if not resolved_deps_dir.is_dir():
+            raise FileNotFoundError(f"Python deps directory not found: {resolved_deps_dir}")
+        target_site.mkdir(parents=True, exist_ok=True)
+        shutil.copytree(
+            resolved_deps_dir,
+            target_site,
+            ignore=shutil.ignore_patterns("__pycache__", "*.pyc", "*.pyo", ".pytest_cache"),
+            dirs_exist_ok=True,
+        )
+        if not _has_pdf_deps(target_site):
+            raise RuntimeError(
+                f"Staged Python deps from {resolved_deps_dir} are missing 'fitz' or 'PIL' in {target_site}"
+            )
+        return True, "deps_dir"
+
+    if _has_pdf_deps(target_site):
+        return True, "already_present"
+
+    if bundled_python and not is_runnable_python and resolved_wheelhouse is None and not require_python_deps:
+        return False, "skipped_stub_python"
+
+    reqs = resolve_pdf_requirements(repo_root)
+    target_site.mkdir(parents=True, exist_ok=True)
+    pip_python = _find_pip_python()
+    abi_tag = f"cp{py_version.replace('.', '')}"
+    pip_platform = _pip_platform_for_os(target_os)
+    pip_cmd = [
+        pip_python,
+        "-m",
+        "pip",
+        "install",
+        "--disable-pip-version-check",
+        "--only-binary",
+        ":all:",
+        "--python-version",
+        py_version,
+        "--platform",
+        pip_platform,
+        "--implementation",
+        "cp",
+        "--abi",
+        abi_tag,
+        "--upgrade",
+        "--target",
+        str(target_site),
+    ]
+    method = "pip"
+    if resolved_wheelhouse is not None:
+        if not resolved_wheelhouse.is_dir():
+            raise FileNotFoundError(f"Python wheelhouse directory not found: {resolved_wheelhouse}")
+        pip_cmd.extend(["--no-index", "--find-links", str(resolved_wheelhouse)])
+        method = "wheelhouse"
+    pip_cmd.extend(reqs)
+
+    completed = subprocess.run(
+        pip_cmd,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=300,
+        check=False,
+    )
+    if completed.returncode != 0:
+        raise RuntimeError(
+            f"Failed to install Python [pdf] dependencies ({method}) into {target_site}:\n"
+            f"{completed.stdout}\n{completed.stderr}"
+        )
+    if not _has_pdf_deps(target_site):
+        raise RuntimeError(
+            f"Python [pdf] dependency installation completed ({method}) but 'fitz' or 'PIL' is still missing in {target_site}"
+        )
+    return True, method
+
+
 def copy_file_dereference(src: Path, dst: Path) -> None:
     dst.parent.mkdir(parents=True, exist_ok=True)
     # Follow symlinks so bundled shared libraries inside installers are concrete files.
     shutil.copy2(src.resolve(), dst)
+
+
+def _count_files(directory: Path) -> int:
+    if not directory.is_dir():
+        return 0
+    return sum(1 for item in directory.rglob("*") if item.is_file())
+
+
+def copy_docs(repo_root: Path, dest_root: Path) -> int:
+    """Copy public documentation into dest_root/docs, excluding internal/qa dirs."""
+    public_docs = repo_root / "docs" / "public"
+    fallback_docs = repo_root / "docs"
+    if public_docs.is_dir():
+        src_docs = public_docs
+    elif fallback_docs.is_dir():
+        src_docs = fallback_docs
+    else:
+        return 0
+
+    dest_docs = dest_root / "docs"
+    shutil.copytree(
+        src_docs,
+        dest_docs,
+        ignore=shutil.ignore_patterns("internal", "qa", ".DS_Store", "__pycache__", "*.pyc", "*.pyo"),
+        dirs_exist_ok=True,
+    )
+    return _count_files(dest_docs)
+
+
+def copy_skills(repo_root: Path, dest_root: Path) -> int:
+    """Copy skills/aicad-engineering into dest_root/skills/aicad-engineering when present."""
+    src_skills = repo_root / "skills" / "aicad-engineering"
+    if not src_skills.is_dir():
+        return 0
+    dest_skills = dest_root / "skills" / "aicad-engineering"
+    shutil.copytree(
+        src_skills,
+        dest_skills,
+        ignore=shutil.ignore_patterns("__pycache__", ".DS_Store", "*.pyc", "*.pyo"),
+        dirs_exist_ok=True,
+    )
+    return _count_files(dest_skills)
+
+
+def _has_python_executable(candidate: Path, target_os: str) -> bool:
+    if target_os == "windows":
+        return (candidate / "python.exe").is_file()
+    return (candidate / "bin" / "python3").is_file() or (candidate / "bin" / "python").is_file()
+
+
+def resolve_python_runtime(
+    repo_root: Path,
+    target_os: str,
+    explicit_dir: Path | None,
+    with_python: bool | None,
+) -> Path | None:
+    """Resolve a standalone Python 3.12 runtime directory if enabled or auto-detected."""
+    if with_python is False:
+        return None
+
+    if explicit_dir is not None:
+        candidate = explicit_dir if explicit_dir.is_absolute() else (repo_root / explicit_dir)
+        if not candidate.is_dir() or not _has_python_executable(candidate, target_os):
+            raise FileNotFoundError(
+                f"Standalone Python runtime executable not found under explicit dir: {candidate}"
+            )
+        return candidate
+
+    platform_arch = TARGET_OS_ARCH_MAP.get(target_os)
+    runtime_root = repo_root / "runtime" / "python-standalone"
+    candidates: list[Path] = []
+    if platform_arch:
+        candidates.append(runtime_root / platform_arch)
+    if runtime_root.is_dir():
+        for entry in sorted(runtime_root.iterdir(), key=lambda p: p.name):
+            if entry.is_dir() and entry.name.startswith(f"{target_os}-") and entry not in candidates:
+                candidates.append(entry)
+
+    for candidate in candidates:
+        if candidate.is_dir() and _has_python_executable(candidate, target_os):
+            return candidate
+
+    if with_python is True:
+        expected = runtime_root / (platform_arch or target_os)
+        raise FileNotFoundError(
+            f"Standalone Python runtime not found under {expected}. "
+            f"Run scripts/fetch-python-standalone.py --platform {platform_arch or target_os} first."
+        )
+    return None
+
+
+def copy_python_runtime(src_dir: Path, dest_root: Path, target_os: str) -> Path:
+    """Copy a standalone Python runtime into dest_root/python, dereferencing symlinks."""
+    dest_dir = dest_root / "python"
+    shutil.copytree(
+        src_dir,
+        dest_dir,
+        symlinks=False,
+        ignore=shutil.ignore_patterns("__pycache__", "*.pyc", "*.pyo", ".pytest_cache", ".DS_Store"),
+        dirs_exist_ok=True,
+    )
+    if target_os != "windows":
+        bin_dir = dest_dir / "bin"
+        if bin_dir.is_dir():
+            for entry in bin_dir.iterdir():
+                if entry.is_file() and entry.name.startswith("python"):
+                    mode = entry.stat().st_mode
+                    entry.chmod(mode | 0o755)
+    return dest_dir
 
 
 def stage_tauri_bundle(
@@ -181,6 +590,12 @@ def stage_tauri_bundle(
     target_os: str,
     profile: str = "release",
     with_occt: bool = True,
+    with_python: bool | None = None,
+    python_runtime_dir: Path | None = None,
+    python_deps_dir: Path | None = None,
+    wheelhouse: Path | None = None,
+    skip_python_deps: bool = False,
+    require_python_deps: bool = False,
     cad_cli_path: Path | None = None,
     bridge_lib_dir: Path | None = None,
     version: str | None = None,
@@ -198,9 +613,28 @@ def stage_tauri_bundle(
     resources_dir.mkdir(parents=True, exist_ok=True)
 
     resolved_version = normalize_version(version) if version else read_repo_version(repo_root)
-    cli_src = resolve_cad_cli(repo_root, profile, target_os, cad_cli_path)
+    cli_src = resolve_cad_cli(repo_root, profile, target_os, cad_cli_path, with_occt=with_occt)
     copy_file_dereference(cli_src, resources_dir / cli_src.name)
     copy_cad_agent(repo_root, resources_dir)
+    copy_python_sdk(repo_root, resources_dir)
+    copy_materials_catalog(repo_root, resources_dir)
+    staged_docs_count = copy_docs(repo_root, resources_dir)
+    staged_skills_count = copy_skills(repo_root, resources_dir)
+    python_src = resolve_python_runtime(repo_root, target_os, python_runtime_dir, with_python)
+    bundled_python = False
+    if python_src is not None:
+        copy_python_runtime(python_src, resources_dir, target_os)
+        bundled_python = True
+    staged_python_deps, python_deps_method = stage_python_deps(
+        repo_root,
+        resources_dir,
+        target_os=target_os,
+        bundled_python=bundled_python,
+        python_deps_dir=python_deps_dir,
+        wheelhouse=wheelhouse,
+        skip_python_deps=skip_python_deps,
+        require_python_deps=require_python_deps,
+    )
 
     linux_appimage_files: dict[str, str] = {}
     staged_libs: list[str] = []
@@ -277,6 +711,13 @@ def stage_tauri_bundle(
         "endpoint": resolved_endpoint,
         "targets": targets,
         "stagedLibraryCount": len(staged_libs),
+        "stagedDocsCount": staged_docs_count,
+        "stagedSkillsCount": staged_skills_count,
+        "stagedSdk": True,
+        "stagedMaterials": True,
+        "stagedPythonDeps": staged_python_deps,
+        "pythonDepsMethod": python_deps_method,
+        "bundledPython": bundled_python,
         "configPath": str(config_path),
     }
     (stage_dir / "stage-summary.json").write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
@@ -344,6 +785,38 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--profile", choices=("release", "debug"), default="release")
     parser.add_argument("--with-occt", dest="with_occt", action="store_true", default=True)
     parser.add_argument("--without-occt", dest="with_occt", action="store_false")
+    parser.add_argument("--with-python", dest="with_python", action="store_true", default=None)
+    parser.add_argument("--without-python", dest="with_python", action="store_false")
+    parser.add_argument(
+        "--python-runtime-dir",
+        type=Path,
+        default=None,
+        help="Explicit standalone Python runtime directory",
+    )
+    parser.add_argument(
+        "--python-deps-dir",
+        type=Path,
+        default=None,
+        help="Pre-staged Python [pdf] dependency directory (default: CAD_PYTHON_DEPS_DIR)",
+    )
+    parser.add_argument(
+        "--wheelhouse",
+        type=Path,
+        default=None,
+        help="Offline wheelhouse directory for [pdf] dependencies (default: CAD_PYTHON_WHEELHOUSE)",
+    )
+    parser.add_argument(
+        "--skip-python-deps",
+        action="store_true",
+        default=False,
+        help="Skip staging [pdf] Python dependencies",
+    )
+    parser.add_argument(
+        "--require-python-deps",
+        action="store_true",
+        default=False,
+        help="Fail if [pdf] Python dependencies cannot be staged",
+    )
     parser.add_argument("--cad-cli", type=Path, default=None, help="Explicit path to cad-cli binary")
     parser.add_argument("--bridge-lib-dir", type=Path, default=None, help="Explicit occt_bridge library directory")
     parser.add_argument("--version", default=None, help="Override bundle semver (e.g. 0.2.0 or v0.2.0)")
@@ -378,7 +851,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument("--collect-to", type=Path, default=None, help="Destination directory for --collect-from")
     parser.add_argument("--target-name", default="", help="Target identifier (e.g. macos-arm64) for --collect-from")
-    return parser.parse_args(argv)
+    args = parser.parse_args(argv)
+    if args.skip_python_deps and args.require_python_deps:
+        parser.error("Pass only one of --skip-python-deps or --require-python-deps.")
+    return args
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -402,6 +878,12 @@ def main(argv: list[str] | None = None) -> int:
         target_os=target_os,
         profile=args.profile,
         with_occt=args.with_occt,
+        with_python=args.with_python,
+        python_runtime_dir=args.python_runtime_dir,
+        python_deps_dir=args.python_deps_dir,
+        wheelhouse=args.wheelhouse,
+        skip_python_deps=args.skip_python_deps,
+        require_python_deps=args.require_python_deps,
         cad_cli_path=args.cad_cli,
         bridge_lib_dir=args.bridge_lib_dir,
         version=args.version,

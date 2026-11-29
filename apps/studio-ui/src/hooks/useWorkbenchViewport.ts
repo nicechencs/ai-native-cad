@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
+import { getCameraOrientation, setCameraOrientationSnapshot } from "../features/viewport/cameraOrientationStore.ts";
 import type { ViewportCommands, ViewportTab } from "../components/CenterViewport.tsx";
 import type { WorkbenchUiPrefs } from "../core/layout/workbenchPrefsStore.ts";
 import {
@@ -55,10 +56,6 @@ export function useWorkbenchViewport(initialUiPrefs: WorkbenchUiPrefs, notify: W
     });
   }, [displayState.visualStyle, displayState.projection, displayState.categories, savedDisplayStates]);
 
-  const [cameraOrientation, setCameraOrientation] = useState<{ readonly yaw: number; readonly pitch: number }>({
-    yaw: 0.65,
-    pitch: 0.58,
-  });
   const [sectionCut, setSectionCut] = useState<SectionCutState>(initialUiPrefs.sectionCut);
   const [explodeFactor, setExplodeFactor] = useState(0);
   const [quickParamInput, setQuickParamInput] = useState(initialUiPrefs.quickParamInput);
@@ -201,8 +198,8 @@ export function useWorkbenchViewport(initialUiPrefs: WorkbenchUiPrefs, notify: W
     displayState,
     setDisplayState,
     savedDisplayStates,
-    cameraOrientation,
-    setCameraOrientation,
+    cameraOrientation: getCameraOrientation(),
+    setCameraOrientation: setCameraOrientationSnapshot,
     sectionCut,
     setSectionCut,
     explodeFactor,

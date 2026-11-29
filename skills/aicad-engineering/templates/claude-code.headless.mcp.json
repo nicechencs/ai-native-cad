@@ -3,7 +3,7 @@
     "aicad": {
       "type": "stdio",
       "command": "cad-cli",
-      "args": ["mcp", "--workspace", ".", "--project", "part.aicad"]
+      "args": ["mcp", "--headless", "--workspace", ".", "--project", "part.aicad"]
     }
   }
 }

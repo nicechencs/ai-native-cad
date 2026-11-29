@@ -18,7 +18,8 @@ pub use threemf::{
     load_3mf_with_metadata, load_3mf_with_source_unit,
 };
 pub use threemf_writer::{
-    ThreeMfBeam, ThreeMfBeamLattice, write_3mf_mesh_bytes, write_3mf_mesh_file,
+    ThreeMfBeam, ThreeMfBeamLattice, ThreeMfBuildItemSpec, ThreeMfExportOptions, ThreeMfMeshObject,
+    write_3mf_mesh_bytes, write_3mf_mesh_file, write_3mf_objects_bytes, write_3mf_objects_file,
     write_3mf_with_beam_lattice_bytes,
 };
 
@@ -115,6 +116,136 @@ pub struct Mesh {
 }
 
 impl Mesh {
+    /// Split non-degenerate neighbor triangles along collinear 0-area T-junction sliver
+    /// triangles (e.g. `(a, b, m)` where `m` lies strictly on segment `(a, b)`) so
+    /// subsequent degenerate removal preserves closed two-manifold connectivity.
+    /// Returns the number of slivers repaired.
+    pub fn repair_collinear_sliver_triangles(&mut self) -> usize {
+        if self.triangles.is_empty() || self.vertices.is_empty() {
+            return 0;
+        }
+        let mut total_repaired = 0;
+        for _pass in 0..8 {
+            let tri_count = self.triangles.len();
+            let mut half_edges: HashMap<(u32, u32), Vec<usize>> =
+                HashMap::with_capacity(tri_count * 3);
+            for (ti, &[a, b, c]) in self.triangles.iter().enumerate() {
+                if a == b || b == c || c == a {
+                    continue;
+                }
+                half_edges.entry((a, b)).or_default().push(ti);
+                half_edges.entry((b, c)).or_default().push(ti);
+                half_edges.entry((c, a)).or_default().push(ti);
+            }
+
+            let mut remove_sliver = vec![false; tri_count];
+            let mut locked_tri = vec![false; tri_count];
+            let mut replacements: Vec<(usize, [u32; 3])> = Vec::new();
+            let mut appended: Vec<[u32; 3]> = Vec::new();
+            let mut pass_repaired = 0;
+
+            for (ti, &[a, b, c]) in self.triangles.iter().enumerate() {
+                if locked_tri[ti] || a == b || b == c || c == a {
+                    continue;
+                }
+                if !is_degenerate_triangle(&self.vertices, [a, b, c]) {
+                    continue;
+                }
+                let (Some(&pa), Some(&pb), Some(&pc)) = (
+                    self.vertices.get(a as usize),
+                    self.vertices.get(b as usize),
+                    self.vertices.get(c as usize),
+                ) else {
+                    continue;
+                };
+                if pa.iter().chain(&pb).chain(&pc).any(|v| !v.is_finite()) {
+                    continue;
+                }
+                let dist_sq = |x: Vec3, y: Vec3| {
+                    let d = sub(x, y);
+                    dot(d, d)
+                };
+                let d_ab = dist_sq(pa, pb);
+                let d_bc = dist_sq(pb, pc);
+                let d_ca = dist_sq(pc, pa);
+                let (u, v, m, pu, pv, pm, len_sq) = if d_ab >= d_bc && d_ab >= d_ca {
+                    (a, b, c, pa, pb, pc, d_ab)
+                } else if d_bc >= d_ca {
+                    (b, c, a, pb, pc, pa, d_bc)
+                } else {
+                    (c, a, b, pc, pa, pb, d_ca)
+                };
+                if len_sq <= 1e-18 {
+                    continue;
+                }
+                let uv = sub(pv, pu);
+                let um = sub(pm, pu);
+                let t = dot(um, uv) / len_sq;
+                if !(t > 1e-6 && t < 1.0 - 1e-6) {
+                    continue;
+                }
+                let proj_err = sub(um, mul(uv, t));
+                if dot(proj_err, proj_err) > (1e-8 * len_sq).max(1e-10) {
+                    continue;
+                }
+                let Some(neighbors) = half_edges.get(&(v, u)) else {
+                    continue;
+                };
+                if neighbors.len() != 1 {
+                    continue;
+                }
+                let ni = neighbors[0];
+                if ni == ti || locked_tri[ni] {
+                    continue;
+                }
+                let ntri = self.triangles[ni];
+                if is_degenerate_triangle(&self.vertices, ntri) {
+                    continue;
+                }
+                let rotated = if ntri[0] == v && ntri[1] == u {
+                    Some(ntri[2])
+                } else if ntri[1] == v && ntri[2] == u {
+                    Some(ntri[0])
+                } else if ntri[2] == v && ntri[0] == u {
+                    Some(ntri[1])
+                } else {
+                    None
+                };
+                let Some(w) = rotated else {
+                    continue;
+                };
+                if w == u || w == v || w == m {
+                    continue;
+                }
+                // Split `[v, u, w]` at `m` into `[v, m, w]` and `[m, u, w]`, preserving winding.
+                locked_tri[ti] = true;
+                locked_tri[ni] = true;
+                remove_sliver[ti] = true;
+                replacements.push((ni, [v, m, w]));
+                appended.push([m, u, w]);
+                pass_repaired += 1;
+            }
+
+            if pass_repaired == 0 {
+                break;
+            }
+            for (ni, tri) in replacements {
+                self.triangles[ni] = tri;
+            }
+            let mut write = 0;
+            for read in 0..self.triangles.len() {
+                if !remove_sliver[read] {
+                    self.triangles[write] = self.triangles[read];
+                    write += 1;
+                }
+            }
+            self.triangles.truncate(write);
+            self.triangles.extend(appended);
+            total_repaired += pass_repaired;
+        }
+        total_repaired
+    }
+
     /// Remove triangles with repeated vertex indices or near-zero area in place.
     /// Out-of-bounds indices and non-finite vertices are left untouched so
     /// [`Mesh::validate_geometry`] continues to report them.
@@ -191,6 +322,7 @@ impl Mesh {
             }
         }
         self.vertices = welded;
+        self.repair_collinear_sliver_triangles();
         self.strip_degenerate_triangles();
 
         // Compact unreferenced vertices while preserving deterministic order.

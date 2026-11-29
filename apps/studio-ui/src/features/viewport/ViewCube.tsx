@@ -101,39 +101,91 @@ export function ViewCube({
   onRotateStep,
   onOrbitBy,
 }: ViewCubeProps) {
-  const dragRef = useRef<{ active: boolean; moved: boolean; x: number; y: number }>({
+  const dragRef = useRef<{
+    active: boolean;
+    moved: boolean;
+    captured: boolean;
+    startX: number;
+    startY: number;
+    x: number;
+    y: number;
+  }>({
     active: false,
     moved: false,
+    captured: false,
+    startX: 0,
+    startY: 0,
     x: 0,
     y: 0,
   });
 
+  // Delay setPointerCapture until drag exceeds deadzone so normal clicks reach face <g> elements.
   const handleSvgPointerDown = (event: ReactPointerEvent<SVGSVGElement>) => {
     if (!onOrbitBy || !event.isPrimary || event.button !== 0) return;
-    event.currentTarget.setPointerCapture(event.pointerId);
-    dragRef.current = { active: true, moved: false, x: event.clientX, y: event.clientY };
+    dragRef.current = {
+      active: true,
+      moved: false,
+      captured: false,
+      startX: event.clientX,
+      startY: event.clientY,
+      x: event.clientX,
+      y: event.clientY,
+    };
   };
 
   const handleSvgPointerMove = (event: ReactPointerEvent<SVGSVGElement>) => {
-    if (!onOrbitBy || !dragRef.current.active) return;
-    const dx = event.clientX - dragRef.current.x;
-    const dy = event.clientY - dragRef.current.y;
-    const moved = dragRef.current.moved || Math.abs(dx) > 3 || Math.abs(dy) > 3;
-    dragRef.current = { active: true, moved, x: event.clientX, y: event.clientY };
+    const drag = dragRef.current;
+    if (!onOrbitBy || !drag.active) return;
+    const dx = event.clientX - drag.x;
+    const dy = event.clientY - drag.y;
+    const totalDist = Math.hypot(event.clientX - drag.startX, event.clientY - drag.startY);
+    const moved = drag.moved || totalDist > 3;
+    let captured = drag.captured;
+    if (moved && !captured) {
+      try {
+        event.currentTarget.setPointerCapture(event.pointerId);
+        captured = true;
+      } catch {
+        // Ignore if pointer capture is unavailable in synthetic test events.
+      }
+    }
+    dragRef.current = {
+      ...drag,
+      moved,
+      captured,
+      x: event.clientX,
+      y: event.clientY,
+    };
     if (moved) {
       onOrbitBy(dx * ORBIT_YAW_PER_PIXEL, dy * 0.015);
     }
   };
 
-  const handleSvgPointerUp = () => {
+  const handleSvgPointerUp = (event: ReactPointerEvent<SVGSVGElement>) => {
+    const wasMoved = dragRef.current.moved;
+    if (dragRef.current.captured) {
+      try {
+        if (event.currentTarget.hasPointerCapture(event.pointerId)) {
+          event.currentTarget.releasePointerCapture(event.pointerId);
+        }
+      } catch {
+        // Ignore capture release errors.
+      }
+    }
     dragRef.current.active = false;
+    dragRef.current.captured = false;
+    if (wasMoved) {
+      window.setTimeout(() => {
+        dragRef.current.moved = false;
+      }, 0);
+    }
   };
 
-  const projectedFaces = useMemo(() => {
-    const scale = 22;
-    const cx = 42;
-    const cy = 42;
-    return CUBE_FACES.map((face) => {
+  const { projectedFaces, axisTriad, isoCorner } = useMemo(() => {
+    const scale = 18.5;
+    const cx = 44;
+    const cy = 44;
+    const faces = CUBE_FACES.map((face) => {
       const [, , nz] = rotatePoint(face.normal[0], face.normal[1], face.normal[2], yaw, pitch);
       const pts = face.corners.map(([x, y, z]) => {
         const [px, py, d] = rotatePoint(x, y, z, yaw, pitch);
@@ -142,19 +194,62 @@ export function ViewCube({
       const avgDepth = (pts[0][2] + pts[1][2] + pts[2][2] + pts[3][2]) / 4;
       const centerX = (pts[0][0] + pts[1][0] + pts[2][0] + pts[3][0]) / 4;
       const centerY = (pts[0][1] + pts[1][1] + pts[2][1] + pts[3][1]) / 4;
+      const facing = -nz;
       return {
         face,
-        // Front-facing faces in this camera basis have negative depth (camera looks toward +Y after rotation)
-        visible: nz < 0.05,
+        // Strictly front-facing faces only (nz < -0.04) prevent edge-on side overlap in orthographic views
+        visible: nz < -0.04,
+        showLabel: facing > 0.22,
         avgDepth,
         centerX,
         centerY,
         pointsAttr: pts.map(([x, y]) => `${x.toFixed(1)},${y.toFixed(1)}`).join(" "),
-        shade: Math.max(0.15, Math.min(1, -nz)),
+        shade: Math.max(0.18, Math.min(1, facing)),
       };
     })
       .filter((item) => item.visible)
       .sort((a, b) => b.avgDepth - a.avgDepth);
+
+    const origin3: readonly [number, number, number] = [-1.14, -1.14, -1.14];
+    const [ox, oy] = rotatePoint(origin3[0], origin3[1], origin3[2], yaw, pitch);
+    const sx = cx + ox * scale;
+    const sy = cy + oy * scale;
+    const axisSpecs = [
+      { label: "X", color: "#ef4444", vec: [0.95, 0, 0] as const },
+      { label: "Y", color: "#22c55e", vec: [0, 0.95, 0] as const },
+      { label: "Z", color: "#3b82f6", vec: [0, 0, 0.95] as const },
+    ] as const;
+    const triad = axisSpecs.map((ax) => {
+      const [px, py, depth] = rotatePoint(
+        origin3[0] + ax.vec[0],
+        origin3[1] + ax.vec[1],
+        origin3[2] + ax.vec[2],
+        yaw,
+        pitch,
+      );
+      return {
+        label: ax.label,
+        color: ax.color,
+        x1: sx,
+        y1: sy,
+        x2: cx + px * scale,
+        y2: cy + py * scale,
+        tx: cx + px * (scale + 4.5),
+        ty: cy + py * (scale + 4.5),
+        depth,
+      };
+    }).sort((a, b) => b.depth - a.depth);
+
+    const [ix, iy, id] = rotatePoint(1, -1, 1, yaw, pitch);
+    return {
+      projectedFaces: faces,
+      axisTriad: triad,
+      isoCorner: {
+        x: cx + ix * scale,
+        y: cy + iy * scale,
+        visible: id < -0.15,
+      },
+    };
   }, [yaw, pitch]);
 
   return (
@@ -172,7 +267,7 @@ export function ViewCube({
         <button
           type="button"
           className="viewcube-fit-btn"
-          title="适应窗口 (0)"
+          title="适应窗口 (Home / 0)"
           aria-label="适应窗口"
           onClick={onFitView}
         >
@@ -203,16 +298,43 @@ export function ViewCube({
 
         <svg
           className="viewcube-svg"
-          width={84}
-          height={84}
-          viewBox="0 0 84 84"
+          width={88}
+          height={88}
+          viewBox="0 0 88 88"
           aria-label="交互式视角魔方"
           onPointerDown={handleSvgPointerDown}
           onPointerMove={handleSvgPointerMove}
           onPointerUp={handleSvgPointerUp}
           onPointerCancel={handleSvgPointerUp}
         >
-          {projectedFaces.map(({ face, pointsAttr, centerX, centerY, shade }) => (
+          <g className="viewcube-triad" aria-hidden="true">
+            {axisTriad.map((ax) => (
+              <g key={ax.label}>
+                <line
+                  x1={ax.x1}
+                  y1={ax.y1}
+                  x2={ax.x2}
+                  y2={ax.y2}
+                  stroke={ax.color}
+                  strokeWidth={1.35}
+                  strokeLinecap="round"
+                />
+                <text
+                  x={ax.tx}
+                  y={ax.ty}
+                  fill={ax.color}
+                  fontSize="8.5"
+                  fontWeight="700"
+                  textAnchor="middle"
+                  dominantBaseline="central"
+                >
+                  {ax.label}
+                </text>
+              </g>
+            ))}
+          </g>
+
+          {projectedFaces.map(({ face, pointsAttr, centerX, centerY, shade, showLabel }) => (
             <g
               key={face.preset}
               className={`viewcube-face is-${face.preset}`}
@@ -237,43 +359,62 @@ export function ViewCube({
               <polygon
                 points={pointsAttr}
                 style={{
-                  fillOpacity: Number((0.45 + shade * 0.48).toFixed(2)),
+                  fillOpacity: Number((0.68 + shade * 0.28).toFixed(2)),
                 }}
               />
-              <text
-                x={centerX}
-                y={centerY}
-                textAnchor="middle"
-                dominantBaseline="central"
-              >
-                {face.shortLabel}
-              </text>
+              {showLabel && (
+                <text
+                  x={centerX}
+                  y={centerY}
+                  textAnchor="middle"
+                  dominantBaseline="central"
+                >
+                  {face.shortLabel}
+                </text>
+              )}
             </g>
           ))}
+
+          {isoCorner.visible && (
+            <circle
+              className="viewcube-iso-corner"
+              cx={isoCorner.x}
+              cy={isoCorner.y}
+              r={3.2}
+              role="button"
+              tabIndex={0}
+              aria-label="等轴测视角"
+              onClick={(event) => {
+                event.stopPropagation();
+                if (dragRef.current.moved) {
+                  dragRef.current.moved = false;
+                  return;
+                }
+                onApplyPreset("iso");
+              }}
+              onKeyDown={(event) => {
+                if (event.key === "Enter" || event.key === " ") {
+                  event.preventDefault();
+                  onApplyPreset("iso");
+                }
+              }}
+            >
+              <title>等轴测视角 (1)</title>
+            </circle>
+          )}
         </svg>
       </div>
 
-      <div className="viewcube-quick-row">
-        {(
-          [
-            ["iso", "等轴", "1"],
-            ["front", "前", "3"],
-            ["back", "后", "6"],
-            ["top", "顶", "2"],
-            ["right", "右", "4"],
-            ["left", "左", "5"],
-          ] as const
-        ).map(([preset, label, keyHint]) => (
-          <button
-            key={preset}
-            type="button"
-            className="viewcube-chip-btn"
-            title={`${label}视 (${keyHint})`}
-            onClick={() => onApplyPreset(preset)}
-          >
-            {label}
-          </button>
-        ))}
+      <div className="viewcube-micro-bar">
+        <button
+          type="button"
+          className="viewcube-chip-btn"
+          title="等轴测视图 (1)"
+          onClick={() => onApplyPreset("iso")}
+        >
+          等轴
+        </button>
+        <span className="viewcube-micro-sep" aria-hidden="true" />
         <button
           type="button"
           className="viewcube-chip-btn is-proj"

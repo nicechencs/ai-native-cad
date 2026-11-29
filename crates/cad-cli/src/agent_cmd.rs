@@ -72,6 +72,9 @@ pub(crate) struct VerifyArgs {
     /// Verification profile: `fast` or `release`.
     #[arg(long, value_name = "PROFILE")]
     profile: Option<String>,
+    /// Require `overall_status == PASS` (exits 1 on `UNKNOWN` as well as `FAIL`).
+    #[arg(long)]
+    require_pass: bool,
     /// Stay in this process even when a desktop Live-Attach host is running.
     #[arg(long)]
     headless: bool,
@@ -97,18 +100,20 @@ pub(crate) fn run_session(args: SessionArgs) -> ExitCode {
         headless,
         json,
     } = args.command;
-    let result = if let Some(live) = runtime_host::try_live_client(&workspace, headless) {
-        live.call_tool("cad_session_context", json!({}))
-    } else {
-        let project = match runtime_host::require_project(project.as_deref()) {
-            Ok(project) => project,
-            Err(err) => return fail(json, &err),
+    let result =
+        if let Some(live) = runtime_host::try_live_client(&workspace, project.as_deref(), headless)
+        {
+            live.call_tool("cad_session_context", json!({}))
+        } else {
+            let project = match runtime_host::require_project(project.as_deref()) {
+                Ok(project) => project,
+                Err(err) => return fail(json, &err),
+            };
+            match runtime_host::open_existing(&workspace, project) {
+                Ok(session) => runtime_host::mcp_tool_call(session, "cad_session_context", json!({})),
+                Err(err) => Err(err),
+            }
         };
-        match runtime_host::open_existing(&workspace, project) {
-            Ok(session) => runtime_host::mcp_tool_call(session, "cad_session_context", json!({})),
-            Err(err) => Err(err),
-        }
-    };
     match result {
         Ok(payload) => finish(json, &payload, || print_session_text(&payload)),
         Err(err) => fail(json, &err),
@@ -117,7 +122,9 @@ pub(crate) fn run_session(args: SessionArgs) -> ExitCode {
 
 pub(crate) fn run_query(args: QueryArgs) -> ExitCode {
     let json = args.json;
-    if let Some(live) = runtime_host::try_live_client(&args.workspace, args.headless) {
+    if let Some(live) =
+        runtime_host::try_live_client(&args.workspace, args.project.as_deref(), args.headless)
+    {
         let payload = match args.command {
             QueryCommand::Summary => query_summary_live(&live),
             QueryCommand::Explain { target } => query_explain_live(&live, &target),
@@ -136,13 +143,7 @@ pub(crate) fn run_query(args: QueryArgs) -> ExitCode {
         Err(err) => return fail(json, &err),
     };
     let payload = match args.command {
-        QueryCommand::Summary => json!({
-            "query": "summary",
-            "project_path": session.path().display().to_string(),
-            "revision": session.revision(),
-            "active_branch": session.active_branch(),
-            "summary": inspect_document_summary(session.graph()),
-        }),
+        QueryCommand::Summary => query_summary_payload(&session),
         QueryCommand::Explain { target } => match explain(&session, &target) {
             Ok(payload) => payload,
             Err(err) => return fail(json, &err),
@@ -161,7 +162,9 @@ pub(crate) fn run_verify(args: VerifyArgs) -> ExitCode {
         Some(profile) => json!({ "profile": profile.to_ascii_lowercase() }),
         None => json!({}),
     };
-    let result = if let Some(live) = runtime_host::try_live_client(&args.workspace, args.headless) {
+    let result = if let Some(live) =
+        runtime_host::try_live_client(&args.workspace, args.project.as_deref(), args.headless)
+    {
         live.call_tool("cad_verify_and_render", tool_args)
     } else {
         let project = match runtime_host::require_project(args.project.as_deref()) {
@@ -176,10 +179,10 @@ pub(crate) fn run_verify(args: VerifyArgs) -> ExitCode {
     match result {
         Ok(payload) => {
             let exit = finish(args.json, &payload, || print_verify_text(&payload));
-            let failed = payload["report"]["overall_status"]
-                .as_str()
-                .is_some_and(|status| status.eq_ignore_ascii_case("FAIL"));
-            if failed {
+            let status = payload["report"]["overall_status"].as_str();
+            let failed = status.is_some_and(|status| status.eq_ignore_ascii_case("FAIL"));
+            let not_passed = !status.is_some_and(|status| status.eq_ignore_ascii_case("PASS"));
+            if failed || (args.require_pass && not_passed) {
                 ExitCode::from(1)
             } else {
                 exit
@@ -242,7 +245,17 @@ pub(crate) fn run_doctor(args: DoctorArgs) -> ExitCode {
     if ok { printed } else { ExitCode::from(1) }
 }
 
-fn explain(session: &cad_runtime::DocumentSession, target: &str) -> Result<Value, HostError> {
+pub(crate) fn query_summary_payload(session: &cad_runtime::DocumentSession) -> Value {
+    json!({
+        "query": "summary",
+        "project_path": session.path().display().to_string(),
+        "revision": session.revision(),
+        "active_branch": session.active_branch(),
+        "summary": inspect_document_summary(session.graph()),
+    })
+}
+
+pub(crate) fn explain(session: &cad_runtime::DocumentSession, target: &str) -> Result<Value, HostError> {
     let graph = session.graph();
     let node = ExplainTarget::Node {
         node_id: NodeId::from(target),
@@ -896,6 +909,19 @@ fn print_value(value: &impl Serialize) -> ExitCode {
 }
 
 fn fail(json: bool, err: &HostError) -> ExitCode {
+    let runtime_code = if err.code == "E_IO" {
+        cad_observe::codes::R016_IO_ERROR
+    } else {
+        cad_observe::codes::R011_IPC_FAILED
+    };
+    tracing::error!(
+        component = "cad-cli",
+        operation = "agent",
+        code = runtime_code,
+        error_type = %err.code,
+        "{}",
+        cad_observe::sanitize_message(&err.message)
+    );
     if json {
         println!(
             "{}",

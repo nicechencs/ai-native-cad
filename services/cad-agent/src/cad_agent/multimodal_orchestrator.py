@@ -14,7 +14,7 @@ import json
 import math
 import subprocess
 import sys
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -36,6 +36,10 @@ _CLI_TIMEOUT_SEC = 180
 _SHEET_ID = "sheet_01"
 
 
+def _demo_metadata() -> dict[str, Any]:
+    return {"llm_used": False, "mode": "deterministic_demo_recipe"}
+
+
 @dataclass(frozen=True, slots=True)
 class OrchestrationResult:
     """One multi-track generation, inspection, and export attempt."""
@@ -46,6 +50,7 @@ class OrchestrationResult:
     exported_artifacts: dict[str, str]
     trajectory_logged: bool
     error: str | None = None
+    metadata: dict[str, Any] = field(default_factory=_demo_metadata)
 
     def __post_init__(self) -> None:
         if not isinstance(self.route, str) or not self.route.strip():
@@ -69,8 +74,10 @@ def orchestrate_multitrack_design(
     output_dir: Path,
     trajectory_path: Path | None = None,
     cli_bin: Path | None = None,
+    *,
+    allow_demo_recipe: bool = False,
 ) -> OrchestrationResult:
-    """Route `prompt`, write an `.aicad` project, inspect it, and export artifacts.
+    """Run a fixed demo recipe only when ``allow_demo_recipe=True``.
 
     The router returns ``python_sdk_curve``, ``tpms_implicit``, ``subd_freeform``,
     or ``kcl_prismatic``. Curve prompts become a NACA 2412 or involute spline
@@ -82,6 +89,16 @@ def orchestrate_multitrack_design(
     """
     route = route_design_task(prompt)
     project_dir = Path(output_dir)
+    if allow_demo_recipe is not True:
+        return OrchestrationResult(
+            route=route.track,
+            project_dir=project_dir,
+            inspect_ok=False,
+            exported_artifacts={},
+            trajectory_logged=False,
+            error="Fixed demo geometry requires allow_demo_recipe=True.",
+        )
+
     inspect_ok = False
     artifacts: dict[str, str] = {}
     error: str | None = None
@@ -178,10 +195,6 @@ def _write_tpms_project(aicad: Any, dest: Path) -> None:
     builder = aicad.GraphBuilder("cooling_plate")
     _add_box(aicad, builder, "box", "Cooling domain", 20.0, 20.0, 10.0)
     builder.add_tpms_lattice("lattice", "box", family="gyroid", period_mm=6.0, thickness_mm=1.2)
-    # `add_tpms_lattice` stores thickness on the lattice wall. Field evaluation
-    # also requires `thickness_mm` on the FieldTpms node, and a literal length
-    # is accepted on that extra port.
-    builder.nodes["lattice_field"]["inputs"]["thickness_mm"] = aicad.ir_quantity(aicad.mm(1.2))
     builder.set_outputs(["lattice"])
     aicad.save_aicad_directory(dest, "Gyroid Cooling Plate", builder)
 
@@ -419,6 +432,7 @@ def _log_attempt(
     patch = {
         "patch_id": f"orchestrate-{route}",
         "description": prompt,
+        "metadata": _demo_metadata(),
         "ops": [
             {
                 "op": "generate_project",

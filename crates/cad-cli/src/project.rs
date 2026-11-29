@@ -2,17 +2,27 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
-use std::io::ErrorKind;
+use std::io::{BufWriter, ErrorKind, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
-use cad_container::{
-    AicadProject, BranchPurpose, CacheStatus, ContainerManifest, KclProjectionPolicy,
-    KernelFingerprint, LazyProjectReader, SqliteContainer, StorageKind, apply_patch_in_place,
-    detect_storage_kind, pack_and_go, vacuum_container,
+use cad_api::{
+    ProfileImportFormat, ProfileImportOptions, apply_commands, build_profile_import_commands,
+    parse_dxf_to_sketch, parse_svg_to_sketch,
 };
-use cad_evaluator::GraphEvaluator;
+use cad_container::{
+    AicadProject, BranchPurpose, CacheStatus, ContainerManifest, DocumentKind, KclProjectionPolicy,
+    KernelFingerprint, LazyProjectReader, SqliteContainer, StorageKind, apply_patch_in_place,
+    compute_sha256_hex, detect_storage_kind, pack_and_go, vacuum_container,
+};
+use cad_evaluator::{
+    BRepUnfoldOptions, FsAssetResolver, GraphEvaluator, ImportFormat, ImportOptions,
+    SheetMetalBodyState, collect_consumed_node_ids, evaluate_import_with_kernel,
+    recognize_and_unfold_brep, unfold_sheet_metal_body,
+};
 use cad_implicit::{
     BoxSdf, ConstantField, CylinderSdf, LatticeInfillSdf, ScalarField, TpmsField, TpmsSheetField,
 };
@@ -20,12 +30,24 @@ use cad_ir::{
     CanonicalGraph, ContextSliceOptions, GraphPatch, IrNode, IrType, IrValue, LengthUnit, NodeId,
     NodeKind, NodeState, OUTPUT_PORT, ParamId, ParameterDef, Quantity, extract_context_slice,
 };
-use cad_kcl_bridge::emit_kcl;
+use cad_kcl_bridge::{diff_graphs, emit_kcl, parse_any_kcl_to_graph};
 use cad_kernel_occt::GeometryKernel;
-use cad_mesh_io::{Mesh, write_3mf_mesh_file};
-use cad_render::{DimensionStatus, render_associative_sheet_svg, resolve_drawing_sheet};
-use cad_slicer::FnSliceField;
-use cad_slicer::{SliceConfig, export_cli_ascii, export_layer_svg, slice_field};
+use cad_mesh_io::{
+    Mesh, ThreeMfBuildItemSpec, ThreeMfExportOptions, ThreeMfMeshObject, write_3mf_objects_file,
+};
+use cad_render::{
+    DimensionStatus, render_associative_sheet_svg, render_drawing_bundle_with_kernel,
+    render_flat_pattern_dxf, resolve_drawing_sheet,
+};
+use cad_slicer::gpu_slicer::{
+    SlicerComputeBackend, StreamingSliceConfig, TpmsDomainKind, TpmsSliceSpec, TpmsVariant,
+    stream_tpms_slice_to_writer,
+};
+use cad_slicer::{
+    FnSliceField, HatchConfig, SliceConfig, SliceStack, beam_offset_mm, export_cli_ascii,
+    export_layer_svg, generate_hatch, slice_field, validate_slice_config,
+    validate_streaming_slice_config, validate_tpms_slice_spec, verify_stack_contours,
+};
 use cad_topo::MatchTolerances;
 use clap::{Args, Subcommand, ValueEnum};
 use serde_json::{Value, json};
@@ -39,6 +61,21 @@ pub(crate) struct ProjectArgs {
     json: bool,
 }
 
+#[derive(Clone, Copy, Debug, ValueEnum)]
+enum CliDocumentKind {
+    Part,
+    Assembly,
+}
+
+impl From<CliDocumentKind> for DocumentKind {
+    fn from(value: CliDocumentKind) -> Self {
+        match value {
+            CliDocumentKind::Part => Self::Part,
+            CliDocumentKind::Assembly => Self::Assembly,
+        }
+    }
+}
+
 #[derive(Subcommand)]
 enum ProjectCommand {
     /// Create a project container with a starter box.
@@ -48,6 +85,22 @@ enum ProjectCommand {
         name: String,
         #[arg(long, value_enum, default_value_t = InitFormat::Directory)]
         format: InitFormat,
+    },
+    /// Open an `.aicad` container and return its canonical graph, emitted KCL source, document kind, and oplog history.
+    #[command(name = "open-document")]
+    OpenDocument { path: PathBuf },
+    /// Save KCL source or a CanonicalGraph JSON into a new or existing `.aicad` container (preserving SQLite oplog & branches when updating).
+    #[command(name = "save-document")]
+    SaveDocument {
+        path: PathBuf,
+        #[arg(long)]
+        name: String,
+        #[arg(long, required_unless_present = "graph")]
+        kcl: Option<PathBuf>,
+        #[arg(long)]
+        graph: Option<PathBuf>,
+        #[arg(long = "document-kind", value_enum)]
+        document_kind: Option<CliDocumentKind>,
     },
     /// Pack a project container into a single-file SQLite container.
     Pack {
@@ -161,24 +214,18 @@ enum ProjectCommand {
         nominal_mm: Option<f64>,
     },
     /// Slice an implicit manufacturing field into a CLI contour stack.
-    Slice {
-        path: PathBuf,
-        #[arg(long = "out-cli")]
-        out_cli: PathBuf,
-        #[arg(long = "out-svg")]
-        out_svg: Option<PathBuf>,
-        #[arg(long, default_value_t = 1.0)]
-        layer_height: f64,
-        #[arg(long, default_value_t = 0.5)]
-        xy_step: f64,
-    },
-    /// Resolve an associative drawing sheet and render it to SVG.
+    Slice(SliceArgs),
+    /// Resolve an associative drawing sheet and export SVG, optionally with DXF and PDF.
     RenderDrawing {
         path: PathBuf,
         #[arg(long)]
         sheet: String,
-        #[arg(long = "out-svg")]
+        #[arg(long)]
         out_svg: PathBuf,
+        #[arg(long)]
+        out_dxf: Option<PathBuf>,
+        #[arg(long)]
+        out_pdf: Option<PathBuf>,
     },
     /// Export the primary evaluated project mesh as a 3MF archive.
     #[command(name = "export-3mf")]
@@ -189,6 +236,12 @@ enum ProjectCommand {
         /// TPMS sampling grid cells per axis.
         #[arg(long)]
         resolution: Option<usize>,
+        /// Tessellation deflection for imported geometry, in millimeters.
+        #[arg(long, value_name = "MM", allow_negative_numbers = true)]
+        deflection: Option<f64>,
+        /// Export preview geometry even if it is not a closed manifold.
+        #[arg(long)]
+        allow_non_manifold_preview: bool,
         #[arg(from_global)]
         json: bool,
     },
@@ -226,6 +279,59 @@ enum ProjectCommand {
         #[arg(long, default_value = "0,0,1", value_name = "X,Y,Z", allow_hyphen_values = true, value_parser = crate::cadpack_cmd::parse_vec3)]
         pull_dir: [f64; 3],
     },
+    /// Import a 2D DXF or SVG cross-section profile into a StructuredSketch2D (and optionally extrude it).
+    ImportProfile {
+        path: PathBuf,
+        #[arg(long)]
+        input: PathBuf,
+        #[arg(long, value_enum, default_value_t = CliProfileFormat::Auto)]
+        format: CliProfileFormat,
+        #[arg(long = "sketch-id", default_value = "imported_profile")]
+        sketch_id: String,
+        #[arg(long, value_enum, default_value_t = CliSketchPlane::Xy)]
+        plane: CliSketchPlane,
+        #[arg(long)]
+        layer: Option<String>,
+        #[arg(long, default_value_t = false)]
+        center_origin: bool,
+        #[arg(long = "extrude-mm")]
+        extrude_mm: Option<f64>,
+        #[arg(long, default_value_t = false)]
+        symmetric: bool,
+    },
+    /// Unfold a sheet-metal `.aicad`, `.kcl`, or `.step` file to 2D flat-pattern DXF/JSON.
+    Unfold {
+        path: PathBuf,
+        #[arg(long = "out-dxf")]
+        out_dxf: Option<PathBuf>,
+        #[arg(long = "out-json")]
+        out_json: Option<PathBuf>,
+        #[arg(long, value_enum, default_value_t = CliUnfoldMode::Auto)]
+        mode: CliUnfoldMode,
+        #[arg(long = "k-factor")]
+        k_factor: Option<f64>,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+enum CliUnfoldMode {
+    Auto,
+    History,
+    Brep,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+enum CliProfileFormat {
+    Auto,
+    Dxf,
+    Svg,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+enum CliSketchPlane {
+    Xy,
+    Xz,
+    Yz,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
@@ -250,7 +356,7 @@ enum PackFormat {
 }
 
 #[derive(Subcommand)]
-enum BranchAction {
+pub(crate) enum BranchAction {
     /// List all branches in the SQLite container.
     List,
     /// Create a lightweight branch forked from an existing branch.
@@ -273,7 +379,7 @@ enum BranchAction {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
-enum CliBranchPurpose {
+pub(crate) enum CliBranchPurpose {
     #[value(name = "user")]
     User,
     #[value(name = "ai_candidate", alias = "ai-candidate")]
@@ -296,17 +402,56 @@ enum StdlibKind {
     Tap,
     Bearing,
     Material,
+    Profile,
     Iso286,
+}
+
+#[derive(Args)]
+struct SliceArgs {
+    path: PathBuf,
+    #[arg(long)]
+    out_cli: PathBuf,
+    #[arg(long)]
+    out_svg: Option<PathBuf>,
+    #[arg(long, default_value_t = 1.0)]
+    layer_height: f64,
+    #[arg(long, default_value_t = 0.5)]
+    xy_step: f64,
+    /// Signed contour offset in millimeters. Positive values expand material.
+    #[arg(long, value_name = "MM", allow_negative_numbers = true)]
+    beam_offset_mm: Option<f64>,
+    /// Generate hatch vectors in the CLI file with this spacing in millimeters.
+    #[arg(long, value_name = "MM")]
+    hatch_spacing_mm: Option<f64>,
+    /// Hatch direction counterclockwise from X. Defaults to 0 degrees.
+    #[arg(
+        long,
+        value_name = "DEG",
+        requires = "hatch_spacing_mm",
+        allow_negative_numbers = true
+    )]
+    hatch_angle_deg: Option<f64>,
+    /// Reject invalid contours before writing output files.
+    #[arg(long)]
+    verify_contours: bool,
 }
 
 pub(super) enum CommandOutput {
     Kcl(String),
-    Report { text: String, json: Value },
+    Report {
+        text: String,
+        json: Value,
+        exit_code: ExitCode,
+    },
 }
 
 impl CommandOutput {
     pub(super) fn report(text: String, json: Value) -> Self {
-        Self::Report { text, json }
+        Self::Report {
+            text,
+            json,
+            exit_code: ExitCode::SUCCESS,
+        }
     }
 }
 
@@ -325,8 +470,20 @@ pub(super) fn emit_output(output: CommandOutput, json_requested: bool) -> ExitCo
             println!("{:#}", json!({ "status": "ok", "kcl": kcl }));
         }
         CommandOutput::Kcl(kcl) => print!("{kcl}"),
-        CommandOutput::Report { json, .. } if json_requested => println!("{json:#}"),
-        CommandOutput::Report { text, .. } => println!("{text}"),
+        CommandOutput::Report {
+            text,
+            json,
+            exit_code,
+        } => {
+            if json_requested {
+                println!("{json:#}");
+            } else if exit_code == ExitCode::SUCCESS {
+                println!("{text}");
+            } else {
+                eprintln!("error: {text}");
+            }
+            return exit_code;
+        }
     }
     ExitCode::SUCCESS
 }
@@ -350,6 +507,21 @@ fn dispatch(
 ) -> Result<ExitCode> {
     let output = match command {
         ProjectCommand::Init { dir, name, format } => init_project(&dir, &name, format, kernel),
+        ProjectCommand::OpenDocument { path } => open_document_project(&path),
+        ProjectCommand::SaveDocument {
+            path,
+            name,
+            kcl,
+            graph,
+            document_kind,
+        } => save_document_project(
+            &path,
+            &name,
+            kcl.as_deref(),
+            graph.as_deref(),
+            document_kind.map(DocumentKind::from),
+            kernel,
+        ),
         ProjectCommand::Pack {
             src_dir,
             out,
@@ -424,24 +596,36 @@ fn dispatch(
             query,
             nominal_mm,
         } => stdlib_lookup(kind, &query, nominal_mm),
-        ProjectCommand::Slice {
-            path,
-            out_cli,
-            out_svg,
-            layer_height,
-            xy_step,
-        } => slice_project(&path, &out_cli, out_svg.as_deref(), layer_height, xy_step),
+        ProjectCommand::Slice(args) => slice_project(args),
         ProjectCommand::RenderDrawing {
             path,
             sheet,
             out_svg,
-        } => render_drawing_project(&path, &sheet, &out_svg, kernel),
+            out_dxf,
+            out_pdf,
+        } => render_drawing_project(
+            &path,
+            &sheet,
+            &out_svg,
+            out_dxf.as_deref(),
+            out_pdf.as_deref(),
+            kernel,
+        ),
         ProjectCommand::Export3mf {
             path,
             out,
             resolution,
+            deflection,
+            allow_non_manifold_preview,
             json: _,
-        } => export_3mf_project(&path, &out, resolution, kernel),
+        } => export_3mf_project(
+            &path,
+            &out,
+            resolution,
+            deflection,
+            allow_non_manifold_preview,
+            kernel,
+        ),
         ProjectCommand::ExportCadpack { path, out } => {
             crate::cadpack_cmd::export(&path, &out, kernel)
         }
@@ -460,6 +644,41 @@ fn dispatch(
             min_draft_deg,
             pull_dir,
         } => crate::cadpack_cmd::dfm_check(&path, min_wall_mm, min_draft_deg, pull_dir, kernel),
+        ProjectCommand::ImportProfile {
+            path,
+            input,
+            format,
+            sketch_id,
+            plane,
+            layer,
+            center_origin,
+            extrude_mm,
+            symmetric,
+        } => import_profile_project(
+            &path,
+            &input,
+            format,
+            &sketch_id,
+            plane,
+            layer.as_deref(),
+            center_origin,
+            extrude_mm,
+            symmetric,
+        ),
+        ProjectCommand::Unfold {
+            path,
+            out_dxf,
+            out_json,
+            mode,
+            k_factor,
+        } => unfold_project(
+            &path,
+            out_dxf.as_deref(),
+            out_json.as_deref(),
+            mode,
+            k_factor,
+            kernel,
+        ),
     }?;
     Ok(emit_output(output, json_requested))
 }
@@ -480,6 +699,268 @@ pub(super) fn load_project_auto(path: &Path) -> Result<(ProjectFormat, AicadProj
     let format = ProjectFormat::detect(path)?;
     let project = format.load(path)?;
     Ok((format, project))
+}
+
+fn sqlite_history_json(path: &Path) -> Result<Value> {
+    if !path.exists() || detect_storage_kind(path).ok() != Some(StorageKind::SqliteContainer) {
+        return Ok(json!({
+            "can_rollback": false,
+            "oplog_len": 0,
+            "head_seq": null,
+            "previous_seq": null
+        }));
+    }
+    let container = SqliteContainer::open(path)
+        .with_context(|| format!("cannot open SQLite history for `{}`", path.display()))?;
+    let branch = container
+        .active_branch()
+        .unwrap_or_else(|_| "main".to_owned());
+    let entries = container
+        .oplog_entries(Some(&branch))
+        .with_context(|| format!("cannot read oplog entries for `{}`", path.display()))?;
+    let oplog_len = u32::try_from(entries.len()).unwrap_or(u32::MAX);
+    let head_seq = entries.last().map(|entry| entry.seq);
+    let previous_seq = entries
+        .len()
+        .checked_sub(2)
+        .and_then(|idx| entries.get(idx))
+        .map(|entry| entry.seq);
+    Ok(json!({
+        "can_rollback": previous_seq.is_some(),
+        "oplog_len": oplog_len,
+        "head_seq": head_seq,
+        "previous_seq": previous_seq
+    }))
+}
+
+fn canonical_document_id(path: &Path) -> String {
+    let resolved = path
+        .canonicalize()
+        .or_else(|_| std::path::absolute(path))
+        .unwrap_or_else(|_| path.to_path_buf());
+    let text = resolved.to_string_lossy();
+    let stripped = text
+        .strip_prefix(r"\\?\UNC\")
+        .map(|rest| format!(r"\\{rest}"))
+        .or_else(|| text.strip_prefix(r"\\?\").map(str::to_owned))
+        .unwrap_or_else(|| text.into_owned());
+    #[cfg(windows)]
+    {
+        stripped.replace('/', "\\").to_ascii_lowercase()
+    }
+    #[cfg(not(windows))]
+    {
+        stripped
+    }
+}
+
+fn sqlite_active_revision(path: &Path) -> Result<u64> {
+    if !path.exists() || detect_storage_kind(path).ok() != Some(StorageKind::SqliteContainer) {
+        return Ok(0);
+    }
+    let container = SqliteContainer::open(path)
+        .with_context(|| format!("cannot open SQLite revision for `{}`", path.display()))?;
+    let rev = container
+        .list_branches()?
+        .into_iter()
+        .find(|branch| branch.is_active)
+        .and_then(|branch| u64::try_from(branch.head_seq).ok())
+        .unwrap_or(0);
+    Ok(rev)
+}
+
+fn open_document_project(path: &Path) -> Result<CommandOutput> {
+    let (_, project) = load_project_auto(path)?;
+    let source = if project.graph.nodes.is_empty() {
+        project
+            .kcl_view
+            .as_deref()
+            .filter(|source| !source.trim().is_empty())
+            .map(str::to_owned)
+            .context("cannot reconstruct KCL source from empty `.aicad` project")?
+    } else {
+        emit_kcl(&project.graph).context("cannot emit KCL source from project graph")?
+    };
+    let history = sqlite_history_json(path)?;
+    let document_id = canonical_document_id(path);
+    let saved_revision = sqlite_active_revision(path)?;
+    let source_hash = compute_sha256_hex(source.as_bytes());
+    let document_kind = project.manifest.document_kind;
+    let payload = json!({
+        "status": "ok",
+        "project_path": path.display().to_string(),
+        "project_name": project.manifest.project_name,
+        "document_kind": document_kind.as_str(),
+        "document_id": document_id,
+        "saved_revision": saved_revision,
+        "source_hash": source_hash,
+        "source": source,
+        "graph": project.graph,
+        "history": history
+    });
+    let text = format!(
+        "Opened `.aicad` {} `{}` ({})",
+        document_kind.as_str(),
+        project.manifest.project_name,
+        path.display()
+    );
+    Ok(CommandOutput::report(text, payload))
+}
+
+fn preserve_document_blobs(existing: &CanonicalGraph, next: &mut CanonicalGraph) {
+    for (handle, entry) in &existing.blobs {
+        if (handle == "pmi:document"
+            || handle.starts_with("drawing:")
+            || entry.handle.0 == "pmi:document"
+            || entry.handle.0.starts_with("drawing:"))
+            && !next.blobs.contains_key(handle)
+        {
+            next.blobs.insert(handle.clone(), entry.clone());
+        }
+    }
+}
+
+fn save_document_project(
+    path: &Path,
+    name: &str,
+    kcl_path: Option<&Path>,
+    graph_path: Option<&Path>,
+    explicit_kind: Option<DocumentKind>,
+    kernel: &dyn GeometryKernel,
+) -> Result<CommandOutput> {
+    let trimmed_name = name.trim();
+    if trimmed_name.is_empty() {
+        bail!("project name must not be empty");
+    }
+    let source = match kcl_path {
+        Some(p) => fs::read_to_string(p)
+            .with_context(|| format!("cannot read KCL source `{}`", p.display()))?,
+        None => String::new(),
+    };
+    let mut graph = match graph_path {
+        Some(p) => {
+            let raw = fs::read_to_string(p)
+                .with_context(|| format!("cannot read canonical graph JSON `{}`", p.display()))?;
+            let parsed: CanonicalGraph = serde_json::from_str(&raw)
+                .with_context(|| format!("cannot parse canonical graph JSON `{}`", p.display()))?;
+            cad_ir::validate_graph(&parsed)
+                .map_err(|err| anyhow::anyhow!("invalid canonical graph `{}`: {err}", p.display()))?;
+            parsed
+        }
+        None => parse_any_kcl_to_graph(&source)
+            .map_err(|err| anyhow::anyhow!("cannot compile KCL into canonical graph: {err}"))?,
+    };
+    let emitted_source = if graph.nodes.is_empty() {
+        source.clone()
+    } else {
+        emit_kcl(&graph).unwrap_or_else(|_| source.clone())
+    };
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)
+            .with_context(|| format!("cannot create parent directory `{}`", parent.display()))?;
+    }
+
+    let (project_name, document_kind, saved_graph, final_source) = if path.exists() {
+        let (format, mut existing) = load_project_auto(path)?;
+        let next_kind = explicit_kind.unwrap_or(existing.manifest.document_kind);
+        if graph_path.is_none() {
+            preserve_document_blobs(&existing.graph, &mut graph);
+        }
+        match format {
+            ProjectFormat::Sqlite => {
+                let patch_id = format!(
+                    "save-kcl-{}",
+                    std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_millis())
+                        .unwrap_or(0)
+                );
+                let mut patch = diff_graphs(&existing.graph, &graph, &patch_id);
+                patch.description = if graph_path.is_some() {
+                    "save .aicad from canonical graph".to_owned()
+                } else {
+                    "save .aicad from current KCL".to_owned()
+                };
+                if !patch.ops.is_empty() {
+                    apply_patch_in_place(path, &patch, None)
+                        .with_context(|| format!("cannot patch `{}` in place", path.display()))?;
+                }
+                if next_kind != existing.manifest.document_kind {
+                    let mut container = SqliteContainer::open(path)?;
+                    container.set_document_kind(next_kind)?;
+                }
+                let saved_graph = if patch.ops.is_empty() {
+                    existing.graph
+                } else {
+                    SqliteContainer::open(path)
+                        .and_then(|container| container.load_active_graph())
+                        .with_context(|| format!("cannot reload saved graph for `{}`", path.display()))?
+                };
+                let final_source = if saved_graph.nodes.is_empty() {
+                    emitted_source
+                } else {
+                    emit_kcl(&saved_graph).unwrap_or(emitted_source)
+                };
+                (existing.manifest.project_name, next_kind, saved_graph, final_source)
+            }
+            ProjectFormat::Directory | ProjectFormat::ShardedDirectory => {
+                let emitted_source = if graph.nodes.is_empty() {
+                    source.clone()
+                } else {
+                    emit_kcl(&graph).unwrap_or(emitted_source)
+                };
+                existing.graph = graph;
+                existing.manifest.document_kind = next_kind;
+                existing.kcl_view = Some(emitted_source.clone());
+                format.save(&existing, path)?;
+                (
+                    existing.manifest.project_name,
+                    next_kind,
+                    existing.graph,
+                    emitted_source,
+                )
+            }
+        }
+    } else {
+        let resolved_kind = explicit_kind.unwrap_or_else(|| DocumentKind::infer_from_graph(&graph));
+        let mut manifest = ContainerManifest::new(trimmed_name, current_kernel(kernel));
+        manifest.document_kind = resolved_kind;
+        let mut project = AicadProject::new(manifest, graph);
+        project.kcl_view = Some(emitted_source.clone());
+        ProjectFormat::Sqlite.save(&project, path)?;
+        (
+            trimmed_name.to_owned(),
+            resolved_kind,
+            project.graph,
+            emitted_source,
+        )
+    };
+
+    let history = sqlite_history_json(path)?;
+    let document_id = canonical_document_id(path);
+    let saved_revision = sqlite_active_revision(path)?;
+    let source_hash = compute_sha256_hex(final_source.as_bytes());
+    let payload = json!({
+        "status": "ok",
+        "project_path": path.display().to_string(),
+        "project_name": project_name,
+        "document_kind": document_kind.as_str(),
+        "document_id": document_id,
+        "saved_revision": saved_revision,
+        "source_hash": source_hash,
+        "source": final_source,
+        "graph": saved_graph,
+        "history": history
+    });
+    let text = format!(
+        "Saved `.aicad` {} `{}` -> {}",
+        document_kind.as_str(),
+        project_name,
+        path.display()
+    );
+    Ok(CommandOutput::report(text, payload))
 }
 
 fn init_project(
@@ -623,6 +1104,35 @@ fn pack_project(src: &Path, out: &Path, format: PackFormat) -> Result<CommandOut
 
 fn unpack_project(src: &Path, out: &Path, sharded: bool) -> Result<CommandOutput> {
     let (_, mut project) = load_project_auto(src)?;
+    let mut active_branch: Option<String> = None;
+    let mut warnings: Vec<String> = Vec::new();
+    if detect_storage_kind(src).ok() == Some(StorageKind::SqliteContainer) {
+        let container = SqliteContainer::open(src)
+            .with_context(|| format!("cannot inspect SQLite container `{}`", src.display()))?;
+        let branch = container.active_branch()?;
+        let omitted_branches: Vec<String> = container
+            .list_branches()?
+            .into_iter()
+            .filter(|info| info.branch_name != branch)
+            .map(|info| info.branch_name)
+            .collect();
+        let oplog_count = container.oplog_entries(None)?.len();
+        let redo_count = container.redo_entries(None)?.len();
+        if !omitted_branches.is_empty() || oplog_count > 0 || redo_count > 0 {
+            let branch_list = if omitted_branches.is_empty() {
+                "none".to_owned()
+            } else {
+                omitted_branches.join(", ")
+            };
+            let warning = format!(
+                "`project unpack` exports only the active branch `{branch}` snapshot; omitted {} non-active branch(es) ({branch_list}), {oplog_count} oplog entries, and {redo_count} redo entries",
+                omitted_branches.len(),
+            );
+            eprintln!("warning: {warning}");
+            warnings.push(warning);
+        }
+        active_branch = Some(branch);
+    }
     let target_format = if sharded {
         ProjectFormat::ShardedDirectory
     } else {
@@ -634,15 +1144,23 @@ fn unpack_project(src: &Path, out: &Path, sharded: bool) -> Result<CommandOutput
         ProjectFormat::Directory
     };
     target_format.save(&project, out)?;
+    let mut payload = json!({
+        "status": "ok",
+        "archive": src.to_string_lossy(),
+        "path": out.to_string_lossy(),
+        "sharded": sharded,
+        "storage": target_format.name(),
+        "snapshot_scope": "active_branch_only",
+    });
+    if let Some(branch) = active_branch {
+        payload["active_branch"] = json!(branch);
+    }
+    if !warnings.is_empty() {
+        payload["warnings"] = json!(warnings);
+    }
     Ok(CommandOutput::report(
         format!("Unpacked {} to {}", src.display(), out.display()),
-        json!({
-            "status": "ok",
-            "archive": src.to_string_lossy(),
-            "path": out.to_string_lossy(),
-            "sharded": sharded,
-            "storage": target_format.name(),
-        }),
+        payload,
     ))
 }
 
@@ -871,7 +1389,7 @@ fn open_sqlite_for_cli(path: &Path) -> Result<SqliteContainer> {
         .with_context(|| format!("cannot open SQLite container `{}`", path.display()))
 }
 
-fn branch_project(path: &Path, action: BranchAction) -> Result<CommandOutput> {
+pub(crate) fn branch_project(path: &Path, action: BranchAction) -> Result<CommandOutput> {
     let mut container = open_sqlite_for_cli(path)?;
     match action {
         BranchAction::List => {
@@ -971,7 +1489,7 @@ fn branch_project(path: &Path, action: BranchAction) -> Result<CommandOutput> {
     }
 }
 
-fn slice_context_project(
+pub(crate) fn slice_context_project(
     path: &Path,
     raw_focus: &[String],
     upstream_depth: usize,
@@ -1105,6 +1623,7 @@ fn stdlib_lookup(kind: StdlibKind, query: &str, nominal_mm: Option<f64>) -> Resu
         })),
         StdlibKind::Bearing => serde_json::to_value(cad_stdlib::lookup_bearing(query)?),
         StdlibKind::Material => serde_json::to_value(cad_stdlib::lookup_material(query)?),
+        StdlibKind::Profile => serde_json::to_value(cad_stdlib::build_extrusion_cross_section(query)?),
         StdlibKind::Iso286 => {
             let nominal_mm =
                 nominal_mm.context("--nominal-mm is required for the iso286 lookup")?;
@@ -1138,27 +1657,248 @@ fn kind_name(kind: &StdlibKind) -> &'static str {
         StdlibKind::Tap => "tap",
         StdlibKind::Bearing => "bearing",
         StdlibKind::Material => "material",
+        StdlibKind::Profile => "profile",
         StdlibKind::Iso286 => "iso286",
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn import_profile_project(
+    path: &Path,
+    input: &Path,
+    format: CliProfileFormat,
+    sketch_id: &str,
+    plane: CliSketchPlane,
+    layer: Option<&str>,
+    center_origin: bool,
+    extrude_mm: Option<f64>,
+    symmetric: bool,
+) -> Result<CommandOutput> {
+    let resolved_format = match format {
+        CliProfileFormat::Dxf => ProfileImportFormat::Dxf,
+        CliProfileFormat::Svg => ProfileImportFormat::Svg,
+        CliProfileFormat::Auto => ProfileImportFormat::from_extension(input).with_context(|| {
+            format!(
+                "cannot infer 2D profile format from `{}`; pass --format dxf or --format svg",
+                input.display()
+            )
+        })?,
+    };
+    let text = fs::read_to_string(input)
+        .with_context(|| format!("cannot read 2D profile input `{}`", input.display()))?;
+    let datum = match plane {
+        CliSketchPlane::Xy => cad_ir::DatumPlane::Xy,
+        CliSketchPlane::Xz => cad_ir::DatumPlane::Xz,
+        CliSketchPlane::Yz => cad_ir::DatumPlane::Yz,
+    };
+    let options = ProfileImportOptions {
+        plane: cad_ir::SketchPlaneSpec::datum(datum),
+        layer_filter: layer.map(str::to_owned),
+        weld_tolerance_mm: 1.0e-2,
+        center_origin,
+    };
+    let sketch = match resolved_format {
+        ProfileImportFormat::Dxf => parse_dxf_to_sketch(&text, &options),
+        ProfileImportFormat::Svg => parse_svg_to_sketch(&text, &options),
+    }
+    .with_context(|| format!("failed to parse 2D profile `{}`", input.display()))?;
+
+    let loop_count = sketch.profiles.len();
+    let entity_count = sketch.entities.len();
+    let extrude_id = extrude_mm.map(|_| format!("{sketch_id}_body"));
+    let commands = build_profile_import_commands(
+        sketch,
+        sketch_id,
+        sketch_id,
+        extrude_id
+            .as_deref()
+            .zip(extrude_mm)
+            .map(|(id, dist)| (id, dist, symmetric)),
+    )
+    .context("failed to compile profile import semantic commands")?;
+
+    let (container_format, mut project) = load_project_auto(path)?;
+    let applied = apply_commands(&project.graph, &commands)
+        .map_err(|err| anyhow::anyhow!("cannot apply imported profile commands: {err}"))?;
+    let mut next_graph = applied.graph;
+    if let Some(ref body_id) = extrude_id {
+        next_graph.outputs = vec![NodeId::from(body_id.as_str())];
+    }
+    project.graph = next_graph;
+    if project.manifest.kcl_projection_policy == KclProjectionPolicy::MaterializedSynced {
+        project.kcl_view = Some(emit_kcl(&project.graph).context("cannot project KCL view")?);
+    }
+    container_format.save(&project, path)?;
+
+    Ok(CommandOutput::report(
+        format!(
+            "Imported {} ({loop_count} loops, {entity_count} entities) into {}",
+            input.display(),
+            path.display()
+        ),
+        json!({
+            "status": "ok",
+            "sketch_id": sketch_id,
+            "extrude_node_id": extrude_id,
+            "loop_count": loop_count,
+            "entity_count": entity_count,
+            "project": path.to_string_lossy(),
+        }),
+    ))
+}
+
 struct ImplicitFieldSpec {
     field: Box<dyn ScalarField>,
+    streamable_tpms: Option<TpmsSliceSpec>,
     bbox_min_mm: [f64; 3],
     bbox_max_mm: [f64; 3],
 }
 
-fn slice_project(
-    path: &Path,
-    out_cli: &Path,
-    out_svg: Option<&Path>,
-    layer_height_mm: f64,
-    xy_step_mm: f64,
-) -> Result<CommandOutput> {
-    if out_svg.is_some_and(|path| path == out_cli) {
+struct TempFileGuard {
+    path: PathBuf,
+    active: bool,
+}
+
+impl TempFileGuard {
+    fn new(path: PathBuf) -> Self {
+        Self { path, active: true }
+    }
+
+    fn disarm(&mut self) {
+        self.active = false;
+    }
+}
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        if self.active {
+            let _ = fs::remove_file(&self.path);
+        }
+    }
+}
+
+fn validate_output_file_target(target: &Path, flag: &str) -> Result<()> {
+    if target.as_os_str().is_empty() {
+        bail!("{flag} path must not be empty");
+    }
+    if target.is_dir() {
+        bail!("{flag} path `{}` is a directory", target.display());
+    }
+    Ok(())
+}
+
+fn create_unique_temp_file(parent: &Path, target: &Path) -> std::io::Result<(fs::File, PathBuf)> {
+    static NEXT_SEQ: AtomicU64 = AtomicU64::new(0);
+    let stem = target
+        .file_name()
+        .and_then(|name| name.to_str())
+        .filter(|name| !name.is_empty())
+        .unwrap_or("export");
+    let pid = std::process::id();
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|dur| dur.as_nanos())
+        .unwrap_or(0);
+
+    for _ in 0..64 {
+        let seq = NEXT_SEQ.fetch_add(1, Ordering::Relaxed);
+        let candidate = parent.join(format!(".{stem}.tmp.{pid}.{stamp:x}.{seq}"));
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(file) => return Ok((file, candidate)),
+            Err(err) if err.kind() == ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(err),
+        }
+    }
+    Err(std::io::Error::new(
+        ErrorKind::AlreadyExists,
+        format!(
+            "could not allocate unique staging file in `{}`",
+            parent.display()
+        ),
+    ))
+}
+
+fn replace_file_atomic(tmp_path: &Path, target: &Path) -> std::io::Result<()> {
+    match fs::rename(tmp_path, target) {
+        Ok(()) => Ok(()),
+        #[cfg(windows)]
+        Err(err) if err.kind() == ErrorKind::AlreadyExists && target.is_file() => {
+            replace_existing_windows_fallback(tmp_path, target)
+        }
+        Err(err) => Err(err),
+    }
+}
+
+#[cfg(windows)]
+fn replace_existing_windows_fallback(tmp_path: &Path, target: &Path) -> std::io::Result<()> {
+    static NEXT_BACKUP: AtomicU64 = AtomicU64::new(0);
+    let parent = target
+        .parent()
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let stem = target
+        .file_name()
+        .and_then(|name| name.to_str())
+        .filter(|name| !name.is_empty())
+        .unwrap_or("export");
+    let seq = NEXT_BACKUP.fetch_add(1, Ordering::Relaxed);
+    let backup = parent.join(format!(".{stem}.bak.{}.{seq}", std::process::id()));
+
+    fs::rename(target, &backup)?;
+    match fs::rename(tmp_path, target) {
+        Ok(()) => {
+            let _ = fs::remove_file(&backup);
+            Ok(())
+        }
+        Err(err) => {
+            let _ = fs::rename(&backup, target);
+            Err(err)
+        }
+    }
+}
+
+fn stage_bytes_atomic(target: &Path, bytes: &[u8]) -> Result<(TempFileGuard, PathBuf)> {
+    let parent = target
+        .parent()
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent)
+        .with_context(|| format!("cannot create parent directory `{}`", parent.display()))?;
+    let (mut file, tmp_path) = create_unique_temp_file(parent, target)
+        .with_context(|| format!("cannot create staging file for `{}`", target.display()))?;
+    let guard = TempFileGuard::new(tmp_path.clone());
+    file.write_all(bytes)
+        .with_context(|| format!("cannot write staging file for `{}`", target.display()))?;
+    file.sync_all()
+        .with_context(|| format!("cannot sync staging file for `{}`", target.display()))?;
+    drop(file);
+    Ok((guard, tmp_path))
+}
+
+fn slice_project(args: SliceArgs) -> Result<CommandOutput> {
+    let SliceArgs {
+        path,
+        out_cli,
+        out_svg,
+        layer_height: layer_height_mm,
+        xy_step: xy_step_mm,
+        beam_offset_mm: offset,
+        hatch_spacing_mm,
+        hatch_angle_deg,
+        verify_contours,
+    } = args;
+    validate_output_file_target(&out_cli, "--out-cli")?;
+    if let Some(svg_path) = out_svg.as_deref() {
+        validate_output_file_target(svg_path, "--out-svg")?;
+    }
+    if out_svg.as_ref() == Some(&out_cli) {
         bail!("--out-cli and --out-svg must be different files");
     }
-    let project = ProjectFormat::detect(path)?.load(path)?;
+    let project = ProjectFormat::detect(&path)?.load(&path)?;
     let output_id = project
         .graph
         .outputs
@@ -1192,11 +1932,161 @@ fn slice_project(
         xy_step_mm,
         stitch_tol_mm: xy_step_mm * 1.0e-5,
     };
-    let source = spec.field;
-    let adapter = FnSliceField::new(move |x, y, z| source.eval([x, y, z]));
-    let stack = slice_field(&adapter, &config).context("cannot slice implicit field")?;
-    let cli = export_cli_ascii(&stack, 1.0).context("cannot export CLI v2.0 contour stack")?;
-    let svg = if let Some(out_svg) = out_svg {
+    if out_svg.is_none()
+        && hatch_spacing_mm.is_none()
+        && offset.is_none_or(|value| value == 0.0)
+        && !verify_contours
+        && let Some(slice_spec) = spec.streamable_tpms
+    {
+        validate_tpms_slice_spec(&slice_spec).context("cannot slice implicit field")?;
+        match validate_streaming_slice_config(&config) {
+            Ok(()) => {
+                let parent = out_cli
+                    .parent()
+                    .filter(|dir| !dir.as_os_str().is_empty())
+                    .unwrap_or_else(|| Path::new("."));
+                fs::create_dir_all(parent).with_context(|| {
+                    format!("cannot create parent directory `{}`", parent.display())
+                })?;
+                let (file, tmp_path) = create_unique_temp_file(parent, &out_cli)
+                    .with_context(|| format!("cannot create CLI output `{}`", out_cli.display()))?;
+                let mut guard = TempFileGuard::new(tmp_path.clone());
+                let mut buf_writer = BufWriter::new(file);
+                match stream_tpms_slice_to_writer(
+                    &slice_spec,
+                    &config,
+                    &StreamingSliceConfig::default(),
+                    &mut buf_writer,
+                    |_| {},
+                ) {
+                    Ok(stats) => {
+                        buf_writer.flush().with_context(|| {
+                            format!("cannot flush CLI output `{}`", out_cli.display())
+                        })?;
+                        let file = buf_writer.into_inner().map_err(|err| {
+                            anyhow::anyhow!(
+                                "cannot flush CLI output `{}`: {}",
+                                out_cli.display(),
+                                err.into_error()
+                            )
+                        })?;
+                        file.sync_all().with_context(|| {
+                            format!("cannot sync CLI output `{}`", out_cli.display())
+                        })?;
+                        drop(file);
+                        replace_file_atomic(&tmp_path, &out_cli).with_context(|| {
+                            format!("cannot write CLI output `{}`", out_cli.display())
+                        })?;
+                        guard.disarm();
+                        let backend = match stats.backend {
+                            SlicerComputeBackend::Wgpu => "wgpu",
+                            SlicerComputeBackend::CpuFallback => "cpu_fallback",
+                        };
+                        let summary = json!({
+                            "status": "ok",
+                            "layer_count": stats.layer_count,
+                            "total_loops": stats.total_contours,
+                            "out_cli": out_cli.to_string_lossy(),
+                            "out_svg": Value::Null,
+                            "streaming": true,
+                            "backend": backend,
+                            "gpu_layer_count": stats.gpu_layer_count,
+                            "cli_byte_len": stats.cli_byte_len,
+                        });
+                        return Ok(CommandOutput::report(
+                            format!("Wrote CLI contour stack to {}", out_cli.display()),
+                            summary,
+                        ));
+                    }
+                    Err(cad_slicer::SlicerError::InvalidConfig(
+                        "XY scalar grid must be smaller than 64 MiB",
+                    )) => {
+                        drop(buf_writer);
+                        drop(guard);
+                    }
+                    Err(err) => {
+                        drop(buf_writer);
+                        drop(guard);
+                        return Err(err).context("cannot slice implicit field");
+                    }
+                }
+            }
+            Err(cad_slicer::SlicerError::InvalidConfig(
+                "XY scalar grid must be smaller than 64 MiB",
+            )) => {}
+            Err(err) => {
+                return Err(err).context("cannot slice implicit field");
+            }
+        }
+    }
+    validate_slice_config(&config).context("cannot slice implicit field")?;
+    let mut stack = slice_implicit_field(spec, &config).context("cannot slice implicit field")?;
+    if let Some(offset) = offset {
+        for layer in &mut stack.layers {
+            *layer = beam_offset_mm(layer, offset).context("cannot apply beam offset")?;
+            for contour in &layer.loops {
+                for &[x, y] in &contour.points_mm {
+                    for (axis, value) in [x, y].into_iter().enumerate() {
+                        stack.config.bbox_min_mm[axis] = stack.config.bbox_min_mm[axis].min(value);
+                        stack.config.bbox_max_mm[axis] = stack.config.bbox_max_mm[axis].max(value);
+                    }
+                }
+            }
+        }
+    }
+
+    let mut summary = json!({"status": "ok", "layer_count": stack.layers.len()});
+    if verify_contours {
+        let report = verify_stack_contours(&stack, 0.0);
+        let violations: Vec<_> = report
+            .layer_reports
+            .iter()
+            .flat_map(|layer| &layer.violations)
+            .map(|violation| {
+                json!({
+                    "layer_index": violation.layer_index,
+                    "contour_index": violation.contour_index,
+                    "other_contour_index": violation.other_contour_index,
+                    "segment_a": violation.segment_a,
+                    "segment_b": violation.segment_b,
+                    "kind": format!("{:?}", violation.kind),
+                    "detail": violation.detail,
+                })
+            })
+            .collect();
+        summary["contour_verification"] = json!({
+            "valid": report.is_valid(),
+            "total_contours": report.total_contours,
+            "total_segments": report.total_segments,
+            "total_violations": report.total_violations,
+            "violations": violations,
+        });
+        if !report.is_valid() {
+            let text = format!(
+                "contour verification found {} violations",
+                report.total_violations
+            );
+            summary["status"] = json!("error");
+            summary["message"] = json!(text);
+            return Ok(CommandOutput::Report {
+                text,
+                json: summary,
+                exit_code: ExitCode::from(1),
+            });
+        }
+    }
+
+    let mut cli = export_cli_ascii(&stack, 1.0).context("cannot export CLI v2.0 contour stack")?;
+    if let Some(spacing_mm) = hatch_spacing_mm {
+        let hatch = HatchConfig {
+            spacing_mm,
+            angle_deg: hatch_angle_deg.unwrap_or(0.0),
+        };
+        let (with_hatches, segment_count) = add_cli_hatches(&cli, &stack, &hatch)?;
+        cli = with_hatches;
+        summary["hatch_segment_count"] = json!(segment_count);
+    }
+    let svg = if let Some(out_svg) = out_svg.as_deref() {
         let non_empty: Vec<_> = stack
             .layers
             .iter()
@@ -1209,18 +2099,26 @@ fn slice_project(
             out_svg,
             export_layer_svg(
                 layer,
-                [config.bbox_min_mm[0], config.bbox_min_mm[1]],
-                [config.bbox_max_mm[0], config.bbox_max_mm[1]],
+                [stack.config.bbox_min_mm[0], stack.config.bbox_min_mm[1]],
+                [stack.config.bbox_max_mm[0], stack.config.bbox_max_mm[1]],
             ),
         ))
     } else {
         None
     };
-    fs::write(out_cli, cli)
+    let mut staged_svg = svg
+        .as_ref()
+        .map(|(svg_path, svg_bytes)| {
+            stage_bytes_atomic(svg_path, svg_bytes.as_bytes())
+                .map(|(guard, tmp)| (*svg_path, guard, tmp))
+        })
+        .transpose()?;
+    cad_runtime::write_file_atomic(&out_cli, cli.as_bytes())
         .with_context(|| format!("cannot write CLI output `{}`", out_cli.display()))?;
-    if let Some((out_svg, svg)) = svg {
-        fs::write(out_svg, svg)
-            .with_context(|| format!("cannot write SVG output `{}`", out_svg.display()))?;
+    if let Some((svg_path, mut svg_guard, svg_tmp)) = staged_svg.take() {
+        replace_file_atomic(&svg_tmp, svg_path)
+            .with_context(|| format!("cannot write SVG output `{}`", svg_path.display()))?;
+        svg_guard.disarm();
     }
 
     let total_loops = stack
@@ -1228,31 +2126,206 @@ fn slice_project(
         .iter()
         .map(|layer| layer.loops.len())
         .sum::<usize>();
+    summary["total_loops"] = json!(total_loops);
+    summary["out_cli"] = json!(out_cli.to_string_lossy());
+    summary["out_svg"] = json!(out_svg.as_deref().map(Path::to_string_lossy));
     Ok(CommandOutput::report(
         format!("Wrote CLI contour stack to {}", out_cli.display()),
-        json!({
-            "status": "ok",
-            "layer_count": stack.layers.len(),
-            "total_loops": total_loops,
-            "out_cli": out_cli.to_string_lossy(),
-            "out_svg": out_svg.map(|path| path.to_string_lossy().into_owned()),
-        }),
+        summary,
     ))
+}
+
+fn slice_implicit_field(
+    spec: ImplicitFieldSpec,
+    config: &SliceConfig,
+) -> Result<SliceStack, cad_slicer::SlicerError> {
+    if let Some(tpms) = spec.streamable_tpms {
+        let mut stack = SliceStack {
+            config: *config,
+            layers: Vec::new(),
+        };
+        // Verify after beam compensation, alongside the other slice paths.
+        let mut sink = std::io::sink();
+        let streamed = stream_tpms_slice_to_writer(
+            &tpms,
+            config,
+            &StreamingSliceConfig::default(),
+            &mut sink,
+            |layer| stack.layers.push(layer.clone()),
+        );
+        // The generic CPU slicer supports larger grids and defers CLI encoding until after offset.
+        if streamed.is_ok() {
+            return Ok(stack);
+        }
+    }
+
+    let adapter = FnSliceField::new(|x, y, z| spec.field.eval([x, y, z]));
+    slice_field(&adapter, config)
+}
+
+fn add_cli_hatches(cli: &str, stack: &SliceStack, config: &HatchConfig) -> Result<(String, usize)> {
+    use std::fmt::Write as _;
+
+    let mut output = String::with_capacity(cli.len());
+    let mut segment_count = 0;
+    let mut layers = stack.layers.iter();
+    let mut current_layer = None;
+    // Hatch vectors share the contours' part ID and one-millimeter CLI units.
+    for line in cli.lines() {
+        let starts_layer = line.starts_with("$$LAYER/");
+        if (starts_layer || line == "$$GEOMETRYEND")
+            && let Some(layer) = current_layer.take()
+        {
+            let segments =
+                generate_hatch(layer, config).context("cannot generate layer hatches")?;
+            if !segments.is_empty() {
+                write!(output, "$$HATCHES/1,{}", segments.len())?;
+                for segment in &segments {
+                    let coordinates = [
+                        segment.start_mm[0],
+                        segment.start_mm[1],
+                        segment.end_mm[0],
+                        segment.end_mm[1],
+                    ]
+                    .map(format_cli_hatch_coordinate);
+                    if coordinates[..2] == coordinates[2..] {
+                        bail!(
+                            "hatch segment collapses at CLI precision on layer {}",
+                            layer.layer_index
+                        );
+                    }
+                    for coordinate in coordinates {
+                        write!(output, ",{coordinate}")?;
+                    }
+                }
+                output.push('\n');
+                segment_count += segments.len();
+            }
+        }
+        writeln!(output, "{line}")?;
+        if starts_layer {
+            current_layer = layers.next();
+        }
+    }
+    Ok((output, segment_count))
+}
+
+fn format_cli_hatch_coordinate(value: f64) -> String {
+    let whole_digits = value.abs().trunc().to_string().len();
+    let precision = 16_usize.saturating_sub(whole_digits);
+    let text = format!("{value:.precision$}");
+    if text.bytes().all(|byte| matches!(byte, b'0' | b'-' | b'.')) {
+        "0.0".to_owned()
+    } else if precision == 0 {
+        format!("{text}.")
+    } else {
+        text.trim_end_matches('0').to_owned()
+    }
 }
 
 fn render_drawing_project(
     path: &Path,
     sheet_id: &str,
     out_svg: &Path,
+    out_dxf: Option<&Path>,
+    out_pdf: Option<&Path>,
     kernel: &dyn GeometryKernel,
 ) -> Result<CommandOutput> {
+    use crate::drawing_cmd::{DrawingDiagnostics, reject_colliding_outputs};
+
+    reject_colliding_outputs([
+        ("--out-svg", Some(out_svg)),
+        ("--out-dxf", out_dxf),
+        ("--out-pdf", out_pdf),
+    ])?;
     let project = ProjectFormat::detect(path)?.load(path)?;
-    let sheet = project
-        .drawings
-        .get(sheet_id)
-        .with_context(|| format!("drawing sheet `{sheet_id}` was not found in project"))?;
+    let document = crate::drawing_cmd::load_gbt_document(&project, sheet_id);
+    let legacy_sheet = project.drawings.get(sheet_id);
+    if document.is_none() && legacy_sheet.is_none() {
+        bail!("drawing sheet `{sheet_id}` was not found in project");
+    }
+    let is_gbt = document.is_some();
+    let document = document.or_else(|| {
+        if out_dxf.is_none() && out_pdf.is_none() {
+            return None;
+        }
+        legacy_sheet.map(|sheet| crate::drawing_cmd::legacy_sheet(sheet.clone()).into())
+    });
+    let (solid, snapshot) = if is_gbt {
+        let (eval, snapshot) =
+            crate::drawing_cmd::evaluate_project_geometry(path, None, &project.graph, kernel)?;
+        (eval.solid, snapshot)
+    } else {
+        legacy_project_drawing_geometry(path, &project, kernel)?
+    };
+    let (resolved_dimensions, dangling_dimensions, diagnostics) = if let Some(document) = document {
+        let bundle = render_drawing_bundle_with_kernel(&document, &solid, Some(&snapshot), kernel)
+            .with_context(|| format!("cannot render GB/T drawing sheet `{sheet_id}`"))?;
+        let mut errors = Vec::new();
+        for (format, output) in [
+            ("SVG", Some((out_svg, bundle.svg.as_bytes()))),
+            ("DXF", out_dxf.map(|path| (path, bundle.dxf.as_bytes()))),
+            ("PDF", out_pdf.map(|path| (path, bundle.pdf.as_slice()))),
+        ] {
+            if let Some((path, contents)) = output
+                && let Err(error) = crate::drawing_cmd::write_output(path, contents)
+            {
+                errors.push(format!("cannot write drawing {format}: {error}"));
+            }
+        }
+        if !errors.is_empty() {
+            bail!("{}", errors.join("; "));
+        }
+        let diagnostics = DrawingDiagnostics::from_document(&document, true);
+        (
+            bundle.resolved_dimensions.len() + diagnostics.emitted_explicit_dimensions,
+            bundle.dangling_dimensions.len(),
+            diagnostics,
+        )
+    } else {
+        let sheet = legacy_sheet.context("legacy drawing sheet is unavailable")?;
+        let resolved = resolve_drawing_sheet(sheet, &snapshot, &MatchTolerances::default());
+        let svg = render_associative_sheet_svg(&resolved, &solid);
+        fs::write(out_svg, svg)
+            .with_context(|| format!("cannot write drawing SVG `{}`", out_svg.display()))?;
+        let resolved_count = resolved
+            .dimensions
+            .iter()
+            .filter(|dimension| matches!(&dimension.status, DimensionStatus::Resolved))
+            .count();
+        (
+            resolved_count,
+            resolved.dimensions.len() - resolved_count,
+            DrawingDiagnostics::default(),
+        )
+    };
+    let mut summary = json!({
+        "status": "ok",
+        "sheet_id": sheet_id,
+        "resolved_dimensions": resolved_dimensions,
+        "dangling_dimensions": dangling_dimensions,
+        "unknown_view_ids": diagnostics.unknown_view_ids,
+        "emitted_explicit_dimensions": diagnostics.emitted_explicit_dimensions,
+        "skipped_explicit_dimensions": diagnostics.skipped_explicit_dimensions,
+        "out_svg": out_svg.to_string_lossy(),
+    });
+    let mut message = format!("Wrote drawing sheet {sheet_id} to {}", out_svg.display());
+    for (key, path) in [("out_dxf", out_dxf), ("out_pdf", out_pdf)] {
+        if let Some(path) = path {
+            summary[key] = json!(path.to_string_lossy());
+            message.push_str(&format!(", {}", path.display()));
+        }
+    }
+    Ok(CommandOutput::report(message, summary))
+}
+
+fn legacy_project_drawing_geometry(
+    path: &Path,
+    project: &AicadProject,
+    kernel: &dyn GeometryKernel,
+) -> Result<(cad_kernel_occt::SolidShape, cad_topo::TopoSnapshot)> {
     let mut evaluator = GraphEvaluator::new(kernel);
-    let report = evaluator
+    let mut report = evaluator
         .evaluate_project_at_path(path, None)
         .context("cannot evaluate project graph for drawing")?;
     let output_id = project
@@ -1280,103 +2353,371 @@ fn render_drawing_project(
     }
     let solid = report
         .output_solids
-        .get(output_id)
+        .remove(output_id)
         .context("primary drawing output solid is unavailable")?;
     let snapshot = evaluator
         .cache()
         .get(output_id)
-        .and_then(|node| node.topo_snapshot.as_ref())
-        .context("primary drawing output has no topology snapshot")?;
-    let resolved = resolve_drawing_sheet(sheet, snapshot, &MatchTolerances::default());
-    let svg = render_associative_sheet_svg(&resolved, solid);
-    fs::write(out_svg, svg)
-        .with_context(|| format!("cannot write drawing SVG `{}`", out_svg.display()))?;
-    let resolved_dimensions = resolved
-        .dimensions
-        .iter()
-        .filter(|dimension| matches!(&dimension.status, DimensionStatus::Resolved))
-        .count();
-    let dangling_dimensions = resolved.dimensions.len() - resolved_dimensions;
-    Ok(CommandOutput::report(
-        format!("Wrote drawing sheet {sheet_id} to {}", out_svg.display()),
-        json!({
-            "status": "ok",
-            "sheet_id": sheet_id,
-            "resolved_dimensions": resolved_dimensions,
-            "dangling_dimensions": dangling_dimensions,
-            "out_svg": out_svg.to_string_lossy(),
-        }),
-    ))
+        .and_then(|node| node.topo_snapshot.clone())
+        .unwrap_or_else(|| cad_evaluator::snapshot_topology_from_solid(output_id, &solid));
+    Ok((solid, snapshot))
 }
 
 fn export_3mf_project(
     path: &Path,
     out: &Path,
     resolution: Option<usize>,
+    deflection: Option<f64>,
+    allow_non_manifold_preview: bool,
     kernel: &dyn GeometryKernel,
 ) -> Result<CommandOutput> {
     if resolution == Some(0) {
         bail!("--resolution must be a positive integer");
     }
+    if deflection.is_some_and(|value| !value.is_finite() || value <= 0.0) {
+        bail!("--deflection must be finite and positive");
+    }
+    let resolution = resolution
+        .map(i64::try_from)
+        .transpose()
+        .context("--resolution is too large for the project graph")?;
     let storage = ProjectFormat::detect(path)?;
     let project = storage.load(path)?;
+    let deflection = deflection.or_else(|| {
+        let max_blob_bytes = project.blobs.values().map(Vec::len).max().unwrap_or(0);
+        if max_blob_bytes > 64 * 1024 * 1024 {
+            Some(0.5)
+        } else if max_blob_bytes > 16 * 1024 * 1024 {
+            Some(0.25)
+        } else {
+            None
+        }
+    });
     let mut graph = project.graph;
-    if let Some(resolution) = resolution {
-        let resolution =
-            i64::try_from(resolution).context("--resolution is too large for the project graph")?;
-        for node in graph.nodes.values_mut() {
-            if matches!(node.kind, NodeKind::ImplicitLatticeInfill) {
+    let mut graph_changed = false;
+    for node in graph.nodes.values_mut() {
+        if node.kind == NodeKind::ImplicitLatticeInfill
+            && let Some(resolution) = resolution
+        {
+            node.inputs
+                .insert("resolution".to_owned(), IrValue::Int(resolution));
+            graph_changed = true;
+        }
+        if node.kind == NodeKind::ImportAsset {
+            if let Some(deflection) = deflection {
                 node.inputs
-                    .insert("resolution".to_owned(), IrValue::Int(resolution));
+                    .insert("deflection_mm".to_owned(), IrValue::Scalar(deflection));
+                node.inputs.remove("deflection");
+                graph_changed = true;
+            }
+            if allow_non_manifold_preview {
+                node.inputs
+                    .insert("allow_open_shell".to_owned(), IrValue::Bool(true));
+                graph_changed = true;
             }
         }
     }
     let mut evaluator = GraphEvaluator::new(kernel);
-    let report = if resolution.is_none() {
-        evaluator
-            .evaluate_project_at_path(path, None)
-            .context("cannot evaluate project graph for 3MF export")?
-    } else {
+    let report = if graph_changed {
         evaluator.set_external_ref_roots(Some(path.to_path_buf()), None);
         evaluator
             .evaluate_graph_with_blobs(&graph, &project.blobs, kernel)
             .context("cannot evaluate project graph for 3MF export")?
+    } else {
+        evaluator
+            .evaluate_project_at_path(path, None)
+            .context("cannot evaluate project graph for 3MF export")?
     };
-    let (mesh, track) = primary_export_mesh(&graph, &report)?;
-    write_3mf_mesh_file(out, &mesh, &project.manifest.project_name)
-        .with_context(|| format!("cannot write 3MF output `{}`", out.display()))?;
+    let (objects, build_items, track) =
+        primary_export_objects(&graph, &report, &project.manifest.project_name)?;
+    cad_kernel_occt::emit_occt_progress(
+        "export_3mf_write",
+        &out.file_name().and_then(|n| n.to_str()).unwrap_or(""),
+        -1.0,
+        0,
+        0,
+    );
+    write_3mf_objects_file(
+        out,
+        &objects,
+        &build_items,
+        ThreeMfExportOptions {
+            validate_manifold: !allow_non_manifold_preview,
+        },
+    )
+    .with_context(|| format!("cannot write 3MF output `{}`", out.display()))?;
+    cad_kernel_occt::emit_occt_progress("export_3mf_write", "done", 1.0, 0, 0);
+    // Export IDs are assigned sequentially. Count every occurrence as the reader does.
+    let (vertex_count, triangle_count) = build_items.iter().fold((0, 0), |(v, t), item| {
+        let mesh = &objects[item.object_id as usize - 1].mesh;
+        (v + mesh.vertices.len(), t + mesh.triangles.len())
+    });
     Ok(CommandOutput::report(
         format!(
-            "Wrote 3MF mesh to {} ({} vertices, {} triangles)",
+            "Wrote 3MF mesh to {} ({vertex_count} vertices, {triangle_count} triangles)",
             out.display(),
-            mesh.vertices.len(),
-            mesh.triangles.len()
         ),
         json!({
             "status": "ok",
             "out": out.to_string_lossy(),
-            "vertex_count": mesh.vertices.len(),
-            "triangle_count": mesh.triangles.len(),
+            "vertex_count": vertex_count,
+            "triangle_count": triangle_count,
             "track": track,
+            "object_count": objects.len(),
+            "instance_count": build_items.len(),
+            "watertight": !allow_non_manifold_preview,
+            "preview_only": allow_non_manifold_preview,
         }),
     ))
 }
 
-fn primary_export_mesh(
-    graph: &CanonicalGraph,
-    report: &cad_evaluator::GraphEvalReport,
-) -> Result<(Mesh, &'static str)> {
-    let id = graph
+fn unfold_project(
+    path: &Path,
+    out_dxf: Option<&Path>,
+    out_json: Option<&Path>,
+    mode: CliUnfoldMode,
+    k_factor: Option<f64>,
+    kernel: &dyn GeometryKernel,
+) -> Result<CommandOutput> {
+    let ext_lower = path
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .map(|ext| ext.to_ascii_lowercase())
+        .unwrap_or_default();
+
+    let mut brep_options = BRepUnfoldOptions::default();
+    if let Some(k) = k_factor {
+        if !k.is_finite() || k <= 0.0 || k >= 1.0 {
+            bail!("k-factor must lie strictly within (0, 1) (got {k})");
+        }
+        brep_options.k_factor = k;
+    }
+
+    let is_step = matches!(ext_lower.as_str(), "step" | "stp" | "brep");
+    if is_step {
+        if mode == CliUnfoldMode::History {
+            bail!(
+                "`--mode history` requires `.aicad` or `.kcl` parametric history (got `{}`)",
+                path.display()
+            );
+        }
+        let canonical_step = fs::canonicalize(path)
+            .with_context(|| format!("cannot resolve path `{}`", path.display()))?;
+        let parent_dir = canonical_step
+            .parent()
+            .unwrap_or_else(|| Path::new("."));
+        let file_name = canonical_step
+            .file_name()
+            .and_then(|s| s.to_str())
+            .ok_or_else(|| anyhow::anyhow!("invalid B-Rep filename `{}`", path.display()))?;
+        let resolver = FsAssetResolver::new(parent_dir.to_path_buf())
+            .map_err(|err| anyhow::anyhow!("cannot initialize asset resolver: {err}"))?;
+        let mut import_opts = ImportOptions::default();
+        import_opts.format = Some(match ext_lower.as_str() {
+            "step" | "stp" => ImportFormat::Step,
+            _ => ImportFormat::Brep,
+        });
+        let imported = evaluate_import_with_kernel(
+            &resolver,
+            file_name,
+            &import_opts,
+            cad_syntax::Span::default(),
+            kernel,
+        )
+        .map_err(|diag| anyhow::anyhow!("cannot import B-Rep `{}`: {}", path.display(), diag.message))?;
+        let (pattern, recognition) = recognize_and_unfold_brep(&imported.solid, &brep_options)
+            .map_err(|err| anyhow::anyhow!("cannot unfold imported B-Rep: {err}"))?;
+        return emit_unfold_outputs(pattern, "brep", Some(&recognition), out_dxf, out_json);
+    }
+
+    let mut evaluator = GraphEvaluator::new(kernel);
+    let is_kcl = path.is_file() && ext_lower == "kcl";
+
+    let (graph, report) = if is_kcl {
+        let source = fs::read_to_string(path)
+            .with_context(|| format!("cannot read KCL source `{}`", path.display()))?;
+        let graph = parse_any_kcl_to_graph(&source)
+            .map_err(|err| anyhow::anyhow!("cannot compile KCL into canonical graph: {err}"))?;
+        let report = evaluator
+            .evaluate(&graph)
+            .context("cannot evaluate sheet-metal graph")?;
+        (graph, report)
+    } else {
+        let (_, project) = load_project_auto(path)?;
+        let report = evaluator
+            .evaluate_project_at_path(path, None)
+            .context("cannot evaluate sheet-metal project")?;
+        (project.graph, report)
+    };
+
+    for (node_id, node_report) in &report.node_reports {
+        if let NodeState::FailedWithRollback { reason, .. } = &node_report.status {
+            let is_sheet_metal = graph.nodes.get(&node_id.0).is_some_and(|n| {
+                matches!(
+                    n.kind,
+                    NodeKind::SheetMetalBaseFlange
+                        | NodeKind::SheetMetalEdgeFlange
+                        | NodeKind::SheetMetalCurl
+                )
+            });
+            if is_sheet_metal || graph.outputs.contains(node_id) {
+                bail!("sheet-metal node `{}` failed: {reason}", node_id.0);
+            }
+        }
+    }
+
+    if mode != CliUnfoldMode::Brep
+        && let Some(state) = select_terminal_sheet_metal_state(&graph, &report.sheet_metal_states)
+    {
+        let pattern = unfold_sheet_metal_body(state)
+            .map_err(|err| anyhow::anyhow!("cannot unfold sheet-metal body: {err}"))?;
+        return emit_unfold_outputs(pattern, "history", None, out_dxf, out_json);
+    }
+
+    if mode == CliUnfoldMode::History {
+        bail!(
+            "no parametric sheet-metal history state found in `{}`",
+            path.display()
+        );
+    }
+
+    let solid = graph
         .outputs
         .iter()
-        .find(|id| {
-            graph.nodes.get(&id.0).is_some_and(|node| {
-                matches!(
-                    node.output_type,
-                    IrType::Solid | IrType::Surface | IrType::SubD
-                )
-            })
-        })
+        .rev()
+        .find_map(|id| report.output_solids.get(id))
+        .or_else(|| report.output_solids.values().next_back())
+        .with_context(|| format!("no evaluated output solid found in `{}`", path.display()))?;
+    let (pattern, recognition) = recognize_and_unfold_brep(solid, &brep_options)
+        .map_err(|err| anyhow::anyhow!("cannot unfold B-Rep geometry: {err}"))?;
+    emit_unfold_outputs(pattern, "brep", Some(&recognition), out_dxf, out_json)
+}
+
+fn emit_unfold_outputs(
+    pattern: cad_ir::FlatPattern2D,
+    unfold_mode: &'static str,
+    recognition: Option<&cad_evaluator::BRepSheetRecognition>,
+    out_dxf: Option<&Path>,
+    out_json: Option<&Path>,
+) -> Result<CommandOutput> {
+    if let Some(dxf_path) = out_dxf {
+        ensure_parent_dir(dxf_path)?;
+        let dxf = render_flat_pattern_dxf(&pattern);
+        fs::write(dxf_path, dxf)
+            .with_context(|| format!("cannot write flat-pattern DXF `{}`", dxf_path.display()))?;
+    }
+    if let Some(json_path) = out_json {
+        ensure_parent_dir(json_path)?;
+        let json_text = serde_json::to_string_pretty(&pattern)
+            .context("cannot serialize flat-pattern JSON")?;
+        fs::write(json_path, json_text)
+            .with_context(|| format!("cannot write flat-pattern JSON `{}`", json_path.display()))?;
+    }
+
+    let text = format!(
+        "Unfolded sheet-metal body ({unfold_mode}): T={:.2}mm flat={:.2}x{:.2}mm area={:.2}mm^2 bends={}",
+        pattern.thickness_mm,
+        pattern.flat_width_mm,
+        pattern.flat_height_mm,
+        pattern.flat_area_mm2,
+        pattern.bend_lines.len()
+    );
+    let mut payload = json!({
+        "status": "ok",
+        "unfold_mode": unfold_mode,
+        "thickness_mm": pattern.thickness_mm,
+        "flat_width_mm": pattern.flat_width_mm,
+        "flat_height_mm": pattern.flat_height_mm,
+        "flat_area_mm2": pattern.flat_area_mm2,
+        "bend_count": pattern.bend_lines.len(),
+        "bend_lines": pattern.bend_lines,
+        "dxf_path": out_dxf.map(|p| p.to_string_lossy().into_owned()),
+        "json_path": out_json.map(|p| p.to_string_lossy().into_owned()),
+    });
+    if let Some(rec) = recognition
+        && let Some(obj) = payload.as_object_mut()
+    {
+        obj.insert("recognized_walls".to_owned(), json!(rec.recognized_walls));
+        obj.insert("recognized_bends".to_owned(), json!(rec.recognized_bends));
+        obj.insert("unfolded_walls".to_owned(), json!(rec.unfolded_walls));
+        obj.insert("unvisited_walls".to_owned(), json!(rec.unvisited_walls));
+    }
+    Ok(CommandOutput::report(text, payload))
+}
+
+fn select_terminal_sheet_metal_state<'a>(
+    graph: &CanonicalGraph,
+    states: &'a BTreeMap<NodeId, SheetMetalBodyState>,
+) -> Option<&'a SheetMetalBodyState> {
+    let mut consumed = std::collections::BTreeSet::new();
+    for node in graph.nodes.values() {
+        collect_consumed_node_ids(node, &mut consumed);
+    }
+    if let Some(state) = graph
+        .outputs
+        .iter()
+        .rev()
+        .filter(|id| !consumed.contains(*id))
+        .find_map(|id| states.get(id))
+    {
+        return Some(state);
+    }
+    if let Some(state) = graph.outputs.iter().rev().find_map(|id| states.get(id)) {
+        return Some(state);
+    }
+    states
+        .iter()
+        .find(|(id, _)| !consumed.contains(*id))
+        .map(|(_, state)| state)
+        .or_else(|| states.values().next_back())
+}
+
+fn ensure_parent_dir(path: &Path) -> Result<()> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)
+            .with_context(|| format!("cannot create parent directory `{}`", parent.display()))?;
+    }
+    Ok(())
+}
+
+fn primary_export_objects(
+    graph: &CanonicalGraph,
+    report: &cad_evaluator::GraphEvalReport,
+    project_name: &str,
+) -> Result<(
+    Vec<ThreeMfMeshObject>,
+    Vec<ThreeMfBuildItemSpec>,
+    &'static str,
+)> {
+    const MAX_3MF_INSTANCES: u64 = 50_000;
+
+    let (terminal_solids, terminal_patterns) = report.terminal_solid_and_pattern_ids(graph);
+    let mut candidate_ids: Vec<NodeId> = Vec::new();
+    for id in graph.outputs.iter().rev() {
+        if (report.output_implicit_meshes.contains_key(id)
+            || report.output_subd_meshes.contains_key(id)
+            || terminal_patterns.contains(id)
+            || terminal_solids.contains(id))
+            && !candidate_ids.contains(id)
+        {
+            candidate_ids.push(id.clone());
+        }
+    }
+    for id in &graph.outputs {
+        if graph.nodes.get(&id.0).is_some_and(|node| {
+            matches!(
+                node.output_type,
+                IrType::Solid | IrType::Surface | IrType::SubD
+            )
+        }) && !candidate_ids.contains(id)
+        {
+            candidate_ids.push(id.clone());
+        }
+    }
+    let id = candidate_ids
+        .first()
         .context("project graph has no declared mesh output")?;
     let node_report = report
         .node_reports
@@ -1389,84 +2730,231 @@ fn primary_export_mesh(
             .unwrap_or("output node did not evaluate successfully");
         bail!("primary output `{id}` failed evaluation: {detail}");
     }
-    if let Some(output) = report.output_implicit_meshes.get(id) {
+    if let Some(pat) = report.output_instanced_patterns.get(id) {
+        if pat.total_instances > MAX_3MF_INSTANCES {
+            bail!(
+                "instanced pattern `{id}` has {} instances (exceeds 3MF export cap of {MAX_3MF_INSTANCES}); \
+                 export a smaller subset or slice directly",
+                pat.total_instances
+            );
+        }
+        let (objects, base_items) = solid_export_objects(&pat.prototype, project_name)?;
+        if objects.is_empty() || base_items.is_empty() {
+            bail!("instanced pattern `{id}` prototype produced no mesh objects");
+        }
+        let base_object_id = base_items[0].object_id;
+        let mut build_items = Vec::with_capacity(pat.total_instances as usize);
+        for idx in 0..pat.total_instances {
+            let mat = pat.rule.mat4_at(idx);
+            // Convert column-vector Mat4 m[row][col] into 3MF row-vector affine matrix [row_x, row_y, row_z, translation].
+            let transform = [
+                mat.m[0][0],
+                mat.m[1][0],
+                mat.m[2][0],
+                mat.m[0][1],
+                mat.m[1][1],
+                mat.m[2][1],
+                mat.m[0][2],
+                mat.m[1][2],
+                mat.m[2][2],
+                mat.m[0][3],
+                mat.m[1][3],
+                mat.m[2][3],
+            ];
+            build_items.push(ThreeMfBuildItemSpec {
+                object_id: base_object_id,
+                transform: Some(transform),
+            });
+        }
+        return Ok((objects, build_items, "instanced_brep"));
+    }
+    let (mesh, track) = if let Some(output) = report.output_implicit_meshes.get(id) {
+        if !output.materialized || (output.mesh.vertices.is_empty() && output.total_cells > 0) {
+            bail!(
+                "implicit TPMS output `{id}` ({} cells) is in lazy field mode and cannot be \
+                 exported as a dense 3MF mesh; use `cad-cli project slice` for direct zero-mesh slicing \
+                 or set an explicit small resolution",
+                output.total_cells
+            );
+        }
         let (tri_chunks, rem) = output.mesh.indices.as_chunks::<3>();
         if !rem.is_empty() {
             bail!("implicit output `{id}` has an incomplete triangle index list");
         }
-        let mesh = Mesh {
-            vertices: output.mesh.vertices.clone(),
-            triangles: tri_chunks.to_vec(),
-        };
-        return Ok((mesh, "tpms"));
-    }
-    if let Some(output) = report.output_subd_meshes.get(id) {
-        return Ok((
+        (
+            Mesh {
+                vertices: output.mesh.vertices.clone(),
+                triangles: tri_chunks.to_vec(),
+            },
+            "tpms",
+        )
+    } else if let Some(output) = report.output_subd_meshes.get(id) {
+        (
             Mesh {
                 vertices: output.vertices.clone(),
                 triangles: output.triangles.clone(),
             },
             "subd",
-        ));
-    }
-    if let Some(output) = report.output_solids.get(id) {
-        return Ok((solid_mesh(output)?, "brep"));
-    }
-    bail!("project graph did not produce a primary mesh output")
-}
-
-fn solid_mesh(solid: &cad_kernel_occt::SolidShape) -> Result<Mesh> {
-    let mut vertices = Vec::new();
-    let mut triangles = Vec::new();
-    let mut slots = HashMap::<(u64, u64, u64), u32>::new();
-    for (face_index, face) in solid.faces.iter().enumerate() {
-        let (vert_chunks, vert_rem) = face.vertices.as_chunks::<3>();
-        if !vert_rem.is_empty() {
-            bail!("B-Rep face {face_index} has incomplete vertex coordinates");
-        }
-        let (idx_chunks, idx_rem) = face.indices.as_chunks::<3>();
-        if !idx_rem.is_empty() {
-            bail!("B-Rep face {face_index} has incomplete triangle indices");
-        }
-        let mut local = Vec::with_capacity(vert_chunks.len());
-        for &point in vert_chunks {
-            let key = (
-                normalized_coordinate_bits(point[0]),
-                normalized_coordinate_bits(point[1]),
-                normalized_coordinate_bits(point[2]),
-            );
-            let index = if let Some(&index) = slots.get(&key) {
-                index
-            } else {
-                let index = u32::try_from(vertices.len())
-                    .context("B-Rep mesh has too many unique vertices")?;
-                vertices.push(point);
-                slots.insert(key, index);
-                index
-            };
-            local.push(index);
-        }
-        for index in idx_chunks {
-            let remap = |index: u32| {
-                local.get(index as usize).copied().ok_or_else(|| {
-                    anyhow::anyhow!("B-Rep face {face_index} references an invalid vertex")
-                })
-            };
-            triangles.push([remap(index[0])?, remap(index[1])?, remap(index[2])?]);
-        }
-    }
-    Ok(Mesh {
-        vertices,
-        triangles,
-    })
-}
-
-fn normalized_coordinate_bits(value: f64) -> u64 {
-    if value == 0.0 {
-        0.0_f64.to_bits()
+        )
+    } else if let Some(output) = report.output_solids.get(id) {
+        let (objects, build_items) = solid_export_objects(output, project_name)?;
+        return Ok((objects, build_items, "brep"));
     } else {
-        value.to_bits()
+        bail!("project graph did not produce a primary mesh output");
+    };
+    Ok((
+        vec![ThreeMfMeshObject {
+            id: 1,
+            name: project_name.to_owned(),
+            mesh,
+        }],
+        vec![ThreeMfBuildItemSpec {
+            object_id: 1,
+            transform: None,
+        }],
+        track,
+    ))
+}
+
+fn solid_export_objects(
+    solid: &cad_kernel_occt::SolidShape,
+    project_name: &str,
+) -> Result<(Vec<ThreeMfMeshObject>, Vec<ThreeMfBuildItemSpec>)> {
+    let slots: HashMap<_, _> = solid
+        .components
+        .iter()
+        .enumerate()
+        .map(|(index, component)| (component.component_id.as_str(), index))
+        .collect();
+    let fallback = solid.components.len();
+    let mut meshes = vec![Mesh::default(); fallback + 1];
+    for (face_index, face) in solid.faces.iter().enumerate() {
+        let slot = face
+            .component_id
+            .as_deref()
+            .and_then(|id| slots.get(id).copied())
+            .unwrap_or(fallback);
+        append_face_mesh(&mut meshes[slot], face, face_index)?;
     }
+
+    let mesh_total = meshes.len() as i64;
+    let mut objects: Vec<ThreeMfMeshObject> = Vec::new();
+    let mut build_items = Vec::new();
+    let mut object_minima = Vec::new();
+    for (slot, mut mesh) in meshes.into_iter().enumerate() {
+        if mesh.vertices.is_empty() && mesh.triangles.is_empty() {
+            continue;
+        }
+        let comp_name = solid
+            .components
+            .get(slot)
+            .map_or(project_name, |component| component.part_name.as_str());
+        cad_kernel_occt::emit_occt_progress(
+            "export_3mf_mesh",
+            comp_name,
+            (slot as f64) / (mesh_total.max(1) as f64),
+            slot as i64,
+            mesh_total,
+        );
+        // Welding also strips triangles that are degenerate after remapping.
+        mesh.weld_vertices(1e-6);
+        if mesh.triangles.is_empty() {
+            bail!("B-Rep component mesh has no triangles after welding");
+        }
+        let min = mesh.vertices.iter().fold([f64::INFINITY; 3], |min, point| {
+            std::array::from_fn(|axis| min[axis].min(point[axis]))
+        });
+        if slot != fallback
+            && let Some((object, offset)) =
+                objects
+                    .iter()
+                    .zip(&object_minima)
+                    .find_map(|(object, &original_min)| {
+                        translation_between_meshes(&object.mesh, original_min, &mesh, min)
+                            .map(|offset| (object, offset))
+                    })
+        {
+            let [dx, dy, dz] = offset;
+            build_items.push(ThreeMfBuildItemSpec {
+                object_id: object.id,
+                transform: Some([1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, dx, dy, dz]),
+            });
+            continue;
+        }
+        let id = u32::try_from(objects.len() + 1).context("too many 3MF objects")?;
+        let name = solid
+            .components
+            .get(slot)
+            .map_or(project_name, |component| component.part_name.as_str());
+        objects.push(ThreeMfMeshObject {
+            id,
+            name: name.to_owned(),
+            mesh,
+        });
+        object_minima.push(min);
+        build_items.push(ThreeMfBuildItemSpec {
+            object_id: id,
+            transform: None,
+        });
+    }
+    Ok((objects, build_items))
+}
+
+fn append_face_mesh(
+    mesh: &mut Mesh,
+    face: &cad_kernel_occt::BRepFace,
+    face_index: usize,
+) -> Result<()> {
+    let (vertices, vertex_remainder) = face.vertices.as_chunks::<3>();
+    if !vertex_remainder.is_empty() {
+        bail!("B-Rep face {face_index} has incomplete vertex coordinates");
+    }
+    let (triangles, index_remainder) = face.indices.as_chunks::<3>();
+    if !index_remainder.is_empty() {
+        bail!("B-Rep face {face_index} has incomplete triangle indices");
+    }
+    let offset = mesh.vertices.len();
+    u32::try_from(offset + vertices.len()).context("B-Rep mesh has too many vertices")?;
+    if vertices.iter().flatten().any(|value| !value.is_finite()) {
+        bail!("B-Rep face {face_index} has non-finite vertex coordinates");
+    }
+    mesh.vertices.extend_from_slice(vertices);
+    for &[a, b, c] in triangles {
+        if [a, b, c]
+            .iter()
+            .any(|&index| index as usize >= vertices.len())
+        {
+            bail!("B-Rep face {face_index} references an invalid vertex");
+        }
+        mesh.triangles
+            .push([a, b, c].map(|index| offset as u32 + index));
+    }
+    Ok(())
+}
+
+fn translation_between_meshes(
+    first: &Mesh,
+    first_min: [f64; 3],
+    next: &Mesh,
+    next_min: [f64; 3],
+) -> Option<[f64; 3]> {
+    if first.vertices.len() != next.vertices.len() || first.triangles != next.triangles {
+        return None;
+    }
+    let offset = std::array::from_fn(|axis| next_min[axis] - first_min[axis]);
+    if offset.iter().any(|value: &f64| !value.is_finite()) {
+        return None;
+    }
+    first
+        .vertices
+        .iter()
+        .zip(&next.vertices)
+        .all(|(a, b)| {
+            (0..3).all(|axis| {
+                ((a[axis] - first_min[axis]) - (b[axis] - next_min[axis])).abs() <= 1e-9
+            })
+        })
+        .then_some(offset)
 }
 
 fn build_implicit_node(graph: &CanonicalGraph, id: &NodeId) -> Result<ImplicitFieldSpec> {
@@ -1493,6 +2981,7 @@ fn build_implicit_node(graph: &CanonicalGraph, id: &NodeId) -> Result<ImplicitFi
             let height = positive_implicit(height, "box height")?;
             let origin = input_vec3(graph, node, "origin")?.unwrap_or([0.0; 3]);
             Ok(ImplicitFieldSpec {
+                streamable_tpms: None,
                 field: Box::new(BoxSdf::new(
                     [
                         origin[0] + width * 0.5,
@@ -1520,6 +3009,7 @@ fn build_implicit_node(graph: &CanonicalGraph, id: &NodeId) -> Result<ImplicitFi
             let origin = input_vec3(graph, node, "origin")?.unwrap_or([0.0; 3]);
             let radius = diameter * 0.5;
             Ok(ImplicitFieldSpec {
+                streamable_tpms: None,
                 field: Box::new(CylinderSdf::new(
                     [origin[0], origin[1], origin[2] + height * 0.5],
                     radius,
@@ -1547,18 +3037,48 @@ fn build_implicit_node(graph: &CanonicalGraph, id: &NodeId) -> Result<ImplicitFi
                 bail!("implicit lattice field node `{field_ref}` is suppressed");
             }
             let tpms = build_tpms(graph, field_node, *family)?;
-            let wall_thickness = optional_input_length(graph, node, &["wall_thickness"])?;
-            let explicit_skin = optional_input_length(graph, node, &["skin_thickness_mm"])?;
+            let wall_thickness = optional_input_length(graph, node, &["wall_thickness"])?
+                .map(|value| positive_implicit(value, "TPMS wall thickness"))
+                .transpose()?;
+            let explicit_skin = optional_input_length(graph, node, &["skin_thickness_mm"])?
+                .map(|value| {
+                    if value.is_finite() && value >= 0.0 {
+                        Ok(value)
+                    } else {
+                        bail!("lattice skin thickness must be finite and nonnegative")
+                    }
+                })
+                .transpose()?;
             let has_field_thickness = tpms.thickness_mm.is_some();
             let sheet_thickness = tpms.thickness_mm.or(wall_thickness).unwrap_or(0.5);
-            let skin_thickness =
-                explicit_skin.or_else(|| has_field_thickness.then_some(wall_thickness).flatten());
+            let skin_thickness = explicit_skin
+                .or_else(|| has_field_thickness.then_some(wall_thickness).flatten())
+                .filter(|value| *value > 0.0);
             let sheet_thickness = positive_implicit(sheet_thickness, "TPMS sheet thickness")?;
-            let skin_thickness = skin_thickness
-                .map(|value| positive_implicit(value, "lattice skin thickness"))
-                .transpose()?;
             let bbox_min_mm = domain.bbox_min_mm;
             let bbox_max_mm = domain.bbox_max_mm;
+            let domain_kind = match graph.nodes[&domain_ref.0].kind {
+                NodeKind::PrimitiveBox => Some(TpmsDomainKind::Box),
+                NodeKind::PrimitiveCylinder => Some(TpmsDomainKind::Cylinder),
+                _ => None,
+            };
+            let streamable_tpms = domain_kind.map(|domain| {
+                let kind = match family {
+                    cad_ir::TpmsFamily::Gyroid => TpmsVariant::Gyroid,
+                    cad_ir::TpmsFamily::Diamond => TpmsVariant::Diamond,
+                    cad_ir::TpmsFamily::SchwarzP => TpmsVariant::SchwarzP,
+                    cad_ir::TpmsFamily::Lidinoid => TpmsVariant::Lidinoid,
+                };
+                TpmsSliceSpec {
+                    kind,
+                    domain,
+                    bbox_min_mm,
+                    bbox_max_mm,
+                    period_mm: tpms.period_mm,
+                    wall_thickness_mm: sheet_thickness,
+                    skin_thickness_mm: skin_thickness.unwrap_or(0.0),
+                }
+            });
             let field = LatticeInfillSdf::new(
                 domain.field,
                 TpmsSheetField::new(tpms.field, Box::new(ConstantField(sheet_thickness * 0.5))),
@@ -1570,6 +3090,7 @@ fn build_implicit_node(graph: &CanonicalGraph, id: &NodeId) -> Result<ImplicitFi
             };
             Ok(ImplicitFieldSpec {
                 field: Box::new(field),
+                streamable_tpms,
                 bbox_min_mm,
                 bbox_max_mm,
             })
@@ -1613,23 +3134,34 @@ fn build_tpms(
     {
         bail!("TPMS period is too small for finite wave numbers")
     }
-    let thickness_mm = node
-        .inputs
-        .get("thickness_mm")
-        .or_else(|| node.inputs.get("thickness"))
-        .map(|value| {
-            let value = implicit_number(resolve_implicit_value(graph, value)?, "TPMS thickness")?;
-            positive_implicit(value, "TPMS thickness")
-        })
-        .transpose()?;
+    let thickness_mm = if let Some(value) = node.inputs.get("thickness_mm") {
+        let value = implicit_number(resolve_implicit_value(graph, value)?, "TPMS thickness")?;
+        Some(positive_implicit(value, "TPMS thickness")?)
+    } else if let Some(value) = node.inputs.get("thickness_field") {
+        let resolved = resolve_implicit_value(graph, value).with_context(|| {
+            format!(
+                "TPMS node `{}` uses a non-constant `thickness_field`, which is not supported by the streaming slicer",
+                node.id
+            )
+        })?;
+        let value = implicit_number(resolved, "TPMS thickness")?;
+        Some(positive_implicit(value, "TPMS thickness")?)
+    } else if let Some(value) = node.inputs.get("thickness") {
+        let value = implicit_number(resolve_implicit_value(graph, value)?, "TPMS thickness")?;
+        Some(positive_implicit(value, "TPMS thickness")?)
+    } else {
+        None
+    };
     Ok(TpmsSpec {
         field: TpmsField::new(family, period),
+        period_mm: period,
         thickness_mm,
     })
 }
 
 struct TpmsSpec {
     field: TpmsField,
+    period_mm: [f64; 3],
     thickness_mm: Option<f64>,
 }
 

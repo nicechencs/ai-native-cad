@@ -1,5 +1,6 @@
 import type { PushNotificationInput, NotificationAction } from "../core/notifications/notificationStore.ts";
 import type { WorkbenchModel } from "../sync/workbenchBackend.ts";
+import type { CanonicalGraph } from "../types/graphIr.ts";
 
 export const WORKBENCH_FILE = "model.kcl";
 
@@ -12,6 +13,7 @@ export type ApplySourceUpdate = (
     readonly recordHistory?: boolean;
     /** File open replaces the document. An in-editor edit does not. */
     readonly replaceDocument?: boolean;
+    readonly graph?: CanonicalGraph;
     readonly previewModel?: WorkbenchModel;
   },
 ) => number | undefined;

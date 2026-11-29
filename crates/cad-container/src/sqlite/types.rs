@@ -124,6 +124,17 @@ pub struct OplogEntry {
     pub created_at_ms: i64,
 }
 
+/// Persistent redo entry stored in `redo_stack` when an `oplog` commit is undone.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RedoEntry {
+    pub redo_id: i64,
+    pub branch_name: String,
+    pub actor: OplogActor,
+    pub description: String,
+    pub patch: GraphPatch,
+    pub created_at_ms: i64,
+}
+
 /// Node-level Merkle B-Rep cache record.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NodeBrepCacheEntry {

@@ -11,25 +11,27 @@ use serde::Serialize;
 use cad_ir::{
     BooleanOpKind, CanonicalGraph, ComponentSourceSpec, DesignAssertionKind, DimInput,
     DirectFaceEditOp, FastenerHoleStandard, FeatureSpec, GraphPatch, HoleDepthSpec,
-    HoleProfileSpec, IrNode, IrType,
-    MateKindSpec, NodeId, NodeState, ParamId, ParameterDef, PatchOp, StructuredSketch2D,
-    validate_graph,
+    HoleProfileSpec, IrNode, IrType, MateKindSpec, NodeId, NodeState, ParamId, ParameterDef,
+    PatchOp, StructuredSketch2D, TransformSpec, validate_graph,
 };
 
 use crate::checks::{
-    allocate_node_id, check_parameter_value, check_sketch_bindings, load_sketch, require_dim,
+    allocate_node_id, check_curve_3d_def, check_datum_frame_def, check_datum_plane_def,
+    check_parameter_value, check_plane_spec, check_sketch_bindings, load_sketch, require_dim,
     require_int, require_name, require_node, require_node_type, require_param,
 };
 use crate::command::{
-    AddDesignAssertion, AddMate, BooleanSolids, ChamferEdges, CreateHole, CreatePrimitiveBox,
-    CreatePrimitiveCylinder, CreateSketch, DeleteNode, DesignContract, DirectFaceEditCommand,
-    DraftFaces, ExtrudeSketch, FastenerClearance, FilletEdges, HoleDefinition, InsertComponent,
-    LoftSections, MirrorFeature, PatternDefinition, PatternFeature, RemoveParameter, RenameNode,
-    ReorderFeature, RevolveSketch, SemanticCommand, SetDesignContract, SetNodeSuppressed,
-    SetFeatureInput, ShellSolid, SweepProfile, TagTopologyCommand, UpsertParameter,
-    UpsertSketchConstraints,
+    AddDesignAssertion, AddMate, AddSheetMetalCurl, AddSheetMetalFlange, BooleanSolids,
+    ChamferEdges, CreateCurve3D, CreateDatumFrame, CreateDatumPlane, CreateDatumPoint, CreateHole,
+    CreatePrimitiveBox, CreatePrimitiveCylinder, CreateSheetMetalBaseFlange, CreateSketch,
+    DeleteNode, DesignContract, DirectFaceEditCommand, DraftFaces, ExtrudeSketch,
+    FastenerClearance, FilletEdges, HoleDefinition, InsertComponent, LoftSections, MirrorFeature,
+    PatternDefinition, PatternFeature, RemoveParameter, RenameNode, ReorderFeature, RevolveSketch,
+    SemanticCommand, SetDesignContract, SetFeatureInput, SetNodeSuppressed, ShellSolid,
+    SweepProfile, TagTopologyCommand, TransformSolid, UpsertParameter, UpsertSketchConstraints,
     UpsertSketchEntities,
 };
+
 use crate::dto::{ApplyCommandsResult, ChangeSummary, StructuredChange};
 use crate::error::SemanticApiError;
 use crate::walk::{
@@ -199,6 +201,11 @@ fn compile_one(
         SemanticCommand::SetFeatureInput(cmd) => compile_set_feature_input(graph, cmd),
         SemanticCommand::RemoveParameter(cmd) => compile_remove_parameter(graph, cmd),
         SemanticCommand::SetDesignContract(cmd) => compile_contract(graph, cmd),
+        SemanticCommand::CreateDatumPoint(cmd) => compile_datum_point(graph, cmd),
+        SemanticCommand::CreateDatumFrame(cmd) => compile_datum_frame(graph, cmd),
+        SemanticCommand::CreateDatumPlane(cmd) => compile_datum_plane(graph, cmd),
+        SemanticCommand::CreateCurve3D(cmd) => compile_curve_3d(graph, cmd),
+        SemanticCommand::TransformSolid(cmd) => compile_transform(graph, cmd),
         SemanticCommand::CreateSketch(cmd) => compile_create_sketch(graph, cmd),
         SemanticCommand::UpsertSketchEntities(cmd) => compile_upsert_entities(graph, cmd),
         SemanticCommand::UpsertSketchConstraints(cmd) => compile_upsert_constraints(graph, cmd),
@@ -225,6 +232,11 @@ fn compile_one(
         SemanticCommand::ReorderFeature(cmd) => compile_reorder(graph, cmd),
         SemanticCommand::TagTopology(cmd) => compile_tag(graph, cmd),
         SemanticCommand::AddDesignAssertion(cmd) => compile_assertion(graph, cmd),
+        SemanticCommand::CreateSheetMetalBaseFlange(cmd) => {
+            compile_sheet_metal_base_flange(graph, cmd)
+        }
+        SemanticCommand::AddSheetMetalFlange(cmd) => compile_sheet_metal_flange(graph, cmd),
+        SemanticCommand::AddSheetMetalCurl(cmd) => compile_sheet_metal_curl(graph, cmd),
     }
 }
 
@@ -344,9 +356,132 @@ fn compile_set_feature_input(
                 )));
             }
         },
+        FeatureSpec::PrimitiveCylinder {
+            radius,
+            height,
+            origin_mm,
+            axis,
+        } => match input {
+            "radius" => *radius = replace_literal_length(input, radius, cmd)?,
+            "height" => *height = replace_literal_length(input, height, cmd)?,
+            "origin_mm" => *origin_mm = required_vector(input, cmd)?,
+            "axis" => *axis = required_direction(input, cmd)?,
+            other => {
+                return Err(SemanticApiError::invalid(format!(
+                    "primitive_cylinder `{other}` is not editable. Use radius, height, origin_mm, or axis."
+                )));
+            }
+        },
+        FeatureSpec::Extrude { distance, .. } => match input {
+            "distance" => *distance = replace_literal_length(input, distance, cmd)?,
+            other => {
+                return Err(SemanticApiError::invalid(format!(
+                    "extrude `{other}` is not editable. Use distance."
+                )));
+            }
+        },
+        FeatureSpec::SheetMetalBaseFlange {
+            thickness,
+            default_bend_radius,
+            ..
+        } => match input {
+            "thickness" => *thickness = replace_literal_length(input, thickness, cmd)?,
+            "default_bend_radius" => {
+                *default_bend_radius = replace_literal_length(input, default_bend_radius, cmd)?;
+            }
+            other => {
+                return Err(SemanticApiError::invalid(format!(
+                    "sheet_metal_base_flange `{other}` is not editable. Use thickness or default_bend_radius."
+                )));
+            }
+        },
+        FeatureSpec::SheetMetalEdgeFlange {
+            angle,
+            flange_length,
+            inner_radius,
+            start_offset,
+            end_offset,
+            ..
+        } => match input {
+            "angle" => {
+                let updated = replace_literal_angle(input, angle, cmd)?;
+                if let DimInput::Literal(q) = &updated {
+                    let deg = q.canonical_value();
+                    if deg >= 180.0 {
+                        return Err(SemanticApiError::invalid(
+                            "sheet_metal_edge_flange `angle` must be strictly below 180 deg",
+                        ));
+                    }
+                }
+                *angle = updated;
+            }
+            "flange_length" => *flange_length = replace_literal_length(input, flange_length, cmd)?,
+            "inner_radius" => {
+                *inner_radius = Some(replace_optional_literal_length(
+                    input,
+                    inner_radius.as_ref(),
+                    cmd,
+                    false,
+                )?);
+            }
+            "start_offset" => {
+                *start_offset = Some(replace_optional_literal_length(
+                    input,
+                    start_offset.as_ref(),
+                    cmd,
+                    true,
+                )?);
+            }
+            "end_offset" => {
+                *end_offset = Some(replace_optional_literal_length(
+                    input,
+                    end_offset.as_ref(),
+                    cmd,
+                    true,
+                )?);
+            }
+            other => {
+                return Err(SemanticApiError::invalid(format!(
+                    "sheet_metal_edge_flange `{other}` is not editable. Use angle, flange_length, inner_radius, start_offset, or end_offset."
+                )));
+            }
+        },
+        FeatureSpec::SheetMetalCurl {
+            inner_radius,
+            sweep_angle,
+            lead_in,
+            ..
+        } => match input {
+            "inner_radius" => *inner_radius = replace_literal_length(input, inner_radius, cmd)?,
+            "sweep_angle" => {
+                let updated = replace_literal_angle(input, sweep_angle, cmd)?;
+                if let DimInput::Literal(q) = &updated {
+                    let deg = q.canonical_value();
+                    if deg > 330.0 {
+                        return Err(SemanticApiError::invalid(
+                            "sheet_metal_curl `sweep_angle` must be at most 330 deg",
+                        ));
+                    }
+                }
+                *sweep_angle = updated;
+            }
+            "lead_in" => {
+                *lead_in = Some(replace_optional_literal_length(
+                    input,
+                    lead_in.as_ref(),
+                    cmd,
+                    true,
+                )?);
+            }
+            other => {
+                return Err(SemanticApiError::invalid(format!(
+                    "sheet_metal_curl `{other}` is not editable. Use inner_radius, sweep_angle, or lead_in."
+                )));
+            }
+        },
         _ => {
             return Err(SemanticApiError::invalid(format!(
-                "node `{}` has no editable literal input. set_feature_input supports primitive_box and hole.",
+                "node `{}` has no editable literal input. set_feature_input supports primitive_box, primitive_cylinder, extrude, hole, sheet_metal_base_flange, sheet_metal_edge_flange, and sheet_metal_curl.",
                 cmd.node_id
             )));
         }
@@ -366,32 +501,73 @@ fn replace_literal_length(
     current: &DimInput,
     cmd: &SetFeatureInput,
 ) -> Result<DimInput, SemanticApiError> {
-    match current {
-        DimInput::Param { param_id } => Err(SemanticApiError::invalid(format!(
-            "`{input}` is bound to parameter `{}`. Use upsert_parameter to change it.",
-            param_id.0
-        ))),
-        DimInput::NodeOutput { node_id, .. } => Err(SemanticApiError::invalid(format!(
-            "`{input}` is bound to node `{node_id}`. Refusing to replace that binding with a literal."
-        ))),
-        DimInput::Literal(_) => {
-            if cmd.vector_mm.is_some() {
+    replace_literal_dim(input, Some(current), cmd, false, false)
+}
+
+fn replace_optional_literal_length(
+    input: &str,
+    current: Option<&DimInput>,
+    cmd: &SetFeatureInput,
+    allow_zero: bool,
+) -> Result<DimInput, SemanticApiError> {
+    replace_literal_dim(input, current, cmd, false, allow_zero)
+}
+
+fn replace_literal_angle(
+    input: &str,
+    current: &DimInput,
+    cmd: &SetFeatureInput,
+) -> Result<DimInput, SemanticApiError> {
+    replace_literal_dim(input, Some(current), cmd, true, false)
+}
+
+fn replace_literal_dim(
+    input: &str,
+    current: Option<&DimInput>,
+    cmd: &SetFeatureInput,
+    is_angle: bool,
+    allow_zero: bool,
+) -> Result<DimInput, SemanticApiError> {
+    if let Some(dim) = current {
+        match dim {
+            DimInput::Param { param_id } => {
                 return Err(SemanticApiError::invalid(format!(
-                    "`{input}` takes length_mm, not vector_mm"
+                    "`{input}` is bound to parameter `{}`. Use upsert_parameter to change it.",
+                    param_id.0
                 )));
             }
-            let Some(length_mm) = cmd.length_mm else {
+            DimInput::NodeOutput { node_id, .. } => {
                 return Err(SemanticApiError::invalid(format!(
-                    "`{input}` requires length_mm"
-                )));
-            };
-            if !length_mm.is_finite() || length_mm <= 0.0 {
-                return Err(SemanticApiError::invalid(format!(
-                    "`{input}` length_mm must be a finite number greater than zero"
+                    "`{input}` is bound to node `{node_id}`. Refusing to replace that binding with a literal."
                 )));
             }
-            DimInput::mm(length_mm).map_err(SemanticApiError::from_ir)
+            DimInput::Literal(_) => {}
         }
+    }
+    if cmd.vector_mm.is_some() {
+        return Err(SemanticApiError::invalid(format!(
+            "`{input}` takes length_mm, not vector_mm"
+        )));
+    }
+    let Some(value) = cmd.length_mm else {
+        return Err(SemanticApiError::invalid(format!(
+            "`{input}` requires length_mm"
+        )));
+    };
+    if !value.is_finite() || (allow_zero && value < 0.0) || (!allow_zero && value <= 0.0) {
+        let bound_msg = if allow_zero {
+            "greater than or equal to zero"
+        } else {
+            "greater than zero"
+        };
+        return Err(SemanticApiError::invalid(format!(
+            "`{input}` length_mm must be a finite number {bound_msg}"
+        )));
+    }
+    if is_angle {
+        DimInput::deg(value).map_err(SemanticApiError::from_ir)
+    } else {
+        DimInput::mm(value).map_err(SemanticApiError::from_ir)
     }
 }
 
@@ -475,6 +651,13 @@ fn contract_node(contract: &DesignContract) -> Result<IrNode, SemanticApiError> 
     if !valid_part_name(&contract.part_name) {
         return Err(SemanticApiError::invalid(
             "design contract part_name must start with a letter and contain only letters, digits, and underscores",
+        ));
+    }
+    if let Some(material) = &contract.material
+        && material.trim().is_empty()
+    {
+        return Err(SemanticApiError::invalid(
+            "design contract material name cannot be empty",
         ));
     }
     let expression = serde_json::to_string(contract).map_err(|err| {
@@ -602,6 +785,124 @@ fn compile_upsert_constraints(
     Ok(step)
 }
 
+fn compile_datum_point(
+    graph: &CanonicalGraph,
+    cmd: &CreateDatumPoint,
+) -> Result<Step, SemanticApiError> {
+    require_name(&cmd.name, "datum point")?;
+    let id = allocate_node_id(graph, &cmd.node_id, "datum_point")?;
+    if let Some(frame) = &cmd.parent_frame {
+        require_node_type(graph, frame, &[IrType::Frame], "parent_frame")?;
+    }
+    let node = feature_node(
+        id,
+        &cmd.name,
+        FeatureSpec::DatumPoint {
+            position_mm: cmd.position_mm,
+            parent_frame: cmd.parent_frame.clone(),
+        },
+    )?;
+    let mut step = Step::new();
+    step.add_feature(graph, node, "Created datum point.");
+    Ok(step)
+}
+
+fn compile_datum_frame(
+    graph: &CanonicalGraph,
+    cmd: &CreateDatumFrame,
+) -> Result<Step, SemanticApiError> {
+    require_name(&cmd.name, "datum frame")?;
+    let id = allocate_node_id(graph, &cmd.node_id, "datum_frame")?;
+    if let Some(frame) = &cmd.parent_frame {
+        require_node_type(graph, frame, &[IrType::Frame], "parent_frame")?;
+    }
+    check_datum_frame_def(graph, &cmd.definition)?;
+    let node = feature_node(
+        id,
+        &cmd.name,
+        FeatureSpec::DatumFrame {
+            definition: cmd.definition.clone(),
+            parent_frame: cmd.parent_frame.clone(),
+        },
+    )?;
+    let mut step = Step::new();
+    step.add_feature(graph, node, "Created datum frame.");
+    Ok(step)
+}
+
+fn compile_datum_plane(
+    graph: &CanonicalGraph,
+    cmd: &CreateDatumPlane,
+) -> Result<Step, SemanticApiError> {
+    require_name(&cmd.name, "datum plane")?;
+    let id = allocate_node_id(graph, &cmd.node_id, "datum_plane")?;
+    check_datum_plane_def(graph, &cmd.definition)?;
+    let node = feature_node(
+        id,
+        &cmd.name,
+        FeatureSpec::DatumPlane {
+            definition: cmd.definition.clone(),
+        },
+    )?;
+    let mut step = Step::new();
+    step.add_feature(graph, node, "Created datum plane.");
+    Ok(step)
+}
+
+fn compile_curve_3d(
+    graph: &CanonicalGraph,
+    cmd: &CreateCurve3D,
+) -> Result<Step, SemanticApiError> {
+    require_name(&cmd.name, "curve_3d")?;
+    let id = allocate_node_id(graph, &cmd.node_id, "curve_3d")?;
+    if let Some(frame) = &cmd.parent_frame {
+        require_node_type(graph, frame, &[IrType::Frame], "parent_frame")?;
+    }
+    check_curve_3d_def(graph, &cmd.definition)?;
+    let node = feature_node(
+        id,
+        &cmd.name,
+        FeatureSpec::Curve3D {
+            definition: cmd.definition.clone(),
+            parent_frame: cmd.parent_frame.clone(),
+        },
+    )?;
+    let mut step = Step::new();
+    step.add_feature(graph, node, "Created 3D curve.");
+    Ok(step)
+}
+
+fn compile_transform(graph: &CanonicalGraph, cmd: &TransformSolid) -> Result<Step, SemanticApiError> {
+    require_name(&cmd.name, "transform")?;
+    let id = allocate_node_id(graph, &cmd.node_id, "transform")?;
+    require_node_type(graph, &cmd.solid, &[IrType::Solid], "transform solid")?;
+    match &cmd.transform {
+        TransformSpec::FrameToFrame {
+            from_frame,
+            to_frame,
+        } => {
+            if let Some(frame) = from_frame {
+                require_node_type(graph, frame, &[IrType::Frame], "from_frame")?;
+            }
+            require_node_type(graph, to_frame, &[IrType::Frame], "to_frame")?;
+        }
+        TransformSpec::RotateAxis { angle, .. } => require_dim(graph, angle, IrType::Angle, "angle")?,
+        TransformSpec::TranslateRotate { .. } | TransformSpec::Matrix { .. } => {}
+    }
+    let node = feature_node(
+        id,
+        &cmd.name,
+        FeatureSpec::Transform {
+            solid: cmd.solid.clone(),
+            transform: cmd.transform.clone(),
+            copy: cmd.copy,
+        },
+    )?;
+    let mut step = Step::new();
+    step.add_feature(graph, node, "Transformed solid.");
+    Ok(step)
+}
+
 fn compile_box(graph: &CanonicalGraph, cmd: &CreatePrimitiveBox) -> Result<Step, SemanticApiError> {
     require_name(&cmd.name, "feature")?;
     require_finite(&cmd.origin_mm, "origin")?;
@@ -690,6 +991,12 @@ fn compile_revolve(graph: &CanonicalGraph, cmd: &RevolveSketch) -> Result<Step, 
     if let Some(target) = &cmd.target {
         require_node_type(graph, target, &[IrType::Solid], "revolve target")?;
     }
+    if let Some(frame) = &cmd.axis_frame {
+        require_node_type(graph, frame, &[IrType::Frame], "revolve axis_frame")?;
+    }
+    if let Some(point) = &cmd.axis_point {
+        require_node_type(graph, point, &[IrType::Point3], "revolve axis_point")?;
+    }
     let id = allocate_node_id(graph, &cmd.node_id, "revolve")?;
     let node = feature_node(
         id,
@@ -701,6 +1008,8 @@ fn compile_revolve(graph: &CanonicalGraph, cmd: &RevolveSketch) -> Result<Step, 
             angle: cmd.angle.clone(),
             operation: cmd.operation,
             target: cmd.target.clone(),
+            axis_frame: cmd.axis_frame.clone(),
+            axis_point: cmd.axis_point.clone(),
         },
     )?;
     let mut step = Step::new();
@@ -715,8 +1024,24 @@ fn compile_revolve(graph: &CanonicalGraph, cmd: &RevolveSketch) -> Result<Step, 
 fn compile_sweep(graph: &CanonicalGraph, cmd: &SweepProfile) -> Result<Step, SemanticApiError> {
     require_name(&cmd.name, "feature")?;
     require_node_type(graph, &cmd.profile, &[IrType::Sketch], "sweep profile")?;
-    if let crate::command::SweepPathInput::Sketch { node_id } = &cmd.path {
-        require_node_type(graph, node_id, &[IrType::Sketch], "sweep path")?;
+    match &cmd.path {
+        crate::command::SweepPathInput::Sketch { node_id } => {
+            require_node_type(graph, node_id, &[IrType::Sketch], "sweep path")?;
+        }
+        crate::command::SweepPathInput::Curve3D { node_id } => {
+            require_node_type(graph, node_id, &[IrType::Curve3D], "sweep path")?;
+        }
+        crate::command::SweepPathInput::Polyline { .. } => {}
+    }
+    if let Some(twist_angle) = &cmd.twist_angle {
+        require_dim(graph, twist_angle, IrType::Angle, "sweep twist_angle")?;
+    }
+    if let Some(end_scale) = cmd.end_scale
+        && (!end_scale.is_finite() || end_scale <= 0.0)
+    {
+        return Err(SemanticApiError::invalid(
+            "sweep end_scale must be finite and positive",
+        ));
     }
     let id = allocate_node_id(graph, &cmd.node_id, "sweep")?;
     let node = feature_node(
@@ -726,6 +1051,8 @@ fn compile_sweep(graph: &CanonicalGraph, cmd: &SweepProfile) -> Result<Step, Sem
             profile: cmd.profile.clone(),
             path: cmd.path.to_spec(),
             keep_normal: cmd.keep_normal,
+            twist_angle: cmd.twist_angle.clone(),
+            end_scale: cmd.end_scale,
         },
     )?;
     let mut step = Step::new();
@@ -740,8 +1067,22 @@ fn compile_loft(graph: &CanonicalGraph, cmd: &LoftSections) -> Result<Step, Sema
             "loft requires at least two section sketches",
         ));
     }
-    for section in cmd.sections.iter().chain(cmd.guides.iter()) {
+    for section in &cmd.sections {
         require_node_type(graph, section, &[IrType::Sketch], "loft section")?;
+    }
+    let mut seen_guides = std::collections::BTreeSet::new();
+    for guide in &cmd.guides {
+        require_node_type(graph, guide, &[IrType::Sketch, IrType::Curve3D], "loft guide")?;
+        if cmd.sections.contains(guide) {
+            return Err(SemanticApiError::invalid(format!(
+                "loft guide `{guide}` cannot duplicate a section"
+            )));
+        }
+        if !seen_guides.insert(&guide.0) {
+            return Err(SemanticApiError::invalid(format!(
+                "loft guide `{guide}` is duplicated"
+            )));
+        }
     }
     let id = allocate_node_id(graph, &cmd.node_id, "loft")?;
     let node = feature_node(
@@ -1053,7 +1394,7 @@ fn compile_draft(graph: &CanonicalGraph, cmd: &DraftFaces) -> Result<Step, Seman
     }
     require_direction(&cmd.pull_direction, "pull direction")?;
     require_dim(graph, &cmd.angle, IrType::Angle, "draft angle")?;
-    check_plane_offset(graph, &cmd.neutral_plane)?;
+    check_plane_spec(graph, &cmd.neutral_plane, "draft neutral plane")?;
     let id = allocate_node_id(graph, &cmd.node_id, "draft")?;
     let node = feature_node(
         id,
@@ -1073,13 +1414,20 @@ fn compile_draft(graph: &CanonicalGraph, cmd: &DraftFaces) -> Result<Step, Seman
 
 fn compile_pattern(graph: &CanonicalGraph, cmd: &PatternFeature) -> Result<Step, SemanticApiError> {
     require_name(&cmd.name, "feature")?;
-    require_node_type(graph, &cmd.solid, &[IrType::Solid], "pattern feature")?;
+    let source = require_node_type(
+        graph,
+        &cmd.solid,
+        &[IrType::Solid, IrType::Point3, IrType::Frame],
+        "pattern feature",
+    )?;
+    let source_type = source.output_type;
     let spec = match &cmd.definition {
         PatternDefinition::Linear {
             direction,
             count,
             spacing,
             second_direction,
+            frame,
         } => {
             require_direction(direction, "pattern direction")?;
             require_int(graph, count, "pattern")?;
@@ -1094,12 +1442,16 @@ fn compile_pattern(graph: &CanonicalGraph, cmd: &PatternFeature) -> Result<Step,
                     "second pattern spacing",
                 )?;
             }
+            if let Some(frame) = frame {
+                require_node_type(graph, frame, &[IrType::Frame], "pattern frame")?;
+            }
             FeatureSpec::LinearPattern {
                 solid: cmd.solid.clone(),
                 direction: *direction,
                 count: count.clone(),
                 spacing: spacing.clone(),
                 second_direction: second_direction.clone(),
+                frame: frame.clone(),
             }
         }
         PatternDefinition::Polar {
@@ -1107,24 +1459,50 @@ fn compile_pattern(graph: &CanonicalGraph, cmd: &PatternFeature) -> Result<Step,
             axis_direction,
             count,
             total_angle,
+            radius,
+            start_angle,
+            frame,
+            axis_point,
         } => {
             require_finite(axis_origin_mm, "pattern axis origin")?;
             require_direction(axis_direction, "pattern axis")?;
             require_int(graph, count, "pattern")?;
             require_dim(graph, total_angle, IrType::Angle, "pattern angle")?;
+            if radius.is_some_and(|value| value < 0.0) {
+                return Err(SemanticApiError::invalid(
+                    "pattern radius must be nonnegative",
+                ));
+            }
+            if let Some(frame) = frame {
+                require_node_type(graph, frame, &[IrType::Frame], "pattern frame")?;
+            }
+            if let Some(axis_point) = axis_point {
+                require_node_type(graph, axis_point, &[IrType::Point3], "pattern axis_point")?;
+            }
             FeatureSpec::PolarPattern {
                 solid: cmd.solid.clone(),
                 axis_origin_mm: *axis_origin_mm,
                 axis_direction: *axis_direction,
                 count: count.clone(),
                 total_angle: total_angle.clone(),
-                radius: None,
-                start_angle: None,
+                radius: radius
+                    .map(DimInput::mm)
+                    .transpose()
+                    .map_err(SemanticApiError::from_ir)?,
+                start_angle: start_angle
+                    .map(DimInput::deg)
+                    .transpose()
+                    .map_err(SemanticApiError::from_ir)?,
+                frame: frame.clone(),
+                axis_point: axis_point.clone(),
             }
         }
     };
     let id = allocate_node_id(graph, &cmd.node_id, "pattern")?;
-    let node = feature_node(id, &cmd.name, spec)?;
+    let mut node = feature_node(id, &cmd.name, spec)?;
+    if source_type != IrType::Solid {
+        node.output_type = source_type;
+    }
     let mut step = Step::new();
     step.add_feature(graph, node, format!("Patterned `{}`.", cmd.name));
     Ok(step)
@@ -1133,7 +1511,7 @@ fn compile_pattern(graph: &CanonicalGraph, cmd: &PatternFeature) -> Result<Step,
 fn compile_mirror(graph: &CanonicalGraph, cmd: &MirrorFeature) -> Result<Step, SemanticApiError> {
     require_name(&cmd.name, "feature")?;
     require_node_type(graph, &cmd.solid, &[IrType::Solid], "mirror solid")?;
-    check_plane_offset(graph, &cmd.plane)?;
+    check_plane_spec(graph, &cmd.plane, "mirror plane")?;
     let id = allocate_node_id(graph, &cmd.node_id, "mirror")?;
     let node = feature_node(
         id,
@@ -1254,6 +1632,8 @@ fn compile_component(
             translation_mm: cmd.translation_mm,
             rotation_deg: cmd.rotation_deg,
             grounded: cmd.grounded,
+            placeholder_envelope: cmd.placeholder_envelope,
+            placeholder_note: cmd.placeholder_note.clone(),
         },
     )?;
     let mut step = Step::new();
@@ -1512,16 +1892,145 @@ fn compile_assertion(
     Ok(step)
 }
 
-fn feature_node(id: NodeId, name: &str, spec: FeatureSpec) -> Result<IrNode, SemanticApiError> {
-    IrNode::from_feature_spec(id, name, spec).map_err(SemanticApiError::from_ir)
+fn compile_sheet_metal_base_flange(
+    graph: &CanonicalGraph,
+    cmd: &CreateSheetMetalBaseFlange,
+) -> Result<Step, SemanticApiError> {
+    require_name(&cmd.name, "feature")?;
+    require_node_type(
+        graph,
+        &cmd.sketch,
+        &[IrType::Sketch],
+        "sheet metal base flange sketch",
+    )?;
+    require_dim(graph, &cmd.thickness, IrType::Length, "thickness")?;
+    require_dim(
+        graph,
+        &cmd.default_bend_radius,
+        IrType::Length,
+        "default_bend_radius",
+    )?;
+    let id = allocate_node_id(graph, &cmd.node_id, "sheet_metal_base_flange")?;
+    let node = feature_node(
+        id,
+        &cmd.name,
+        FeatureSpec::SheetMetalBaseFlange {
+            sketch: cmd.sketch.clone(),
+            thickness: cmd.thickness.clone(),
+            default_bend_radius: cmd.default_bend_radius.clone(),
+            k_factor: cmd.k_factor,
+            relief: cmd.relief.clone(),
+        },
+    )?;
+    let mut step = Step::new();
+    step.add_feature(
+        graph,
+        node,
+        format!("Created sheet metal base flange `{}`.", cmd.name),
+    );
+    Ok(step)
 }
 
-fn check_plane_offset(
+fn compile_sheet_metal_flange(
     graph: &CanonicalGraph,
-    plane: &cad_ir::SketchPlaneSpec,
-) -> Result<(), SemanticApiError> {
-    let sketch = StructuredSketch2D::new(plane.clone());
-    check_sketch_bindings(graph, &sketch)
+    cmd: &AddSheetMetalFlange,
+) -> Result<Step, SemanticApiError> {
+    require_name(&cmd.name, "feature")?;
+    require_node_type(
+        graph,
+        &cmd.solid,
+        &[IrType::Solid],
+        "sheet metal flange solid",
+    )?;
+    require_finite(&cmd.bend_line_start_mm, "bend_line_start_mm")?;
+    require_finite(&cmd.bend_line_end_mm, "bend_line_end_mm")?;
+    require_direction(&cmd.sheet_normal, "sheet_normal")?;
+    require_direction(&cmd.outward_dir, "outward_dir")?;
+    require_dim(graph, &cmd.angle, IrType::Angle, "angle")?;
+    require_dim(graph, &cmd.flange_length, IrType::Length, "flange_length")?;
+    if let Some(radius) = &cmd.inner_radius {
+        require_dim(graph, radius, IrType::Length, "inner_radius")?;
+    }
+    if let Some(start_offset) = &cmd.start_offset {
+        require_dim(graph, start_offset, IrType::Length, "start_offset")?;
+    }
+    if let Some(end_offset) = &cmd.end_offset {
+        require_dim(graph, end_offset, IrType::Length, "end_offset")?;
+    }
+    let id = allocate_node_id(graph, &cmd.node_id, "sheet_metal_flange")?;
+    let node = feature_node(
+        id,
+        &cmd.name,
+        FeatureSpec::SheetMetalEdgeFlange {
+            solid: cmd.solid.clone(),
+            edge_ref: cmd.edge_ref.clone(),
+            bend_line_start_mm: cmd.bend_line_start_mm,
+            bend_line_end_mm: cmd.bend_line_end_mm,
+            sheet_normal: cmd.sheet_normal,
+            outward_dir: cmd.outward_dir,
+            bend_side: cmd.bend_side,
+            bend_position: cmd.bend_position,
+            angle: cmd.angle.clone(),
+            flange_length: cmd.flange_length.clone(),
+            inner_radius: cmd.inner_radius.clone(),
+            k_factor: cmd.k_factor,
+            start_offset: cmd.start_offset.clone(),
+            end_offset: cmd.end_offset.clone(),
+            relief: cmd.relief.clone(),
+            holes: cmd.holes.clone(),
+            profile_2d: cmd.profile_2d.clone(),
+        },
+    )?;
+    let mut step = Step::new();
+    step.add_feature(
+        graph,
+        node,
+        format!("Added sheet metal flange `{}`.", cmd.name),
+    );
+    Ok(step)
+}
+
+fn compile_sheet_metal_curl(
+    graph: &CanonicalGraph,
+    cmd: &AddSheetMetalCurl,
+) -> Result<Step, SemanticApiError> {
+    require_name(&cmd.name, "feature")?;
+    require_node_type(graph, &cmd.solid, &[IrType::Solid], "sheet metal curl solid")?;
+    require_finite(&cmd.edge_start_mm, "edge_start_mm")?;
+    require_finite(&cmd.edge_end_mm, "edge_end_mm")?;
+    require_direction(&cmd.sheet_normal, "sheet_normal")?;
+    require_direction(&cmd.outward_dir, "outward_dir")?;
+    require_dim(graph, &cmd.inner_radius, IrType::Length, "inner_radius")?;
+    require_dim(graph, &cmd.sweep_angle, IrType::Angle, "sweep_angle")?;
+    if let Some(lead_in) = &cmd.lead_in {
+        require_dim(graph, lead_in, IrType::Length, "lead_in")?;
+    }
+    let id = allocate_node_id(graph, &cmd.node_id, "sheet_metal_curl")?;
+    let node = feature_node(
+        id,
+        &cmd.name,
+        FeatureSpec::SheetMetalCurl {
+            solid: cmd.solid.clone(),
+            edge_start_mm: cmd.edge_start_mm,
+            edge_end_mm: cmd.edge_end_mm,
+            sheet_normal: cmd.sheet_normal,
+            outward_dir: cmd.outward_dir,
+            bend_side: cmd.bend_side,
+            inner_radius: cmd.inner_radius.clone(),
+            sweep_angle: cmd.sweep_angle.clone(),
+            lead_in: cmd.lead_in.clone(),
+            symmetric_u_crimp: cmd.symmetric_u_crimp,
+            k_factor: cmd.k_factor,
+            relief: cmd.relief.clone(),
+        },
+    )?;
+    let mut step = Step::new();
+    step.add_feature(graph, node, format!("Added sheet metal curl `{}`.", cmd.name));
+    Ok(step)
+}
+
+fn feature_node(id: NodeId, name: &str, spec: FeatureSpec) -> Result<IrNode, SemanticApiError> {
+    IrNode::from_feature_spec(id, name, spec).map_err(SemanticApiError::from_ir)
 }
 
 fn require_finite(value: &[f64; 3], field: &str) -> Result<(), SemanticApiError> {

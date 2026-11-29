@@ -8,11 +8,18 @@
  * - Creo-style "Insert Here" timeline rollback divider
  * - Fault-tolerant rollback diagnostics with TopoRef chips and one-click AI repair trigger
  */
-import { useId, useMemo, useRef, useState } from "react";
+import { useId, useMemo, useRef, useState, type DragEvent } from "react";
+import { isOutlineFeature, orderedFeatureNodes, referencedNodeIds, type WorkbenchSessionCommand } from "../../core/session/engineeringSession.ts";
 import { experimentalTracksEnabled, isExperimentalBlob, isExperimentalFeatureNode } from "../../core/session/experimentalTracks.ts";
 import type { DatumPlane } from "../../types/apiCommands.ts";
 import { CadIcon, type CadIconName } from "../../ui/icons/CadIcons.tsx";
-import { buildRollbackHighlightSummary, buildToggleSuppressPatch } from "./graphPatchBuilder.ts";
+import {
+  buildFeatureRollbackPatch,
+  buildRollbackHighlightSummary,
+  buildToggleSuppressPatch,
+  buildUpdateParameterPatch,
+  type FeatureRollbackState,
+} from "./graphPatchBuilder.ts";
 import { FeaturePropertyInspector } from "./FeaturePropertyInspector.tsx";
 import { failedTopoRefsOf, readRecoveryHint } from "./nodeFailure.ts";
 import type {
@@ -23,7 +30,6 @@ import type {
   GraphPatch,
   IrNode,
   IrType,
-  IrValue,
   NodeState,
   ParameterDef,
 } from "../../types/graphIr.ts";
@@ -34,6 +40,8 @@ export interface FaultTolerantFeatureTreeProps {
   readonly projectId?: string;
   readonly cacheStatus?: CacheStatus;
   readonly selectedNodeId?: string | null;
+  readonly featureRollback?: FeatureRollbackState | null;
+  readonly onApplyFeatureCommands?: (commands: readonly WorkbenchSessionCommand[], summary?: string) => number | undefined;
   readonly onEmitPatch: (patch: GraphPatch) => void;
   readonly onSelectNode: (nodeId: string, failedTopoRefs: readonly string[]) => void;
   readonly onRenameNode?: (nodeId: string, name: string) => void;
@@ -62,6 +70,8 @@ export function FaultTolerantFeatureTree({
   projectId,
   cacheStatus,
   selectedNodeId = null,
+  featureRollback = null,
+  onApplyFeatureCommands: applySemanticCommands,
   onEmitPatch,
   onSelectNode,
   onRenameNode,
@@ -75,11 +85,16 @@ export function FaultTolerantFeatureTree({
   const [filterText, setFilterText] = useState("");
   const [onlyFailed, setOnlyFailed] = useState(false);
   const [hoveredNodeId, setHoveredNodeId] = useState<string | null>(null);
-  const [insertIndex, setInsertIndex] = useState<number | null>(null);
+  const [historyError, setHistoryError] = useState<string | null>(null);
+  const [dropTarget, setDropTarget] = useState<{ readonly beforeNodeId: string | null } | null>(null);
 
+  const history = useMemo(() => orderedFeatureNodes(graph), [graph]);
+  const historyIndex = useMemo(() => new Map(history.map((node, index) => [node.id, index])), [history]);
+  const outline = useMemo(() => history.filter(isOutlineFeature), [history]);
+  const outlineIndex = useMemo(() => new Map(outline.map((node, index) => [node.id, index])), [outline]);
   const allNodes = useMemo(
-    () => orderedFeatureNodes(graph).filter((node) => showExperimental || !isExperimentalFeatureNode(node)),
-    [graph, showExperimental],
+    () => history.filter((node) => showExperimental || !isExperimentalFeatureNode(node)),
+    [history, showExperimental],
   );
   const dependencyMap = useMemo(() => buildDependencyMap(allNodes), [allNodes]);
 
@@ -107,13 +122,83 @@ export function FaultTolerantFeatureTree({
   const focusNodeId = hoveredNodeId ?? selectedNodeId;
   const focusParents = focusNodeId ? dependencyMap.parents.get(focusNodeId) ?? EMPTY_SET : EMPTY_SET;
   const focusChildren = focusNodeId ? dependencyMap.children.get(focusNodeId) ?? EMPTY_SET : EMPTY_SET;
-  const effectiveInsertIndex = insertIndex === null ? nodes.length : Math.min(insertIndex, nodes.length);
 
-  const applyRollbackIndex = (nextIdx: number) => {
-    const clamped = Math.max(1, Math.min(allNodes.length, nextIdx));
-    setInsertIndex(clamped === allNodes.length ? null : clamped);
-    // Reflect rollback visually and optionally suppress/unsuppress via single node click when requested.
+  const commitParameterValue = (param: ParameterDef, numericValue: number) => {
+    const patch = buildUpdateParameterPatch(param, numericValue);
+    if (onUpsertParameter) {
+      const op = patch.ops[0];
+      if (op?.op === "upsert_parameter") {
+        onUpsertParameter(op.value);
+        return;
+      }
+    }
+    onEmitPatch(patch);
   };
+
+  const editingHistory = Boolean(applySemanticCommands) && !filterText.trim() && !onlyFailed;
+  const rollbackIndex = featureRollback ? historyIndex.get(featureRollback.beforeNodeId) ?? history.length : history.length;
+  const visibleRollbackAnchor = nodes.find((node) => (historyIndex.get(node.id) ?? -1) >= rollbackIndex)?.id ?? null;
+
+  const moveRollback = (beforeNodeId: string | null) => {
+    setDropTarget(null);
+    if (!editingHistory || !applySemanticCommands || beforeNodeId === (featureRollback?.beforeNodeId ?? null)) return;
+    try {
+      const edit = buildFeatureRollbackPatch(history, featureRollback, beforeNodeId);
+      applySemanticCommands([{ op: "apply_graph_patch", ...edit }], edit.patch.description);
+      setHistoryError(null);
+    } catch (error) {
+      setHistoryError(error instanceof Error ? error.message : String(error));
+    }
+  };
+
+  const moveFeature = (nodeId: string, beforeNodeId: string | null) => {
+    if (!editingHistory || featureRollback || !applySemanticCommands) return;
+    try {
+      applySemanticCommands([{ op: "reorder_feature", nodeId, beforeNodeId }], `重排特征 ${nodeId}`);
+      setHistoryError(null);
+    } catch (error) {
+      setHistoryError(error instanceof Error ? error.message : String(error));
+    }
+  };
+
+  const rollbackDropHandlers = (locate: (event: DragEvent<HTMLLIElement>) => string | null) => ({
+    onDragOver: (event: DragEvent<HTMLLIElement>) => {
+      if (!editingHistory || !event.dataTransfer.types.includes(ROLLBACK_DRAG_TYPE)) return;
+      event.preventDefault();
+      event.dataTransfer.dropEffect = "move";
+      const beforeNodeId = locate(event);
+      setDropTarget((current) => current?.beforeNodeId === beforeNodeId ? current : { beforeNodeId });
+    },
+    onDrop: (event: DragEvent<HTMLLIElement>) => {
+      if (!editingHistory || !event.dataTransfer.types.includes(ROLLBACK_DRAG_TYPE)) return;
+      event.preventDefault();
+      moveRollback(locate(event));
+    },
+  });
+
+  const rollbackBar = applySemanticCommands && history.length > 0 ? (
+    <li
+      key="rollback-bar"
+      data-insert-here
+      className="tree-rollback-hint"
+      draggable={editingHistory}
+      onDragStart={(event) => {
+        event.dataTransfer.effectAllowed = "move";
+        event.dataTransfer.setData(ROLLBACK_DRAG_TYPE, "1");
+      }}
+      onDragEnd={() => setDropTarget(null)}
+      style={{ display: "flex", alignItems: "center", gap: 6, cursor: editingHistory ? "grab" : undefined }}
+      title={editingHistory ? "拖动到特征前，或用箭头移动回退标记" : "清除筛选后可移动回退标记"}
+    >
+      <strong style={{ marginInlineEnd: "auto" }}>Insert Here</strong>
+      <button type="button" className="dp-icon-btn" aria-label="向上移动回退标记" disabled={!editingHistory || rollbackIndex === 0}
+        onClick={() => moveRollback(history[rollbackIndex - 1]?.id ?? null)}>↑</button>
+      <button type="button" className="dp-icon-btn" aria-label="向下移动回退标记" disabled={!editingHistory || rollbackIndex === history.length}
+        onClick={() => moveRollback(history[rollbackIndex + 1]?.id ?? null)}>↓</button>
+      {featureRollback && <button type="button" className="pill-btn" disabled={!editingHistory}
+        onClick={() => moveRollback(null)}>结束回退</button>}
+    </li>
+  ) : null;
 
   return (
     <section className="panel-stack fault-tolerant-feature-tree" aria-label="容错特征树">
@@ -139,7 +224,7 @@ export function FaultTolerantFeatureTree({
               <CadIcon name="close" size={11} />
             </button>
           )}
-          {summary.failedNodeIds.length > 0 && (
+          {(summary.failedNodeIds.length > 0 || onlyFailed) && (
             <button
               type="button"
               className={`tree-filter-pill${onlyFailed ? " is-active" : ""}`}
@@ -154,7 +239,7 @@ export function FaultTolerantFeatureTree({
         <details className="tree-section-details">
           <summary className="tree-section-summary">
             <CadIcon name="datumPlane" size={12} />
-            <span>基准平面 (Datums)</span>
+            <span>基准平面</span>
             <span className="mini-badge">3</span>
           </summary>
           <div className="tree-datum-chips">
@@ -167,31 +252,26 @@ export function FaultTolerantFeatureTree({
                 onClick={() => onStartSketchOnDatum?.(plane)}
               >
                 <CadIcon name="datumPlane" size={11} />
-                <span>{plane.toUpperCase()}_PLANE</span>
+                <span>{plane.toUpperCase()} 平面</span>
               </button>
             ))}
           </div>
         </details>
 
         {parameters.length > 0 && (
-          <details className="tree-section-details">
+          <details className="tree-section-details" open>
             <summary className="tree-section-summary">
               <CadIcon name="properties" size={12} />
-              <span>驱动参数 (fx)</span>
+              <span>关键参数</span>
               <span className="mini-badge">{parameters.length}</span>
             </summary>
             <ul className="tree-param-list">
-              {parameters.slice(0, 8).map((param) => (
-                <li key={param.name} className="tree-param-row">
-                  <span className="tree-param-name">{param.name}</span>
-                  <code className="tree-param-val">
-                    {param.value.type === "quantity"
-                      ? `${param.value.value.value}${("unit" in param.value.value && param.value.value.unit) ? param.value.value.unit : ""}`
-                      : param.value.type === "int" || param.value.type === "scalar"
-                        ? String(param.value.value)
-                        : param.ir_type}
-                  </code>
-                </li>
+              {parameters.map((param) => (
+                <ParameterInlineRow
+                  key={param.name}
+                  param={param}
+                  onCommit={(value) => commitParameterValue(param, value)}
+                />
               ))}
             </ul>
           </details>
@@ -215,52 +295,48 @@ export function FaultTolerantFeatureTree({
           </p>
         ) : null}
 
+        {historyError && <p className="tree-rollback-hint" role="alert">{historyError}</p>}
         {nodes.length === 0 ? (
           <p className="tree-empty-hint">{filterText ? "没有匹配过滤条件的特征。" : "暂无特征节点。"}</p>
         ) : (
           <ol aria-label="特征节点列表" className="cad-feature-tree-list">
-            {nodes.map((node, index) => {
+            {nodes.flatMap((node, visibleIndex) => {
               const relation: "parent" | "child" | null = focusParents.has(node.id)
                 ? "parent"
                 : focusChildren.has(node.id)
                   ? "child"
                   : null;
-              const isRolledBack = effectiveInsertIndex < nodes.length && index >= effectiveInsertIndex;
-              return (
-                <div key={node.id}>
-                  {index === effectiveInsertIndex && effectiveInsertIndex < nodes.length && (
-                    <div className="tree-insert-bar is-active" role="separator" aria-label="Creo Insert Here 回滚标记">
-                      <span>Insert Here（回滚位置 · 以下特征暂不参与）</span>
-                      <button
-                        type="button"
-                        className="tree-insert-reset"
-                        onClick={() => setInsertIndex(null)}
-                      >
-                        恢复末尾
-                      </button>
-                    </div>
-                  )}
-                  <FeatureRow
-                    node={node}
-                    selected={node.id === selectedNodeId}
-                    relation={relation}
-                    rolledBack={isRolledBack}
-                    onHover={setHoveredNodeId}
-                    onEmitPatch={onEmitPatch}
-                    onSelectNode={onSelectNode}
-                    onRenameNode={onRenameNode}
-                    onSetNodeSuppressed={onSetNodeSuppressed}
-                    onInsertAfter={() => applyRollbackIndex(index + 1)}
-                    onAiRepairNode={onAiRepairNode}
-                  />
-                </div>
+              const index = historyIndex.get(node.id) ?? -1;
+              const position = outlineIndex.get(node.id) ?? -1;
+              const canReorder = editingHistory && !featureRollback && position >= 0;
+              const nextVisibleId = nodes[visibleIndex + 1]?.id ?? null;
+              const row = (
+                <FeatureRow
+                  key={`feature:${node.id}`}
+                  node={node}
+                  selected={node.id === selectedNodeId}
+                  relation={relation}
+                  onHover={setHoveredNodeId}
+                  onEmitPatch={onEmitPatch}
+                  onSelectNode={onSelectNode}
+                  onRenameNode={onRenameNode}
+                  onSetNodeSuppressed={onSetNodeSuppressed}
+                  onAiRepairNode={onAiRepairNode}
+                  rollbackLocked={index >= rollbackIndex}
+                  onMoveUp={canReorder && position > 0 ? () => moveFeature(node.id, outline[position - 1].id) : undefined}
+                  onMoveDown={canReorder && position + 1 < outline.length ? () => moveFeature(node.id, outline[position + 2]?.id ?? null) : undefined}
+                  dropHandlers={rollbackDropHandlers((event) => {
+                    const rect = event.currentTarget.getBoundingClientRect();
+                    return event.clientY < rect.top + rect.height / 2 ? node.id : nextVisibleId;
+                  })}
+                  dropEdge={dropTarget?.beforeNodeId === node.id ? "top"
+                    : dropTarget?.beforeNodeId === null && nextVisibleId === null ? "bottom" : undefined}
+                />
               );
+              if (node.id === visibleRollbackAnchor) return [rollbackBar, row];
+              if (visibleRollbackAnchor === null && nextVisibleId === null) return [row, rollbackBar];
+              return [row];
             })}
-            {effectiveInsertIndex === nodes.length && (
-              <li className="tree-insert-bar" aria-label="特征时间轴末尾">
-                <span>── Insert Here（特征时间轴末尾）──</span>
-              </li>
-            )}
           </ol>
         )}
       </div>
@@ -268,7 +344,7 @@ export function FaultTolerantFeatureTree({
       {blobs.length > 0 && (
         <div className="panel-card">
           <header className="panel-card-header">
-            <h3 className="panel-card-title">外部载荷块 (Blobs)</h3>
+            <h3 className="panel-card-title">嵌入资源</h3>
             <span className="mini-badge">{blobs.length} 项</span>
           </header>
           <ul aria-label="外部载荷块引用" className="cad-feature-tree-list">
@@ -294,30 +370,116 @@ export function FaultTolerantFeatureTree({
 }
 
 const EMPTY_SET: ReadonlySet<string> = new Set();
+const ROLLBACK_DRAG_TYPE = "application/x-cad-feature-rollback";
+
+function ParameterInlineRow({
+  param,
+  onCommit,
+}: {
+  readonly param: ParameterDef;
+  readonly onCommit: (value: number) => void;
+}) {
+  const numericValue =
+    param.value.type === "quantity"
+      ? param.value.value.value
+      : param.value.type === "int" || param.value.type === "scalar"
+        ? param.value.value
+        : null;
+  const unitLabel =
+    param.value.type === "quantity" && "unit" in param.value.value && param.value.value.unit
+      ? param.value.value.unit
+      : "";
+  const [draft, setDraft] = useState(() => (numericValue !== null ? String(numericValue) : ""));
+  const lastCommitted = useRef(numericValue);
+  if (lastCommitted.current !== numericValue) {
+    lastCommitted.current = numericValue;
+    const nextText = numericValue !== null ? String(numericValue) : "";
+    if (draft !== nextText) setDraft(nextText);
+  }
+
+  const commitIfChanged = () => {
+    if (numericValue === null) return;
+    const parsed = Number(draft);
+    if (!Number.isFinite(parsed) || parsed === numericValue) {
+      setDraft(String(numericValue));
+      return;
+    }
+    onCommit(parsed);
+  };
+
+  return (
+    <li className="tree-param-row">
+      <span className="tree-param-name" title={param.formula ? `公式: ${param.formula}` : param.name}>
+        {param.name}
+      </span>
+      {numericValue !== null ? (
+        <span className="tree-param-input-wrap">
+          <input
+            type="number"
+            step="any"
+            className="tree-param-input"
+            aria-label={`参数 ${param.name}`}
+            value={draft}
+            onChange={(event) => setDraft(event.target.value)}
+            onBlur={commitIfChanged}
+            onKeyDown={(event) => {
+              if (event.key === "Enter") {
+                event.preventDefault();
+                commitIfChanged();
+                event.currentTarget.blur();
+              } else if (event.key === "Escape") {
+                setDraft(String(numericValue));
+                event.currentTarget.blur();
+              }
+            }}
+          />
+          <span className="tree-param-unit" aria-hidden={!unitLabel}>{unitLabel}</span>
+        </span>
+      ) : (
+        <code className="tree-param-val">
+          {param.value.type === "bool"
+            ? String(param.value.value)
+            : param.value.type === "string"
+              ? param.value.value
+              : param.ir_type}
+        </code>
+      )}
+    </li>
+  );
+}
 
 function FeatureRow({
   node,
   selected,
   relation,
-  rolledBack,
   onHover,
   onEmitPatch,
   onSelectNode,
   onRenameNode,
   onSetNodeSuppressed,
-  onInsertAfter,
   onAiRepairNode,
+  rollbackLocked,
+  onMoveUp,
+  onMoveDown,
+  dropHandlers,
+  dropEdge,
 }: {
   readonly node: IrNode;
+  readonly rollbackLocked: boolean;
+  readonly onMoveUp?: () => void;
+  readonly onMoveDown?: () => void;
+  readonly dropHandlers: {
+    readonly onDragOver: (event: DragEvent<HTMLLIElement>) => void;
+    readonly onDrop: (event: DragEvent<HTMLLIElement>) => void;
+  };
+  readonly dropEdge?: "top" | "bottom";
   readonly selected: boolean;
   readonly relation: "parent" | "child" | null;
-  readonly rolledBack: boolean;
   readonly onHover: (nodeId: string | null) => void;
   readonly onEmitPatch: (patch: GraphPatch) => void;
   readonly onSelectNode: (nodeId: string, failedTopoRefs: readonly string[]) => void;
   readonly onRenameNode?: (nodeId: string, name: string) => void;
   readonly onSetNodeSuppressed?: (nodeId: string, suppressed: boolean) => void;
-  readonly onInsertAfter: () => void;
   readonly onAiRepairNode?: (nodeId: string, reason: string, failedTopoRefs: readonly string[]) => void;
 }) {
   const rowId = useId();
@@ -364,9 +526,11 @@ function FeatureRow({
       data-track={track}
       data-failed-badge={failed ? "true" : undefined}
       aria-current={selected ? "true" : undefined}
-      className={`cad-tree-row${selected ? " is-selected" : ""}${failed ? " is-failed" : ""}${suppressed || rolledBack ? " is-suppressed" : ""}${relation ? ` is-${relation}` : ""}`}
+      className={`cad-tree-row${selected ? " is-selected" : ""}${failed ? " is-failed" : ""}${suppressed ? " is-suppressed" : ""}${relation ? ` is-${relation}` : ""}`}
       onMouseEnter={() => onHover(node.id)}
       onMouseLeave={() => onHover(null)}
+      {...dropHandlers}
+      style={dropEdge ? { boxShadow: `inset 0 ${dropEdge === "top" ? "2px" : "-2px"} var(--accent-primary)` } : undefined}
     >
       <div className="cad-tree-row-main" aria-describedby={failed ? failureId : undefined}>
         <span
@@ -428,16 +592,12 @@ function FeatureRow({
         ) : null}
 
         <span className="cad-tree-row-actions">
+          {onMoveUp && <button type="button" className="dp-icon-btn" title="上移特征"
+            aria-label={`上移 ${label}`} onClick={onMoveUp}>↑</button>}
+          {onMoveDown && <button type="button" className="dp-icon-btn" title="下移特征"
+            aria-label={`下移 ${label}`} onClick={onMoveDown}>↓</button>}
           <button
-            type="button"
-            className="dp-icon-btn"
-            title="将 Insert Here 回滚标记置于此特征之后"
-            aria-label={`在此处插入 ${label}`}
-            onClick={onInsertAfter}
-          >
-            <CadIcon name="chevronDown" size={11} />
-          </button>
-          <button
+            disabled={rollbackLocked}
             type="button"
             className={`dp-icon-btn${suppressed ? " is-active" : ""}`}
             title={suppressed ? "取消抑制特征" : "抑制特征 (Suppress)"}
@@ -517,6 +677,20 @@ function featureIconFor(node: IrNode): CadIconName {
       return "extrude";
     case "revolve":
       return "revolve";
+    case "sweep":
+      return "sweep";
+    case "loft_guided":
+      return "loft";
+    case "datum_point":
+      return "datumPoint";
+    case "datum_frame":
+      return "datumFrame";
+    case "datum_plane":
+      return "datumPlane";
+    case "curve_3d":
+      return "sweep";
+    case "transform":
+      return "transformSolid";
     case "hole":
     case "std_lib_call":
       return "throughHole";
@@ -574,71 +748,6 @@ function buildDependencyMap(nodes: readonly IrNode[]): {
   return { parents, children };
 }
 
-function orderedFeatureNodes(graph: CanonicalGraph): IrNode[] {
-  const nodes = Object.values(graph.nodes);
-  const byId = new Map(nodes.map((node) => [node.id, node]));
-  const indegree = new Map<string, number>();
-  const children = new Map<string, string[]>();
-  for (const node of nodes) {
-    indegree.set(node.id, 0);
-    children.set(node.id, []);
-  }
-  for (const node of nodes) {
-    const deps = [...new Set(referencedNodeIds(node))].filter((id) => byId.has(id) && id !== node.id);
-    indegree.set(node.id, deps.length);
-    for (const dep of deps) {
-      children.get(dep)?.push(node.id);
-    }
-  }
-
-  const ready = [...indegree.keys()].filter((id) => indegree.get(id) === 0).sort(compareId);
-  const ordered: IrNode[] = [];
-  while (ready.length > 0) {
-    const id = ready.shift();
-    if (id === undefined) break;
-    const node = byId.get(id);
-    if (node) ordered.push(node);
-    const nextIds = [...(children.get(id) ?? [])].sort(compareId);
-    for (const next of nextIds) {
-      const degree = (indegree.get(next) ?? 1) - 1;
-      indegree.set(next, degree);
-      if (degree === 0) {
-        ready.push(next);
-        ready.sort(compareId);
-      }
-    }
-  }
-
-  if (ordered.length < nodes.length) {
-    const seen = new Set(ordered.map((node) => node.id));
-    const rest = nodes.filter((node) => !seen.has(node.id)).sort((left, right) => compareId(left.id, right.id));
-    ordered.push(...rest);
-  }
-  return ordered;
-}
-
-function referencedNodeIds(node: IrNode): string[] {
-  const ids: string[] = [];
-  for (const value of Object.values(node.inputs)) collectNodeIds(value, ids);
-  return ids;
-}
-
-function collectNodeIds(value: IrValue, ids: string[]): void {
-  switch (value.type) {
-    case "node_ref":
-      ids.push(value.value.node_id);
-      return;
-    case "list":
-      for (const item of value.value) collectNodeIds(item, ids);
-      return;
-    case "map":
-      for (const item of Object.values(value.value)) collectNodeIds(item, ids);
-      return;
-    default:
-      return;
-  }
-}
-
 function orderedBlobs(graph: CanonicalGraph): BlobManifestEntry[] {
   return Object.values(graph.blobs).sort((left, right) => compareId(left.handle, right.handle));
 }
@@ -671,9 +780,71 @@ function trackFromOutput(outputType: IrType): FeatureTrack | undefined {
 }
 
 function operationLabel(node: IrNode): string {
-  if (node.kind.kind === "field_tpms") return `field_tpms:${node.kind.family}`;
-  if (node.kind.kind === "parameter_ref") return `parameter_ref:${node.kind.param_id}`;
-  return node.kind.kind;
+  switch (node.kind.kind) {
+    case "primitive_box":
+      return "长方体";
+    case "primitive_cylinder":
+      return "圆柱体";
+    case "sketch_2d":
+      return "草图";
+    case "extrude":
+      return "拉伸";
+    case "revolve":
+      return "旋转";
+    case "sweep":
+      return "扫掠";
+    case "loft_guided":
+      return "放样";
+    case "datum_point":
+      return "基准点";
+    case "datum_frame":
+      return "基准坐标系";
+    case "datum_plane":
+      return "基准参考面";
+    case "curve_3d":
+      return "3D 曲线";
+    case "transform":
+      return "变换实体";
+    case "hole":
+    case "std_lib_call":
+      return "打孔";
+    case "fillet":
+      return "圆角";
+    case "chamfer":
+      return "倒角";
+    case "shell":
+      return "抽壳";
+    case "draft":
+      return "拔模";
+    case "pattern_linear":
+      return "矩形阵列";
+    case "pattern_polar":
+      return "圆周阵列";
+    case "mirror":
+      return "镜像";
+    case "boolean_union":
+      return "布尔合并";
+    case "boolean_subtract":
+      return "布尔切除";
+    case "boolean_intersect":
+      return "布尔交集";
+    case "direct_face_edit":
+      return "调整面";
+    case "assembly_component":
+      return "装配组件";
+    case "assembly_mate":
+      return "装配配合";
+    case "tag_faces":
+      return "拓扑打标";
+    case "assert_gate":
+      return "设计规则";
+    case "field_tpms":
+      return `晶格 (${node.kind.family})`;
+    case "parameter_ref":
+      return `参数 (${node.kind.param_id})`;
+    default:
+      return node.kind.kind;
+  }
 }
 
 function statusLabel(state: NodeState): string {

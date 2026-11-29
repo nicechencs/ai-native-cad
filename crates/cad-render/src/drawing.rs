@@ -1,5 +1,7 @@
 use super::{ViewKind, bbox_corners, hlr};
-use cad_kernel_occt::{BBox3, CheckReport, PmiRecord, SolidShape, hlr::HlrProjection};
+use cad_kernel_occt::{
+    BBox3, CheckReport, GeometryKernel, PmiRecord, SolidShape, hlr::HlrProjection,
+};
 use std::fmt::Write;
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -7,6 +9,20 @@ pub struct DrawingOptions<'a> {
     pub material: Option<&'a str>,
     pub manufacturing: Option<&'a str>,
     pub additional_pmi: &'a [PmiRecord],
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct DrawingSvgMetadata {
+    pub used_exact_hlr: bool,
+    pub hlr_view_count: usize,
+    pub total_views: usize,
+    pub deflection_mm: Option<f64>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct DrawingSvgOutput {
+    pub svg: String,
+    pub metadata: DrawingSvgMetadata,
 }
 
 /// Produces the legacy third-angle wireframe engineering sheet. Use
@@ -26,13 +42,65 @@ pub fn try_render_drawing_svg(
     check: &CheckReport,
     options: DrawingOptions<'_>,
 ) -> Result<String, String> {
+    try_render_drawing_svg_with_kernel(
+        &*cad_kernel_occt::default_brep_kernel(),
+        shape,
+        check,
+        options,
+    )
+}
+
+/// Renders a third-angle sheet using HLR projections from the supplied kernel.
+/// Views without an HLR projection use the wireframe renderer.
+pub fn try_render_drawing_svg_with_kernel(
+    kernel: &dyn GeometryKernel,
+    shape: &SolidShape,
+    check: &CheckReport,
+    options: DrawingOptions<'_>,
+) -> Result<String, String> {
+    try_render_drawing_svg_with_metadata(kernel, shape, check, options).map(|out| out.svg)
+}
+
+/// Renders a third-angle sheet using HLR projections from the supplied kernel,
+/// returning metadata indicating whether exact HLR was used for all views.
+pub fn try_render_drawing_svg_with_metadata(
+    kernel: &dyn GeometryKernel,
+    shape: &SolidShape,
+    check: &CheckReport,
+    options: DrawingOptions<'_>,
+) -> Result<DrawingSvgOutput, String> {
+    let project_view = |view: ViewKind| -> Result<Option<HlrProjection>, String> {
+        let proj = hlr::project_with_kernel(kernel, shape, view)?;
+        if proj.is_none() {
+            cad_observe::tracing::warn!(
+                component = "cad-render.drawing",
+                operation = "hlr_projection",
+                error_type = "HlrWireframeFallback",
+                "exact HLR unavailable for {}; falling back to orthographic wireframe",
+                view.title()
+            );
+        }
+        Ok(proj)
+    };
     let projections = [
-        hlr::project(shape, ViewKind::Top)?,
-        hlr::project(shape, ViewKind::Front)?,
-        hlr::project(shape, ViewKind::Right)?,
-        hlr::project(shape, ViewKind::Iso)?,
+        project_view(ViewKind::Top)?,
+        project_view(ViewKind::Front)?,
+        project_view(ViewKind::Right)?,
+        project_view(ViewKind::Iso)?,
     ];
-    Ok(render_sheet(shape, check, options, projections))
+    let total_views = projections.len();
+    let hlr_view_count = projections.iter().filter(|p| p.is_some()).count();
+    let used_exact_hlr = hlr_view_count == total_views;
+    let svg = render_sheet(shape, check, options, projections);
+    Ok(DrawingSvgOutput {
+        svg,
+        metadata: DrawingSvgMetadata {
+            used_exact_hlr,
+            hlr_view_count,
+            total_views,
+            deflection_mm: used_exact_hlr.then_some(hlr::DEFLECTION_MM),
+        },
+    })
 }
 
 fn render_sheet(

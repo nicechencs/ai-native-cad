@@ -1,8 +1,12 @@
-//! JSONL formatting layer implementing `schemas/runtime-event.schema.json`.
+//! JSONL formatting layer implementing `schemas/runtime-event.schema.json`
+//! backed by a bounded non-blocking `sync_channel` writer thread.
 
 use std::fmt::Debug;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{SyncSender, sync_channel};
 use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::{Map, Value};
@@ -14,10 +18,121 @@ use tracing_subscriber::layer::Context;
 use tracing_subscriber::registry::LookupSpan;
 
 use super::rotate::RotatingFile;
-use crate::sanitize::{sanitize_message, sanitize_path};
+use crate::sanitize::{sanitize_message, sanitize_path, truncate_message};
+use crate::schema_constants::observe_limits;
 
-/// Format seconds since the epoch as RFC3339 UTC with millisecond precision.
-pub fn format_rfc3339(secs: u64, millis: u32) -> String {
+const MAX_DIAGNOSTIC_CODE_CHARS: usize = observe_limits::MAX_DIAGNOSTIC_CODE_CHARS;
+
+enum WriterMsg {
+    Line(String),
+    Flush(SyncSender<()>),
+    Shutdown,
+}
+
+/// Bounded-channel background writer. Never performs disk I/O or mutex locking on `try_enqueue`.
+pub(crate) struct AsyncWriter {
+    tx: SyncSender<WriterMsg>,
+    dropped: Arc<AtomicU64>,
+    handle: Mutex<Option<JoinHandle<()>>>,
+}
+
+impl AsyncWriter {
+    pub(crate) fn spawn(mut file: RotatingFile, capacity: usize) -> Arc<Self> {
+        let cap = capacity.max(1);
+        let (tx, rx) = sync_channel::<WriterMsg>(cap);
+        let dropped = Arc::new(AtomicU64::new(0));
+        let handle = std::thread::Builder::new()
+            .name("cad-observe-sink".to_owned())
+            .spawn(move || {
+                // Worker thread MUST NEVER call `tracing::*` macros to avoid self-recursion.
+                while let Ok(msg) = rx.recv() {
+                    match msg {
+                        WriterMsg::Line(line) => {
+                            file.write_line(&line);
+                            while let Ok(next) = rx.try_recv() {
+                                match next {
+                                    WriterMsg::Line(extra) => file.write_line(&extra),
+                                    WriterMsg::Flush(ack) => {
+                                        file.flush();
+                                        let _ = ack.send(());
+                                    }
+                                    WriterMsg::Shutdown => {
+                                        Self::drain_remaining(&rx, &mut file);
+                                        return;
+                                    }
+                                }
+                            }
+                            file.flush();
+                        }
+                        WriterMsg::Flush(ack) => {
+                            file.flush();
+                            let _ = ack.send(());
+                        }
+                        WriterMsg::Shutdown => {
+                            Self::drain_remaining(&rx, &mut file);
+                            return;
+                        }
+                    }
+                }
+                file.flush();
+            })
+            .ok();
+
+        Arc::new(Self {
+            tx,
+            dropped,
+            handle: Mutex::new(handle),
+        })
+    }
+
+    fn drain_remaining(rx: &std::sync::mpsc::Receiver<WriterMsg>, file: &mut RotatingFile) {
+        while let Ok(msg) = rx.try_recv() {
+            match msg {
+                WriterMsg::Line(line) => file.write_line(&line),
+                WriterMsg::Flush(ack) => {
+                    file.flush();
+                    let _ = ack.send(());
+                }
+                WriterMsg::Shutdown => {}
+            }
+        }
+        file.flush();
+    }
+
+    pub(crate) fn try_enqueue(&self, line: String) {
+        if self.tx.try_send(WriterMsg::Line(line)).is_err() {
+            self.dropped.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    pub(crate) fn flush(&self) {
+        let (ack_tx, ack_rx) = sync_channel::<()>(1);
+        if self.tx.send(WriterMsg::Flush(ack_tx)).is_ok() {
+            let _ = ack_rx.recv();
+        }
+    }
+
+    pub(crate) fn dropped_count(&self) -> u64 {
+        self.dropped.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn shutdown(&self) {
+        let handle = self.handle.lock().ok().and_then(|mut g| g.take());
+        if let Some(handle) = handle {
+            let _ = self.tx.send(WriterMsg::Shutdown);
+            let _ = handle.join();
+        }
+    }
+}
+
+impl Drop for AsyncWriter {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+/// Decompose seconds since Unix epoch into `(year, month, day, hour, minute, second)`.
+pub(crate) fn civil_utc_parts(secs: u64) -> (i64, i64, i64, u64, u64, u64) {
     let days = (secs / 86_400) as i64;
     let rem = secs % 86_400;
     // Civil-from-days (Howard Hinnant).
@@ -30,15 +145,16 @@ pub fn format_rfc3339(secs: u64, millis: u32) -> String {
     let day = doy - (153 * mp + 2) / 5 + 1;
     let month = if mp < 10 { mp + 3 } else { mp - 9 };
     let year = yoe + era * 400 + i64::from(month <= 2);
-    format!(
-        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}.{millis:03}Z",
-        rem / 3600,
-        rem % 3600 / 60,
-        rem % 60
-    )
+    (year, month, day, rem / 3600, rem % 3600 / 60, rem % 60)
 }
 
-fn now_rfc3339() -> String {
+/// Format seconds since the epoch as RFC3339 UTC with millisecond precision.
+pub fn format_rfc3339(secs: u64, millis: u32) -> String {
+    let (year, month, day, hour, min, sec) = civil_utc_parts(secs);
+    format!("{year:04}-{month:02}-{day:02}T{hour:02}:{min:02}:{sec:02}.{millis:03}Z")
+}
+
+pub(crate) fn now_rfc3339() -> String {
     let d = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default();
@@ -57,10 +173,11 @@ fn level_str(level: &Level) -> &'static str {
 
 /// Fields accepted from spans and events. Anything else is dropped on purpose
 /// so prompts, sources, patches and mesh data cannot leak by accident.
-const STRING_FIELDS: [&str; 10] = [
+const STRING_FIELDS: [&str; 11] = [
     "component",
     "operation",
     "code",
+    "diagnostic_code",
     "error_type",
     "node_id",
     "session_id",
@@ -75,6 +192,7 @@ struct Fields {
     message: Option<String>,
     strings: Map<String, Value>,
     duration_ms: Option<Value>,
+    exit_code: Option<Value>,
 }
 
 impl Fields {
@@ -100,6 +218,7 @@ impl Visit for Fields {
     fn record_u64(&mut self, field: &Field, value: u64) {
         match field.name() {
             "duration_ms" => self.duration_ms = Some(Value::from(value)),
+            "exit_code" => self.exit_code = Some(Value::from(value)),
             "native_status" => self.put_str("native_status", value.to_string()),
             _ => {}
         }
@@ -107,6 +226,7 @@ impl Visit for Fields {
     fn record_i64(&mut self, field: &Field, value: i64) {
         match field.name() {
             "duration_ms" if value >= 0 => self.duration_ms = Some(Value::from(value)),
+            "exit_code" => self.exit_code = Some(Value::from(value)),
             "native_status" => self.put_str("native_status", value.to_string()),
             _ => {}
         }
@@ -132,7 +252,8 @@ struct SpanData {
 }
 
 pub struct JsonlLayer {
-    writer: Arc<Mutex<RotatingFile>>,
+    writer: Arc<AsyncWriter>,
+    flush_on_event: bool,
     process_name: String,
     process_trace_id: String,
     root_span_id: String,
@@ -141,14 +262,16 @@ pub struct JsonlLayer {
 }
 
 impl JsonlLayer {
-    pub fn new(
-        writer: Arc<Mutex<RotatingFile>>,
+    pub(crate) fn new(
+        writer: Arc<AsyncWriter>,
+        flush_on_event: bool,
         process_name: String,
         process_trace_id: String,
         workspace_root: Option<PathBuf>,
     ) -> Self {
         Self {
             writer,
+            flush_on_event,
             process_name: if process_name.is_empty() {
                 "unknown".to_owned()
             } else {
@@ -160,6 +283,14 @@ impl JsonlLayer {
                 .filter(|id| crate::ids::is_valid_id(id)),
             workspace_root,
         }
+    }
+
+    pub fn flush(&self) {
+        self.writer.flush();
+    }
+
+    pub fn dropped_count(&self) -> u64 {
+        self.writer.dropped_count()
     }
 }
 
@@ -271,6 +402,18 @@ where
         if let Some(duration) = fields.duration_ms.take() {
             out.insert("duration_ms".into(), duration);
         }
+        if let Some(exit_code) = fields.exit_code.take() {
+            out.insert("exit_code".into(), exit_code);
+        }
+        if let Some(diagnostic_code) = take("diagnostic_code")
+            .map(|value| sanitize_message(&value))
+            .filter(|value| !value.is_empty())
+        {
+            out.insert(
+                "diagnostic_code".into(),
+                truncate_message(&diagnostic_code, MAX_DIAGNOSTIC_CODE_CHARS).into(),
+            );
+        }
         let mut error_type = take("error_type")
             .map(|value| sanitize_message(&value))
             .filter(|value| !value.is_empty());
@@ -302,10 +445,11 @@ where
             );
         }
 
-        if let Ok(line) = serde_json::to_string(&Value::Object(out))
-            && let Ok(mut writer) = self.writer.lock()
-        {
-            writer.write_line(&line);
+        if let Ok(line) = serde_json::to_string(&Value::Object(out)) {
+            self.writer.try_enqueue(line);
+            if self.flush_on_event {
+                self.writer.flush();
+            }
         }
     }
 }

@@ -212,28 +212,28 @@ export async function resolveLlmWithSavedProfile(llm, env = process.env) {
     typeof input.profile_id === "string" && input.profile_id.trim()
       ? input.profile_id.trim()
       : "";
-  if (!profileId) {
+  if (!profileId && ((input.provider && input.provider !== "auto") || input.api_key)) {
     return input;
   }
 
   const store = await readRawAiProfileStore(env);
-  const profile = store.profiles.find((item) => item.id === profileId);
+  const profile = store.profiles.find((item) => item.id === (profileId || store.activeProfileId));
   if (!profile) {
     return input;
   }
 
+  const baseUrl = typeof input.base_url === "string" ? input.base_url.trim() : "";
+  // An implicit profile must not send its saved key to an override endpoint.
+  const savedKey = profileId || !baseUrl || baseUrl === profile.baseUrl ? profile.apiKey : "";
   return {
     provider: input.provider && input.provider !== "auto" ? input.provider : profile.provider,
     model:
       typeof input.model === "string" && input.model.trim() ? input.model.trim() : profile.model || undefined,
-    base_url:
-      typeof input.base_url === "string" && input.base_url.trim()
-        ? input.base_url.trim()
-        : profile.baseUrl || undefined,
+    base_url: baseUrl || profile.baseUrl || undefined,
     api_key:
       typeof input.api_key === "string" && input.api_key.trim()
         ? input.api_key.trim()
-        : profile.apiKey || undefined,
+        : savedKey || undefined,
     enable_vlm: input.enable_vlm !== undefined ? Boolean(input.enable_vlm) : Boolean(profile.enableVlm),
     few_shot_k:
       typeof input.few_shot_k === "number" ? input.few_shot_k : normalizeFewShotK(profile.fewShotK),

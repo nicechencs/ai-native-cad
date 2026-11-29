@@ -9,6 +9,8 @@ pub mod formula;
 pub mod graph;
 pub mod merkle;
 pub mod patch;
+pub mod pmi;
+pub mod sheet_metal;
 pub mod sketch;
 pub mod slice;
 pub mod tolerances;
@@ -20,15 +22,21 @@ pub mod verification;
 mod ports;
 mod wire;
 
-pub use drawing::{DrawingDimension, DrawingSheet, DrawingViewKind, DrawingViewSpec};
+pub use cad_math::{
+    CoordFrame3D, Line3D, LineClosestPoints, Mat3, Mat4, Plane3D, Quat, RigidFitResult,
+    SpatialError,
+};
+pub use drawing::*;
 pub use feature_spec::*;
 pub use formula::*;
 pub use graph::*;
-pub use merkle::compute_node_merkle_hashes;
+pub use merkle::{compute_dirty_node_merkle_hashes, compute_node_merkle_hashes};
 pub use patch::{GraphPatch, PatchOp};
+pub use pmi::*;
+pub use sheet_metal::*;
 pub use sketch::*;
 pub use slice::{ContextSliceOptions, extract_context_slice};
-pub use types::IrType;
+pub use types::{IrType, KernelFingerprint};
 pub use units::*;
 pub use validation::validate_graph;
 pub use verification::*;

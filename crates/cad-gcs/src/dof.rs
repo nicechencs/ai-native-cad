@@ -49,7 +49,7 @@ pub fn analyze_dof(sketch: &SketchSystem, rank_tol: f64) -> DofAnalysis {
     let equation_count = base_residuals.len();
     let variable_count = values.len();
 
-    let jacobian = centered_jacobian(sketch, values, &lookup, equation_count);
+    let jacobian = centered_jacobian(sketch, values, &lookup, &base_residuals);
     let (singular_values, right_vectors) = jacobian_svd(&jacobian, variable_count);
 
     let sigma_max = singular_values.first().copied().unwrap_or(0.0);
@@ -76,11 +76,15 @@ pub fn analyze_dof(sketch: &SketchSystem, rank_tol: f64) -> DofAnalysis {
 
     let mut conflicting_constraint_indices = Vec::new();
     if over_constrained {
-        let residual_scale = base_residuals.iter().map(|r| r.abs()).fold(1.0, f64::max);
+        let residual_scale = base_residuals
+            .iter()
+            .filter(|r| r.is_finite())
+            .map(|r| r.abs())
+            .fold(1.0, f64::max);
         let residual_tol = (10.0 * relative_tol).min(1e-2) * residual_scale;
         conflicting_constraint_indices.extend(base_residuals.iter().zip(&sources).filter_map(
             |(residual, &source)| {
-                if residual.abs() > residual_tol {
+                if !residual.is_finite() || residual.abs() > residual_tol {
                     source
                 } else {
                     None
@@ -120,10 +124,10 @@ fn centered_jacobian(
     sketch: &SketchSystem,
     values: &[f64],
     lookup: &crate::VarLookup<'_>,
-    rows: usize,
+    base_residuals: &[f64],
 ) -> Vec<Vec<f64>> {
     let cols = values.len();
-    let mut jacobian = vec![vec![0.0; cols]; rows];
+    let mut jacobian = vec![vec![0.0; cols]; base_residuals.len()];
     let mut plus = values.to_vec();
     let mut minus = values.to_vec();
     for col in 0..cols {
@@ -134,8 +138,11 @@ fn centered_jacobian(
         let plus_residuals = sketch.eval_residuals(&plus, lookup);
         let minus_residuals = sketch.eval_residuals(&minus, lookup);
         let denominator = plus[col] - minus[col];
-        for row in 0..rows {
-            jacobian[row][col] = (plus_residuals[row] - minus_residuals[row]) / denominator;
+        for (row, &residual) in base_residuals.iter().enumerate() {
+            // An invalid equation is a conflict and has no usable derivative.
+            if residual.is_finite() {
+                jacobian[row][col] = (plus_residuals[row] - minus_residuals[row]) / denominator;
+            }
         }
         plus[col] = values[col];
         minus[col] = values[col];

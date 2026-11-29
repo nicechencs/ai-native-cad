@@ -8,15 +8,17 @@
 //! opposing-ray signed-crossing containment test for zones buried wholly inside
 //! a closed solid.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+
+use cad_math::distance::closest_point_on_triangle_3d;
 
 use serde::{Deserialize, Serialize};
 
 use crate::interference::{
-    InterferencePair, InterferenceReport, check_assembly_interference, point_in_triangle_2d,
-    point_triangle_distance_sq, segment_point_distance_sq,
+    InterferencePair, InterferenceReport, check_assembly_interference, finalize_interference_pairs,
+    point_in_triangle_2d,
 };
-use crate::lbvh::{Aabb3, LbvhTree, TriRef, cross, dot, sub};
+use crate::lbvh::{Aabb3, LbvhTree, TriRef, cross, dot, parallel_worker_count, sub};
 use crate::roi::RoiAnchor;
 
 const OPEN_INTERIOR_REL_EPS: f64 = 1.0e-12;
@@ -299,68 +301,148 @@ pub fn check_keepout_zones(tris: &[TriRef], zones: &[KeepOutZone]) -> KeepOutRep
     let local_tris = anchor.rebase_triangles(tris);
     let tree = LbvhTree::build(&local_tris);
 
-    let mut instance_bounds: BTreeMap<u32, Aabb3> = BTreeMap::new();
-    for tri in &local_tris {
-        let b = tri.aabb();
-        instance_bounds
-            .entry(tri.instance_id)
-            .and_modify(|acc| {
-                for axis in 0..3 {
-                    acc.min[axis] = acc.min[axis].min(b.min[axis]);
-                    acc.max[axis] = acc.max[axis].max(b.max[axis]);
-                }
+    let local_zones: Vec<(usize, KeepOutZone, Aabb3)> = zones
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, zone)| {
+            let local_zone = zone.rebase(&anchor);
+            let local_aabb = local_zone.aabb()?;
+            Some((idx, local_zone, local_aabb))
+        })
+        .collect();
+
+    let workers = parallel_worker_count(local_zones.len());
+    let zone_candidates: Vec<Vec<usize>> = if workers <= 1 {
+        local_zones
+            .iter()
+            .map(|(_, _, local_aabb)| tree.query_aabb(local_aabb))
+            .collect()
+    } else {
+        let chunk_size = local_zones.len().div_ceil(workers);
+        std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(workers);
+            for chunk in local_zones.chunks(chunk_size) {
+                let tree_ref = &tree;
+                handles.push(scope.spawn(move || {
+                    chunk
+                        .iter()
+                        .map(|(_, _, local_aabb)| tree_ref.query_aabb(local_aabb))
+                        .collect::<Vec<_>>()
+                }));
+            }
+            let mut all = Vec::with_capacity(local_zones.len());
+            for handle in handles {
+                all.extend(handle.join().expect("keepout broadphase worker panicked"));
+            }
+            all
+        })
+    };
+
+    evaluate_keepout_candidates(
+        &anchor,
+        &local_tris,
+        zones,
+        &local_zones,
+        &zone_candidates,
+        Some(&tree),
+    )
+}
+
+pub(crate) fn evaluate_keepout_candidates(
+    anchor: &RoiAnchor,
+    local_tris: &[TriRef],
+    zones: &[KeepOutZone],
+    local_zones: &[(usize, KeepOutZone, Aabb3)],
+    zone_candidates: &[Vec<usize>],
+    existing_tree: Option<&LbvhTree>,
+) -> KeepOutReport {
+    let instance_bounds = collect_instance_bounds(local_tris);
+    let total_candidates: usize = zone_candidates.iter().map(Vec::len).sum();
+    let zone_workers = if local_zones.len() > 1 && total_candidates >= 512 {
+        parallel_worker_count(local_zones.len().max(total_candidates))
+            .min(local_zones.len())
+            .max(1)
+    } else {
+        1
+    };
+
+    let best_per_zone: Vec<BTreeMap<u32, (u32, usize, f64, [f64; 3])>> = if zone_workers <= 1 {
+        local_zones
+            .iter()
+            .zip(zone_candidates.iter())
+            .map(|((_, local_zone, _), candidates)| {
+                narrow_phase_zone(local_tris, &local_zone.shape, candidates)
             })
-            .or_insert(b);
-    }
+            .collect()
+    } else {
+        let chunk_size = local_zones.len().div_ceil(zone_workers);
+        std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(zone_workers);
+            for (z_chunk, c_chunk) in local_zones
+                .chunks(chunk_size)
+                .zip(zone_candidates.chunks(chunk_size))
+            {
+                handles.push(scope.spawn(move || {
+                    z_chunk
+                        .iter()
+                        .zip(c_chunk.iter())
+                        .map(|((_, local_zone, _), candidates)| {
+                            narrow_phase_zone(local_tris, &local_zone.shape, candidates)
+                        })
+                        .collect::<Vec<_>>()
+                }));
+            }
+            let mut all = Vec::with_capacity(local_zones.len());
+            for handle in handles {
+                all.extend(handle.join().expect("keepout narrow-phase worker panicked"));
+            }
+            all
+        })
+    };
+
+    let needs_containment = local_zones
+        .iter()
+        .zip(best_per_zone.iter())
+        .any(|((_, local_zone, local_aabb), best_by_instance)| {
+            local_zone.interior_point().is_some()
+                && instance_bounds.iter().any(|(instance_id, inst_aabb)| {
+                    !best_by_instance.contains_key(instance_id) && inst_aabb.intersects(local_aabb)
+                })
+        });
+
+    let owned_tree = if needs_containment && existing_tree.is_none() {
+        Some(LbvhTree::build(local_tris))
+    } else {
+        None
+    };
+    let tree_ref = existing_tree.or(owned_tree.as_ref());
 
     let mut violations = Vec::new();
-    for zone in zones {
-        let local_zone = zone.rebase(&anchor);
-        let Some(local_aabb) = local_zone.aabb() else {
-            continue;
-        };
-
-        // Track deepest surface-triangle penetration per instance.
-        let mut best_by_instance: BTreeMap<u32, (u32, f64, [f64; 3])> = BTreeMap::new();
-        for tri_idx in tree.query_aabb(&local_aabb) {
-            let tri = &local_tris[tri_idx];
-            if let Some((penetration_mm, witness_local)) =
-                triangle_keepout_penetration(tri, &local_zone.shape)
-            {
-                best_by_instance
-                    .entry(tri.instance_id)
-                    .and_modify(|current| {
-                        if penetration_mm > current.1
-                            || (penetration_mm == current.1 && tri.face_slot_id < current.0)
-                        {
-                            *current = (tri.face_slot_id, penetration_mm, witness_local);
-                        }
-                    })
-                    .or_insert((tri.face_slot_id, penetration_mm, witness_local));
-            }
-        }
-
-        for (instance_id, (face_slot_id, penetration_mm, witness_local)) in &best_by_instance {
+    for ((orig_idx, local_zone, local_aabb), best_by_instance) in
+        local_zones.iter().zip(best_per_zone.iter())
+    {
+        let zone = &zones[*orig_idx];
+        for (instance_id, &(face_slot_id, _, penetration_mm, witness_local)) in best_by_instance {
             violations.push(KeepOutViolation {
                 zone_id: zone.zone_id.clone(),
                 instance_id: *instance_id,
-                face_slot_id: Some(*face_slot_id),
-                penetration_mm: *penetration_mm,
-                witness_point_mm: anchor.to_world_f64(*witness_local),
+                face_slot_id: Some(face_slot_id),
+                penetration_mm,
+                witness_point_mm: anchor.to_world_f64(witness_local),
                 enclosed: false,
             });
         }
 
         // Containment pass: catch keep-out zones buried wholly inside a closed solid.
-        if let Some(local_interior) = local_zone.interior_point() {
+        if let (Some(local_interior), Some(tree)) = (local_zone.interior_point(), tree_ref) {
             for (&instance_id, &inst_aabb) in &instance_bounds {
                 if best_by_instance.contains_key(&instance_id) {
                     continue;
                 }
-                if !inst_aabb.intersects(&local_aabb) {
+                if !inst_aabb.intersects(local_aabb) {
                     continue;
                 }
-                if point_inside_instance_solid(&tree, &local_tris, instance_id, local_interior) {
+                if point_inside_instance_solid(tree, local_tris, instance_id, local_interior) {
                     let radius_est = zone_inscribed_radius(&local_zone.shape);
                     violations.push(KeepOutViolation {
                         zone_id: zone.zone_id.clone(),
@@ -385,6 +467,107 @@ pub fn check_keepout_zones(tris: &[TriRef], zones: &[KeepOutZone]) -> KeepOutRep
     KeepOutReport { violations }
 }
 
+fn collect_instance_bounds(local_tris: &[TriRef]) -> BTreeMap<u32, Aabb3> {
+    let mut instance_bounds: BTreeMap<u32, Aabb3> = BTreeMap::new();
+    for tri in local_tris {
+        let b = tri.aabb();
+        instance_bounds
+            .entry(tri.instance_id)
+            .and_modify(|acc| *acc = acc.union(b))
+            .or_insert(b);
+    }
+    instance_bounds
+}
+
+fn narrow_phase_zone(
+    local_tris: &[TriRef],
+    shape: &KeepOutShape,
+    candidates: &[usize],
+) -> BTreeMap<u32, (u32, usize, f64, [f64; 3])> {
+    let workers = parallel_worker_count(candidates.len());
+    if workers <= 1 {
+        let mut best = BTreeMap::new();
+        for &tri_idx in candidates {
+            let tri = &local_tris[tri_idx];
+            if let Some((penetration_mm, witness_local)) = triangle_keepout_penetration(tri, shape) {
+                merge_keepout_best(
+                    &mut best,
+                    tri.instance_id,
+                    tri.face_slot_id,
+                    tri_idx,
+                    penetration_mm,
+                    witness_local,
+                );
+            }
+        }
+        return best;
+    }
+
+    let chunk_size = candidates.len().div_ceil(workers);
+    std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(workers);
+        for chunk in candidates.chunks(chunk_size) {
+            handles.push(scope.spawn(move || {
+                let mut local_best = BTreeMap::new();
+                for &tri_idx in chunk {
+                    let tri = &local_tris[tri_idx];
+                    if let Some((penetration_mm, witness_local)) =
+                        triangle_keepout_penetration(tri, shape)
+                    {
+                        merge_keepout_best(
+                            &mut local_best,
+                            tri.instance_id,
+                            tri.face_slot_id,
+                            tri_idx,
+                            penetration_mm,
+                            witness_local,
+                        );
+                    }
+                }
+                local_best
+            }));
+        }
+        let mut merged = BTreeMap::new();
+        for handle in handles {
+            let local_best = handle.join().expect("keepout chunk worker panicked");
+            for (instance_id, (face_slot_id, tri_idx, penetration_mm, witness_local)) in
+                local_best
+            {
+                merge_keepout_best(
+                    &mut merged,
+                    instance_id,
+                    face_slot_id,
+                    tri_idx,
+                    penetration_mm,
+                    witness_local,
+                );
+            }
+        }
+        merged
+    })
+}
+
+fn merge_keepout_best(
+    best: &mut BTreeMap<u32, (u32, usize, f64, [f64; 3])>,
+    instance_id: u32,
+    face_slot_id: u32,
+    tri_idx: usize,
+    penetration_mm: f64,
+    witness_local: [f64; 3],
+) {
+    best.entry(instance_id)
+        .and_modify(|current| {
+            let better = penetration_mm > current.2
+                || (penetration_mm == current.2
+                    && (face_slot_id < current.0
+                        || (face_slot_id == current.0 && tri_idx < current.1)));
+            if better {
+                *current = (face_slot_id, tri_idx, penetration_mm, witness_local);
+            }
+        })
+        .or_insert((face_slot_id, tri_idx, penetration_mm, witness_local));
+}
+
 /// Runs LBVH broad-phase + exact Möller–Trumbore triangle-triangle narrow-phase
 /// interference AND closed-solid containment checks between distinct instances,
 /// in ROI-rebased `f64` local coordinates.
@@ -396,31 +579,15 @@ pub fn detect_mesh_interference_pairs(tris: &[TriRef], min_clearance_mm: f64) ->
 
     let anchor = RoiAnchor::from_triangles(tris);
     let local_tris = anchor.rebase_triangles(tris);
-    let mut report = check_assembly_interference(&local_tris, min_clearance_mm);
+    let report = check_assembly_interference(&local_tris, min_clearance_mm);
+    append_containment_interference(&local_tris, report)
+}
 
-    // Collect per-instance AABBs and a representative vertex/face for containment tests.
-    let mut instance_bounds: BTreeMap<u32, Aabb3> = BTreeMap::new();
-    let mut instance_probe: BTreeMap<u32, ([f64; 3], u32)> = BTreeMap::new();
-    for tri in &local_tris {
-        let b = tri.aabb();
-        instance_bounds
-            .entry(tri.instance_id)
-            .and_modify(|acc| {
-                for axis in 0..3 {
-                    acc.min[axis] = acc.min[axis].min(b.min[axis]);
-                    acc.max[axis] = acc.max[axis].max(b.max[axis]);
-                }
-            })
-            .or_insert(b);
-        instance_probe.entry(tri.instance_id).or_insert_with(|| {
-            let centroid = [
-                (tri.a[0] + tri.b[0] + tri.c[0]) / 3.0,
-                (tri.a[1] + tri.b[1] + tri.c[1]) / 3.0,
-                (tri.a[2] + tri.b[2] + tri.c[2]) / 3.0,
-            ];
-            (centroid, tri.face_slot_id)
-        });
-    }
+pub(crate) fn append_containment_interference(
+    local_tris: &[TriRef],
+    mut report: InterferenceReport,
+) -> InterferenceReport {
+    let instance_bounds = collect_instance_bounds(local_tris);
 
     if instance_bounds.len() < 2 {
         return report;
@@ -439,10 +606,8 @@ pub fn detect_mesh_interference_pairs(tris: &[TriRef], min_clearance_mm: f64) ->
         })
         .collect();
 
-    let tree = LbvhTree::build(&local_tris);
     let ids: Vec<u32> = instance_bounds.keys().copied().collect();
-    let mut added = false;
-
+    let mut candidate_inst_pairs = Vec::new();
     for i in 0..ids.len() {
         for j in (i + 1)..ids.len() {
             let inst_a = ids[i];
@@ -450,50 +615,144 @@ pub fn detect_mesh_interference_pairs(tris: &[TriRef], min_clearance_mm: f64) ->
             if already_penetrating.contains(&(inst_a, inst_b)) {
                 continue;
             }
-            let aabb_a = instance_bounds[&inst_a];
-            let aabb_b = instance_bounds[&inst_b];
-            if !aabb_a.intersects(&aabb_b) {
-                continue;
-            }
-            let (probe_a, face_a) = instance_probe[&inst_a];
-            let (probe_b, face_b) = instance_probe[&inst_b];
-            let a_in_b = point_inside_instance_solid(&tree, &local_tris, inst_b, probe_a);
-            let b_in_a = !a_in_b && point_inside_instance_solid(&tree, &local_tris, inst_a, probe_b);
-            if a_in_b || b_in_a {
-                report.pairs.push(InterferencePair {
-                    instance_a: inst_a,
-                    instance_b: inst_b,
-                    face_a,
-                    face_b,
-                    min_distance_mm: 0.0,
-                    penetrating: true,
-                });
-                added = true;
+            if instance_bounds[&inst_a].intersects(&instance_bounds[&inst_b]) {
+                candidate_inst_pairs.push((inst_a, inst_b));
             }
         }
     }
+    if candidate_inst_pairs.is_empty() {
+        return report;
+    }
 
-    if added {
-        report.pairs.sort_by(|left, right| {
-            (left.instance_a, left.instance_b, left.face_a, left.face_b)
-                .cmp(&(
-                    right.instance_a,
-                    right.instance_b,
-                    right.face_a,
-                    right.face_b,
-                ))
-                .then_with(|| right.penetrating.cmp(&left.penetrating))
-                .then_with(|| left.min_distance_mm.total_cmp(&right.min_distance_mm))
-        });
-        report.pairs.dedup_by(|left, right| {
-            left.instance_a == right.instance_a
-                && left.instance_b == right.instance_b
-                && left.face_a == right.face_a
-                && left.face_b == right.face_b
-        });
+    let tree = LbvhTree::build(local_tris);
+    let workers = if local_tris.len() >= 512 && candidate_inst_pairs.len() > 1 {
+        parallel_worker_count(candidate_inst_pairs.len().max(local_tris.len()))
+            .min(candidate_inst_pairs.len())
+            .max(1)
+    } else {
+        1
+    };
+
+    let instance_probes = collect_component_probes(local_tris);
+    let contained_face = |source: u32, target: u32| {
+        instance_probes[&source]
+            .iter()
+            .find(|probe| {
+                probe.bounds.intersects(&instance_bounds[&target])
+                    && point_inside_instance_solid(&tree, local_tris, target, probe.centroid)
+            })
+            .map(|probe| probe.face_slot_id)
+    };
+    let containment_pair = |&(inst_a, inst_b): &(u32, u32)| {
+        let (face_a, face_b) = if let Some(face_a) = contained_face(inst_a, inst_b) {
+            (face_a, instance_probes[&inst_b][0].face_slot_id)
+        } else {
+            (
+                instance_probes[&inst_a][0].face_slot_id,
+                contained_face(inst_b, inst_a)?,
+            )
+        };
+        Some(InterferencePair {
+            instance_a: inst_a,
+            instance_b: inst_b,
+            face_a,
+            face_b,
+            min_distance_mm: 0.0,
+            penetrating: true,
+        })
+    };
+    let extra_pairs: Vec<InterferencePair> = if workers <= 1 {
+        candidate_inst_pairs
+            .iter()
+            .filter_map(containment_pair)
+            .collect()
+    } else {
+        let chunk_size = candidate_inst_pairs.len().div_ceil(workers);
+        std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(workers);
+            for chunk in candidate_inst_pairs.chunks(chunk_size) {
+                handles.push(scope.spawn(move || {
+                    chunk
+                        .iter()
+                        .filter_map(containment_pair)
+                        .collect::<Vec<_>>()
+                }));
+            }
+            let mut all = Vec::new();
+            for handle in handles {
+                all.extend(handle.join().expect("containment worker panicked"));
+            }
+            all
+        })
+    };
+
+    if !extra_pairs.is_empty() {
+        report.pairs.extend(extra_pairs);
+        finalize_interference_pairs(&mut report.pairs);
     }
 
     report
+}
+
+struct ComponentProbe {
+    centroid: [f64; 3],
+    face_slot_id: u32,
+    bounds: Aabb3,
+}
+
+fn collect_component_probes(tris: &[TriRef]) -> HashMap<u32, Vec<ComponentProbe>> {
+    let vertex_keys = |tri: &TriRef| {
+        [tri.a, tri.b, tri.c].map(|vertex| {
+            // Signed zeros represent the same vertex.
+            (
+                tri.instance_id,
+                vertex.map(|coord| if coord == 0.0 { 0 } else { coord.to_bits() }),
+            )
+        })
+    };
+    let mut incident_triangles = HashMap::<_, Vec<usize>>::new();
+    for (index, tri) in tris.iter().enumerate() {
+        for key in vertex_keys(tri) {
+            incident_triangles.entry(key).or_default().push(index);
+        }
+    }
+
+    let mut probes = HashMap::<u32, Vec<ComponentProbe>>::new();
+    let mut visited = vec![false; tris.len()];
+    let mut pending = Vec::new();
+    for (seed, tri) in tris.iter().enumerate() {
+        if visited[seed] {
+            continue;
+        }
+        let mut bounds = tri.aabb();
+        visited[seed] = true;
+        pending.push(seed);
+        while let Some(index) = pending.pop() {
+            let member = &tris[index];
+            bounds = bounds.union(member.aabb());
+            for key in vertex_keys(member) {
+                // Process each vertex's incident triangles only once, even at high valence.
+                if let Some(neighbors) = incident_triangles.remove(&key) {
+                    for neighbor in neighbors {
+                        if !visited[neighbor] {
+                            visited[neighbor] = true;
+                            pending.push(neighbor);
+                        }
+                    }
+                }
+            }
+        }
+        // A triangle centroid samples the shell surface even for concave shells.
+        probes
+            .entry(tri.instance_id)
+            .or_default()
+            .push(ComponentProbe {
+                centroid: std::array::from_fn(|i| (tri.a[i] + tri.b[i] + tri.c[i]) / 3.0),
+                face_slot_id: tri.face_slot_id,
+                bounds,
+            });
+    }
+    probes
 }
 
 /// Tests whether `point` lies strictly inside the closed outward-wound solid
@@ -697,10 +956,11 @@ fn triangle_sphere_penetration(
     if !radius.is_finite() || radius <= 0.0 {
         return None;
     }
-    let dist = point_triangle_distance_sq(center, tri).sqrt();
+    let witness = closest_point_on_triangle(center, tri);
+    let delta = sub(center, witness);
+    let dist = dot(delta, delta).sqrt();
     let eps = OPEN_INTERIOR_REL_EPS * radius.max(1.0);
     if dist < radius - eps {
-        let witness = closest_point_on_triangle(center, tri);
         Some((radius - dist, witness))
     } else {
         None
@@ -863,100 +1123,7 @@ fn closest_2d_origin_on_polygon(poly: &[[f64; 3]]) -> (f64, [f64; 3]) {
 
 /// Computes the exact closest point on `tri` to `point` in `f64` (Ericson Voronoi regions).
 fn closest_point_on_triangle(point: [f64; 3], tri: &TriRef) -> [f64; 3] {
-    let ab = sub(tri.b, tri.a);
-    let ac = sub(tri.c, tri.a);
-    let normal = cross(ab, ac);
-    if dot(normal, normal) == 0.0 {
-        let candidates = [
-            closest_on_segment(point, tri.a, tri.b),
-            closest_on_segment(point, tri.b, tri.c),
-            closest_on_segment(point, tri.c, tri.a),
-        ];
-        return candidates
-            .into_iter()
-            .min_by(|l, r| {
-                let dl = dot(sub(*l, point), sub(*l, point));
-                let dr = dot(sub(*r, point), sub(*r, point));
-                dl.total_cmp(&dr)
-            })
-            .unwrap_or(tri.a);
-    }
-
-    let ap = sub(point, tri.a);
-    let d1 = dot(ab, ap);
-    let d2 = dot(ac, ap);
-    if d1 <= 0.0 && d2 <= 0.0 {
-        return tri.a;
-    }
-
-    let bp = sub(point, tri.b);
-    let d3 = dot(ab, bp);
-    let d4 = dot(ac, bp);
-    if d3 >= 0.0 && d4 <= d3 {
-        return tri.b;
-    }
-
-    let vc = d1 * d4 - d3 * d2;
-    if vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0 {
-        let denom = d1 - d3;
-        if denom != 0.0 {
-            let v = d1 / denom;
-            return add_scaled(tri.a, ab, v);
-        }
-    }
-
-    let cp = sub(point, tri.c);
-    let d5 = dot(ab, cp);
-    let d6 = dot(ac, cp);
-    if d6 >= 0.0 && d5 <= d6 {
-        return tri.c;
-    }
-
-    let vb = d5 * d2 - d1 * d6;
-    if vb <= 0.0 && d2 >= 0.0 && d6 <= 0.0 {
-        let denom = d2 - d6;
-        if denom != 0.0 {
-            let w = d2 / denom;
-            return add_scaled(tri.a, ac, w);
-        }
-    }
-
-    let va = d3 * d6 - d5 * d4;
-    if va <= 0.0 && (d4 - d3) >= 0.0 && (d5 - d6) >= 0.0 {
-        let denom = (d4 - d3) + (d5 - d6);
-        if denom != 0.0 {
-            let w = (d4 - d3) / denom;
-            return add_scaled(tri.b, sub(tri.c, tri.b), w);
-        }
-    }
-
-    let denom = va + vb + vc;
-    if denom == 0.0 {
-        // Fallback to nearest edge if degenerate.
-        let _ = segment_point_distance_sq(point, tri.a, tri.b);
-        return tri.a;
-    }
-    let v = vb / denom;
-    let w = vc / denom;
-    [
-        tri.a[0] + ab[0] * v + ac[0] * w,
-        tri.a[1] + ab[1] * v + ac[1] * w,
-        tri.a[2] + ab[2] * v + ac[2] * w,
-    ]
-}
-
-fn closest_on_segment(point: [f64; 3], start: [f64; 3], end: [f64; 3]) -> [f64; 3] {
-    let dir = sub(end, start);
-    let len_sq = dot(dir, dir);
-    if len_sq == 0.0 {
-        return start;
-    }
-    let t = (dot(sub(point, start), dir) / len_sq).clamp(0.0, 1.0);
-    add_scaled(start, dir, t)
-}
-
-fn add_scaled(base: [f64; 3], dir: [f64; 3], t: f64) -> [f64; 3] {
-    [base[0] + dir[0] * t, base[1] + dir[1] * t, base[2] + dir[2] * t]
+    closest_point_on_triangle_3d(point, tri.a, tri.b, tri.c)
 }
 
 fn normalize(v: [f64; 3]) -> Option<[f64; 3]> {

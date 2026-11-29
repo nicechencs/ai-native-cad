@@ -7,6 +7,9 @@ import { CadIcon } from "../../ui/icons/CadIcons.tsx";
 
 export interface ViewportChangePreviewBarProps {
   readonly busy?: boolean;
+  readonly showingCandidatePreview?: boolean;
+  readonly canPreviewCandidate?: boolean;
+  readonly onTogglePreviewDisplayMode?: () => void;
   readonly onCommit: () => void | Promise<void>;
   readonly onDiscard: () => void | Promise<void>;
 }
@@ -18,6 +21,9 @@ export interface ViewportChangePreviewBarProps {
  */
 export function ViewportChangePreviewBar({
   busy = false,
+  showingCandidatePreview = false,
+  canPreviewCandidate = false,
+  onTogglePreviewDisplayMode,
   onCommit,
   onDiscard,
 }: ViewportChangePreviewBarProps) {
@@ -35,6 +41,11 @@ export function ViewportChangePreviewBar({
           <CadIcon name="sparkles" size={14} />
           <strong>AI 候选分支预览</strong>
           <span className="mini-badge">{view.previewBranch}</span>
+          {showingCandidatePreview ? (
+            <span className="mini-badge is-ok">3D 实时预览</span>
+          ) : canPreviewCandidate ? (
+            <span className="mini-badge">正在对比原模型</span>
+          ) : null}
         </span>
         <span className="vpb-summary" title={view.planSummary}>{view.planSummary}</span>
         <div className="vpb-gates" aria-label="L0-L4 预览门禁">
@@ -51,6 +62,16 @@ export function ViewportChangePreviewBar({
         <span className="vpb-volume tabular-nums">ΔV {view.volumeLabel}</span>
 
         <div className="vpb-actions">
+          {canPreviewCandidate && onTogglePreviewDisplayMode && (
+            <button
+              type="button"
+              className="fd-btn"
+              onClick={onTogglePreviewDisplayMode}
+            >
+              <CadIcon name="eye" size={12} />
+              <span>{showingCandidatePreview ? "对比原模型" : "查看 AI 3D 预览"}</span>
+            </button>
+          )}
           <button
             type="button"
             className="fd-btn"

@@ -6,9 +6,10 @@
 //! `SetOutputs`.
 
 use cad_ir::{
-    CanonicalGraph, ComponentSourceSpec, DesignAssertionKind, DimInput, DirectFaceEditOp,
-    FeatureSpec, HoleDepthSpec, HoleProfileSpec, IntInput, IrNode, IrValue, MateKindSpec, NodeId,
-    NodeState, SketchConstraint2D, SketchPlaneSpec,
+    CanonicalGraph, ComponentSourceSpec, Curve3DDef, DatumFrameDef, DatumPlaneDef,
+    DesignAssertionKind, DimInput, DirectFaceEditOp, FeatureSpec, HoleDepthSpec, HoleProfileSpec,
+    IntInput, IrNode, IrValue, MateKindSpec, NodeId, NodeState, Point3Input, SketchConstraint2D,
+    SketchPlaneSpec, SweepPathSpec, TransformSpec,
 };
 
 /// Reserved node that stores [`crate::DesignContract`] as a custom design assertion.
@@ -73,6 +74,11 @@ pub(crate) fn publish_outputs(graph: &CanonicalGraph, outline: &[NodeId]) -> Vec
 
 pub(crate) fn feature_label(spec: &FeatureSpec) -> &'static str {
     match spec {
+        FeatureSpec::DatumPoint { .. } => "datum_point",
+        FeatureSpec::DatumFrame { .. } => "datum_frame",
+        FeatureSpec::DatumPlane { .. } => "datum_plane",
+        FeatureSpec::Curve3D { .. } => "curve_3d",
+        FeatureSpec::Transform { .. } => "transform",
         FeatureSpec::PrimitiveBox { .. } => "primitive_box",
         FeatureSpec::PrimitiveCylinder { .. } => "primitive_cylinder",
         FeatureSpec::Sketch2D(_) => "sketch_2d",
@@ -96,6 +102,9 @@ pub(crate) fn feature_label(spec: &FeatureSpec) -> &'static str {
         FeatureSpec::MateConstraint { .. } => "mate_constraint",
         FeatureSpec::TagTopology { .. } => "tag_topology",
         FeatureSpec::DesignAssertion { .. } => "design_assertion",
+        FeatureSpec::SheetMetalBaseFlange { .. } => "sheet_metal_base_flange",
+        FeatureSpec::SheetMetalEdgeFlange { .. } => "sheet_metal_edge_flange",
+        FeatureSpec::SheetMetalCurl { .. } => "sheet_metal_curl",
     }
 }
 
@@ -111,6 +120,22 @@ fn push_unique(refs: &mut Vec<NodeId>, id: &NodeId) {
 
 fn push_dim(refs: &mut Vec<NodeId>, dim: &DimInput) {
     if let DimInput::NodeOutput { node_id, .. } = dim {
+        push_unique(refs, node_id);
+    }
+}
+
+fn push_plane_frame(refs: &mut Vec<NodeId>, plane: &SketchPlaneSpec) {
+    match plane {
+        SketchPlaneSpec::FrameRef { frame, .. } => push_unique(refs, frame),
+        SketchPlaneSpec::PlaneRef { plane, .. } => push_unique(refs, plane),
+        SketchPlaneSpec::Datum { .. }
+        | SketchPlaneSpec::FaceRef { .. }
+        | SketchPlaneSpec::Custom { .. } => {}
+    }
+}
+
+fn push_point3(refs: &mut Vec<NodeId>, point: &Point3Input) {
+    if let Point3Input::DatumPoint { node_id } = point {
         push_unique(refs, node_id);
     }
 }
@@ -158,6 +183,92 @@ fn push_mate(refs: &mut Vec<NodeId>, mate: &MateKindSpec) {
 pub(crate) fn spec_node_refs(spec: &FeatureSpec) -> Vec<NodeId> {
     let mut refs = Vec::new();
     match spec {
+        FeatureSpec::DatumPoint { parent_frame, .. } => {
+            if let Some(frame) = parent_frame {
+                push_unique(&mut refs, frame);
+            }
+        }
+        FeatureSpec::DatumFrame {
+            definition,
+            parent_frame,
+        } => {
+            if let Some(frame) = parent_frame {
+                push_unique(&mut refs, frame);
+            }
+            match definition {
+                DatumFrameDef::ThreePointRefs {
+                    origin,
+                    x_point,
+                    xy_point,
+                } => {
+                    push_point3(&mut refs, origin);
+                    push_point3(&mut refs, x_point);
+                    push_point3(&mut refs, xy_point);
+                }
+                DatumFrameDef::OnCurve { curve, .. } => {
+                    push_unique(&mut refs, curve);
+                }
+                DatumFrameDef::OriginNormalX { .. }
+                | DatumFrameDef::OriginXY { .. }
+                | DatumFrameDef::ThreePoints { .. }
+                | DatumFrameDef::Pose { .. }
+                | DatumFrameDef::FromMatrix { .. } => {}
+            }
+        }
+        FeatureSpec::DatumPlane { definition } => match definition {
+            DatumPlaneDef::FromFrame { frame, .. } => {
+                push_unique(&mut refs, frame);
+            }
+            DatumPlaneDef::OffsetDatum { .. } => {}
+            DatumPlaneDef::ThroughThreePoints {
+                origin,
+                x_point,
+                xy_point,
+            } => {
+                push_point3(&mut refs, origin);
+                push_point3(&mut refs, x_point);
+                push_point3(&mut refs, xy_point);
+            }
+            DatumPlaneDef::NormalToCurve { curve, .. } => {
+                push_unique(&mut refs, curve);
+            }
+        },
+        FeatureSpec::Curve3D {
+            definition,
+            parent_frame,
+        } => {
+            if let Some(frame) = parent_frame {
+                push_unique(&mut refs, frame);
+            }
+            match definition {
+                Curve3DDef::SplineInterpolate { points, .. }
+                | Curve3DDef::Polyline { points, .. } => {
+                    for point in points {
+                        push_point3(&mut refs, point);
+                    }
+                }
+                Curve3DDef::Helix { radius, pitch, .. } => {
+                    push_dim(&mut refs, radius);
+                    push_dim(&mut refs, pitch);
+                }
+            }
+        }
+        FeatureSpec::Transform { solid, transform, .. } => {
+            push_unique(&mut refs, solid);
+            match transform {
+                TransformSpec::FrameToFrame {
+                    from_frame,
+                    to_frame,
+                } => {
+                    if let Some(frame) = from_frame {
+                        push_unique(&mut refs, frame);
+                    }
+                    push_unique(&mut refs, to_frame);
+                }
+                TransformSpec::RotateAxis { angle, .. } => push_dim(&mut refs, angle),
+                TransformSpec::TranslateRotate { .. } | TransformSpec::Matrix { .. } => {}
+            }
+        }
         FeatureSpec::PrimitiveBox {
             width,
             depth,
@@ -172,7 +283,7 @@ pub(crate) fn spec_node_refs(spec: &FeatureSpec) -> Vec<NodeId> {
             push_dim(&mut refs, radius);
             push_dim(&mut refs, height);
         }
-        FeatureSpec::Sketch2D(_) => {}
+        FeatureSpec::Sketch2D(sketch) => push_plane_frame(&mut refs, &sketch.plane),
         FeatureSpec::Extrude {
             sketch,
             distance,
@@ -189,6 +300,8 @@ pub(crate) fn spec_node_refs(spec: &FeatureSpec) -> Vec<NodeId> {
             sketch,
             angle,
             target,
+            axis_frame,
+            axis_point,
             ..
         } => {
             push_unique(&mut refs, sketch);
@@ -196,11 +309,28 @@ pub(crate) fn spec_node_refs(spec: &FeatureSpec) -> Vec<NodeId> {
             if let Some(target) = target {
                 push_unique(&mut refs, target);
             }
+            if let Some(frame) = axis_frame {
+                push_unique(&mut refs, frame);
+            }
+            if let Some(point) = axis_point {
+                push_unique(&mut refs, point);
+            }
         }
-        FeatureSpec::Sweep { profile, path, .. } => {
+        FeatureSpec::Sweep {
+            profile,
+            path,
+            twist_angle,
+            ..
+        } => {
             push_unique(&mut refs, profile);
-            if let cad_ir::SweepPathSpec::Sketch { node_id } = path {
-                push_unique(&mut refs, node_id);
+            match path {
+                SweepPathSpec::Sketch { node_id } | SweepPathSpec::Curve3D { node_id } => {
+                    push_unique(&mut refs, node_id);
+                }
+                SweepPathSpec::Polyline { .. } => {}
+            }
+            if let Some(twist_angle) = twist_angle {
+                push_dim(&mut refs, twist_angle);
             }
         }
         FeatureSpec::Loft {
@@ -260,8 +390,14 @@ pub(crate) fn spec_node_refs(spec: &FeatureSpec) -> Vec<NodeId> {
             push_unique(&mut refs, solid);
             push_dim(&mut refs, thickness);
         }
-        FeatureSpec::Draft { solid, angle, .. } => {
+        FeatureSpec::Draft {
+            solid,
+            neutral_plane,
+            angle,
+            ..
+        } => {
             push_unique(&mut refs, solid);
+            push_plane_frame(&mut refs, neutral_plane);
             push_dim(&mut refs, angle);
         }
         FeatureSpec::LinearPattern {
@@ -269,6 +405,7 @@ pub(crate) fn spec_node_refs(spec: &FeatureSpec) -> Vec<NodeId> {
             count,
             spacing,
             second_direction,
+            frame,
             ..
         } => {
             push_unique(&mut refs, solid);
@@ -278,18 +415,40 @@ pub(crate) fn spec_node_refs(spec: &FeatureSpec) -> Vec<NodeId> {
                 push_int(&mut refs, &axis.count);
                 push_dim(&mut refs, &axis.spacing);
             }
+            if let Some(frame) = frame {
+                push_unique(&mut refs, frame);
+            }
         }
         FeatureSpec::PolarPattern {
             solid,
             count,
             total_angle,
+            radius,
+            start_angle,
+            frame,
+            axis_point,
             ..
         } => {
             push_unique(&mut refs, solid);
             push_int(&mut refs, count);
             push_dim(&mut refs, total_angle);
+            if let Some(radius) = radius {
+                push_dim(&mut refs, radius);
+            }
+            if let Some(start_angle) = start_angle {
+                push_dim(&mut refs, start_angle);
+            }
+            if let Some(frame) = frame {
+                push_unique(&mut refs, frame);
+            }
+            if let Some(axis_point) = axis_point {
+                push_unique(&mut refs, axis_point);
+            }
         }
-        FeatureSpec::Mirror { solid, .. } => push_unique(&mut refs, solid),
+        FeatureSpec::Mirror { solid, plane, .. } => {
+            push_unique(&mut refs, solid);
+            push_plane_frame(&mut refs, plane);
+        }
         FeatureSpec::Boolean { target, tools, .. } => {
             push_unique(&mut refs, target);
             for tool in tools {
@@ -329,6 +488,52 @@ pub(crate) fn spec_node_refs(spec: &FeatureSpec) -> Vec<NodeId> {
                     push_unique(&mut refs, condition);
                 }
                 _ => {}
+            }
+        }
+        FeatureSpec::SheetMetalBaseFlange {
+            sketch,
+            thickness,
+            default_bend_radius,
+            ..
+        } => {
+            push_unique(&mut refs, sketch);
+            push_dim(&mut refs, thickness);
+            push_dim(&mut refs, default_bend_radius);
+        }
+        FeatureSpec::SheetMetalEdgeFlange {
+            solid,
+            angle,
+            flange_length,
+            inner_radius,
+            start_offset,
+            end_offset,
+            ..
+        } => {
+            push_unique(&mut refs, solid);
+            push_dim(&mut refs, angle);
+            push_dim(&mut refs, flange_length);
+            if let Some(radius) = inner_radius {
+                push_dim(&mut refs, radius);
+            }
+            if let Some(start_offset) = start_offset {
+                push_dim(&mut refs, start_offset);
+            }
+            if let Some(end_offset) = end_offset {
+                push_dim(&mut refs, end_offset);
+            }
+        }
+        FeatureSpec::SheetMetalCurl {
+            solid,
+            inner_radius,
+            sweep_angle,
+            lead_in,
+            ..
+        } => {
+            push_unique(&mut refs, solid);
+            push_dim(&mut refs, inner_radius);
+            push_dim(&mut refs, sweep_angle);
+            if let Some(lead_in) = lead_in {
+                push_dim(&mut refs, lead_in);
             }
         }
     }
@@ -392,6 +597,12 @@ pub(crate) fn spec_topo_refs(spec: &FeatureSpec) -> Vec<String> {
             for target in targets {
                 push_topo(&mut out, target);
             }
+        }
+        FeatureSpec::SheetMetalEdgeFlange {
+            edge_ref: Some(edge),
+            ..
+        } => {
+            push_topo(&mut out, edge);
         }
         _ => {}
     }
@@ -495,9 +706,11 @@ pub(crate) fn constraint_name(constraint: &SketchConstraint2D) -> Option<&str> {
     let name = match constraint {
         SketchConstraint2D::Coincident { name, .. }
         | SketchConstraint2D::PointOnLine { name, .. }
+        | SketchConstraint2D::PointOnCircle { name, .. }
         | SketchConstraint2D::Horizontal { name, .. }
         | SketchConstraint2D::Vertical { name, .. }
         | SketchConstraint2D::Parallel { name, .. }
+        | SketchConstraint2D::Collinear { name, .. }
         | SketchConstraint2D::Perpendicular { name, .. }
         | SketchConstraint2D::Tangent { name, .. }
         | SketchConstraint2D::Concentric { name, .. }

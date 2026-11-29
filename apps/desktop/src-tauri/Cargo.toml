@@ -3,16 +3,18 @@ name = "ai-native-cad-desktop"
 version = "0.1.0"
 edition = "2024"
 description = "Tauri v2 desktop host shell for AI-Native CAD Studio Workbench"
-license = "Apache-2.0"
+license = "LGPL-2.1-or-later"
 
 # Isolate this Tauri desktop crate from the repository root Cargo workspace
 # to avoid workspace membership conflicts during `cargo test --workspace`.
 [workspace]
 
 [features]
-default = []
+default = ["wgpu-compute", "telemetry"]
 custom-protocol = ["tauri/custom-protocol"]
 occt-ffi = ["cad-kernel-occt/occt-ffi", "cad-evaluator/occt-ffi", "cad-runtime/occt-ffi"]
+wgpu-compute = ["cad-runtime/wgpu-compute", "cad-gpu-compute/wgpu-compute"]
+telemetry = ["cad-telemetry/telemetry"]
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
@@ -21,13 +23,16 @@ tauri-build = { version = "2", features = [] }
 cad-cadpack = { path = "../../../crates/cad-cadpack" }
 cad-container = { path = "../../../crates/cad-container" }
 cad-evaluator = { path = "../../../crates/cad-evaluator" }
+cad-gpu-compute = { path = "../../../crates/cad-gpu-compute" }
 cad-hir = { path = "../../../crates/cad-hir" }
 cad-ir = { path = "../../../crates/cad-ir" }
 cad-kcl-bridge = { path = "../../../crates/cad-kcl-bridge" }
 cad-kernel-occt = { path = "../../../crates/cad-kernel-occt" }
+cad-lsp = { path = "../../../crates/cad-lsp" }
 cad-mcp = { path = "../../../crates/cad-mcp" }
 cad-render = { path = "../../../crates/cad-render" }
 cad-runtime = { path = "../../../crates/cad-runtime" }
+cad-telemetry = { path = "../../../crates/cad-telemetry", default-features = false }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tauri = { version = "2", features = [] }
@@ -37,4 +42,15 @@ cad-observe = { path = "../../../crates/cad-observe", features = ["sink"] }
 tauri-plugin-updater = "2"
 
 [dev-dependencies]
+cad-syntax = { path = "../../../crates/cad-syntax" }
 serde_json = "1"
+tauri = { version = "2", features = ["test"] }
+zip = { version = "4.6", default-features = false, features = ["deflate-flate2-zlib-rs"] }
+
+# Same dev-profile cap as the workspace root. This package is a separate
+# workspace, so it does not inherit the root Cargo.toml profiles.
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false

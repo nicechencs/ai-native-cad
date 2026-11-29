@@ -1,10 +1,13 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
-import { INITIAL_DEMO_KCL, MATERIAL_PRESETS } from "../data/demoWorkbenchState.ts";
-import { parameterFromDimension } from "../core/session/engineeringSession.ts";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { INITIAL_DEMO_KCL, MATERIAL_PRESETS, NEW_ASSEMBLY_KCL, NEW_PART_KCL } from "../data/demoWorkbenchState.ts";
+import { parameterFromDimension, type WorkbenchSessionCommand } from "../core/session/engineeringSession.ts";
+import { workbenchCommandsToCadApi } from "../core/session/cadApiAdapter.ts";
 import { materialIdInSource, sourceWithMaterial } from "../sync/materialAnnotation.ts";
-import type { WorkbenchBackend } from "../sync/workbenchBackend.ts";
-import type { DatumPlane } from "../types/apiCommands.ts";
-import type { AiGenerateMode } from "../types/scene.ts";
+import type { WorkbenchBackend, WorkbenchModel } from "../sync/workbenchBackend.ts";
+import type { CadApiSemanticCommand, DatumPlane } from "../types/apiCommands.ts";
+import type { CanonicalGraph } from "../types/graphIr.ts";
+import type { AiGenerateMode, FaceMesh, SceneMeshPayload, Vec3 } from "../types/scene.ts";
+import { applyQuickSketchConstraint, nextSketchEntityId, type SketchTool } from "../features/sketch/sketchCanvasModel.ts";
 import {
   clearNotificationLogs,
   countUnreadNotifications,
@@ -18,22 +21,38 @@ import {
   applyPresetToPrefs,
   clampLeftWidth,
   clampRightWidth,
+  DEFAULT_LAYOUT_PREFS,
   enforceResponsiveDockBudget,
   loadLayoutPrefs,
   saveLayoutPrefs,
+  toggleInspectorLeftSide,
+  toggleSwapDocks,
+  type InspectorDockSide,
   type LayoutPreset,
 } from "../core/layout/layoutStore.ts";
 import {
+  applyFontPrefsToDocument,
+  DEFAULT_FONT_PREFS,
+  type FontPrefs,
+} from "../core/layout/fontPrefs.ts";
+import {
+  DEFAULT_WORKBENCH_UI_PREFS,
   loadWorkbenchUiPrefs,
   updateWorkbenchUiPrefs,
   type PersistedLeftTab,
   type PersistedRightTab,
+  type WorkbenchControlPrefs,
 } from "../core/layout/workbenchPrefsStore.ts";
+import {
+  experimentalTracksEnabled,
+  setExperimentalTracksEnabled,
+} from "../core/session/experimentalTracks.ts";
 import {
   buildFeatureCueText,
   buildFeatureExecutionPlan,
   createFeatureDashboardDraft,
   FEATURE_DASHBOARD_META,
+  syncFeatureDashboardGraph,
   type FeatureDashboardDraft,
   type FeatureDashboardKind,
 } from "../core/modeling/featureDashboardModel.ts";
@@ -43,27 +62,112 @@ import { SessionChangePreviewCard } from "../features/ai-assistant/ChangePreview
 import { ViewportChangePreviewBar } from "../features/ai-assistant/ViewportChangePreviewBar.tsx";
 import { InlinePointPromptPopover } from "../features/ai-assistant/InlinePointPromptPopover.tsx";
 import { AiAssistantPanel } from "../features/ai-assistant/AiAssistantPanel.tsx";
+import { buildLlmConfigFromProfile, resolveActiveAiStatus } from "../features/ai-assistant/aiConfigStore.ts";
 import { FeatureDashboard } from "../features/modeling/FeatureDashboard.tsx";
+import { ExportDeliverablesModal } from "../features/export/ExportDeliverablesModal.tsx";
+import { AssetImportModal, buildOpenShellPreviewSource } from "../features/asset-import/AssetImportModal.tsx";
+import { ProfileImportModal } from "../features/profile-import/ProfileImportModal.tsx";
+import { ValidationVerifyProvider } from "../features/validation/ValidationPanel.tsx";
 import { useDesktopUpdater } from "../hooks/useDesktopUpdater.ts";
 import { useEngineeringSession } from "../hooks/useEngineeringSession.ts";
 import { useWorkbenchCommands } from "../hooks/useWorkbenchCommands.ts";
 import { useWorkbenchDocument } from "../hooks/useWorkbenchDocument.ts";
 import { useWorkbenchViewport } from "../hooks/useWorkbenchViewport.ts";
+import { canApplyQuickFeature, clearRefsOnSourceRevision, isKclDressupDashboardKind } from "../hooks/quickFeatureApplyPolicy.ts";
+import { BROWSER_STEP_MODELING_BLOCKED_MESSAGE } from "../preview/stepPreview.ts";
 import { sourceUndoAction } from "../hooks/workbenchSource.ts";
+import { createCancellableArtifactExport, EXPORT_CANCELLED_MESSAGE } from "../utils/studioHelpers.ts";
+import { makePlanePick } from "../utils/viewportMeasurement.ts";
 import { RibbonBar } from "../ui/chrome/RibbonBar.tsx";
 import { FileBackstage } from "../ui/chrome/FileBackstage.tsx";
+import type { BackstageSection } from "../ui/chrome/FileBackstage.tsx";
+import { SettingsModal, type LiveAttachControl, type SettingsTabId } from "../ui/chrome/SettingsModal.tsx";
+import { QuickStartModal } from "../ui/chrome/QuickStartModal.tsx";
 import { TopBorderBar } from "../ui/chrome/TopBorderBar.tsx";
 import { CommandPalette } from "../ui/chrome/CommandPalette.tsx";
 import { CommandStatusBar } from "../ui/chrome/CommandStatusBar.tsx";
 import { NotificationDrawer, ToastStack } from "../ui/chrome/NotificationCenter.tsx";
 import { ConfirmDialog, ContextMenu, ShortcutsModal } from "../ui/chrome/StudioOverlays.tsx";
-import { ActivityBar, DockPanel, type DockTabItem } from "../ui/chrome/DockPanel.tsx";
+import { DockPanel, ActivityBar, type DockTabItem } from "../ui/chrome/DockPanel.tsx";
+import { CadIcon } from "../ui/icons/CadIcons.tsx";
 import { ViewportHudOverlay } from "../features/viewport/ViewportHudOverlay.tsx";
+import {
+  evaluateRenderBackendTelemetry,
+  type ViewportRenderBackendStatus,
+} from "../features/viewport/cms2ViewportAdapter.ts";
+import { createTelemetryCollector } from "../core/observe/telemetryCollector.ts";
+import { setSharedUiErrorDiagnosticListener } from "../core/observe/uiErrorReporter.ts";
 import { CenterViewport } from "./CenterViewport.tsx";
-import { LeftPanel, useFeatureTreeMount } from "./LeftPanel.tsx";
+import { LeftPanel, useAssemblyTreeMount, useFeatureTreeMount } from "./LeftPanel.tsx";
 import { RightPanel } from "./RightPanel.tsx";
 import { TraceIdChip } from "./TraceIdChip.tsx";
 import { WorkbenchTabPanel } from "./WorkbenchTabs.tsx";
+
+function dashboardFaceDefaults(
+  draft: FeatureDashboardDraft,
+  face: FaceMesh | undefined,
+  graph: CanonicalGraph | null | undefined,
+  units: SceneMeshPayload["units"],
+  allowHolePlacement: boolean,
+): FeatureDashboardDraft {
+  if (!face) return draft;
+  const solid = face.component_id ? graph?.nodes[face.component_id] : undefined;
+  if (draft.kind === "sketch" && solid?.output_type === "solid") {
+    return { ...draft, targetSolidNodeId: solid.id };
+  }
+  if (draft.kind !== "hole" || !allowHolePlacement || face.surface_type !== "plane") return draft;
+  const center: [number, number, number] = [0, 0, 0];
+  const count = face.vertices.length / 3;
+  if (count < 3) return draft;
+  for (let i = 0; i < face.vertices.length; i += 3) {
+    for (const axis of [0, 1, 2] as const) center[axis] += face.vertices[i + axis] / count;
+  }
+  const plane = makePlanePick(face, center, units);
+  if (!plane) return draft;
+  const [nx, ny, nz] = plane.normal;
+  // Orient the triangle normal to agree with stored outward face normals when available.
+  let orientation = 0;
+  for (let i = 0; i + 2 < face.normals.length; i += 3) {
+    orientation += nx * face.normals[i] + ny * face.normals[i + 1] + nz * face.normals[i + 2];
+  }
+  const inward = orientation < 0 ? 1 : -1;
+  const scale = units === "m" ? 1000 : units === "in" ? 25.4 : 1;
+  const holeOriginMm: Vec3 = [plane.point[0] * scale, plane.point[1] * scale, plane.point[2] * scale];
+  const holeAxis: Vec3 = [nx * inward, ny * inward, nz * inward];
+  return { ...draft, holeOriginMm, holeAxis };
+}
+
+const GENERIC_GRAPH_PART_NAME_RE = /^(?:row|graph)_\d+$/i;
+function parseContractPartNameFromKcl(kclSource: string): string | null {
+  const match = /@meta\([^\n]*\bcontract_json\s*=\s*"((?:\\.|[^"\\])*)"/.exec(kclSource);
+  if (!match?.[1]) return null;
+  try {
+    const unescaped = JSON.parse(`"${match[1]}"`) as string;
+    const parsed = JSON.parse(unescaped) as { readonly part_name?: unknown };
+    if (typeof parsed.part_name === "string" && parsed.part_name.trim().length > 0) {
+      return parsed.part_name.trim();
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
+export function resolveSemanticPartName(
+  scenePartName: string,
+  contractPartName: string | undefined,
+  kclSource: string,
+): string {
+  const trimmed = scenePartName.trim();
+  if (trimmed && !GENERIC_GRAPH_PART_NAME_RE.test(trimmed)) {
+    return trimmed;
+  }
+  const fromContract = contractPartName?.trim();
+  if (fromContract) return fromContract;
+  const fromMeta = parseContractPartNameFromKcl(kclSource);
+  if (fromMeta) return fromMeta;
+  return scenePartName;
+}
 
 export function WorkbenchLayout({
   backend,
@@ -79,15 +183,53 @@ export function WorkbenchLayout({
     selectedNodeIds,
     selectedTopoRefs,
     preview: changePreview,
+    featureRollback,
+    getStore,
     applySemanticCommands,
+    registerExportCanceller,
   } = useEngineeringSession();
   const featureTree = useFeatureTreeMount();
+  const assemblyPreview = useAssemblyTreeMount()?.assemblyPreview;
   const [initialUiPrefs] = useState(loadWorkbenchUiPrefs);
   const [layoutPrefs, setLayoutPrefs] = useState(loadLayoutPrefs);
   const [leftTab, setLeftTab] = useState<PersistedLeftTab>(initialUiPrefs.leftTab);
   const [rightTab, setRightTab] = useState<PersistedRightTab>(initialUiPrefs.rightTab);
   const [fileBackstageOpen, setFileBackstageOpen] = useState(false);
+  const [fileBackstageSection, setFileBackstageSection] = useState<BackstageSection>("document");
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [settingsTab, setSettingsTab] = useState<SettingsTabId>("appearance");
+  const [quickStartOpen, setQuickStartOpen] = useState(false);
+  const [ribbonExpanded, setRibbonExpanded] = useState(initialUiPrefs.ribbonExpanded);
+  const [experimentalEnabled, setExperimentalEnabled] = useState(() => experimentalTracksEnabled());
+  const [attachedProject, setAttachedProject] = useState<string | null>(null);
+  const [attachBusy, setAttachBusy] = useState(false);
+  const [attachError, setAttachError] = useState<string | null>(null);
+  const [fontPrefs, setFontPrefs] = useState<FontPrefs>(() => ({
+    uiFontPreset: initialUiPrefs.uiFontPreset,
+    customUiFont: initialUiPrefs.customUiFont,
+    monoFontPreset: initialUiPrefs.monoFontPreset,
+    customMonoFont: initialUiPrefs.customMonoFont,
+    fontScale: initialUiPrefs.fontScale,
+  }));
+  const [controlPrefs, setControlPrefs] = useState<WorkbenchControlPrefs>(() => ({
+    shortcutOverrides: initialUiPrefs.shortcutOverrides ?? DEFAULT_WORKBENCH_UI_PREFS.shortcutOverrides,
+    radialMenuOverrides: initialUiPrefs.radialMenuOverrides ?? DEFAULT_WORKBENCH_UI_PREFS.radialMenuOverrides,
+  }));
   const [inlineAiOpen, setInlineAiOpen] = useState(false);
+  const [profileImportOpen, setProfileImportOpen] = useState(false);
+  const [assetImportOpen, setAssetImportOpen] = useState(false);
+  const [exportModalOpen, setExportModalOpen] = useState(false);
+  const [verifying, setVerifying] = useState(false);
+  const verificationInFlight = useRef(false);
+  const [compileAttempt, setCompileAttempt] = useState(0);
+  const regeneration = useRef<{
+    backend: WorkbenchBackend;
+    revision: number;
+    nextSeq: number;
+    fileName: string;
+    attempt: number;
+  } | null>(null);
+  const [explicitDocumentKind, setExplicitDocumentKind] = useState<"part" | "assembly" | null>(null);
   const [activeDashboard, setActiveDashboard] = useState<FeatureDashboardDraft | null>(null);
 
   useEffect(() => {
@@ -97,10 +239,88 @@ export function WorkbenchLayout({
     }
   }, [layoutPrefs]);
 
+  useEffect(() => {
+    applyFontPrefsToDocument(fontPrefs);
+    updateWorkbenchUiPrefs(fontPrefs);
+  }, [fontPrefs]);
+
+  useEffect(() => {
+    updateWorkbenchUiPrefs(controlPrefs);
+  }, [controlPrefs]);
+
+  const handleChangeControlPrefs = useCallback((patch: Partial<WorkbenchControlPrefs>) => {
+    setControlPrefs((prev) => ({ ...prev, ...patch }));
+  }, []);
+
+  const handleChangeFontPrefs = useCallback((patch: Partial<FontPrefs>) => {
+    setFontPrefs((prev) => ({ ...prev, ...patch }));
+  }, []);
+
+  const handleResetFontPrefs = useCallback(() => {
+    setFontPrefs(DEFAULT_FONT_PREFS);
+  }, []);
+
+  const openFileBackstageAt = useCallback((section: BackstageSection) => {
+    setFileBackstageSection(section);
+    setFileBackstageOpen(true);
+  }, []);
+
+  const openSettingsAt = useCallback((tab: SettingsTabId = "appearance") => {
+    setFileBackstageOpen(false);
+    setSettingsTab(tab);
+    setSettingsOpen(true);
+  }, []);
+
+  const handleOpenAiSettings = useCallback(() => {
+    setFileBackstageOpen(false);
+    setSettingsOpen(false);
+    window.dispatchEvent(new Event("aicad:open-ai-settings"));
+  }, []);
+
+  const handleChangeRibbonExpanded = useCallback((next: boolean) => {
+    setRibbonExpanded(next);
+    updateWorkbenchUiPrefs({ ribbonExpanded: next });
+  }, []);
+
+  const handleToggleRibbonExpanded = useCallback(() => {
+    setRibbonExpanded((prev) => {
+      const next = !prev;
+      updateWorkbenchUiPrefs({ ribbonExpanded: next });
+      return next;
+    });
+  }, []);
+
+  const handleChangeInspectorDockSide = useCallback((side: InspectorDockSide) => {
+    setLayoutPrefs((prev) => {
+      if (side === "left") {
+        return {
+          ...prev,
+          inspectorDockSide: "left",
+          leftOpen: prev.rightOpen ? false : prev.leftOpen,
+        };
+      }
+      return {
+        ...prev,
+        inspectorDockSide: side,
+      };
+    });
+  }, []);
+
+  const toggleFileMenu = useCallback(() => {
+    setFileBackstageOpen((open) => (open && fileBackstageSection === "document" ? false : true));
+    setFileBackstageSection("document");
+  }, [fileBackstageSection]);
+
   const openLeftDock = useCallback((tab: PersistedLeftTab) => {
     setLeftTab(tab);
     setLayoutPrefs((prev) => {
-      const opened = prev.leftOpen ? prev : { ...prev, leftOpen: true };
+      const opened = prev.leftOpen
+        ? (prev.inspectorDockSide === "left" ? { ...prev, rightOpen: false } : prev)
+        : {
+            ...prev,
+            leftOpen: true,
+            ...(prev.inspectorDockSide === "left" ? { rightOpen: false } : {}),
+          };
       const vw = typeof window !== "undefined" ? window.innerWidth : 1440;
       return enforceResponsiveDockBudget(opened, vw, "left");
     });
@@ -109,7 +329,13 @@ export function WorkbenchLayout({
   const openRightDock = useCallback((tab: PersistedRightTab) => {
     setRightTab(tab);
     setLayoutPrefs((prev) => {
-      const opened = prev.rightOpen ? prev : { ...prev, rightOpen: true };
+      const opened = prev.rightOpen
+        ? (prev.inspectorDockSide === "left" ? { ...prev, leftOpen: false } : prev)
+        : {
+            ...prev,
+            rightOpen: true,
+            ...(prev.inspectorDockSide === "left" ? { leftOpen: false } : {}),
+          };
       const vw = typeof window !== "undefined" ? window.innerWidth : 1440;
       return enforceResponsiveDockBudget(opened, vw, "right");
     });
@@ -157,19 +383,240 @@ export function WorkbenchLayout({
     });
   }, [leftTab, rightTab, viewportTab, showKeepInBox, sectionCut, quickParamInput, selectedMaterial.id, aiGenMode, navigationPreset, selectionIntent]);
 
-  const documentState = useWorkbenchDocument(backend, notify, viewport, openLeftDock, activeProjectPath);
+  const handleDocumentKindLoaded = useCallback(
+    (kind: "part" | "assembly") => {
+      setExplicitDocumentKind(kind);
+      if (kind === "assembly") {
+        openLeftDock("assembly");
+      }
+    },
+    [openLeftDock],
+  );
+
+  const artifactExport = useMemo(() => createCancellableArtifactExport(backend), [backend]);
+  useEffect(() => {
+    return registerExportCanceller(() => {
+      artifactExport.cancelExport();
+    });
+  }, [artifactExport, registerExportCanceller]);
+  // A fresh backend binding invalidates the document's cached compile for the same revision.
+  const { documentBackend, projectedSource } = useMemo(() => {
+    const projectedSource = new WeakMap<WorkbenchModel, string>();
+    const compileGraph = backend.compileGraph;
+    const documentBackend: WorkbenchBackend = {
+      ...backend,
+      exportArtifact: artifactExport.exportArtifact,
+      ...(compileGraph && {
+        async compileGraph(request, signal) {
+          const result = await compileGraph.call(backend, request, signal);
+          projectedSource.set(result.model, result.kcl);
+          return result;
+        },
+      }),
+    };
+    return { documentBackend, projectedSource };
+  }, [backend, artifactExport, compileAttempt]);
+  const notifyDocument = useCallback((input: PushNotificationInput) => {
+    // The document owns the export log and reports backend exceptions; a user cancellation is informational.
+    if (input.source === "导出" && input.detail === EXPORT_CANCELLED_MESSAGE) {
+      notify({ level: "info", title: EXPORT_CANCELLED_MESSAGE, source: "导出" });
+      return;
+    }
+    notify(input);
+  }, [notify]);
+  const telemetryCollector = useMemo(
+    () =>
+      createTelemetryCollector({
+        submitTelemetryRollup: backend.submitTelemetryRollup
+          ? (payload, flushOptions) => backend.submitTelemetryRollup!(payload, flushOptions)
+          : undefined,
+      }),
+    [backend],
+  );
+  const documentTelemetry = useMemo(
+    () => ({
+      onAiRun: (event: {
+        readonly mode: "generate" | "edit";
+        readonly pointSelected: boolean;
+        readonly repairRounds?: number;
+        readonly verdict?: string;
+      }) => telemetryCollector.recordAiRun(event),
+      onPreviewDecision: (decision: "accept" | "discard") =>
+        telemetryCollector.recordAiPreviewDecision(decision),
+      onVerifyVerdict: (verdict: string) =>
+        telemetryCollector.recordVerificationVerdict(verdict),
+      onInterop: (event: {
+        readonly kind: "import" | "export";
+        readonly format: string;
+        readonly durationMs: number;
+        readonly cancelled: boolean;
+      }) => telemetryCollector.recordInterop(event),
+      onEditMutation: () => telemetryCollector.recordEditMutation(),
+      onUndo: () => telemetryCollector.recordUndo(),
+    }),
+    [telemetryCollector],
+  );
+  const documentState = useWorkbenchDocument(
+    documentBackend,
+    notifyDocument,
+    viewport,
+    openLeftDock,
+    activeProjectPath,
+    handleDocumentKindLoaded,
+    documentTelemetry,
+  );
   const {
-    kclSource, revision, designContract, verificationReport, dispatchSemanticCommand,
+    kclSource, activeSource, revision, designContract, verificationReport, handleVerify, dispatchSemanticCommand,
     sourceRevisionRef, sourceFileInput, applySourceUpdate, canUndo,
-    model, evaluated, compiling, compilePending, showingLastAccepted, transportError, isAssembly, canExport, exporting, currentExport,
+    model, evaluated, compiling, compilePending, currentCompileRevision, showingLastAccepted, transportError, isAssembly, canExport, exporting, currentExport,
     errorCount, statusErrorCount, holeOffsetPending, handleUndo, handleCommitPreview, handleDiscardPreview, previewActionPending,
-    handleOffsetHole, handleLoadKclFile, documentFileName, setDocumentFileName, aicadFileInput,
+    showingCandidatePreview, canPreviewCandidate, togglePreviewDisplayMode,
+    handleOffsetHole, handleLoadKclFile, handleSaveAicadProject, documentFileName, documentProjectPath, setDocumentFileName, aicadFileInput,
     pendingPreviewExport, confirmPreviewExport, cancelPreviewExport,
     aiConfigStatus, aiProfiles, activeAiProfileId, aiProfileStorage,
     handleSaveAiProfiles, handleSelectAiProfile, handleResetAiProfiles, handleTestAiConnection,
-    aiGenerating, aiFeedback, aiUndoRevision, aiProgressSteps, aiThread, handleClearAiThread,
+    aiGenerating, aiFeedback, aiUndoRevision, aiProgressSteps, aiThread, drawingDiffBundle, diffBundleStale,
+    markDrawingDiffStale, savedDrawingSheetIds, renderedSavedSheet, renderingSavedSheet, handleRenderSavedSheet,
+    clearRenderedSavedSheet, handleClearAiThread,
     handleCancelAi, handleAiGenerate,
   } = documentState;
+  const activeAiProfile = aiProfiles.find((profile) => profile.id === activeAiProfileId) ?? null;
+
+  useEffect(() => {
+    if (!backend.getPrivacySettings) return;
+    let cancelled = false;
+    void backend
+      .getPrivacySettings()
+      .then((state) => {
+        if (!cancelled) {
+          telemetryCollector.applyPrivacyState(state);
+        }
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [backend, telemetryCollector]);
+
+  useEffect(() => {
+    setSharedUiErrorDiagnosticListener((level, code) => {
+      telemetryCollector.recordDiagnosticEvent(level, code);
+    });
+    return () => {
+      setSharedUiErrorDiagnosticListener(undefined);
+    };
+  }, [telemetryCollector]);
+
+  useEffect(() => {
+    telemetryCollector.setPreferencesSnapshot({
+      mouse_preset: navigationPreset,
+      selection_rule: selectionIntent,
+      layout_preset: layoutPrefs.activeRole,
+      theme: layoutPrefs.theme,
+      custom_shortcut_commands: Object.keys(controlPrefs.shortcutOverrides),
+      radial_menu_commands: Object.values(controlPrefs.radialMenuOverrides).filter(
+        (value): value is string => typeof value === "string" && value.length > 0,
+      ),
+    });
+  }, [
+    controlPrefs.radialMenuOverrides,
+    controlPrefs.shortcutOverrides,
+    layoutPrefs.activeRole,
+    layoutPrefs.theme,
+    navigationPreset,
+    selectionIntent,
+    telemetryCollector,
+  ]);
+
+  useEffect(() => {
+    const metrics = evaluated.diagnostics.metrics;
+    const components =
+      evaluated.sceneMesh.components?.length ?? evaluated.compactScene?.instances.length ?? 0;
+    telemetryCollector.setModelScale({
+      faces: metrics.face_count,
+      edges: metrics.edge_count,
+      components,
+    });
+    telemetryCollector.setEnvironment({
+      occtAvailable: Boolean(metrics.kernel_authoritative),
+    });
+  }, [
+    evaluated.compactScene?.instances.length,
+    evaluated.diagnostics.metrics.edge_count,
+    evaluated.diagnostics.metrics.face_count,
+    evaluated.diagnostics.metrics.kernel_authoritative,
+    evaluated.sceneMesh.components?.length,
+    telemetryCollector,
+  ]);
+
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const rhythmTimer = window.setInterval(() => {
+      telemetryCollector.tickRhythm();
+    }, 60_000);
+    const flushTimer = window.setInterval(() => {
+      void telemetryCollector.flush();
+    }, 30_000);
+    const handleFlush = () => {
+      void telemetryCollector.flush({ keepalive: true });
+    };
+    window.addEventListener("pagehide", handleFlush);
+    window.addEventListener("beforeunload", handleFlush);
+    return () => {
+      window.clearInterval(rhythmTimer);
+      window.clearInterval(flushTimer);
+      window.removeEventListener("pagehide", handleFlush);
+      window.removeEventListener("beforeunload", handleFlush);
+      void telemetryCollector.flush();
+    };
+  }, [telemetryCollector]);
+
+  const lastGpuFallbackKeyRef = useRef<string | null>(null);
+  const handleRenderBackendChange = useCallback(
+    (status: ViewportRenderBackendStatus) => {
+      const decision = evaluateRenderBackendTelemetry(status, lastGpuFallbackKeyRef.current);
+      telemetryCollector.setEnvironment({ gpuBackend: decision.gpuBackend });
+      lastGpuFallbackKeyRef.current = decision.nextFallbackKey;
+      if (decision.emitFallback && decision.logRecord) {
+        telemetryCollector.recordGpuFallback();
+        void backend.recordUiLog?.(decision.logRecord).catch(() => {});
+      }
+    },
+    [backend, telemetryCollector],
+  );
+  const buildActiveLlmConfig = useCallback(
+    () => buildLlmConfigFromProfile(activeAiProfile, aiProfileStorage),
+    [activeAiProfile, aiProfileStorage],
+  );
+
+  const handleChangeExperimentalEnabled = useCallback((enabled: boolean) => {
+    setExperimentalTracksEnabled(enabled);
+    setExperimentalEnabled(enabled);
+    notify({
+      level: "info",
+      title: enabled ? "已开启实验性造型功能" : "已关闭实验性造型功能",
+      detail: enabled
+        ? "「建模」功能区已显示 SubD / TPMS / GPU Slang 入口。"
+        : "已隐藏实验性造型入口，保持标准机械工作台。",
+      source: "设置",
+    });
+  }, [notify]);
+
+  const handleResetAllUiPrefs = useCallback(() => {
+    setFontPrefs(DEFAULT_FONT_PREFS);
+    setControlPrefs({ shortcutOverrides: {}, radialMenuOverrides: {} });
+    setLayoutPrefs(DEFAULT_LAYOUT_PREFS);
+    setRibbonExpanded(true);
+    updateWorkbenchUiPrefs({ ribbonExpanded: true });
+    setNavigationPreset("nx-creo");
+    setSelectionIntent("single");
+    notify({
+      level: "info",
+      title: "已恢复全部默认界面偏好",
+      detail: "字体、主题、鼠标预设、面板停靠与功能区均已重置。",
+      source: "设置",
+    });
+  }, [notify, setNavigationPreset, setSelectionIntent]);
 
   useEffect(() => {
     const annotated = materialIdInSource(kclSource);
@@ -182,25 +629,39 @@ export function WorkbenchLayout({
     if (!activeDashboard) return;
     const meta = FEATURE_DASHBOARD_META[activeDashboard.kind];
     if (meta.collectorTarget === "none") return;
-    const matchingRefs = selectedTargets
-      .filter((t) => {
-        if (meta.collectorTarget === "face") return t.kind === "face";
-        if (meta.collectorTarget === "edge") return t.kind === "edge";
-        return true;
-      })
-      .map((t) => (t.kind === "face" ? t.face.face_id : t.edge.edge_id));
-    if (matchingRefs.length === 0) return;
+    const matching = selectedTargets.filter((t) => {
+      if (meta.collectorTarget === "face") return t.kind === "face";
+      if (meta.collectorTarget === "edge") return t.kind === "edge";
+      return true;
+    });
+    if (matching.length === 0) return;
+    const matchingRefs = matching.map((target) => target.kind === "face" ? target.face.face_id : target.edge.edge_id);
+    const latest = matching.at(-1);
+    const face = currentCompileRevision === revision && !showingLastAccepted && latest?.kind === "face" ? latest.face : undefined;
     setActiveDashboard((prev) => {
-      if (!prev) return prev;
+      if (!prev || prev.kind !== activeDashboard.kind) return prev;
       const nextRefs = meta.allowsMultipleRefs
         ? Array.from(new Set([...prev.references, ...matchingRefs]))
         : [matchingRefs[matchingRefs.length - 1]];
       if (nextRefs.length === prev.references.length && nextRefs.every((r, i) => r === prev.references[i])) {
         return prev;
       }
-      return { ...prev, references: nextRefs };
+      return dashboardFaceDefaults({ ...prev, references: nextRefs }, face, graphIr, evaluated.sceneMesh.units, !isAssembly);
     });
-  }, [activeDashboard?.kind, selectedTargets]);
+  }, [activeDashboard?.kind, currentCompileRevision, evaluated.sceneMesh.units, graphIr, isAssembly, revision,
+    selectedTargets, showingLastAccepted]);
+
+  const dashboardRevisionRef = useRef(revision);
+  useEffect(() => {
+    const prevRev = dashboardRevisionRef.current;
+    if (prevRev === revision) return;
+    dashboardRevisionRef.current = revision;
+    setActiveDashboard((prev) => clearRefsOnSourceRevision(prev, prevRev, revision));
+  }, [revision]);
+
+  useEffect(() => {
+    setActiveDashboard((prev) => (prev ? syncFeatureDashboardGraph(prev, graphIr) : prev));
+  }, [graphIr]);
 
   const handleOpenFeatureDashboard = useCallback(
     (
@@ -209,41 +670,122 @@ export function WorkbenchLayout({
         readonly holeMode?: FeatureDashboardDraft["holeMode"];
         readonly sizeMm?: number;
         readonly datumPlane?: DatumPlane;
+        readonly graph?: CanonicalGraph | null;
       },
     ) => {
       setViewportTab("3d");
       setMeasurementMode(null);
+      dashboardRevisionRef.current = revision;
       const meta = FEATURE_DASHBOARD_META[kind];
-      const initialRefs = selectedTargets
-        .filter((t) => {
-          if (meta.collectorTarget === "face") return t.kind === "face";
-          if (meta.collectorTarget === "edge") return t.kind === "edge";
-          if (meta.collectorTarget === "none") return false;
-          return true;
-        })
-        .map((t) => (t.kind === "face" ? t.face.face_id : t.edge.edge_id));
-      setActiveDashboard(createFeatureDashboardDraft(kind, initialRefs, options));
+      const initialTargets = selectedTargets.filter((t) => {
+        if (meta.collectorTarget === "face") return t.kind === "face";
+        if (meta.collectorTarget === "edge") return t.kind === "edge";
+        if (meta.collectorTarget === "none") return false;
+        return true;
+      });
+      const targets = meta.allowsMultipleRefs ? initialTargets : initialTargets.slice(-1);
+      const refs = targets.map((target) => target.kind === "face" ? target.face.face_id : target.edge.edge_id);
+      const latest = targets.at(-1);
+      const face = currentCompileRevision === revision && !showingLastAccepted && latest?.kind === "face" ? latest.face : undefined;
+      const graph = options?.graph ?? graphIr;
+      const draft = createFeatureDashboardDraft(kind, refs, { ...options, graph });
+      setActiveDashboard(dashboardFaceDefaults(draft, face, graph, evaluated.sceneMesh.units, !isAssembly));
     },
-    [selectedTargets, setMeasurementMode, setViewportTab],
+    [currentCompileRevision, evaluated.sceneMesh.units, graphIr, isAssembly, revision, selectedTargets,
+      setMeasurementMode, setViewportTab, showingLastAccepted],
   );
+
+  const [sketchTool, setSketchTool] = useState<SketchTool>("select");
+  const [selectedSketchEntityId, setSelectedSketchEntityId] = useState<string | null>(null);
+  useEffect(() => {
+    if (activeDashboard?.kind !== "sketch") {
+      setSketchTool("select");
+      setSelectedSketchEntityId(null);
+    }
+  }, [activeDashboard?.kind]);
+
+  const onUpdateSketchDraft = useCallback(({ entities, constraints, profiles }: {
+    readonly entities: FeatureDashboardDraft["sketchEntities"];
+    readonly constraints: FeatureDashboardDraft["sketchConstraints"];
+    readonly profiles?: FeatureDashboardDraft["sketchProfiles"];
+  }) => {
+    setActiveDashboard((prev) => prev?.kind === "sketch"
+      ? { ...prev, sketchEntities: entities, sketchConstraints: constraints, sketchProfiles: profiles }
+      : prev);
+  }, []);
+
+  const liveAttachApi = backend.liveAttach;
+  const liveAttachProjectPath = documentProjectPath ?? null;
+  const liveAttached = Boolean(liveAttachProjectPath && attachedProject === liveAttachProjectPath);
+
+  const liveAttachQueue = useRef(Promise.resolve());
+  const syncLiveCommands = useCallback((commands: readonly CadApiSemanticCommand[]) => {
+    if (!liveAttached || !liveAttachApi?.getStatus || !liveAttachApi.applyUiCommands || !commands.length) return;
+    const { getStatus, getActiveProject, applyUiCommands } = liveAttachApi;
+    liveAttachQueue.current = liveAttachQueue.current.then(async () => {
+      if (await getActiveProject() !== liveAttachProjectPath) return;
+      const { revision: expectedRevision } = await getStatus();
+      await applyUiCommands(expectedRevision, commands);
+    }).catch((error: unknown) => {
+      notify({ level: "warning", title: "特征已在本地更新，但 Live Attach 同步失败",
+        detail: error instanceof Error ? error.message : String(error), source: "Live Attach" });
+    });
+  }, [liveAttachApi, liveAttachProjectPath, liveAttached, notify]);
+
+  const applyFeatureHistory = useCallback((commands: readonly WorkbenchSessionCommand[], summary?: string) => {
+    const nextRevision = applySemanticCommands(commands, summary);
+    if (nextRevision !== undefined) {
+      markDrawingDiffStale();
+      syncLiveCommands(workbenchCommandsToCadApi(commands));
+    }
+    return nextRevision;
+  }, [applySemanticCommands, markDrawingDiffStale, syncLiveCommands]);
 
   const commitDashboardDraft = useCallback(
     (keepOpen: boolean) => {
       if (!activeDashboard) return;
-      const plan = buildFeatureExecutionPlan(activeDashboard, kclSource, graphIr ?? null);
-      try {
-        applySemanticCommands(
-          [{ op: "apply_graph_patch", patch: plan.graphPatch }],
-          plan.summary,
-        );
-        let undoRev: number | undefined;
-        if (plan.nextKclSource && plan.nextKclSource !== kclSource) {
-          undoRev = applySourceUpdate(plan.nextKclSource, { summary: plan.summary });
-        }
+      if (model?.origin === "browser-step") {
         notify({
-          level: "success",
-          title: plan.summary,
-          detail: `Semantic API: ${plan.semanticCommand.command}`,
+          level: "warning",
+          title: "无法在离线 STEP 上建模",
+          detail: BROWSER_STEP_MODELING_BLOCKED_MESSAGE,
+          source: "离线 STEP",
+        });
+        return;
+      }
+      try {
+        const current = getStore().state;
+        if (current.revision !== revision || current.graphIr !== graphIr) {
+          throw new Error("文档已变化，请重新选择特征参考。");
+        }
+        const plan = buildFeatureExecutionPlan(activeDashboard, kclSource, current.graphIr ?? null);
+        const commitGate = isKclDressupDashboardKind(activeDashboard.kind)
+          ? canApplyQuickFeature({
+              diagnosticsStatus: evaluated.diagnostics.status,
+              showingLastAccepted,
+              transportError: Boolean(transportError),
+              compilePending: compilePending || compiling,
+              displayedRevision: currentCompileRevision,
+              sourceRevision: current.revision,
+            })
+          : { ok: true } as const;
+        if (!commitGate.ok) {
+          notify({
+            level: "warning",
+            title: "无法应用该特征",
+            detail: commitGate.reason,
+            source: "快速建模",
+          });
+          return;
+        }
+        const undoRev = applySemanticCommands([{ op: "apply_graph_patch", patch: plan.graphPatch }], plan.summary);
+        if (undoRev === undefined) return;
+        markDrawingDiffStale();
+        syncLiveCommands([plan.semanticCommand]);
+        notify({
+          level: "info",
+          title: "特征修改已提交，等待编译",
+          detail: plan.summary,
           source: "建模",
           action: sourceUndoAction(undoRev),
         });
@@ -251,7 +793,7 @@ export function WorkbenchLayout({
           setActiveDashboard(null);
         } else {
           setActiveDashboard((prev) =>
-            prev ? createFeatureDashboardDraft(prev.kind, [], { holeMode: prev.holeMode, datumPlane: prev.datumPlane }) : null,
+            prev ? createFeatureDashboardDraft(prev.kind, [], { holeMode: prev.holeMode, datumPlane: prev.datumPlane, graph: getStore().state.graphIr }) : null,
           );
         }
       } catch (error) {
@@ -263,20 +805,36 @@ export function WorkbenchLayout({
         });
       }
     },
-    [activeDashboard, applySemanticCommands, applySourceUpdate, graphIr, kclSource, notify],
+    [
+      activeDashboard,
+      applySemanticCommands,
+      compilePending,
+      compiling,
+      currentCompileRevision,
+      evaluated.diagnostics.status,
+      getStore,
+      graphIr,
+      kclSource,
+      model?.origin,
+      notify,
+      markDrawingDiffStale,
+      revision,
+      showingLastAccepted,
+      syncLiveCommands,
+      transportError,
+    ],
   );
 
   const handleSketchQuickAdd = useCallback(
     (action: "rect" | "circle" | "line" | "arc" | "constrain_hv" | "constrain_dim") => {
       setActiveDashboard((prev) => {
         if (!prev || prev.kind !== "sketch") return prev;
-        const n = prev.sketchEntities.length + 1;
         if (action === "rect") {
           return {
             ...prev,
             sketchEntities: [
               ...prev.sketchEntities,
-              { kind: "rectangle", id: `rect_${n}`, origin_mm: [0, 0], width_mm: 40, height_mm: 30, centered: true },
+              { kind: "rectangle", id: nextSketchEntityId("rect", prev.sketchEntities), origin_mm: [0, 0], width_mm: 40, height_mm: 30, centered: true },
             ],
           };
         }
@@ -285,7 +843,7 @@ export function WorkbenchLayout({
             ...prev,
             sketchEntities: [
               ...prev.sketchEntities,
-              { kind: "circle", id: `circle_${n}`, center_mm: [0, 0], radius_mm: 12 },
+              { kind: "circle", id: nextSketchEntityId("circle", prev.sketchEntities), center_mm: [0, 0], radius_mm: 12 },
             ],
           };
         }
@@ -294,7 +852,7 @@ export function WorkbenchLayout({
             ...prev,
             sketchEntities: [
               ...prev.sketchEntities,
-              { kind: "line", id: `line_${n}`, start_mm: [0, 0], end_mm: [30, 0] },
+              { kind: "line", id: nextSketchEntityId("line", prev.sketchEntities), start_mm: [0, 0], end_mm: [30, 0] },
             ],
           };
         }
@@ -303,42 +861,75 @@ export function WorkbenchLayout({
             ...prev,
             sketchEntities: [
               ...prev.sketchEntities,
-              { kind: "arc", id: `arc_${n}`, center_mm: [0, 0], start_mm: [15, 0], end_mm: [0, 15], ccw: true },
+              { kind: "arc", id: nextSketchEntityId("arc", prev.sketchEntities), center_mm: [0, 0], start_mm: [15, 0], end_mm: [0, 15], ccw: true },
             ],
           };
         }
-        const targetEntity = prev.sketchEntities[prev.sketchEntities.length - 1];
-        if (!targetEntity) return prev;
-        if (action === "constrain_hv") {
-          return {
-            ...prev,
-            sketchConstraints: [...prev.sketchConstraints, { kind: "horizontal", entity: targetEntity.id }],
-          };
-        }
-        return {
-          ...prev,
-          sketchConstraints: [
-            ...prev.sketchConstraints,
-            {
-              kind: "diameter",
-              entity: targetEntity.id,
-              value: { binding: "literal", dimension: "length", value: 24, unit: "mm" },
-            },
-          ],
-        };
+        const data = { entities: prev.sketchEntities, constraints: prev.sketchConstraints };
+        const updated = applyQuickSketchConstraint(data, selectedSketchEntityId ?? data.entities.at(-1)?.id,
+          action === "constrain_hv" ? "horizontal" : "dimension");
+        return updated === data ? prev : { ...prev, sketchEntities: updated.entities, sketchConstraints: updated.constraints };
       });
     },
-    [],
+    [selectedSketchEntityId],
   );
 
+  const runQuickVerify = useCallback(async () => {
+    if (verificationInFlight.current) return;
+    verificationInFlight.current = true;
+    setVerifying(true);
+    try {
+      await handleVerify();
+    } finally {
+      verificationInFlight.current = false;
+      setVerifying(false);
+    }
+  }, [handleVerify]);
+
+  const handleQuickVerify = useCallback(async () => {
+    if (!regeneration.current) await runQuickVerify();
+  }, [runQuickVerify]);
+
   const handleRegenerateModel = useCallback(() => {
-    notify({
-      level: "info",
-      title: "已触发再生重建与 L0–L4 验证",
-      detail: `当前版本 rev.${revision} · ${evaluated.diagnostics.metrics.face_count} 面 / ${evaluated.diagnostics.metrics.edge_count} 边`,
-      source: "验证",
+    if (regeneration.current || verificationInFlight.current) return;
+    const current = getStore();
+    if (current.state.preview || aiGenerating || exporting || pendingPreviewExport) {
+      notify({ level: "warning", title: "请先结束当前 AI 预览、生成或导出", source: "验证" });
+      return;
+    }
+    const attempt = compileAttempt + 1;
+    const revision = current.state.revision;
+    regeneration.current = { backend, revision, nextSeq: current.nextSeq, fileName: documentFileName, attempt };
+    setCompileAttempt(attempt);
+    notify({ level: "info", title: "正在重新编译模型", detail: `rev.${revision}`, source: "验证" });
+  }, [aiGenerating, backend, compileAttempt, documentFileName, exporting, getStore, notify, pendingPreviewExport]);
+
+  useEffect(() => {
+    const request = regeneration.current;
+    if (!request || request.attempt !== compileAttempt) return;
+    const current = getStore();
+    // Graph compilation can update the editor's KCL without creating a history entry.
+    const compilerProjectedSource = revision === request.revision + 1 && currentCompileRevision === revision
+      && model !== undefined && projectedSource.get(model) === kclSource;
+    if (request.backend !== backend || request.fileName !== documentFileName || changePreview
+      || current.nextSeq !== request.nextSeq || (request.revision !== revision && !compilerProjectedSource)) {
+      regeneration.current = null;
+      notify({ level: "info", title: "文档已变化，已停止本次重新生成与校验", source: "验证" });
+      return;
+    }
+    if (compiling || currentCompileRevision !== revision || verificationInFlight.current) return;
+
+    if (transportError || showingLastAccepted || model?.diagnostics.status !== "ok") {
+      notify({ level: "warning", title: "模型重新编译未通过", source: "验证" });
+    } else {
+      const title = model.origin === "host" ? "模型重新编译完成" : "离线预览重新编译完成";
+      notify({ level: "info", title, source: "验证" });
+    }
+    void runQuickVerify().finally(() => {
+      if (regeneration.current === request) regeneration.current = null;
     });
-  }, [evaluated.diagnostics.metrics.edge_count, evaluated.diagnostics.metrics.face_count, notify, revision]);
+  }, [backend, changePreview, compileAttempt, compiling, currentCompileRevision, documentFileName,
+    getStore, kclSource, model, notify, projectedSource, revision, runQuickVerify, showingLastAccepted, transportError]);
 
   const handleUpdateParameter = useCallback((name: string, value: number, unit: string) => {
     try {
@@ -346,6 +937,7 @@ export function WorkbenchLayout({
         op: "upsert_parameter",
         value: parameterFromDimension(name, value, unit),
       });
+      if (undoRevision !== undefined) markDrawingDiffStale();
       notify({
         level: "success",
         title: `已更新参数 ${name}`,
@@ -360,7 +952,7 @@ export function WorkbenchLayout({
         source: "参数",
       });
     }
-  }, [dispatchSemanticCommand, notify]);
+  }, [dispatchSemanticCommand, markDrawingDiffStale, notify]);
 
   const handleSelectMaterial = useCallback((material: (typeof MATERIAL_PRESETS)[number]) => {
     setSelectedMaterial(material);
@@ -368,11 +960,160 @@ export function WorkbenchLayout({
     applySourceUpdate(sourceWithMaterial(kclSource, material.id), { summary: `材料改为 ${material.id}` });
   }, [applySourceUpdate, kclSource, setSelectedMaterial]);
 
+  const handleNewPart = useCallback(async () => {
+    if (!(await setDocumentFileName("new_part.aicad"))) return;
+    setExplicitDocumentKind("part");
+    const undoRevision = applySourceUpdate(NEW_PART_KCL, { summary: "新建零件 (.aicad)", replaceDocument: true });
+    setSectionCut({ enabled: false, axis: "Z", ratio: 0.55 });
+    setExplodeFactor(0);
+    setActiveDashboard(null);
+    openLeftDock("model");
+    notify({
+      level: "info",
+      title: "已新建零件文档 (.aicad)",
+      source: "文件",
+      action: sourceUndoAction(undoRevision),
+    });
+  }, [applySourceUpdate, notify, openLeftDock, setDocumentFileName, setExplodeFactor, setSectionCut]);
+
+  const handleNewAssembly = useCallback(async () => {
+    if (!(await setDocumentFileName("new_assembly.aicad"))) return;
+    setExplicitDocumentKind("assembly");
+    const undoRevision = applySourceUpdate(NEW_ASSEMBLY_KCL, { summary: "新建装配体 (.aicad)", replaceDocument: true });
+    setSectionCut({ enabled: false, axis: "Z", ratio: 0.55 });
+    setExplodeFactor(0);
+    setActiveDashboard(null);
+    openLeftDock("assembly");
+    notify({
+      level: "info",
+      title: "已新建装配体文档 (.aicad)",
+      source: "文件",
+      action: sourceUndoAction(undoRevision),
+    });
+  }, [applySourceUpdate, notify, openLeftDock, setDocumentFileName, setExplodeFactor, setSectionCut]);
+
+  const isAssemblyDetected =
+    isAssembly ||
+    (evaluated.sceneMesh.components?.length ?? 0) > 1 ||
+    (evaluated.diagnostics.components?.length ?? 0) > 1 ||
+    Boolean((documentProjectPath ?? activeProjectPath)?.toLowerCase().endsWith(".cadpack"));
+
+  const documentKind: "part" | "assembly" =
+    isAssemblyDetected || explicitDocumentKind === "assembly" ? "assembly" : "part";
+
+  const showAssemblyTab = documentKind === "assembly";
+  const [selectionRevealVersion, setSelectionRevealVersion] = useState(0);
+  const handleViewportComponentSelection = useCallback((componentId: string | null) => {
+    setSelectedComponentId(componentId);
+    if (showAssemblyTab && componentId !== null) {
+      openLeftDock("assembly");
+      setSelectionRevealVersion((version) => version + 1);
+    }
+  }, [openLeftDock, setSelectedComponentId, showAssemblyTab]);
+  const handleLeftComponentSelection = useCallback((componentId: string | null) => {
+    setSelectedComponentId(componentId);
+    if (componentId !== selectedComponentId) setSelectedTarget(null);
+    if (componentId !== null) setViewportTab("3d");
+  }, [selectedComponentId, setSelectedComponentId, setSelectedTarget, setViewportTab]);
+
+
+  useEffect(() => {
+    if (!liveAttachApi || !liveAttachProjectPath) return;
+    if (!fileBackstageOpen && !settingsOpen) return;
+    let current = true;
+    setAttachBusy(true);
+    setAttachError(null);
+    void liveAttachApi.getActiveProject().then(
+      (project) => {
+        if (current) setAttachedProject(project);
+      },
+      (error: unknown) => {
+        if (current) setAttachError(String(error));
+      },
+    ).finally(() => {
+      if (current) setAttachBusy(false);
+    });
+    return () => {
+      current = false;
+    };
+  }, [fileBackstageOpen, liveAttachApi, liveAttachProjectPath, settingsOpen]);
+
+  const toggleLiveAttach = useCallback(async () => {
+    if (!liveAttachApi || !liveAttachProjectPath || attachBusy) return;
+    setAttachBusy(true);
+    setAttachError(null);
+    try {
+      if (attachedProject === liveAttachProjectPath) {
+        await liveAttachApi.stop(liveAttachProjectPath);
+        setAttachedProject(null);
+        telemetryCollector.recordMcpTool("live_attach_stop");
+      } else {
+        await liveAttachApi.start(liveAttachProjectPath);
+        setAttachedProject(liveAttachProjectPath);
+        telemetryCollector.recordMcpTool("live_attach_start");
+      }
+    } catch (error) {
+      setAttachError(String(error));
+      setAttachedProject(await liveAttachApi.getActiveProject().catch(() => null));
+    } finally {
+      setAttachBusy(false);
+    }
+  }, [attachBusy, attachedProject, liveAttachApi, liveAttachProjectPath]);
+
+  const saveAndStartLiveAttach = useCallback(async () => {
+    if (!liveAttachApi || attachBusy) return;
+    setAttachBusy(true);
+    setAttachError(null);
+    try {
+      let targetPath = liveAttachProjectPath;
+      if (!targetPath) {
+        targetPath = await handleSaveAicadProject(documentKind);
+      }
+      if (!targetPath) return;
+      await liveAttachApi.start(targetPath);
+      setAttachedProject(targetPath);
+      telemetryCollector.recordMcpTool("live_attach_start");
+    } catch (error) {
+      setAttachError(String(error));
+      setAttachedProject(await liveAttachApi.getActiveProject().catch(() => null));
+    } finally {
+      setAttachBusy(false);
+    }
+  }, [attachBusy, documentKind, handleSaveAicadProject, liveAttachApi, liveAttachProjectPath]);
+
+  const liveAttachControl = useMemo<LiveAttachControl | undefined>(
+    () =>
+      liveAttachApi
+        ? {
+            supported: true,
+            attached: liveAttached,
+            busy: attachBusy,
+            error: attachError,
+            projectPath: liveAttachProjectPath,
+            toggle: toggleLiveAttach,
+            saveAndStart: saveAndStartLiveAttach,
+          }
+        : undefined,
+    [
+      attachBusy,
+      attachError,
+      liveAttachApi,
+      liveAttachProjectPath,
+      liveAttached,
+      saveAndStartLiveAttach,
+      toggleLiveAttach,
+    ],
+  );
+
   const {
-    commandContext, commands, commandMap, executeCommand, handleSubmitCommandLine, contextMenuItems,
+    commandContext, defaultCommands, commands, commandMap, radialMenuSlots,
+    executeCommand, handleSubmitCommandLine, contextMenuItems,
     handleViewportContextMenu, paletteOpen, setPaletteOpen, shortcutsOpen, setShortcutsOpen,
     resetConfirmOpen, setResetConfirmOpen, contextMenuPos, setContextMenuPos, aiExternalPrompt,
+    setAiExternalPrompt,
   } = useWorkbenchCommands({
+    ...controlPrefs,
+    backendKind: backend.kind,
     documentState,
     viewport,
     layoutPrefs,
@@ -384,30 +1125,72 @@ export function WorkbenchLayout({
     notify,
     activeDashboard,
     hasPreview: Boolean(changePreview),
+    hasAssemblyView: showAssemblyTab,
+    documentKind,
     onOpenFeatureDashboard: handleOpenFeatureDashboard,
     onConfirmFeatureDashboard: () => commitDashboardDraft(false),
     onCancelFeatureDashboard: () => setActiveDashboard(null),
     onSketchQuickAdd: handleSketchQuickAdd,
-    onOpenFileBackstage: () => setFileBackstageOpen(true),
+    onOpenFileBackstage: () => openFileBackstageAt("document"),
+    onOpenSettings: openSettingsAt,
+    onOpenAiSettings: handleOpenAiSettings,
+    onOpenQuickStart: () => setQuickStartOpen(true),
+    experimentalEnabled,
     onOpenInlineAi: () => setInlineAiOpen(true),
     onRegenerateModel: handleRegenerateModel,
+    onQuickVerify: handleQuickVerify,
+    buildActiveLlmConfig,
+    onOpenProfileImport: () => setProfileImportOpen(true),
+    onOpenAssetImport: () => setAssetImportOpen(true),
+    onOpenExportModal: () => setExportModalOpen(true),
+    onNewPart: () => { void handleNewPart(); },
+    onNewAssembly: () => { void handleNewAssembly(); },
+    onCommandExecuted: (event) => telemetryCollector.recordCommand(event),
   });
 
+  const focusedAssemblyPreview = viewportTab === "3d" && showAssemblyTab && selectedComponentId !== null &&
+    assemblyPreview?.scene.faces[0]?.component_id === selectedComponentId ? assemblyPreview : null;
+  const loadAuthoritativeDrawingSvg = useCallback(async (signal: AbortSignal) => {
+    if (model?.origin !== "host") return null;
+    const output = await documentBackend.exportArtifact("drawing", { fileName: documentFileName, source: activeSource },
+      model, signal, { allowNonAuthoritativePreview: false });
+    const content = output.download?.content;
+    const text = content instanceof Uint8Array ? new TextDecoder().decode(content) : content;
+    // An Analytic/fallback SVG can be generated successfully but is not HLR.
+    return typeof text === "string" && /class="hlr-visible"/.test(text) ? text : null;
+  }, [activeSource, documentBackend, documentFileName, model]);
+  const exportAuthoritativeDrawingPdf = useCallback(async (signal: AbortSignal) => {
+    if (model?.origin !== "host") throw new Error("原生工程图不可用");
+    const output = await documentBackend.exportArtifact("pdf", { fileName: documentFileName, source: activeSource },
+      model, signal, { allowNonAuthoritativePreview: false });
+    if (!signal.aborted) notify({ level: "success", title: "已导出工程图 PDF", detail: output.message, source: "导出" });
+  }, [activeSource, documentBackend, documentFileName, model, notify]);
+
   const availableSemanticTags = useMemo(
-    () => collectSemanticTags(evaluated.sceneMesh),
-    [evaluated.sceneMesh],
+    () => collectSemanticTags(evaluated.sceneMesh, evaluated.compactScene),
+    [evaluated.compactScene, evaluated.sceneMesh],
   );
 
-  // Unified Left Resource Bar tabs (5 orthogonal navigators — Assembly BOM merged into assembly tab)
+  useEffect(() => {
+    if (!showAssemblyTab && leftTab === "assembly") {
+      setLeftTab("model");
+    }
+  }, [leftTab, showAssemblyTab]);
+
+  // Unified Left Resource Bar tabs (Model | contextual Assembly | Checks | Source)
   const leftDockTabs: readonly DockTabItem<PersistedLeftTab>[] = useMemo(
     () => [
       { id: "model", label: "模型树", icon: "cube" },
-      {
-        id: "assembly",
-        label: "装配树",
-        icon: "assembly",
-        badge: evaluated.sceneMesh.components?.length || undefined,
-      },
+      ...(showAssemblyTab
+        ? [
+            {
+              id: "assembly" as const,
+              label: "装配树",
+              icon: "assembly" as const,
+              badge: evaluated.sceneMesh.components?.length || undefined,
+            },
+          ]
+        : []),
       {
         id: "checks",
         label: "诊断",
@@ -416,12 +1199,11 @@ export function WorkbenchLayout({
         accent: errorCount > 0 ? "error" : undefined,
       },
       { id: "source", label: "源码", icon: "code" },
-      { id: "assets", label: "资产", icon: "assetImport" },
     ],
-    [errorCount, evaluated.sceneMesh.components?.length],
+    [errorCount, evaluated.sceneMesh.components?.length, showAssemblyTab],
   );
 
-  // Right On-Demand Tool Rail tabs (3 clean entries: AI Copilot | Unified Inspector | Export)
+  // Right On-Demand Tool Rail tabs (2 focused entries: AI Copilot | Unified Inspector)
   const rightDockTabs: readonly DockTabItem<PersistedRightTab>[] = useMemo(
     () => [
       {
@@ -432,7 +1214,6 @@ export function WorkbenchLayout({
         badge: changePreview ? "预览" : undefined,
       },
       { id: "properties", label: "属性", icon: "properties" },
-      { id: "export", label: "导出", icon: "export" },
     ],
     [changePreview],
   );
@@ -479,15 +1260,15 @@ export function WorkbenchLayout({
       return { text: "测量平行面间距：请依次点击两个平行平面 · 按 Esc 退出", tone: "active" as const };
     }
     if (changePreview) {
-      return { text: `AI 候选分支预览就绪 (${changePreview.previewBranch})：请检查 L0–L4 门禁并确认合入或放弃回滚`, tone: "warn" as const };
+      return { text: `AI 已生成修改预览 (${changePreview.previewBranch})，请确认合入或放弃`, tone: "warn" as const };
     }
     if (selectedTargets.length > 0) {
       const primary = selectedTargets[selectedTargets.length - 1];
-      const name = primary.kind === "face" ? `面 ${primary.face.face_id}` : `边 ${primary.edge.edge_id}`;
+      const name = primary.kind === "face" ? "面" : "边";
       return {
         text: selectedTargets.length > 1
-          ? `已多选 ${selectedTargets.length} 项（最新：${name}）· 可直接按 F 圆角 / C 倒角 / H 打孔 / Alt+A 唤起 AI 修改`
-          : `已选 ${name} · 按 H 打孔 / F 圆角 / C 倒角 / F8 正视 / Alt+A AI 改选区 · 按住 Ctrl 多选`,
+          ? `已选中 ${selectedTargets.length} 个部位 · 可直接圆角、倒角或让 AI 修改`
+          : `已选中 1 个${name} · 可直接打孔、倒角或让 AI 修改`,
         tone: "active" as const,
       };
     }
@@ -498,12 +1279,41 @@ export function WorkbenchLayout({
   }, [activeDashboard, changePreview, measurementMode, navigationPreset, selectedTargets]);
 
   const activeSelectionTopoRefs = useMemo(() => {
-    const refs = new Set<string>(selectedTopoRefs);
-    for (const item of selectedTargets) {
-      refs.add(item.kind === "face" ? item.face.face_id : item.edge.edge_id);
-    }
-    return Array.from(refs);
+    const refs = [...selectedTargets].reverse().map((item) =>
+      item.kind === "face" ? item.face.face_id : item.edge.edge_id,
+    );
+    return Array.from(new Set([...refs, ...selectedTopoRefs]));
   }, [selectedTargets, selectedTopoRefs]);
+
+  const activeSelectionNodeIds = useMemo(() => {
+    if (selectedTargets.length === 0) return selectedNodeIds;
+    // The visible model may be older than the source while a compile is pending or failed.
+    if (currentCompileRevision !== revision || showingLastAccepted) return [];
+    const owners = evaluated.sceneMesh.topo_node_ids;
+    const id = activeSelectionTopoRefs[0];
+    return owners && Object.hasOwn(owners, id) ? [owners[id]] : [];
+  }, [activeSelectionTopoRefs, currentCompileRevision, evaluated.sceneMesh.topo_node_ids, revision,
+    selectedNodeIds, selectedTargets.length, showingLastAccepted]);
+
+  useEffect(() => {
+    if (!liveAttached || !liveAttachApi?.updateSelection) return;
+    const timer = window.setTimeout(() => {
+      void liveAttachApi.updateSelection?.(activeSelectionTopoRefs, activeSelectionNodeIds).catch(() => {});
+    }, 50);
+    return () => {
+      window.clearTimeout(timer);
+    };
+  }, [activeSelectionNodeIds, activeSelectionTopoRefs, liveAttachApi, liveAttached]);
+
+  const aiSummary = useMemo(() => {
+    const resolved = resolveActiveAiStatus(activeAiProfile, aiConfigStatus, aiProfileStorage);
+    return {
+      activeName: activeAiProfile?.name ?? "环境变量 / 默认配置",
+      modelLabel: resolved.label,
+      ready: resolved.ready,
+      storageLabel: aiProfileStorage === "server-file" ? "本机安全存储 (~/.aicad-studio)" : "浏览器本地记忆",
+    };
+  }, [activeAiProfile, aiConfigStatus, aiProfileStorage]);
 
   const selectionSummaryText = useMemo(() => {
     if (selectedTargets.length === 0) return null;
@@ -513,7 +1323,98 @@ export function WorkbenchLayout({
 
   const unreadCount = countUnreadNotifications(notifications);
 
+  const inspectorDockSide = layoutPrefs.inspectorDockSide;
+  const workspaceSideClass =
+    inspectorDockSide === "left"
+      ? " is-inspector-left"
+      : inspectorDockSide === "swap"
+        ? " is-docks-swapped"
+        : "";
+  const leftDockVisualSide = inspectorDockSide === "swap" ? "right" : "left";
+  const rightDockVisualSide = inspectorDockSide === "right" ? "right" : "left";
+  const secondaryLeftItems = inspectorDockSide === "left" ? rightDockTabs : undefined;
+
+  const handleSelectSecondaryLeft = useCallback(
+    (id: string) => {
+      const targetTab = id as PersistedRightTab;
+      if (layoutPrefs.rightOpen && rightTab === targetTab) {
+        setLayoutPrefs((prev) => ({ ...prev, rightOpen: false }));
+      } else {
+        openRightDock(targetTab);
+      }
+    },
+    [layoutPrefs.rightOpen, openRightDock, rightTab],
+  );
+
+  const leftRailFooterAction =
+    inspectorDockSide === "left" ? (
+      <button
+        type="button"
+        className="activity-btn activity-dock-switch-btn"
+        title="将 AI 与属性面板恢复至右侧"
+        aria-label="将 AI 与属性面板恢复至右侧"
+        onClick={() => setLayoutPrefs((prev) => toggleInspectorLeftSide(prev))}
+      >
+        <CadIcon name="sidebarRight" size={16} />
+        <span className="activity-label">右停靠</span>
+      </button>
+    ) : undefined;
+
+  const rightRailFooterAction = (
+    <button
+      type="button"
+      className="activity-btn activity-dock-switch-btn"
+      title={inspectorDockSide === "swap" ? "将 AI 与属性合并到同一左侧栏" : "将 AI 与属性面板调至左侧"}
+      aria-label={inspectorDockSide === "swap" ? "将 AI 与属性合并到同一左侧栏" : "将 AI 与属性面板调至左侧"}
+      onClick={() => setLayoutPrefs((prev) => toggleInspectorLeftSide(prev))}
+    >
+      <CadIcon name="sidebarLeft" size={16} />
+      <span className="activity-label">{inspectorDockSide === "swap" ? "合并左栏" : "调至左"}</span>
+    </button>
+  );
+
+  const leftDockHeaderActions = (
+    <button
+      type="button"
+      className={`icon-ghost-btn${inspectorDockSide === "swap" ? " is-active" : ""}`}
+      onClick={() => setLayoutPrefs((prev) => toggleSwapDocks(prev))}
+      title={inspectorDockSide === "swap" ? "恢复默认左右位置" : "左右互换侧边栏"}
+      aria-label={inspectorDockSide === "swap" ? "恢复默认左右位置" : "左右互换侧边栏"}
+    >
+      <CadIcon name="flip" size={13} />
+    </button>
+  );
+
+  const rightDockHeaderActions = (
+    <>
+      <button
+        type="button"
+        className={`icon-ghost-btn${inspectorDockSide === "left" ? " is-active" : ""}`}
+        onClick={() => setLayoutPrefs((prev) => toggleInspectorLeftSide(prev))}
+        title={inspectorDockSide === "left" ? "将 AI 与属性恢复至右侧" : "将 AI 与属性区域调至左侧"}
+        aria-label={inspectorDockSide === "left" ? "将 AI 与属性恢复至右侧" : "将 AI 与属性区域调至左侧"}
+      >
+        <CadIcon name={inspectorDockSide === "left" ? "sidebarRight" : "sidebarLeft"} size={13} />
+      </button>
+      <button
+        type="button"
+        className={`icon-ghost-btn${inspectorDockSide === "swap" ? " is-active" : ""}`}
+        onClick={() => setLayoutPrefs((prev) => toggleSwapDocks(prev))}
+        title={inspectorDockSide === "swap" ? "恢复默认左右位置" : "左右互换模型树与 AI/属性栏"}
+        aria-label={inspectorDockSide === "swap" ? "恢复默认左右位置" : "左右互换模型树与 AI/属性栏"}
+      >
+        <CadIcon name="flip" size={13} />
+      </button>
+    </>
+  );
+
+  const semanticPartName = useMemo(
+    () => resolveSemanticPartName(evaluated.sceneMesh.part_name, designContract?.part_name, kclSource),
+    [designContract?.part_name, evaluated.sceneMesh.part_name, kclSource],
+  );
+
   return (
+    <ValidationVerifyProvider onRunVerify={handleQuickVerify} verifying={verifying}>
     <div className="studio-shell">
       <input
         ref={sourceFileInput}
@@ -538,14 +1439,21 @@ export function WorkbenchLayout({
         }}
       />
 
-      {/* Zone 1 & 2: Title Bar + QAT + Task-Oriented NX/Creo Ribbon */}
+      {/* Zone 1 & 2: Custom Title Bar + Task-Oriented Ribbon */}
       <RibbonBar
         commandMap={commandMap}
         context={commandContext}
-        onExecute={(id) => executeCommand(id)}
-        onOpenFileBackstage={() => setFileBackstageOpen(true)}
+        onExecute={(id, source) => executeCommand(id, undefined, source ?? "ribbon")}
+        onOpenFileBackstage={toggleFileMenu}
+        fileMenuOpen={fileBackstageOpen}
+        hasAppUpdate={desktopUpdater.state.status === "available"}
+        liveAttachControl={liveAttachControl}
+        experimentalEnabled={experimentalEnabled}
+        ribbonExpanded={ribbonExpanded}
+        onToggleRibbonExpanded={handleToggleRibbonExpanded}
         documentName={documentFileName}
-        partName={evaluated.sceneMesh.part_name}
+        partName={semanticPartName}
+        documentKind={documentKind}
         activeBranch={activeBranch}
         compiling={compiling}
         hasError={evaluated.diagnostics.status === "error" || Boolean(transportError)}
@@ -571,7 +1479,7 @@ export function WorkbenchLayout({
         cueTone={cueLine.tone}
         selectedCount={selectedTargets.length}
         selectionSummary={selectionSummaryText}
-        onClearSelection={() => executeCommand("selection.clear")}
+        onClearSelection={() => executeCommand("selection.clear", undefined, "top_border_bar")}
         onTriggerInlineAi={() => setInlineAiOpen(true)}
         hasPreview={Boolean(changePreview)}
         previewBranch={changePreview?.previewBranch}
@@ -579,9 +1487,10 @@ export function WorkbenchLayout({
       />
 
       {/* Main Workspace: Zone 4 (Left Resource Bar) + Zone 5 (Center Viewport) + Zone 6 (Right On-Demand Drawer & Rail) */}
-      <div className="studio-workspace">
+      <div className={`studio-workspace${workspaceSideClass}`}>
         <ActivityBar
           side="left"
+          visualSide={leftDockVisualSide}
           ariaLabel="左侧资源导航栏"
           items={leftDockTabs}
           activeId={leftTab}
@@ -593,10 +1502,16 @@ export function WorkbenchLayout({
               openLeftDock(id);
             }
           }}
+          secondaryItems={secondaryLeftItems}
+          activeSecondaryId={rightTab}
+          secondaryOpen={layoutPrefs.rightOpen}
+          onSelectSecondary={handleSelectSecondaryLeft}
+          footerAction={leftRailFooterAction}
         />
 
         <DockPanel
           side="left"
+          visualSide={leftDockVisualSide}
           open={layoutPrefs.leftOpen}
           pinned={layoutPrefs.leftPinned}
           onTogglePin={() => setLayoutPrefs((prev) => ({ ...prev, leftPinned: !prev.leftPinned }))}
@@ -606,6 +1521,7 @@ export function WorkbenchLayout({
           onSelectTab={setLeftTab}
           onResize={(w) => setLayoutPrefs((prev) => ({ ...prev, leftWidth: clampLeftWidth(w) }))}
           onClose={() => setLayoutPrefs((prev) => ({ ...prev, leftOpen: false }))}
+          extraHeaderActions={leftDockHeaderActions}
         >
           <LeftPanel
             embedded
@@ -614,13 +1530,14 @@ export function WorkbenchLayout({
               if (tab === "ai") openRightDock("ai");
               else setLeftTab(tab);
             }}
-            backend={backend}
             aiGenMode={aiGenMode}
             onSelectAiMode={setAiGenMode}
             sceneMesh={evaluated.sceneMesh}
+            compactScene={evaluated.compactScene ?? null}
             selectedTarget={selectedTarget}
             onSelectTarget={(target) => {
               setSelectedTarget(target);
+              setSelectedComponentId((target.kind === "face" ? target.face.component_id : target.edge.component_id) ?? null);
               if (target.kind === "face") {
                 handleFocusAstSpan(target.face.ast_span, `Face: ${target.face.face_id}`);
               } else {
@@ -632,18 +1549,24 @@ export function WorkbenchLayout({
             diagnosticsReport={evaluated.diagnostics}
             traceId={model?.traceId}
             kclSource={kclSource}
+            analyzeLsp={backend.analyzeLsp}
             highlightedSpan={highlightedSpan}
             highlightLabel={highlightLabel}
-            onChangeSource={(next) => applySourceUpdate(next, { summary: "编辑 KCL 源码" })}
+            onChangeSource={(next) => applySourceUpdate(next, { summary: "编辑 KCL 源码", replaceDocument: true })}
             onSelectSpan={handleFocusAstSpan}
             displayState={displayState}
+            onApplyFeatureCommands={applyFeatureHistory}
+            featureRollback={featureRollback}
             selectedComponentId={selectedComponentId}
-            onSelectComponent={setSelectedComponentId}
+            selectionRevealVersion={selectionRevealVersion}
+            onSelectComponent={handleLeftComponentSelection}
             onToggleEntityHidden={handleToggleEntityHidden}
             onToggleEntityTranslucent={handleToggleEntityTranslucent}
             onIsolateEntity={handleIsolateEntity}
             onShowAllEntities={handleShowAllEntities}
             onStartSketchOnDatum={(plane) => handleOpenFeatureDashboard("sketch", { datumPlane: plane })}
+            onImportKcl={() => executeCommand("file.loadSource", undefined, "left_panel")}
+            onExportKcl={() => executeCommand("file.downloadSource", undefined, "left_panel")}
             onAiRepairNode={(nodeId, reason, failedRefs) => {
               setAiGenMode("edit");
               openRightDock("ai");
@@ -653,7 +1576,7 @@ export function WorkbenchLayout({
                 "CNC_3AXIS_MILLING",
                 {
                   mode: "edit",
-                  llm: { provider: "auto" },
+                  llm: buildActiveLlmConfig(),
                   selectedNodeIds: [nodeId],
                   selectedTopoRefs: failedRefs,
                 },
@@ -673,6 +1596,7 @@ export function WorkbenchLayout({
           )}
           <CenterViewport
             ref={viewportRef}
+            theme={layoutPrefs.theme}
             viewportTab={viewportTab}
             onSelectViewportTab={setViewportTab}
             measurementMode={measurementMode}
@@ -685,15 +1609,23 @@ export function WorkbenchLayout({
             onCameraOrientationChange={setCameraOrientation}
             sectionCut={sectionCut}
             explodeFactor={explodeFactor}
-            isAssembly={isAssembly}
+            isAssembly={isAssembly || Boolean(focusedAssemblyPreview)}
             kclSource={kclSource}
-            sceneMesh={evaluated.sceneMesh}
-            compactScene={evaluated.compactScene ?? null}
+            sceneMesh={focusedAssemblyPreview?.scene ?? evaluated.sceneMesh}
+            graphIr={graphIr}
+            compactScene={focusedAssemblyPreview ? null : evaluated.compactScene ?? null}
+            loadAuthoritativeDrawingSvg={backend.kind === "http" && canExport ? loadAuthoritativeDrawingSvg : undefined}
+            exportAuthoritativeDrawingPdf={backend.kind === "tauri" && canExport ? exportAuthoritativeDrawingPdf : undefined}
+            onRegisterExportCancel={registerExportCanceller}
             changePreview={changePreview}
             keepInBbox={designContract?.keep_in_bbox_mm ?? null}
             metrics={evaluated.diagnostics.metrics}
+            selectedFeatureNodeId={selectedNodeId}
+            onSelectFeatureNode={(nodeId) =>
+              dispatchSemanticCommand({ op: "select", nodeId, nodeIds: [nodeId], topoRefs: [] })
+            }
             selectedComponentId={selectedComponentId}
-            onSelectComponent={setSelectedComponentId}
+            onSelectComponent={handleViewportComponentSelection}
             selectedTarget={selectedTarget}
             onSelectTarget={setSelectedTarget}
             selectedTargets={selectedTargets}
@@ -704,17 +1636,55 @@ export function WorkbenchLayout({
             onFocusAstSpan={handleFocusAstSpan}
             onViewportContextMenu={handleViewportContextMenu}
             onConfirmActiveTool={() => commitDashboardDraft(false)}
-            onExecuteViewportCommand={(id) => executeCommand(id)}
+            onExecuteViewportCommand={(id, source) => executeCommand(id, undefined, source ?? "radial_menu")}
+            onRenderBackendChange={handleRenderBackendChange}
             dashboardActive={Boolean(activeDashboard)}
+            sketchCanvas={activeDashboard?.kind === "sketch" ? {
+              entities: activeDashboard.sketchEntities,
+              constraints: activeDashboard.sketchConstraints,
+              profiles: activeDashboard.sketchProfiles,
+              tool: sketchTool,
+              onToolChange: setSketchTool,
+              onSelectionChange: setSelectedSketchEntityId,
+              onChange: onUpdateSketchDraft,
+            } : null}
+            radialMenuSlots={radialMenuSlots}
+            drawingDiffBundle={drawingDiffBundle}
+            diffBundleStale={diffBundleStale}
+            savedDrawingSheetIds={savedDrawingSheetIds}
+            savedDrawingSheet={renderedSavedSheet}
+            renderingSavedSheet={renderingSavedSheet}
+            onRenderSavedSheet={handleRenderSavedSheet}
+            onExitSavedSheet={clearRenderedSavedSheet}
+            onRequestFixDimension={(item, prompt) => {
+              if (diffBundleStale) return;
+              setAiGenMode("edit");
+              openRightDock("ai");
+              void handleAiGenerate(
+                prompt,
+                selectedMaterial.id,
+                "CNC_3AXIS_MILLING",
+                {
+                  mode: "edit",
+                  llm: buildActiveLlmConfig(),
+                  ...(item.featureId ? { selectedNodeIds: [item.featureId] } : {}),
+                },
+                `修正尺寸 ${item.label || item.id}`,
+              );
+            }}
             topViewportOverlay={
               <div className="viewport-contextual-stack">
                 <ViewportChangePreviewBar
                   busy={previewActionPending}
+                  showingCandidatePreview={showingCandidatePreview}
+                  canPreviewCandidate={canPreviewCandidate}
+                  onTogglePreviewDisplayMode={togglePreviewDisplayMode}
                   onCommit={handleCommitPreview}
                   onDiscard={handleDiscardPreview}
                 />
                 <FeatureDashboard
                   draft={activeDashboard}
+                  offlineStepPreview={model?.origin === "browser-step"}
                   onChange={setActiveDashboard}
                   onApply={() => commitDashboardDraft(true)}
                   onConfirm={() => commitDashboardDraft(false)}
@@ -731,7 +1701,7 @@ export function WorkbenchLayout({
                 <InlinePointPromptPopover
                   open={inlineAiOpen}
                   selectedTopoRefs={activeSelectionTopoRefs}
-                  selectedNodeIds={selectedNodeIds}
+                  selectedNodeIds={activeSelectionNodeIds}
                   busy={aiGenerating}
                   onSubmit={(promptText) => {
                     setAiGenMode("edit");
@@ -741,9 +1711,9 @@ export function WorkbenchLayout({
                       "CNC_3AXIS_MILLING",
                       {
                         mode: "edit",
-                        llm: { provider: "auto" },
+                        llm: buildActiveLlmConfig(),
                         selectedTopoRefs: activeSelectionTopoRefs,
-                        selectedNodeIds,
+                        selectedNodeIds: activeSelectionNodeIds,
                       },
                       activeSelectionTopoRefs.length > 0 ? `选区 ${activeSelectionTopoRefs[0]}` : undefined,
                     );
@@ -756,7 +1726,6 @@ export function WorkbenchLayout({
             hudOverlay={
               <ViewportHudOverlay
                 viewportTab={viewportTab}
-                onSelectViewportTab={setViewportTab}
                 onApplyPreset={(preset) => {
                   setViewportTab("3d");
                   viewportRef.current?.applyPreset(preset);
@@ -804,7 +1773,7 @@ export function WorkbenchLayout({
                 isAssembly={isAssembly}
                 explodeFactor={explodeFactor}
                 onChangeExplodeFactor={setExplodeFactor}
-                onExecuteCommand={(id) => executeCommand(id)}
+                onExecuteCommand={(id) => executeCommand(id, undefined, "hud_overlay")}
               />
             }
           />
@@ -815,7 +1784,7 @@ export function WorkbenchLayout({
             onDismiss={(id) => setNotifications((prev) => dismissToast(prev, id))}
             onExecuteCommand={(id, expectedRevision) => {
               if (expectedRevision === undefined || expectedRevision === sourceRevisionRef.current) {
-                executeCommand(id);
+                executeCommand(id, undefined, "toast");
               }
             }}
           />
@@ -823,17 +1792,23 @@ export function WorkbenchLayout({
 
         <DockPanel
           side="right"
+          visualSide={rightDockVisualSide}
           open={layoutPrefs.rightOpen}
           keepMounted
+          hideHeaderTabs
           width={layoutPrefs.rightWidth}
           tabs={rightDockTabs}
           activeTab={rightTab}
           onSelectTab={setRightTab}
           onResize={(w) => setLayoutPrefs((prev) => ({ ...prev, rightWidth: clampRightWidth(w) }))}
           onClose={() => setLayoutPrefs((prev) => ({ ...prev, rightOpen: false }))}
+          extraHeaderActions={rightDockHeaderActions}
         >
           <SessionChangePreviewCard
             busy={previewActionPending}
+            showingCandidatePreview={showingCandidatePreview}
+            canPreviewCandidate={canPreviewCandidate}
+            onTogglePreviewDisplayMode={togglePreviewDisplayMode}
             onCommit={handleCommitPreview}
             onDiscard={handleDiscardPreview}
           />
@@ -864,27 +1839,25 @@ export function WorkbenchLayout({
               onClearThread={handleClearAiThread}
               selectedTarget={selectedTarget}
               selectedTopoRefs={activeSelectionTopoRefs}
-              selectedNodeIds={selectedNodeIds}
+              selectedNodeIds={activeSelectionNodeIds}
               selectedMaterial={selectedMaterial}
               onSelectMaterial={handleSelectMaterial}
+              onOpenQuickStart={() => setQuickStartOpen(true)}
+              onOpenMcpSetup={() => openSettingsAt("advanced")}
+              navigationPreset={navigationPreset}
+              onChangeNavigationPreset={setNavigationPreset}
             />
           </WorkbenchTabPanel>
           <RightPanel
             embedded
             activeTab={rightTab === "ai" ? null : rightTab}
             onSelectTab={setRightTab}
-            onExport={(kind) => executeCommand(`export.${kind}`)}
-            backendKind={backend.kind}
-            canExport={canExport}
             compilePending={compilePending}
-            showingLastAccepted={showingLastAccepted}
-            hostModel={commandContext.isHostBackend}
-            busyFormat={exporting}
-            exportMessage={currentExport?.message}
             contract={designContract}
             verificationReport={verificationReport}
             diagnosticsReport={evaluated.diagnostics}
             sceneMesh={evaluated.sceneMesh}
+            compactScene={evaluated.compactScene ?? null}
             selectedMaterial={selectedMaterial}
             onSelectMaterial={handleSelectMaterial}
             selectedTarget={selectedTarget}
@@ -899,8 +1872,8 @@ export function WorkbenchLayout({
               dispatchSemanticCommand({ op: "upsert_parameter", value }))}
             onEmitGraphPatch={featureTree?.onEmitGraphPatch ?? ((patch) =>
               applySemanticCommands([{ op: "apply_graph_patch", patch }], patch.description))}
-            onFocusSource={() => executeCommand("source.focusSelection")}
-            onTagSelected={() => executeCommand("annotate.tagTopology")}
+            onFocusSource={() => executeCommand("source.focusSelection", undefined, "right_panel")}
+            onTagSelected={() => executeCommand("annotate.tagTopology", undefined, "right_panel")}
             onJumpToViolation={(target) => {
               dispatchSemanticCommand({
                 op: "select",
@@ -912,25 +1885,31 @@ export function WorkbenchLayout({
           />
         </DockPanel>
 
-        {/* Slim Right On-Demand Tool Rail (keeps viewport >= 78% when right drawer is collapsed) */}
-        <ActivityBar
-          side="right"
-          ariaLabel="右侧工具轨"
-          items={rightDockTabs}
-          activeId={rightTab}
-          panelOpen={layoutPrefs.rightOpen}
-          onSelect={(id) => {
-            if (layoutPrefs.rightOpen && rightTab === id) {
-              setLayoutPrefs((prev) => ({ ...prev, rightOpen: false }));
-            } else {
-              openRightDock(id);
-            }
-          }}
-        />
+        {/* Slim Right On-Demand Tool Rail (hidden when AI/Inspector is merged into left rail) */}
+        {inspectorDockSide !== "left" && (
+          <ActivityBar
+            side="right"
+            visualSide={rightDockVisualSide}
+            ariaLabel="右侧工具轨"
+            items={rightDockTabs}
+            activeId={rightTab}
+            panelOpen={layoutPrefs.rightOpen}
+            onSelect={(id) => {
+              if (layoutPrefs.rightOpen && rightTab === id) {
+                setLayoutPrefs((prev) => ({ ...prev, rightOpen: false }));
+              } else {
+                openRightDock(id);
+              }
+            }}
+            footerAction={rightRailFooterAction}
+          />
+        )}
       </div>
 
       {/* Zone 7: Bottom Command Line + Navigation Preset + OCCT/Watertight Status Bar */}
       <CommandStatusBar
+        viewportTab={viewportTab}
+        onSelectViewportTab={setViewportTab}
         onSubmitCommandLine={handleSubmitCommandLine}
         compiling={compiling}
         statusOk={evaluated.diagnostics.status === "ok" && !transportError}
@@ -940,6 +1919,7 @@ export function WorkbenchLayout({
         faceCount={evaluated.diagnostics.metrics.face_count}
         edgeCount={evaluated.diagnostics.metrics.edge_count}
         compileTimeMs={evaluated.diagnostics.metrics.compile_time_ms}
+        runtimeBadge={runtimeBadge}
         activeModeLabel={activeModeLabel}
         onExitActiveMode={() => {
           if (activeDashboard) setActiveDashboard(null);
@@ -965,20 +1945,80 @@ export function WorkbenchLayout({
 
       <FileBackstage
         open={fileBackstageOpen}
+        initialSection={fileBackstageSection}
         onClose={() => setFileBackstageOpen(false)}
         documentName={documentFileName}
-        partName={evaluated.sceneMesh.part_name}
+        partName={semanticPartName}
         activeBranch={activeBranch}
-        activeProjectPath={activeProjectPath}
+        activeProjectPath={documentProjectPath ?? activeProjectPath}
+        liveAttachControl={liveAttachControl}
         commandMap={commandMap}
         context={commandContext}
-        onExecute={(id) => executeCommand(id)}
+        onExecute={(id) => executeCommand(id, undefined, "file_backstage")}
         selectedMaterial={selectedMaterial}
         onSelectMaterial={handleSelectMaterial}
-        navigationPreset={navigationPreset}
-        onChangeNavigationPreset={setNavigationPreset}
         units={evaluated.sceneMesh.units || "mm"}
         updater={desktopUpdater}
+      />
+
+      <SettingsModal
+        open={settingsOpen}
+        initialTab={settingsTab}
+        onClose={() => setSettingsOpen(false)}
+        theme={layoutPrefs.theme}
+        onSelectTheme={(theme) => setLayoutPrefs((prev) => ({ ...prev, theme }))}
+        fontPrefs={fontPrefs}
+        onChangeFontPrefs={handleChangeFontPrefs}
+        onResetFontPrefs={handleResetFontPrefs}
+        defaultCommands={defaultCommands}
+        {...controlPrefs}
+        onChangeControlPrefs={handleChangeControlPrefs}
+        navigationPreset={navigationPreset}
+        onChangeNavigationPreset={setNavigationPreset}
+        selectionIntent={selectionIntent}
+        onChangeSelectionIntent={setSelectionIntent}
+        activeRole={layoutPrefs.activeRole}
+        onApplyPreset={applyLayoutPreset}
+        inspectorDockSide={layoutPrefs.inspectorDockSide}
+        onChangeInspectorDockSide={handleChangeInspectorDockSide}
+        ribbonExpanded={ribbonExpanded}
+        onChangeRibbonExpanded={handleChangeRibbonExpanded}
+        aiSummary={aiSummary}
+        onOpenAiSettings={handleOpenAiSettings}
+        backend={backend}
+        liveAttachControl={liveAttachControl}
+        experimentalEnabled={experimentalEnabled}
+        onChangeExperimentalEnabled={handleChangeExperimentalEnabled}
+        onResetAllUiPrefs={handleResetAllUiPrefs}
+        onOpenShortcuts={() => executeCommand("help.shortcuts", undefined, "settings")}
+        onOpenQuickStart={() => setQuickStartOpen(true)}
+        updater={desktopUpdater}
+        runtimeBadge={runtimeBadge}
+        onPrivacySettingsChanged={(state) => telemetryCollector.applyPrivacyState(state)}
+        onFlushTelemetryNow={async () => {
+          await telemetryCollector.flush();
+        }}
+        onMcpTelemetry={(toolToken) => telemetryCollector.recordMcpTool(toolToken)}
+      />
+
+      <QuickStartModal
+        open={quickStartOpen}
+        onClose={() => setQuickStartOpen(false)}
+        navigationPreset={navigationPreset}
+        onChangeNavigationPreset={setNavigationPreset}
+        aiReady={aiSummary.ready}
+        onOpenAiSettings={handleOpenAiSettings}
+        onTryStarterPrompt={(starterPrompt, starterMode) => {
+          setQuickStartOpen(false);
+          setAiGenMode(starterMode);
+          setAiExternalPrompt({ text: starterPrompt, seq: Date.now() });
+          openRightDock("ai");
+        }}
+        onOpenMcpSetup={() => {
+          setQuickStartOpen(false);
+          openSettingsAt("advanced");
+        }}
+        liveAttached={liveAttached}
       />
 
       <NotificationDrawer
@@ -997,7 +2037,7 @@ export function WorkbenchLayout({
           dispatchSemanticCommand({ op: "select", nodeId, nodeIds: [nodeId], topoRefs: [] })
         }
         onClose={() => setPaletteOpen(false)}
-        onExecute={(id) => executeCommand(id)}
+        onExecute={(id) => executeCommand(id, undefined, "command_palette")}
       />
 
       <ContextMenu
@@ -1018,9 +2058,10 @@ export function WorkbenchLayout({
         title="重置演示模型"
         description="将当前 KCL 源码恢复为默认法兰轴承座演示模型。此操作支持通过 Ctrl+Z 撤销。"
         confirmLabel="恢复演示模型"
-        onConfirm={() => {
+        onConfirm={async () => {
           setResetConfirmOpen(false);
-          setDocumentFileName("model.kcl");
+          if (!await setDocumentFileName("model.kcl")) return;
+          setExplicitDocumentKind("part");
           const undoRevision = applySourceUpdate(INITIAL_DEMO_KCL, { summary: "重置演示模型" });
           setSelectedMaterial(MATERIAL_PRESETS[0]);
           setSectionCut({ enabled: false, axis: "Z", ratio: 0.55 });
@@ -1049,8 +2090,66 @@ export function WorkbenchLayout({
       <ShortcutsModal
         open={shortcutsOpen}
         commands={commands}
+        radialMenuSlots={radialMenuSlots}
         onClose={() => setShortcutsOpen(false)}
       />
+
+      <ExportDeliverablesModal
+        open={exportModalOpen}
+        onClose={() => setExportModalOpen(false)}
+        onExport={(kind) => executeCommand(`export.${kind}`, undefined, "export_modal")}
+        onCancelExport={artifactExport.cancelExport}
+        backendKind={backend.kind}
+        canExport={canExport}
+        compilePending={compilePending}
+        showingLastAccepted={showingLastAccepted}
+        hostModel={commandContext.isHostBackend}
+        busyFormat={exporting}
+        exportMessage={currentExport?.message}
+        diagnosticsReport={evaluated.diagnostics}
+        sceneMesh={evaluated.sceneMesh}
+        compactScene={evaluated.compactScene ?? null}
+      />
+
+      <AssetImportModal
+        open={assetImportOpen}
+        backend={backend}
+        onClose={() => setAssetImportOpen(false)}
+        onImportTelemetry={(format, durationMs, cancelled) =>
+          telemetryCollector.recordInterop({ kind: "import", format, durationMs, cancelled })
+        }
+        onInsert={(asset, options) => {
+          const nextSource = options?.previewOpenShell
+            ? (asset.previewSource ?? buildOpenShellPreviewSource(asset.path))
+            : asset.source;
+          if (kclSource.trim() && kclSource !== nextSource && !window.confirm("用导入模型替换当前编辑器源码？")) return;
+          applySourceUpdate(nextSource, { summary: `导入 3D 模型 ${asset.name}` });
+          setAssetImportOpen(false);
+          openLeftDock("source");
+        }}
+      />
+
+      <ProfileImportModal
+        open={profileImportOpen}
+        theme={layoutPrefs.theme}
+        defaultMaterial={selectedMaterial.id}
+        onClose={() => setProfileImportOpen(false)}
+        onImportTelemetry={(format, durationMs, cancelled) =>
+          telemetryCollector.recordInterop({ kind: "import", format, durationMs, cancelled })
+        }
+        onGenerate={(kcl, result) => {
+          const undoRev = applySourceUpdate(kcl, { replaceDocument: true, summary: "导入 2D 型材截面" });
+          setProfileImportOpen(false);
+          notify({
+            level: "success",
+            title: `已生成 3D 型材 ${result.partName}`,
+            detail: `${result.outerLoops.length} 外轮廓 · ${result.circleHoles.length} 圆孔`,
+            source: "建模",
+            action: sourceUndoAction(undoRev),
+          });
+        }}
+      />
     </div>
+    </ValidationVerifyProvider>
   );
 }

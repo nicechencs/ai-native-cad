@@ -125,6 +125,12 @@ pub enum NodeKind {
     },
     #[serde(rename = "sketch_2d")]
     Sketch2D,
+    DatumPoint,
+    DatumFrame,
+    DatumPlane,
+    #[serde(rename = "curve_3d")]
+    Curve3D,
+    Transform,
     PrimitiveBox,
     PrimitiveCylinder,
     Extrude,
@@ -142,6 +148,9 @@ pub enum NodeKind {
     BooleanSubtract,
     BooleanIntersect,
     Hole,
+    SheetMetalBaseFlange,
+    SheetMetalEdgeFlange,
+    SheetMetalCurl,
     DirectFaceEdit,
     SurfaceBoundary,
     SurfaceTrim,

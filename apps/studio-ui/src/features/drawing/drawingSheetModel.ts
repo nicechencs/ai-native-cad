@@ -11,10 +11,20 @@
  */
 
 /** Projected view on a drawing sheet. `section_aa` is the A-A section. */
-export type DrawingViewKind = "front" | "top" | "right" | "iso" | "section_aa";
+export type DrawingViewKind =
+  | "front" | "top" | "right" | "iso" | "section_aa"
+  | "left" | "bottom" | "back" | "auxiliary"
+  | "half_section" | "stepped_section" | "local_section" | "removed_section" | "detail";
 
 /** Whether a callout is still tied to the current 3D model. */
 export type DimensionBindingStatus = "resolved" | "dangling" | "ambiguous";
+
+/** One projected/section/detail view instance on a drawing sheet. */
+export interface DrawingViewInstance {
+  readonly id: string;
+  readonly kind: DrawingViewKind;
+  readonly label: string;
+}
 
 /** One dimension or GD&T callout after the host has measured it. */
 export interface DrawingDimensionItem {
@@ -26,6 +36,7 @@ export interface DrawingDimensionItem {
   readonly status: DimensionBindingStatus;
   readonly topoRefId: string;
   readonly view: DrawingViewKind;
+  readonly viewId?: string;
 }
 
 /** Sheet payload the preview can render without calling the kernel. */
@@ -37,12 +48,18 @@ export interface AssociativeDrawingSheetData {
   /** Vector sheet markup from the associative drawing renderer. */
   readonly svgMarkup: string;
   readonly views: readonly DrawingViewKind[];
+  readonly viewInstances?: readonly { readonly id: string; readonly kind: DrawingViewKind; readonly label: string }[];
   readonly dimensions: readonly DrawingDimensionItem[];
+  readonly summaryNotes?: readonly string[];
+  readonly titleBlockMeta?: Readonly<Record<string, string>>;
 }
+
+/** Active view filter: `"all"`, a `DrawingViewKind`, or a specific `viewInstances` ID. */
+export type DrawingActiveView = DrawingViewKind | "all" | (string & {});
 
 /** Camera and inspector filters for one open sheet. */
 export interface DrawingViewerState {
-  readonly activeView: DrawingViewKind | "all";
+  readonly activeView: DrawingActiveView;
   readonly zoom: number;
   readonly panX: number;
   readonly panY: number;
@@ -141,17 +158,50 @@ export function summarizeDimensionHealth(dimensions: readonly DrawingDimensionIt
 }
 
 /**
- * Keep callouts for the active view.
+ * Keep callouts for the active view (matching by `viewId` when `viewInstances` or
+ * instance IDs are used, or by `DrawingViewKind` when `viewInstances` is omitted).
  * `showOnlyDangling` keeps rows whose status is `dangling` and hides resolved and ambiguous rows.
  * Input order is preserved.
  */
 export function filterDrawingDimensions(
   dimensions: readonly DrawingDimensionItem[],
-  activeView: DrawingViewKind | "all",
+  activeView: DrawingActiveView,
   showOnlyDangling: boolean,
+  viewInstances?: readonly DrawingViewInstance[],
 ): readonly DrawingDimensionItem[] {
+  const matchedInstance =
+    activeView !== "all" && viewInstances
+      ? viewInstances.find((view) => view.id === activeView)
+      : undefined;
+  const kindInstanceCount = matchedInstance && viewInstances
+    ? viewInstances.filter((view) => view.kind === matchedInstance.kind).length
+    : 0;
+  const hasMatchingViewId =
+    activeView !== "all" && !matchedInstance
+      ? dimensions.some((dimension) => dimension.viewId === activeView)
+      : false;
+
   return dimensions.filter((dimension) => {
-    if (activeView !== "all" && dimension.view !== activeView) return false;
+    if (activeView !== "all") {
+      if (matchedInstance) {
+        if (dimension.viewId !== undefined && dimension.viewId !== "") {
+          if (dimension.viewId !== matchedInstance.id) return false;
+        } else if (
+          dimension.view !== matchedInstance.kind
+          || (matchedInstance.id !== matchedInstance.kind && kindInstanceCount > 1)
+        ) {
+          return false;
+        }
+      } else if (dimension.viewId !== undefined && dimension.viewId !== "") {
+        if (hasMatchingViewId) {
+          if (dimension.viewId !== activeView) return false;
+        } else if (dimension.viewId !== activeView && dimension.view !== activeView) {
+          return false;
+        }
+      } else if (dimension.view !== activeView) {
+        return false;
+      }
+    }
     if (showOnlyDangling && dimension.status !== "dangling") return false;
     return true;
   });

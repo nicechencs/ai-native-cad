@@ -8,7 +8,7 @@ version = "0.1.0"
 description = "Official grounded Python generative SDK for AI-Native CAD graphs and .aicad projects"
 readme = "README.md"
 requires-python = ">=3.12"
-license = { text = "Apache-2.0" }
+license = { text = "LGPL-2.1-or-later" }
 authors = [{ name = "AI-Native CAD Contributors" }]
 dependencies = []
 
@@ -21,6 +21,8 @@ where = ["src"]
 [tool.setuptools.package-data]
 aicad = ["py.typed"]
 
+# For the repository-level CLI functional suite, install the Agent's dev extras
+# as well and build `cargo build --locked -p cad-cli` from the repository root.
 [tool.pytest.ini_options]
 pythonpath = ["src"]
 testpaths = ["tests"]

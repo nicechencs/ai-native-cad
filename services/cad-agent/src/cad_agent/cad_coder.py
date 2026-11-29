@@ -67,8 +67,27 @@ class CadCoderAgent:
         self._cached_few_shot = None
         self._cached_system_prompt = None
 
+    def _resolve_dsl_spec_files(self) -> list[Path]:
+        """Return candidate DSL specification markdown files in priority order."""
+        for spec_dir in (
+            self.workspace_root / "docs" / "internal" / "dsl-spec",
+            self.workspace_root / "dsl-spec",
+        ):
+            if spec_dir.is_dir():
+                md_files = sorted(spec_dir.glob("*.md"))
+                if md_files:
+                    return md_files
+
+        for single_file in (
+            self.workspace_root / "docs" / "public" / "zh" / "cad-dsl-reference.md",
+            self.workspace_root / "docs" / "zh" / "cad-dsl-reference.md",
+        ):
+            if single_file.is_file():
+                return [single_file]
+        return []
+
     def load_dsl_spec_excerpt(self, max_chars: int = 4000, *, force_refresh: bool = False) -> str:
-        """Load and cache CAD-DSL specification markdown from `dsl-spec/` up to `max_chars`."""
+        """Load and cache CAD-DSL specification markdown up to `max_chars`."""
         if (
             not force_refresh
             and self._cached_dsl_spec is not None
@@ -76,15 +95,15 @@ class CadCoderAgent:
         ):
             return self._cached_dsl_spec
 
-        spec_dir = self.workspace_root / "dsl-spec"
-        if not spec_dir.is_dir():
+        md_files = self._resolve_dsl_spec_files()
+        if not md_files:
             self._cached_dsl_spec = ""
             self._cached_spec_max_chars = max_chars
             return ""
 
         chunks: list[str] = []
         remaining = max_chars
-        for md_file in sorted(spec_dir.glob("*.md")):
+        for md_file in md_files:
             if remaining <= 0:
                 break
             header = f"### {md_file.name}\n"
@@ -100,7 +119,7 @@ class CadCoderAgent:
         return combined
 
     def load_few_shot_examples(self, *, force_refresh: bool = False) -> list[tuple[str, str]]:
-        """Discover, load, and cache few-shot `.kcl` files from `examples/mvp-*` (or `dsl-spec/`)."""
+        """Discover, load, and cache few-shot `.kcl` files from `examples/mvp-*` or fallback."""
         if not force_refresh and self._cached_few_shot is not None:
             return list(self._cached_few_shot)
 
@@ -121,14 +140,19 @@ class CadCoderAgent:
                         self._cached_few_shot = examples
                         return list(examples)
 
-        dsl_example = self.workspace_root / "dsl-spec" / "bearing_mount_example.kcl"
-        if dsl_example.is_file() and len(examples) < self.max_few_shot:
-            examples.append(
-                (
-                    dsl_example.relative_to(self.workspace_root).as_posix(),
-                    dsl_example.read_text(encoding="utf-8"),
-                )
-            )
+        if len(examples) < self.max_few_shot:
+            for dsl_example in (
+                self.workspace_root / "examples" / "phase2-hybrid" / "bearing_mount_example.kcl",
+                self.workspace_root / "dsl-spec" / "bearing_mount_example.kcl",
+            ):
+                if dsl_example.is_file():
+                    examples.append(
+                        (
+                            dsl_example.relative_to(self.workspace_root).as_posix(),
+                            dsl_example.read_text(encoding="utf-8"),
+                        )
+                    )
+                    break
         self._cached_few_shot = examples
         return list(examples)
 

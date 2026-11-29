@@ -10,6 +10,10 @@ import {
 } from "../features/ai-assistant/aiConfigStore.ts";
 import type { AiThreadItem } from "../features/ai-assistant/aiDiff.ts";
 import {
+  parseDrawingDiffBundleJson,
+  type DrawingDiffBundleV1,
+} from "../features/drawing/drawingDiffModel.ts";
+import {
   isHardFailedV2Preview,
   parseV2ChangePreview,
 } from "../features/ai-assistant/changePreviewModel.ts";
@@ -67,12 +71,14 @@ export type AiRunOutcome =
       readonly message: string;
       readonly source?: string;
       readonly previewModel?: WorkbenchModel;
+      readonly drawingDiffBundle?: DrawingDiffBundleV1 | null;
     }
   | {
       readonly kind: "preview_ready";
       readonly preview: ChangePreviewInput;
       readonly candidateSource: string;
       readonly previewModel?: WorkbenchModel;
+      readonly drawingDiffBundle?: DrawingDiffBundleV1 | null;
       readonly summaryMsg: string;
       readonly detail: string;
       readonly feedback: AiRunFeedback;
@@ -81,6 +87,7 @@ export type AiRunOutcome =
       readonly kind: "direct_apply";
       readonly source: string;
       readonly previewModel?: WorkbenchModel;
+      readonly drawingDiffBundle?: DrawingDiffBundleV1 | null;
       readonly summaryMsg: string;
       readonly detail: string;
       readonly feedback: AiRunFeedback;
@@ -118,6 +125,24 @@ function aiRecoveryAction(kind: "config_error" | "error" | "offline_error"): { l
     label: "重试",
     onClick: () => window.dispatchEvent(new Event("aicad:retry-last-ai")),
   };
+}
+
+export function extractDrawingDiffBundle(payload: Record<string, unknown> | null): DrawingDiffBundleV1 | null {
+  if (!payload) return null;
+  const summaryObj =
+    payload.agentSummary && typeof payload.agentSummary === "object" && !Array.isArray(payload.agentSummary)
+      ? (payload.agentSummary as Record<string, unknown>)
+      : null;
+  const rawChangePreview =
+    payload.changePreview && typeof payload.changePreview === "object" && !Array.isArray(payload.changePreview)
+      ? (payload.changePreview as Record<string, unknown>)
+      : null;
+  const candidate =
+    payload.diff_bundle ??
+    payload.drawing_diff_bundle ??
+    summaryObj?.diff_bundle ??
+    rawChangePreview?.diff_bundle;
+  return parseDrawingDiffBundleJson(candidate);
 }
 
 export function classifyAiRunOutcome(input: ClassifyAiRunInput): AiRunOutcome {
@@ -186,6 +211,7 @@ export function classifyAiRunOutcome(input: ClassifyAiRunInput): AiRunOutcome {
     payload?.changePreview && typeof payload.changePreview === "object" && !Array.isArray(payload.changePreview)
       ? (payload.changePreview as Record<string, unknown>)
       : null;
+  const drawingDiffBundle = extractDrawingDiffBundle(payload);
 
   const hasV2Preview = rawChangePreview !== null;
   const hardFailedPreview = hasV2Preview && isHardFailedV2Preview(rawChangePreview);
@@ -214,6 +240,7 @@ export function classifyAiRunOutcome(input: ClassifyAiRunInput): AiRunOutcome {
       kind: "error",
       title: mode === "edit" ? "AI 增量修改失败" : "AI 生成失败",
       message: errMsg,
+      drawingDiffBundle,
     };
   }
 
@@ -254,6 +281,7 @@ export function classifyAiRunOutcome(input: ClassifyAiRunInput): AiRunOutcome {
         preview: parsedPreview,
         candidateSource: sourceText,
         previewModel: generatedPreview,
+        drawingDiffBundle,
         summaryMsg,
         detail,
         feedback: {
@@ -279,6 +307,7 @@ export function classifyAiRunOutcome(input: ClassifyAiRunInput): AiRunOutcome {
       message: "已生成 KCL 源码，但服务端编译失败，请查看诊断。",
       source: sourceText,
       previewModel: generatedPreview,
+      drawingDiffBundle,
     };
   }
 
@@ -287,6 +316,7 @@ export function classifyAiRunOutcome(input: ClassifyAiRunInput): AiRunOutcome {
     kind: "direct_apply",
     source: sourceText,
     previewModel: generatedPreview,
+    drawingDiffBundle,
     summaryMsg,
     detail,
     feedback: {
@@ -307,6 +337,7 @@ export function classifyAiRunOutcome(input: ClassifyAiRunInput): AiRunOutcome {
 interface WorkbenchAiOptions {
   readonly backend: WorkbenchBackend;
   readonly kclSource: string;
+  readonly activeSource?: string;
   readonly activeProjectPath?: string | null;
   readonly currentMetrics?: GeometryMetrics;
   readonly revision: number;
@@ -321,11 +352,24 @@ interface WorkbenchAiOptions {
     },
   ) => void;
   readonly notify: WorkbenchNotify;
+  readonly onAiTelemetry?: (event: {
+    readonly mode: AiGenerateMode;
+    readonly pointSelected: boolean;
+    readonly repairRounds?: number;
+    readonly verdict?: string;
+  }) => void;
+}
+
+interface DrawingDiffRecord {
+  readonly bundle: DrawingDiffBundleV1;
+  readonly verifiedSource: string;
+  readonly stale: boolean;
 }
 
 export function useWorkbenchAi({
   backend,
   kclSource,
+  activeSource,
   activeProjectPath = null,
   currentMetrics,
   revision,
@@ -333,6 +377,7 @@ export function useWorkbenchAi({
   setSelectedMaterial,
   onOpenPreview,
   notify,
+  onAiTelemetry,
 }: WorkbenchAiOptions) {
   const aiRequest = useRef<AbortController | null>(null);
   const activeRunIdRef = useRef<string | null>(null);
@@ -347,6 +392,12 @@ export function useWorkbenchAi({
   const [aiUndoRevision, setAiUndoRevision] = useState<number>();
   const [aiProgressSteps, setAiProgressSteps] = useState<readonly AiProgressStep[]>([]);
   const [aiThread, setAiThread] = useState<readonly AiThreadItem[]>([]);
+  const [drawingDiffRecord, setDrawingDiffRecord] = useState<DrawingDiffRecord | null>(null);
+  const effectiveActiveSource = activeSource ?? kclSource;
+  const drawingDiffBundle = drawingDiffRecord?.bundle ?? null;
+  const diffBundleStale =
+    drawingDiffRecord !== null &&
+    (drawingDiffRecord.stale || effectiveActiveSource !== drawingDiffRecord.verifiedSource);
 
   useEffect(() => {
     const abort = new AbortController();
@@ -505,7 +556,23 @@ export function useWorkbenchAi({
     setAiThread((prev) => prev.filter((item) => item.status === "running"));
     setAiFeedback(null);
     setAiProgressSteps([]);
+    setDrawingDiffRecord(null);
   }, []);
+
+  const clearDrawingDiffBundle = useCallback(() => {
+    setDrawingDiffRecord(null);
+  }, []);
+
+  const markDrawingDiffStale = useCallback(() => {
+    setDrawingDiffRecord((prev) => (prev && !prev.stale ? { ...prev, stale: true } : prev));
+  }, []);
+
+  const setVerifiedDrawingDiffBundle = useCallback(
+    (bundle: DrawingDiffBundleV1 | null, verifiedSource: string) => {
+      setDrawingDiffRecord(bundle ? { bundle, verifiedSource, stale: false } : null);
+    },
+    [],
+  );
 
   const abortAiRequest = useCallback(() => {
     if (!aiRequest.current) return false;
@@ -571,7 +638,7 @@ export function useWorkbenchAi({
         id: runId,
         createdAt: startedAt,
         mode,
-        prompt: prompt.trim(),
+        prompt: prompt.trim() || (options?.referenceImages?.length ? "[参考图建模]" : ""),
         material,
         method: manufacturingMethod,
         ...(contextLabel ? { contextLabel } : {}),
@@ -628,6 +695,7 @@ export function useWorkbenchAi({
         llm: options?.llm,
         selectedTopoRefs: options?.selectedTopoRefs,
         selectedNodeIds: options?.selectedNodeIds,
+        referenceImages: options?.referenceImages,
       });
 
       try {
@@ -753,7 +821,13 @@ export function useWorkbenchAi({
           backend,
         });
 
+        const pointSelected = Boolean(
+          (options?.selectedTopoRefs && options.selectedTopoRefs.length > 0) ||
+          (options?.selectedNodeIds && options.selectedNodeIds.length > 0),
+        );
+
         if (outcome.kind === "offline_error" || outcome.kind === "config_error") {
+          onAiTelemetry?.({ mode, pointSelected });
           finishError({ status: "error", message: outcome.message });
           notify({
             level: "error",
@@ -767,6 +841,7 @@ export function useWorkbenchAi({
         }
 
         if (outcome.kind === "error") {
+          onAiTelemetry?.({ mode, pointSelected });
           if (outcome.source) {
             aiRequest.current = null;
             activeRunIdRef.current = null;
@@ -775,6 +850,9 @@ export function useWorkbenchAi({
               summary: mode === "edit" ? "AI 增量修改" : "AI 生成新零件",
               previewModel: outcome.previewModel,
             });
+            if (outcome.drawingDiffBundle) {
+              setVerifiedDrawingDiffBundle(outcome.drawingDiffBundle, outcome.source);
+            }
             setAiUndoRevision(undoRevision);
             finishError({
               status: "error",
@@ -790,6 +868,9 @@ export function useWorkbenchAi({
               ...(aiTraceId ? { traceId: aiTraceId } : {}),
             });
             return false;
+          }
+          if (outcome.drawingDiffBundle) {
+            setVerifiedDrawingDiffBundle(outcome.drawingDiffBundle, beforeSource);
           }
           finishError({ status: "error", message: outcome.message });
           notify({
@@ -808,6 +889,13 @@ export function useWorkbenchAi({
         setAiGenerating(false);
 
         if (outcome.kind === "preview_ready" && onOpenPreview) {
+          onAiTelemetry?.({
+            mode,
+            pointSelected,
+            repairRounds: outcome.feedback.contractRepairAttempts,
+            verdict: outcome.preview.verificationReport.overall_status,
+          });
+          setVerifiedDrawingDiffBundle(outcome.drawingDiffBundle ?? null, outcome.candidateSource);
           onOpenPreview(outcome.preview, {
             previewModel: outcome.previewModel,
             materialId: material,
@@ -823,12 +911,19 @@ export function useWorkbenchAi({
           return true;
         }
 
+        onAiTelemetry?.({
+          mode,
+          pointSelected,
+          repairRounds: outcome.feedback.contractRepairAttempts,
+        });
+
         const sourceToApply =
           outcome.kind === "preview_ready" ? outcome.candidateSource : outcome.source;
         const undoRevision = applySourceUpdate(sourceToApply, {
           summary: mode === "edit" ? "AI 增量修改" : "AI 生成新零件",
           previewModel: outcome.previewModel,
         });
+        setVerifiedDrawingDiffBundle(outcome.drawingDiffBundle ?? null, sourceToApply);
         setAiUndoRevision(undoRevision);
         const preset = MATERIAL_PRESETS.find((item) => item.id === material);
         if (preset) setSelectedMaterial(preset);
@@ -879,7 +974,9 @@ export function useWorkbenchAi({
       activeAiProfileId,
       aiConfigStatus,
       aiProfileStorage,
+      setVerifiedDrawingDiffBundle,
       updateThreadItem,
+      onAiTelemetry,
     ],
   );
 
@@ -915,6 +1012,10 @@ export function useWorkbenchAi({
     aiUndoRevision,
     aiProgressSteps,
     aiThread,
+    drawingDiffBundle,
+    diffBundleStale,
+    clearDrawingDiffBundle,
+    markDrawingDiffStale,
     handleClearAiThread,
   };
 }

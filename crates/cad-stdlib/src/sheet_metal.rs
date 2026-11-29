@@ -86,12 +86,12 @@ fn family(material_id: &str) -> KFamily {
         .map(|spec| spec.id)
         .unwrap_or_else(|_| material_id.trim().to_owned());
     match canonical.as_str() {
-        "Al-6061-T6" | "Al-7075-T651" | "Al-7075-T6" => KFamily::Aluminum,
+        "Al-6061-T6" | "Al-6063-T5" | "Al-7075-T651" | "Al-7075-T6" => KFamily::Aluminum,
         "SUS304" | "SS-304" | "SS-316L" => KFamily::Stainless,
         "Ti-6Al-4V" => KFamily::Titanium,
-        "Brass-C360" => KFamily::Brass,
-        "POM-Delrin" | "PA12-SLS" | "PEEK" => KFamily::Polymer,
-        // 45# Steel, Steel-4140, and unknown ids share the mild-steel row.
+        "Brass-C360" | "H65-Y2" | "CuZn37-R350" | "T2-Y2" => KFamily::Brass,
+        "POM-Delrin" | "PA12-SLS" | "PEEK" | "PA6-GF30" => KFamily::Polymer,
+        // 45# Steel, Steel-4140, Steel-35K, SPCC, and unknown ids share the mild-steel row.
         _ => KFamily::Steel,
     }
 }

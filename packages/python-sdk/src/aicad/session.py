@@ -7,10 +7,12 @@ keep a second daemon or in-memory transport.
 
 from __future__ import annotations
 
+import atexit
+import inspect
 import json
 import math
 import os
-import shutil
+import re
 import subprocess
 import tempfile
 from collections.abc import Callable, Mapping, Sequence
@@ -18,11 +20,40 @@ from numbers import Real
 from pathlib import Path
 from typing import Any
 
+from aicad import _observe as _sdk_observe
+from aicad._daemon import (
+    CadDaemonClient as _SdkDaemonClient,
+    CadDaemonError as _SdkDaemonError,
+    DaemonMethodUnsupported as _SdkDaemonUnsupported,
+    DaemonProtocolError,
+    DaemonTimeoutError,
+    PersistentDaemonPool as _SdkDaemonPool,
+    _DaemonDisconnected as _SdkDaemonDisconnected,
+    find_cad_cli as _find_cad_cli,
+)
 from aicad.container import save_aicad_directory
 from aicad.graph import GraphBuilder
 
 CliRunner = Callable[[Sequence[str], str | None], Any]
 DEFAULT_CLI_TIMEOUT: float = 120.0
+_DEFAULT_SUBPROCESS_RUN = subprocess.run
+_SDK_ERR_CODE_RE = re.compile(r"\b(E(?:\d+)?_[A-Z0-9_]+)\b")
+
+
+class _SdkDaemonCompleted:
+    def __init__(self, returncode: int, stdout: str, stderr: str) -> None:
+        self.returncode = returncode
+        self.stdout = stdout
+        self.stderr = stderr
+
+
+_SDK_DAEMON_POOL = _SdkDaemonPool()
+atexit.register(_SDK_DAEMON_POOL.close_all)
+
+
+def close_daemon_pool() -> None:
+    """Close all persistent ``cad-cli daemon`` processes opened by ``RuntimeSession``."""
+    _SDK_DAEMON_POOL.close_all()
 
 
 class AicadProject:
@@ -49,25 +80,7 @@ class AicadProject:
 
 def find_cad_cli(explicit_bin: str | Path | None = None) -> Path | None:
     """Look for the CLI in the explicit argument, environment, checkout, and PATH."""
-    for override in (explicit_bin, os.environ.get("CAD_CLI_BIN")):
-        if override:
-            path = Path(override)
-            if path.is_file() and os.access(path, os.X_OK):
-                return path.resolve()
-            if found := shutil.which(str(override)):
-                return Path(found).resolve()
-
-    source = Path(__file__).resolve()
-    if source.parent.parts[-4:] == ("packages", "python-sdk", "src", "aicad"):
-        target = source.parents[4] / "target"
-        executable = "cad-cli.exe" if os.name == "nt" else "cad-cli"
-        for profile in ("debug", "release"):
-            path = target / profile / executable
-            if path.is_file() and os.access(path, os.X_OK):
-                return path
-
-    found = shutil.which("cad-cli")
-    return Path(found).resolve() if found else None
+    return _find_cad_cli(explicit_bin, source_file=__file__)
 
 
 def _require_cad_cli(explicit_bin: str | Path | None) -> Path:
@@ -244,6 +257,46 @@ def _branch_name(branch: str, label: str) -> str:
     return branch
 
 
+def _strip_windows_verbatim(raw: str) -> str:
+    if raw.startswith("\\\\?\\UNC\\"):
+        return "\\\\" + raw[len("\\\\?\\UNC\\") :]
+    if raw.startswith("\\\\?\\"):
+        return raw[len("\\\\?\\") :]
+    return raw
+
+
+def _normalize_project_compare_path(workspace: Path, candidate: str | Path) -> Path | None:
+    text = _strip_windows_verbatim(str(candidate).strip())
+    if not text:
+        return None
+    raw = Path(text)
+    base = Path(_strip_windows_verbatim(str(workspace)))
+    resolved = (raw if raw.is_absolute() else base / raw).resolve()
+    stripped = _strip_windows_verbatim(str(resolved))
+    if os.name == "nt":
+        return Path(stripped.replace("/", "\\").lower())
+    return Path(stripped)
+
+
+def _call_daemon_with_timeout(
+    daemon: Any,
+    method: str,
+    params: dict[str, Any],
+    timeout: float | None,
+) -> dict[str, Any]:
+    try:
+        sig = inspect.signature(daemon.call)
+        accepts_timeout = "timeout" in sig.parameters or any(
+            param.kind == inspect.Parameter.VAR_KEYWORD
+            for param in sig.parameters.values()
+        )
+    except (TypeError, ValueError):
+        accepts_timeout = False
+    if accepts_timeout:
+        return daemon.call(method, params, timeout=timeout)
+    return daemon.call(method, params)
+
+
 _MAX_INLINE_COMMANDS_BYTES = 8192
 
 
@@ -265,6 +318,9 @@ class RuntimeSession:
         client: str = "python-sdk",
         session_id: str = "sdk",
         timeout: float | None = DEFAULT_CLI_TIMEOUT,
+        use_daemon: bool = True,
+        trace_id: str | None = None,
+        headless: bool = False,
     ) -> None:
         if not isinstance(client, str) or not client.strip():
             raise ValueError("client cannot be empty")
@@ -277,6 +333,13 @@ class RuntimeSession:
         self.client = client
         self.session_id = session_id
         self.timeout = _validate_timeout(timeout)
+        self.use_daemon = bool(use_daemon)
+        self.trace_id = (
+            _sdk_observe.resolve_trace_id(trace_id)
+            if trace_id is not None
+            else _sdk_observe.current_trace_id()
+        )
+        self.headless = bool(headless)
         self.active_candidate: str | None = None
 
     @property
@@ -290,19 +353,44 @@ class RuntimeSession:
     def __exit__(self, *exc_info: object) -> None:
         return None
 
+    def _discovery_mismatches_project(self) -> bool:
+        discovery = self.workspace / ".aicad-runtime.json"
+        if not discovery.is_file():
+            return False
+        try:
+            payload = json.loads(discovery.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            return False
+        if not isinstance(payload, Mapping):
+            return False
+        active = payload.get("active_project")
+        if not isinstance(active, str) or not active.strip():
+            return True
+        norm_active = _normalize_project_compare_path(self.workspace, active)
+        norm_self = _normalize_project_compare_path(self.workspace, self.project)
+        return norm_active is None or norm_self is None or norm_active != norm_self
+
+    def _use_headless_flag(self) -> bool:
+        return self.headless or self._discovery_mismatches_project()
+
     def status(self) -> dict[str, Any]:
         """Return ``cad-cli session status --json``."""
+        argv = [
+            "session",
+            "status",
+            "--project",
+            str(self.project),
+            "--workspace",
+            str(self.workspace),
+        ]
+        if self._use_headless_flag():
+            argv.append("--headless")
+        argv.append("--json")
         return self._invoke(
-            [
-                "session",
-                "status",
-                "--project",
-                str(self.project),
-                "--workspace",
-                str(self.workspace),
-                "--json",
-            ],
+            argv,
             "cad-cli session status",
+            rpc=("session_status", {"project_path": str(self.project)}, False),
+            validate_project=True,
         )
 
     def apply(
@@ -349,9 +437,23 @@ class RuntimeSession:
             argv.extend(["--expected-revision", revision])
         if target is not None:
             argv.extend(["--branch", target])
+        if self._use_headless_flag():
+            argv.append("--headless")
         argv.append("--json")
+        rpc_params: dict[str, Any] = {
+            "project_path": str(self.project),
+            "commands": batch,
+        }
+        if expected_revision is not None:
+            rpc_params["expected_revision"] = int(expected_revision)
+        if target is not None:
+            rpc_params["branch"] = target
         try:
-            return self._invoke(argv, "cad-cli api apply")
+            return self._invoke(
+                argv,
+                "cad-cli api apply",
+                rpc=("api_apply", rpc_params, True),
+            )
         finally:
             if temp_path is not None:
                 temp_path.unlink(missing_ok=True)
@@ -369,7 +471,12 @@ class RuntimeSession:
 
     def query_summary(self) -> dict[str, Any]:
         """Return ``cad-cli query summary --json``."""
-        return self._invoke(self._query_prefix() + ["summary"], "cad-cli query summary")
+        return self._invoke(
+            self._query_prefix() + ["summary"],
+            "cad-cli query summary",
+            rpc=("query_summary", {"project_path": str(self.project)}, False),
+            validate_project=True,
+        )
 
     def explain(self, target: str) -> dict[str, Any]:
         """Return ``cad-cli query explain --target`` for a node or parameter id."""
@@ -378,20 +485,25 @@ class RuntimeSession:
         return self._invoke(
             self._query_prefix() + ["explain", "--target", target],
             "cad-cli query explain",
+            rpc=("query_explain", {"project_path": str(self.project), "target": target}, False),
         )
 
     def verify(self) -> dict[str, Any]:
         """Return ``cad-cli verify --json``."""
+        argv = [
+            "verify",
+            "--project",
+            str(self.project),
+            "--workspace",
+            str(self.workspace),
+        ]
+        if self._use_headless_flag():
+            argv.append("--headless")
+        argv.append("--json")
         return self._invoke(
-            [
-                "verify",
-                "--project",
-                str(self.project),
-                "--workspace",
-                str(self.workspace),
-                "--json",
-            ],
+            argv,
             "cad-cli verify",
+            rpc=("verify_project", {"project_path": str(self.project)}, False),
         )
 
     def _branch_project_arg(self) -> str:
@@ -403,11 +515,12 @@ class RuntimeSession:
         """Create an ``ai_candidate`` branch with ``cad-cli project branch create``."""
         branch = self.candidate_branch if name is None else _branch_name(name, "candidate branch")
         source = _branch_name(from_branch, "from_branch")
+        proj_arg = self._branch_project_arg()
         return self._invoke(
             [
                 "project",
                 "branch",
-                self._branch_project_arg(),
+                proj_arg,
                 "create",
                 branch,
                 "--from",
@@ -417,21 +530,40 @@ class RuntimeSession:
                 "--json",
             ],
             "cad-cli project branch create",
+            rpc=(
+                "branch_op",
+                {
+                    "project_path": proj_arg,
+                    "action": "create",
+                    "branch_name": branch,
+                    "from_branch": source,
+                    "purpose": "ai_candidate",
+                },
+                True,
+            ),
         )
 
     def list_branches(self) -> dict[str, Any]:
         """Return ``cad-cli project branch list --json``."""
+        proj_arg = self._branch_project_arg()
         return self._invoke(
-            ["project", "branch", self._branch_project_arg(), "list", "--json"],
+            ["project", "branch", proj_arg, "list", "--json"],
             "cad-cli project branch list",
+            rpc=("branch_op", {"project_path": proj_arg, "action": "list"}, False),
         )
 
     def checkout_branch(self, branch: str) -> dict[str, Any]:
         """Switch the active branch with ``cad-cli project branch checkout``."""
         name = _branch_name(branch, "branch")
+        proj_arg = self._branch_project_arg()
         return self._invoke(
-            ["project", "branch", self._branch_project_arg(), "checkout", name, "--json"],
+            ["project", "branch", proj_arg, "checkout", name, "--json"],
             "cad-cli project branch checkout",
+            rpc=(
+                "branch_op",
+                {"project_path": proj_arg, "action": "checkout", "branch_name": name},
+                True,
+            ),
         )
 
     def open_candidate(self, name: str | None = None, *, from_branch: str = "main") -> dict[str, Any]:
@@ -452,9 +584,11 @@ class RuntimeSession:
     def redo(self) -> dict[str, Any]:
         """Re-apply one undone edit via ``cad_branch_control``.
 
-        Note: ``DocumentSession`` keeps the redo stack in memory per process, so
-        one-shot headless invocations raise :class:`CliError` with
-        ``code == "E_NOTHING_TO_REDO"`` when no live session holds undone edits.
+        SQLite-backed containers persist the redo stack per branch across
+        processes, re-applying the undone patch as a new monotonic revision
+        (``revision > undone_revision``). Raises :class:`CliError` with
+        ``code == "E_NOTHING_TO_REDO"`` when the persisted redo stack is empty
+        or was cleared by a subsequent forward mutation.
         """
         return self._invoke_mcp_tool(
             "cad_branch_control",
@@ -538,14 +672,17 @@ class RuntimeSession:
         return self.candidate_branch
 
     def _query_prefix(self) -> list[str]:
-        return [
+        prefix = [
             "query",
             "--project",
             str(self.project),
             "--workspace",
             str(self.workspace),
-            "--json",
         ]
+        if self._use_headless_flag():
+            prefix.append("--headless")
+        prefix.append("--json")
+        return prefix
 
     def _binary(self) -> str:
         if self._runner is not None:
@@ -555,24 +692,191 @@ class RuntimeSession:
             return str(found) if found is not None else "cad-cli"
         return str(_require_cad_cli(self._cad_cli_bin))
 
-    def _run_subprocess(self, argv: Sequence[str], stdin: str | None) -> Any:
+    def _run_subprocess(self, argv: Sequence[str], stdin: str | None, operation: str = "cli") -> Any:
         if self._runner is not None:
             return self._runner(argv, stdin)
-        return subprocess.run(
-            argv,
-            input=stdin,
-            capture_output=True,
-            check=False,
-            encoding="utf-8",
-            timeout=self.timeout,
+        try:
+            return subprocess.run(
+                argv,
+                input=stdin,
+                capture_output=True,
+                check=False,
+                encoding="utf-8",
+                timeout=self.timeout,
+                env=_sdk_observe.subprocess_env(trace_id=self.trace_id),
+            )
+        except subprocess.TimeoutExpired as exc:
+            _sdk_observe.emit_sdk_event(
+                "error",
+                operation,
+                f"cad-cli subprocess timed out after {self.timeout}s",
+                component="cad-sdk.session",
+                trace_id=self.trace_id,
+                code="R011_IPC_FAILED",
+                error_type="TimeoutExpired",
+                session_id=self.session_id,
+                path=self.project,
+                workspace_root=self.workspace,
+            )
+            raise exc
+        except OSError as exc:
+            _sdk_observe.emit_sdk_event(
+                "error",
+                operation,
+                f"cad-cli subprocess failed to execute: {exc}",
+                component="cad-sdk.session",
+                trace_id=self.trace_id,
+                code="R016_IO_ERROR",
+                error_type=type(exc).__name__,
+                session_id=self.session_id,
+                path=self.project,
+                workspace_root=self.workspace,
+            )
+            raise
+
+    def _emit_cli_error(self, operation: str, err: CliError) -> None:
+        _sdk_observe.emit_sdk_event(
+            "error",
+            operation,
+            str(err),
+            component="cad-sdk.session",
+            trace_id=self.trace_id,
+            diagnostic_code=err.code,
+            error_type="CliError",
+            exit_code=err.returncode,
+            session_id=self.session_id,
+            path=self.project,
+            workspace_root=self.workspace,
         )
 
-    def _invoke(self, args: Sequence[str], context: str) -> dict[str, Any]:
-        argv = [self._binary(), *args]
-        completed = self._run_subprocess(argv, None)
+    def _should_use_daemon(self) -> bool:
+        return (
+            self._runner is None
+            and self.use_daemon
+            and os.environ.get("AICAD_NO_DAEMON") != "1"
+            and os.environ.get("CAD_AGENT_DISABLE_DAEMON") != "1"
+            and subprocess.run is _DEFAULT_SUBPROCESS_RUN
+            and self.workspace.is_dir()
+        )
+
+    def _validate_returned_project_path(
+        self,
+        payload: Mapping[str, Any],
+        argv: Sequence[str],
+    ) -> None:
+        raw_project = payload.get("project_path")
+        if not isinstance(raw_project, str) or not raw_project.strip():
+            return
+        norm_actual = _normalize_project_compare_path(self.workspace, raw_project)
+        norm_expected = _normalize_project_compare_path(self.workspace, self.project)
+        if norm_actual is not None and norm_expected is not None and norm_actual != norm_expected:
+            err_payload = {
+                "status": "error",
+                "code": "E_PROJECT_MISMATCH",
+                "message": (
+                    f"runtime attached to project {raw_project!r} instead of explicit project "
+                    f"{str(self.project)!r}"
+                ),
+                "expected_project": str(norm_expected),
+                "actual_project": str(norm_actual),
+            }
+            err = CliError(
+                argv,
+                _SdkDaemonCompleted(1, json.dumps(err_payload), err_payload["message"]),
+                payload=err_payload,
+            )
+            self._emit_cli_error("validate_project", err)
+            raise err
+
+    def _invoke(
+        self,
+        args: Sequence[str],
+        context: str,
+        *,
+        rpc: tuple[str, dict[str, Any], bool] | None = None,
+        validate_project: bool = False,
+    ) -> dict[str, Any]:
+        binary = self._binary()
+        argv = [binary, *args]
+        if rpc is not None and self._should_use_daemon():
+            method, params, is_mutating = rpc
+            if not _SDK_DAEMON_POOL.is_method_unsupported(binary, self.workspace, method):
+                daemon = _SDK_DAEMON_POOL.get_or_create(binary, self.workspace)
+                try:
+                    result = _call_daemon_with_timeout(daemon, method, params, self.timeout)
+                    if validate_project:
+                        self._validate_returned_project_path(result, argv)
+                    return result
+                except _SdkDaemonUnsupported:
+                    _SDK_DAEMON_POOL.mark_method_unsupported(binary, self.workspace, method)
+                except DaemonTimeoutError as exc:
+                    payload = {
+                        "status": "error",
+                        "code": "E_TIMEOUT",
+                        "message": str(exc),
+                        "uncertain_outcome": bool(is_mutating),
+                    }
+                    err = CliError(
+                        argv,
+                        _SdkDaemonCompleted(1, json.dumps(payload), str(exc)),
+                        payload=payload,
+                    )
+                    self._emit_cli_error(method, err)
+                    raise err from exc
+                except (_SdkDaemonDisconnected, DaemonProtocolError) as exc:
+                    if is_mutating:
+                        payload = {"status": "error", "code": "E_IO", "message": str(exc)}
+                        err = CliError(
+                            argv,
+                            _SdkDaemonCompleted(1, json.dumps(payload), str(exc)),
+                            payload=payload,
+                        )
+                        self._emit_cli_error(method, err)
+                        raise err from exc
+                    _sdk_observe.emit_sdk_event(
+                        "warn",
+                        method,
+                        f"daemon transport fallback to subprocess: {exc}",
+                        component="cad-sdk.session",
+                        trace_id=self.trace_id,
+                        code="R011_IPC_FAILED",
+                        error_type=type(exc).__name__,
+                        session_id=self.session_id,
+                        path=self.project,
+                        workspace_root=self.workspace,
+                    )
+                except _SdkDaemonError as exc:
+                    if exc.code is not None or exc.data is not None:
+                        message = str(exc)
+                        if isinstance(exc.data, Mapping):
+                            err_payload = dict(exc.data)
+                            if "status" not in err_payload:
+                                err_payload["status"] = "error"
+                            if "message" not in err_payload:
+                                err_payload["message"] = message
+                        else:
+                            match = _SDK_ERR_CODE_RE.search(message)
+                            code = match.group(1) if match else (
+                                "E400_INVALID_ARGUMENT" if exc.code == -32602 else "E_RUNTIME"
+                            )
+                            err_payload = {"status": "error", "code": code, "message": message}
+                        err = CliError(
+                            argv,
+                            _SdkDaemonCompleted(1, json.dumps(err_payload), message),
+                            payload=err_payload,
+                        )
+                        self._emit_cli_error(method, err)
+                        raise err from exc
+
+        completed = self._run_subprocess(argv, None, operation=context)
         if int(completed.returncode) != 0:
-            raise CliError(argv, completed)
-        return _json_object(completed.stdout or "", context)
+            err = CliError(argv, completed)
+            self._emit_cli_error(context, err)
+            raise err
+        result = _json_object(completed.stdout or "", context)
+        if validate_project:
+            self._validate_returned_project_path(result, argv)
+        return result
 
     def _invoke_mcp_tool(
         self,
@@ -598,9 +902,11 @@ class RuntimeSession:
             "params": {"name": tool_name, "arguments": dict(arguments)},
         }
         stdin = json.dumps(request, ensure_ascii=False, allow_nan=False, separators=(",", ":")) + "\n"
-        completed = self._run_subprocess(argv, stdin)
+        completed = self._run_subprocess(argv, stdin, operation=tool_name)
         if int(completed.returncode) != 0:
-            raise CliError(argv, completed)
+            err = CliError(argv, completed)
+            self._emit_cli_error(tool_name, err)
+            raise err
         lines = [line for line in (completed.stdout or "").splitlines() if line.strip()]
         if not lines:
             raise RuntimeError(f"{context} produced no JSON-RPC response")
@@ -608,7 +914,9 @@ class RuntimeSession:
         if "error" in envelope and envelope["error"] is not None:
             err_obj = envelope["error"]
             payload = err_obj if isinstance(err_obj, dict) else {"message": str(err_obj)}
-            raise CliError(argv, completed, payload=payload)
+            err = CliError(argv, completed, payload=payload)
+            self._emit_cli_error(tool_name, err)
+            raise err
         result = envelope.get("result")
         if not isinstance(result, dict):
             raise RuntimeError(f"{context} returned an invalid MCP result envelope")
@@ -620,7 +928,9 @@ class RuntimeSession:
                 text = raw_text
         payload = _json_object(text, context)
         if result.get("isError") is True:
-            raise CliError(argv, completed, payload=payload)
+            err = CliError(argv, completed, payload=payload)
+            self._emit_cli_error(tool_name, err)
+            raise err
         return payload
 
 
@@ -647,13 +957,48 @@ def export_cadpack(
         str(out_path),
         "--json",
     ]
-    completed = subprocess.run(
-        argv,
-        capture_output=True,
-        check=False,
-        encoding="utf-8",
-        timeout=validated_timeout,
-    )
+    try:
+        completed = subprocess.run(
+            argv,
+            capture_output=True,
+            check=False,
+            encoding="utf-8",
+            timeout=validated_timeout,
+            env=_sdk_observe.subprocess_env(),
+        )
+    except subprocess.TimeoutExpired:
+        _sdk_observe.emit_sdk_event(
+            "error",
+            "export_cadpack",
+            f"cad-cli export-cadpack timed out after {validated_timeout}s",
+            component="cad-sdk.session",
+            code="R011_IPC_FAILED",
+            error_type="TimeoutExpired",
+            path=project_path,
+        )
+        raise
+    except OSError as exc:
+        _sdk_observe.emit_sdk_event(
+            "error",
+            "export_cadpack",
+            f"cad-cli export-cadpack failed to execute: {exc}",
+            component="cad-sdk.session",
+            code="R016_IO_ERROR",
+            error_type=type(exc).__name__,
+            path=project_path,
+        )
+        raise
     if completed.returncode != 0:
-        raise CliError(argv, completed)
+        err = CliError(argv, completed)
+        _sdk_observe.emit_sdk_event(
+            "error",
+            "export_cadpack",
+            str(err),
+            component="cad-sdk.session",
+            diagnostic_code=err.code,
+            error_type="CliError",
+            exit_code=err.returncode,
+            path=project_path,
+        )
+        raise err
     return _json_object(completed.stdout, "cad-cli project export-cadpack")

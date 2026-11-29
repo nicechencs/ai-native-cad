@@ -6,19 +6,25 @@
 use std::collections::BTreeMap;
 
 use cad_api::{
-    AddDesignAssertion, AddMate, BooleanOpKind, BooleanSolids, ChamferEdges, ComponentSourceSpec,
-    CreateHole, CreatePrimitiveBox, CreatePrimitiveCylinder, CreateSketch, DatumPlane, DeleteNode,
-    DesignAssertionKind, DesignContract, DimInput, DirectFaceEditCommand, DirectFaceEditOp,
-    DraftFaces, ExtrudeSketch, FastenerClearance, FastenerHoleStandard, FeatureBodyOp,
-    FilletEdges, HoleDefinition, HoleDepthSpec, HoleProfileSpec, InsertComponent, IntInput,
-    LoftSections, MateKindSpec, MirrorFeature, PatternDefinition, PatternFeature, RemoveParameter,
-    RenameNode, ReorderFeature, RevolveSketch, SemanticCommand, SetDesignContract,
-    SetFeatureInput, SetNodeSuppressed, ShellSolid, SketchPlaneSpec, SweepPathInput, SweepProfile,
-    TagTopologyCommand, UpsertParameter, UpsertSketchConstraints, UpsertSketchEntities,
+    AddDesignAssertion, AddMate, AddSheetMetalCurl, AddSheetMetalFlange, BooleanOpKind,
+    BooleanSolids, ChamferEdges, ComponentSourceSpec, CreateCurve3D, CreateDatumFrame,
+    CreateDatumPlane, CreateDatumPoint, CreateHole, CreatePrimitiveBox, CreatePrimitiveCylinder,
+    CreateSheetMetalBaseFlange, CreateSketch, Curve3DDef, DatumFrameDef, DatumPlane,
+    DatumPlaneDef, DeleteNode, DesignAssertionKind, DesignContract, DimInput,
+    DirectFaceEditCommand, DirectFaceEditOp, DraftFaces, ExtrudeSketch, FastenerClearance,
+    FastenerHoleStandard, FeatureBodyOp, FilletEdges, FlangeHoleSpec, HoleDefinition,
+    HoleDepthSpec, HoleProfileSpec, InsertComponent, IntInput, LoftSections, MateKindSpec,
+    MirrorFeature, PatternDefinition, PatternFeature, Point3Input, RemoveParameter, RenameNode,
+    ReorderFeature, RevolveSketch, SemanticCommand, SetDesignContract, SetFeatureInput,
+    SetNodeSuppressed, SheetMetalBendPosition, SheetMetalBendSide, SheetMetalReliefKind,
+    SheetMetalReliefSpec, ShellSolid, SketchPlaneSpec, SweepPathInput, SweepProfile,
+    TagTopologyCommand, TransformSolid, TransformSpec, UpsertParameter, UpsertSketchConstraints,
+    UpsertSketchEntities,
 };
 use cad_stdlib::{
-    ClearanceClass, lookup_bearing, lookup_iso10642_csink, lookup_iso286, lookup_iso4762_cbore,
-    lookup_material, lookup_metric_tap_drill,
+    ClearanceClass, build_extrusion_cross_section, compute_bend_allowance, default_k_factor,
+    list_extrusion_profiles, list_materials, lookup_bearing, lookup_iso10642_csink, lookup_iso286,
+    lookup_iso4762_cbore, lookup_metric_tap_drill,
 };
 use serde_json::{Value, json};
 
@@ -32,19 +38,6 @@ const ISO_BANDS: &[&str] = &[
     "H6", "H7", "H8", "H9", "H11", "J7", "JS7", "g6", "f7", "h6", "h7", "js5", "k5", "m6", "p6",
 ];
 const ISO_STEPS_MM: [f64; 10] = [3.0, 6.0, 10.0, 18.0, 30.0, 50.0, 80.0, 120.0, 180.0, 250.0];
-const MATERIALS: &[&str] = &[
-    "Al-6061-T6",
-    "Al-7075-T6",
-    "Steel-45",
-    "Steel-4140",
-    "SS-304",
-    "SS-316L",
-    "Ti-6Al-4V",
-    "Brass-C360",
-    "POM-Delrin",
-    "PA12-SLS",
-    "PEEK",
-];
 
 const COMMANDS: &[&str] = &[
     "upsert_parameter",
@@ -56,6 +49,11 @@ const COMMANDS: &[&str] = &[
     "upsert_sketch_constraints",
     "create_primitive_box",
     "create_primitive_cylinder",
+    "create_datum_point",
+    "create_datum_frame",
+    "create_datum_plane",
+    "create_curve_3d",
+    "transform_solid",
     "extrude_sketch",
     "revolve_sketch",
     "sweep_profile",
@@ -77,6 +75,9 @@ const COMMANDS: &[&str] = &[
     "reorder_feature",
     "tag_topology",
     "add_design_assertion",
+    "create_sheet_metal_base_flange",
+    "add_sheet_metal_flange",
+    "add_sheet_metal_curl",
 ];
 
 const FEATURE_ALIASES: &[(&str, &str)] = &[
@@ -85,12 +86,29 @@ const FEATURE_ALIASES: &[(&str, &str)] = &[
     ("StructuredSketch2D", "structured_sketch"),
     ("structured_sketch_2d", "structured_sketch"),
     ("Sweep", "sweep_profile"),
+    ("DatumPoint", "create_datum_point"),
+    ("datum_point", "create_datum_point"),
+    ("DatumFrame", "create_datum_frame"),
+    ("datum_frame", "create_datum_frame"),
+    ("DatumPlane", "create_datum_plane"),
+    ("datum_plane", "create_datum_plane"),
+    ("Curve3D", "create_curve_3d"),
+    ("curve_3d", "create_curve_3d"),
+    ("Transform", "transform_solid"),
+    ("transform", "transform_solid"),
     ("MateConstraint", "add_mate"),
     ("mate_constraint", "add_mate"),
-    // TES-1-P1-C4: aicad://schema/feature/boolean used to return unknown feature.
+    // Aliases for boolean feature schema lookups.
     ("boolean", "boolean_solids"),
     ("Boolean", "boolean_solids"),
     ("BooleanSolids", "boolean_solids"),
+    ("SheetMetalBaseFlange", "create_sheet_metal_base_flange"),
+    ("sheet_metal_base_flange", "create_sheet_metal_base_flange"),
+    ("SheetMetalEdgeFlange", "add_sheet_metal_flange"),
+    ("sheet_metal_edge_flange", "add_sheet_metal_flange"),
+    ("SheetMetalCurl", "add_sheet_metal_curl"),
+    ("sheet_metal_curl", "add_sheet_metal_curl"),
+    ("sheet_metal", "create_sheet_metal_base_flange"),
 ];
 
 pub fn list_resources() -> Value {
@@ -119,6 +137,16 @@ pub fn list_resources() -> Value {
             "aicad://stdlib/materials",
             "materials",
             "Material constants from cad-stdlib.",
+        ),
+        resource(
+            "aicad://stdlib/profiles",
+            "profiles",
+            "Standard GB/EU T-slot and V-slot aluminum extrusion profiles from cad-stdlib.",
+        ),
+        resource(
+            "aicad://stdlib/sheet-metal",
+            "sheet-metal",
+            "Sheet-metal bend allowance, bend deduction, and air-bend K-factor guidance from cad-stdlib.",
         ),
         resource(
             "aicad://diagnostics/catalog",
@@ -150,6 +178,8 @@ pub fn read_resource(uri: &str) -> Result<Value, GatewayError> {
         "aicad://stdlib/bearings" => bearings().map_err(GatewayError::from)?,
         "aicad://stdlib/iso286" => iso286().map_err(GatewayError::from)?,
         "aicad://stdlib/materials" => materials().map_err(GatewayError::from)?,
+        "aicad://stdlib/profiles" => profiles().map_err(GatewayError::from)?,
+        "aicad://stdlib/sheet-metal" => sheet_metal().map_err(GatewayError::from)?,
         "aicad://diagnostics/catalog" => diagnostics(),
         other => feature_resource(other)?,
     };
@@ -281,6 +311,55 @@ fn example_command(kind: &str) -> SemanticCommand {
                 axis: [0.0, 0.0, 1.0],
             })
         }
+        "create_datum_point" => SemanticCommand::CreateDatumPoint(CreateDatumPoint {
+            node_id: Some("datum_point_a".into()),
+            name: "Datum point A".into(),
+            position_mm: [2.0, 3.0, 4.0],
+            parent_frame: None,
+        }),
+        "create_datum_frame" => SemanticCommand::CreateDatumFrame(CreateDatumFrame {
+            node_id: Some("datum_frame_a".into()),
+            name: "Datum frame A".into(),
+            definition: DatumFrameDef::Pose {
+                translation_mm: [10.0, 0.0, 0.0],
+                rotation_deg: [0.0, 0.0, 90.0],
+            },
+            parent_frame: None,
+        }),
+        "create_datum_plane" => SemanticCommand::CreateDatumPlane(CreateDatumPlane {
+            node_id: Some("datum_plane_a".into()),
+            name: "Datum plane A".into(),
+            definition: DatumPlaneDef::OffsetDatum {
+                plane: DatumPlane::Xy,
+                offset: cad_api::SketchDimValue::mm(10.0).expect("mm"),
+            },
+        }),
+        "create_curve_3d" => SemanticCommand::CreateCurve3D(CreateCurve3D {
+            node_id: Some("curve_3d_a".into()),
+            name: "Curve 3D A".into(),
+            definition: Curve3DDef::SplineInterpolate {
+                points: vec![
+                    Point3Input::literal([0.0, 0.0, 0.0]),
+                    Point3Input::literal([10.0, 5.0, 4.0]),
+                    Point3Input::literal([20.0, 0.0, 10.0]),
+                ],
+                closed: false,
+                start_tangent: None,
+                end_tangent: None,
+                samples_per_span: None,
+            },
+            parent_frame: None,
+        }),
+        "transform_solid" => SemanticCommand::TransformSolid(TransformSolid {
+            node_id: Some("placed_plate".into()),
+            name: "Placed plate".into(),
+            solid: "plate".into(),
+            transform: TransformSpec::FrameToFrame {
+                from_frame: None,
+                to_frame: "datum_frame_a".into(),
+            },
+            copy: false,
+        }),
         "extrude_sketch" => SemanticCommand::ExtrudeSketch(ExtrudeSketch {
             node_id: Some("plate".into()),
             name: "Plate".into(),
@@ -297,6 +376,8 @@ fn example_command(kind: &str) -> SemanticCommand {
             sketch: "plate_sketch".into(),
             axis_origin_mm: [0.0, 0.0, 0.0],
             axis_direction: [0.0, 0.0, 1.0],
+            axis_frame: None,
+            axis_point: None,
             angle: deg(360.0),
             operation: FeatureBodyOp::NewBody,
             target: None,
@@ -309,6 +390,8 @@ fn example_command(kind: &str) -> SemanticCommand {
                 points_mm: vec![[0.0, 0.0, 0.0], [0.0, 0.0, 20.0]],
             },
             keep_normal: true,
+            twist_angle: None,
+            end_scale: None,
         }),
         "loft_sections" => SemanticCommand::LoftSections(LoftSections {
             node_id: Some("loft".into()),
@@ -388,6 +471,7 @@ fn example_command(kind: &str) -> SemanticCommand {
                 count: IntInput::literal(2),
                 spacing: mm(40.0),
                 second_direction: None,
+                frame: None,
             },
         }),
         "mirror_feature" => SemanticCommand::MirrorFeature(MirrorFeature {
@@ -420,6 +504,8 @@ fn example_command(kind: &str) -> SemanticCommand {
             translation_mm: [0.0, 0.0, 0.0],
             rotation_deg: [0.0, 0.0, 0.0],
             grounded: true,
+            placeholder_envelope: false,
+            placeholder_note: None,
         }),
         "add_mate" => SemanticCommand::AddMate(AddMate {
             node_id: Some("mate".into()),
@@ -462,6 +548,68 @@ fn example_command(kind: &str) -> SemanticCommand {
                 min_mm3: Some(1.0),
                 max_mm3: Some(100_000.0),
             },
+        }),
+        "create_sheet_metal_base_flange" => {
+            SemanticCommand::CreateSheetMetalBaseFlange(CreateSheetMetalBaseFlange {
+                node_id: Some("base_flange".into()),
+                name: "Base Flange".into(),
+                sketch: "plate_sketch".into(),
+                thickness: mm(1.5),
+                default_bend_radius: mm(1.5),
+                k_factor: Some(0.42),
+                relief: SheetMetalReliefSpec {
+                    kind: SheetMetalReliefKind::Rectangular,
+                    width_mm: Some(1.5),
+                    depth_mm: Some(2.0),
+                },
+            })
+        }
+        "add_sheet_metal_flange" => SemanticCommand::AddSheetMetalFlange(AddSheetMetalFlange {
+            node_id: Some("edge_flange".into()),
+            name: "Edge Flange".into(),
+            solid: "base_flange".into(),
+            edge_ref: Some("edge:x_max".into()),
+            bend_line_start_mm: [80.0, 0.0, 1.5],
+            bend_line_end_mm: [80.0, 40.0, 1.5],
+            sheet_normal: [0.0, 0.0, 1.0],
+            outward_dir: [1.0, 0.0, 0.0],
+            bend_side: SheetMetalBendSide::Up,
+            bend_position: SheetMetalBendPosition::MaterialInside,
+            angle: deg(90.0),
+            flange_length: mm(25.0),
+            inner_radius: Some(mm(1.5)),
+            k_factor: Some(0.42),
+            start_offset: Some(mm(2.0)),
+            end_offset: None,
+            relief: Some(SheetMetalReliefSpec {
+                kind: SheetMetalReliefKind::Obround,
+                width_mm: Some(1.5),
+                depth_mm: Some(2.5),
+            }),
+            holes: vec![FlangeHoleSpec {
+                u_along_edge_mm: 20.0,
+                v_from_bend_mm: 12.0,
+                diameter_mm: 4.5,
+                slot_length_mm: None,
+                slot_axis_along_edge: false,
+            }],
+            profile_2d: None,
+        }),
+        "add_sheet_metal_curl" => SemanticCommand::AddSheetMetalCurl(AddSheetMetalCurl {
+            node_id: Some("top_curl".into()),
+            name: "Top Curl".into(),
+            solid: "edge_flange".into(),
+            edge_start_mm: [80.0, 2.0, 25.0],
+            edge_end_mm: [80.0, 40.0, 25.0],
+            sheet_normal: [-1.0, 0.0, 0.0],
+            outward_dir: [0.0, 0.0, 1.0],
+            bend_side: SheetMetalBendSide::Down,
+            inner_radius: mm(2.0),
+            sweep_angle: deg(270.0),
+            lead_in: Some(mm(1.5)),
+            symmetric_u_crimp: false,
+            k_factor: Some(0.42),
+            relief: None,
         }),
         _ => SemanticCommand::RenameNode(RenameNode {
             node_id: "plate".into(),
@@ -515,11 +663,76 @@ fn iso286() -> Result<Value, cad_stdlib::StdLibError> {
 }
 
 fn materials() -> Result<Value, cad_stdlib::StdLibError> {
-    let mut rows = Vec::new();
-    for id in MATERIALS {
-        rows.push(serde_json::to_value(lookup_material(id)?).unwrap_or(Value::Null));
-    }
+    let rows: Vec<Value> = list_materials()
+        .into_iter()
+        .map(|spec| serde_json::to_value(spec).unwrap_or(Value::Null))
+        .collect();
     Ok(json!({ "source": "cad-stdlib", "materials": rows }))
+}
+
+fn profiles() -> Result<Value, cad_stdlib::StdLibError> {
+    let mut rows = Vec::new();
+    for spec in list_extrusion_profiles() {
+        let section = build_extrusion_cross_section(spec.code)?;
+        rows.push(json!({
+            "spec": spec,
+            "loop_count": section.loops.len(),
+            "entity_count": section.entities.len(),
+            "enclosed_area_mm2": section.enclosed_area_mm2,
+            "cross_section": section,
+        }));
+    }
+    Ok(json!({ "source": "cad-stdlib", "profiles": rows }))
+}
+
+const SHEET_METAL_MATERIALS: &[&str] = &[
+    "SPCC",
+    "H65-Y2",
+    "CuZn37-R350",
+    "Al-6061-T6",
+    "SS-304",
+    "Ti-6Al-4V",
+];
+const SHEET_METAL_RT_RATIOS: &[f64] = &[0.5, 1.0, 1.5, 2.0, 3.0];
+
+fn sheet_metal() -> Result<Value, cad_stdlib::StdLibError> {
+    let reference_thickness_mm = 1.0;
+    let reference_angle_deg = 90.0;
+    let mut rows = Vec::with_capacity(SHEET_METAL_MATERIALS.len());
+    for material in SHEET_METAL_MATERIALS {
+        let mut bends = Vec::with_capacity(SHEET_METAL_RT_RATIOS.len());
+        for &rt_ratio in SHEET_METAL_RT_RATIOS {
+            let k = default_k_factor(material, rt_ratio);
+            let allowance = compute_bend_allowance(
+                reference_thickness_mm,
+                rt_ratio * reference_thickness_mm,
+                reference_angle_deg,
+                k,
+            )?;
+            bends.push(json!({
+                "r_over_t": rt_ratio,
+                "k_factor": allowance.k_factor,
+                "bend_allowance_mm": allowance.bend_allowance_mm,
+                "bend_deduction_mm": allowance.bend_deduction_mm,
+            }));
+        }
+        rows.push(json!({
+            "material": material,
+            "bends": bends,
+        }));
+    }
+    Ok(json!({
+        "source": "cad-stdlib",
+        "reference_thickness_mm": reference_thickness_mm,
+        "reference_angle_deg": reference_angle_deg,
+        "r_over_t_ratios": SHEET_METAL_RT_RATIOS,
+        "materials": rows,
+        "formulas": {
+            "bend_allowance_mm": "theta_rad * (R + K * T)",
+            "bend_deduction_mm": "2 * (R + T) * tan(theta_rad / 2) - BA",
+        },
+        "guidance": "Air-bend starting K-factors and unit-thickness 90-degree bend allowances from cad-stdlib. Query aicad://stdlib/materials for material densities; prefer create_sheet_metal_base_flange -> add_sheet_metal_flange -> add_sheet_metal_curl with rectangular or obround reliefs.",
+    }))
 }
 
 fn diagnostics() -> Value {

@@ -1,9 +1,10 @@
-import type { CadSessionTransport, HlodLevel } from "./cadSessionTransport.ts";
+import type { CadSessionTransport, HlodLevel, PrototypeHlodChunkIds } from "./cadSessionTransport.ts";
 import type { Vec3 } from "../types/scene.ts";
 
 const HLOD_HEADER_BYTES = 56;
 const HLOD_CODEC_VERSION = 1;
 const DEFAULT_MAX_CACHED_CHUNKS = 32;
+export const DEFAULT_MAX_CACHE_BYTES = 128 * 1024 * 1024;
 const HLOD_LEVEL_BY_WIRE: readonly HlodLevel[] = ["hlod0", "hlod1", "hlod2"];
 
 /** One complete prototype HLOD mesh decoded from a `.cadpack` chunk. */
@@ -26,7 +27,8 @@ export class HlodDecodeError extends Error {
     | "invalid-magic"
     | "unsupported-version"
     | "invalid-level"
-    | "length-mismatch";
+    | "length-mismatch"
+    | "metadata-mismatch";
 
   constructor(
     code: HlodDecodeError["code"],
@@ -131,18 +133,33 @@ export function selectHlodLevelForDistance(distanceMm: number, bboxDiagMm: numbe
 export interface HlodChunkStreamerOptions {
   readonly transport: CadSessionTransport;
   readonly maxCachedChunks?: number;
+  readonly maxCacheBytes?: number;
+}
+
+export interface HlodPrefetchCandidate {
+  readonly chunkId: number;
+  readonly byteRange?: readonly [number, number] | null;
+  readonly distanceMm: number;
+  readonly projectedScreenSizePx?: number;
+  /** Optional estimate of the decoded payload, in bytes. */
+  readonly estimatedBytes?: number;
 }
 
 export interface HlodCacheStats {
   readonly size: number;
   readonly maxSize: number;
   readonly inFlight: number;
+  readonly cachedBytes: number;
+  readonly maxCacheBytes: number;
+  readonly evictionCount: number;
 }
 
-function normalizeMaxCachedChunks(value: number | undefined): number {
-  if (value === undefined) return DEFAULT_MAX_CACHED_CHUNKS;
-  if (!Number.isFinite(value) || value < 0) return 0;
-  return Math.floor(value);
+function normalizeCacheLimit(value: number): number {
+  return Number.isFinite(value) ? Math.max(0, Math.floor(value)) : 0;
+}
+
+function decodedChunkBytes(chunk: DecodedHlodChunk): number {
+  return chunk.positions.byteLength + chunk.normals.byteLength + chunk.faceSlotIds.byteLength + chunk.indices.byteLength;
 }
 
 function makeCacheKey(sessionId: string, chunkId: number, byteRange: readonly [number, number] | null | undefined): string {
@@ -154,48 +171,129 @@ function makeCacheKey(sessionId: string, chunkId: number, byteRange: readonly [n
 export class HlodChunkStreamer {
   private readonly transport: CadSessionTransport;
   private readonly maxCachedChunks: number;
+  private readonly maxCacheBytes: number;
   private readonly cache = new Map<string, DecodedHlodChunk>();
   private readonly inFlight = new Map<string, Promise<DecodedHlodChunk>>();
+  private readonly prefetching = new Map<string, Promise<DecodedHlodChunk>>();
+  private cachedBytes = 0;
+  private evictionCount = 0;
   private progressiveRequestId = 0;
 
   constructor(options: HlodChunkStreamerOptions) {
     this.transport = options.transport;
-    this.maxCachedChunks = normalizeMaxCachedChunks(options.maxCachedChunks);
+    this.maxCachedChunks = normalizeCacheLimit(options.maxCachedChunks ?? DEFAULT_MAX_CACHED_CHUNKS);
+    this.maxCacheBytes = normalizeCacheLimit(options.maxCacheBytes ?? DEFAULT_MAX_CACHE_BYTES);
+  }
+
+  private fetchDecodedChunk(
+    key: string,
+    sessionId: string,
+    chunkId: number,
+    byteRange: readonly [number, number] | null | undefined,
+  ): Promise<DecodedHlodChunk> {
+    const pending = this.inFlight.get(key) ?? this.prefetching.get(key);
+    if (pending) return pending;
+
+    const fetch = async () => decodeHlodPrototypeChunk(await (byteRange == null
+      ? this.transport.fetchHlodChunk(sessionId, chunkId)
+      : this.transport.fetchHlodChunk(sessionId, chunkId, byteRange)));
+    const request = fetch().finally(() => this.inFlight.delete(key));
+    this.inFlight.set(key, request);
+    return request;
+  }
+
+  private cacheChunk(key: string, chunk: DecodedHlodChunk, prefetch: boolean): void {
+    if (this.cache.has(key) || this.maxCachedChunks === 0 || this.maxCacheBytes === 0) return;
+    const bytes = decodedChunkBytes(chunk);
+    if (bytes > this.maxCacheBytes) return;
+    if (prefetch && (this.cachedBytes + bytes > this.maxCacheBytes || this.cache.size >= this.maxCachedChunks)) return;
+
+    this.cache.set(key, chunk);
+    this.cachedBytes += bytes;
+    for (const [oldestKey, oldest] of this.cache) {
+      if (this.cachedBytes <= this.maxCacheBytes && this.cache.size <= this.maxCachedChunks) break;
+      this.cache.delete(oldestKey);
+      this.cachedBytes -= decodedChunkBytes(oldest);
+      this.evictionCount += 1;
+    }
   }
 
   async loadChunk(
     sessionId: string,
     chunkId: number,
     byteRange?: readonly [number, number] | null,
+    expected?: { readonly expectedPrototypeId?: number; readonly expectedLevel?: HlodLevel },
   ): Promise<DecodedHlodChunk> {
+    const assertChunkMatches = (chunk: DecodedHlodChunk) => {
+      if (expected?.expectedPrototypeId !== undefined && chunk.prototypeId !== expected.expectedPrototypeId) {
+        throw new HlodDecodeError(
+          "metadata-mismatch",
+          `HLOD chunk ${chunkId} prototype mismatch: expected ${expected.expectedPrototypeId}, got ${chunk.prototypeId}`,
+        );
+      }
+      if (expected?.expectedLevel !== undefined && chunk.level !== expected.expectedLevel) {
+        throw new HlodDecodeError(
+          "metadata-mismatch",
+          `HLOD chunk ${chunkId} level mismatch: expected ${expected.expectedLevel}, got ${chunk.level}`,
+        );
+      }
+    };
+
     const key = makeCacheKey(sessionId, chunkId, byteRange);
     const cached = this.cache.get(key);
     if (cached) {
+      assertChunkMatches(cached);
       this.cache.delete(key);
       this.cache.set(key, cached);
       return cached;
     }
 
-    const pending = this.inFlight.get(key);
-    if (pending) return pending;
+    const chunk = await this.fetchDecodedChunk(key, sessionId, chunkId, byteRange);
+    assertChunkMatches(chunk);
+    this.cacheChunk(key, chunk, false);
+    return chunk;
+  }
 
-    const request = (byteRange == null
-      ? this.transport.fetchHlodChunk(sessionId, chunkId)
-      : this.transport.fetchHlodChunk(sessionId, chunkId, byteRange)
-    ).then((chunkBytes) => {
-      const decoded = decodeHlodPrototypeChunk(chunkBytes);
-      if (this.maxCachedChunks > 0) {
-        this.cache.set(key, decoded);
-        const oldestKey = this.cache.keys().next().value;
-        if (this.cache.size > this.maxCachedChunks && oldestKey !== undefined) this.cache.delete(oldestKey);
+  /** Best-effort prefetch. Larger projected sizes take priority, then shorter distances. */
+  async prefetchVisibleChunks(
+    sessionId: string,
+    candidates: readonly HlodPrefetchCandidate[],
+    concurrencyLimit = 4,
+  ): Promise<void> {
+    const limit = normalizeCacheLimit(concurrencyLimit);
+    if (limit === 0) return;
+    const ordered = [...candidates].sort((a, b) =>
+      (b.projectedScreenSizePx ?? 0) - (a.projectedScreenSizePx ?? 0) || a.distanceMm - b.distanceMm);
+    const seen = new Set<string>();
+    let cursor = 0;
+    while (cursor < ordered.length) {
+      const freeSlots = this.maxCachedChunks - this.cache.size - this.prefetching.size;
+      let remainingBytes = this.maxCacheBytes - this.cachedBytes;
+      if (freeSlots <= 0 || remainingBytes <= 0) return;
+      const batch: Array<{ key: string; request: Promise<DecodedHlodChunk> }> = [];
+      while (cursor < ordered.length && batch.length < Math.min(limit, freeSlots)) {
+        const candidate = ordered[cursor];
+        const key = makeCacheKey(sessionId, candidate.chunkId, candidate.byteRange);
+        if (seen.has(key) || this.cache.has(key) || this.inFlight.has(key) || this.prefetching.has(key)) {
+          cursor += 1;
+          continue;
+        }
+        const estimate = normalizeCacheLimit(candidate.estimatedBytes ?? 0);
+        if (estimate > remainingBytes && batch.length > 0) break;
+        cursor += 1;
+        seen.add(key);
+        if (estimate > remainingBytes) continue;
+        remainingBytes -= estimate;
+        const request = this.fetchDecodedChunk(key, sessionId, candidate.chunkId, candidate.byteRange);
+        this.prefetching.set(key, request);
+        batch.push({ key, request });
       }
-      return decoded;
-    });
-    this.inFlight.set(key, request);
-    try {
-      return await request;
-    } finally {
-      if (this.inFlight.get(key) === request) this.inFlight.delete(key);
+      const results = await Promise.allSettled(batch.map(({ request }) => request));
+      for (const [index, result] of results.entries()) {
+        const { key } = batch[index];
+        this.prefetching.delete(key);
+        if (result.status === "fulfilled") this.cacheChunk(key, result.value, true);
+      }
     }
   }
 
@@ -206,18 +304,37 @@ export class HlodChunkStreamer {
    */
   async requestProgressiveMesh(
     sessionId: string,
-    chunkIdsByLevel: Record<HlodLevel, number>,
+    chunkIdsByLevel: PrototypeHlodChunkIds,
     cameraDistanceMm: number,
     bboxDiagMm: number,
     onChunkReady: (chunk: DecodedHlodChunk) => void,
+    expectedPrototypeId?: number,
   ): Promise<DecodedHlodChunk> {
     const requestId = ++this.progressiveRequestId;
     const targetLevel = selectHlodLevelForDistance(cameraDistanceMm, bboxDiagMm);
-    const coarse = await this.loadChunk(sessionId, chunkIdsByLevel.hlod2);
+    const coarseChunkId = chunkIdsByLevel.hlod2;
+    if (coarseChunkId === undefined) {
+      throw new Error(
+        `Missing hlod2 chunk mapping${expectedPrototypeId !== undefined ? ` for prototype ${expectedPrototypeId}` : ""}`,
+      );
+    }
+    const coarse = await this.loadChunk(sessionId, coarseChunkId, null, {
+      expectedPrototypeId,
+      expectedLevel: "hlod2",
+    });
     if (requestId === this.progressiveRequestId) onChunkReady(coarse);
     if (targetLevel === "hlod2") return coarse;
 
-    const refined = await this.loadChunk(sessionId, chunkIdsByLevel[targetLevel]);
+    const targetChunkId = chunkIdsByLevel[targetLevel];
+    if (targetChunkId === undefined) {
+      throw new Error(
+        `Missing ${targetLevel} chunk mapping${expectedPrototypeId !== undefined ? ` for prototype ${expectedPrototypeId}` : ""}`,
+      );
+    }
+    const refined = await this.loadChunk(sessionId, targetChunkId, null, {
+      expectedPrototypeId,
+      expectedLevel: targetLevel,
+    });
     if (requestId === this.progressiveRequestId) onChunkReady(refined);
     return refined;
   }
@@ -225,13 +342,21 @@ export class HlodChunkStreamer {
   /** Clear completed cache entries. Outstanding fetches may still fill it. */
   clearCache(): void {
     this.cache.clear();
+    this.cachedBytes = 0;
   }
 
   cacheStats(): HlodCacheStats {
+    return this.getCacheStats();
+  }
+
+  getCacheStats(): HlodCacheStats {
     return {
       size: this.cache.size,
       maxSize: this.maxCachedChunks,
       inFlight: this.inFlight.size,
+      cachedBytes: this.cachedBytes,
+      maxCacheBytes: this.maxCacheBytes,
+      evictionCount: this.evictionCount,
     };
   }
 }

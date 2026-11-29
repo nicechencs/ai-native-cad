@@ -24,6 +24,13 @@ pub fn make_counterbore_shape(
         [0.0, z_top],
     ];
     let mut s = revolve_polygon_shape(SketchPlane::Xz, &prof, [0.0, 0.0, 1.0], 360.0, span);
+    if origin[0].abs() > 1e-12 || origin[1].abs() > 1e-12 {
+        super::transform_preview_geometry(
+            &mut s.faces,
+            &mut s.edges,
+            super::Mat4::translate(origin[0], origin[1], 0.0),
+        );
+    }
     s.part_name = "counterbore_tool".to_string();
     s.csg = CsgNode::Counterbore {
         origin,

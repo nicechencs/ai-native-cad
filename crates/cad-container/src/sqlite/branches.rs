@@ -70,6 +70,17 @@ impl SqliteContainer {
         from_branch_opt: Option<&str>,
         purpose: BranchPurpose,
     ) -> Result<BranchInfo, ContainerError> {
+        self.create_branch_with_purpose_and_expected_seq(branch_name, from_branch_opt, purpose, None)
+    }
+
+    /// Create a lightweight branch with an explicit `BranchPurpose` and an atomic `expected_base_seq` guard.
+    pub fn create_branch_with_purpose_and_expected_seq(
+        &mut self,
+        branch_name: &str,
+        from_branch_opt: Option<&str>,
+        purpose: BranchPurpose,
+        expected_base_seq: Option<u64>,
+    ) -> Result<BranchInfo, ContainerError> {
         if branch_name.trim().is_empty() {
             return Err(ContainerError::Ir(IrError::EmptyId { entity: "branch" }));
         }
@@ -116,6 +127,15 @@ impl SqliteContainer {
                 ))
             },
         )?;
+        let actual_seq = u64::try_from(src_head_seq).unwrap_or(0);
+        if let Some(expected) = expected_base_seq
+            && expected != actual_seq
+        {
+            return Err(ContainerError::RevisionConflict {
+                expected,
+                actual: actual_seq,
+            });
+        }
         let now_ms = unix_now_ms();
 
         tx.execute(

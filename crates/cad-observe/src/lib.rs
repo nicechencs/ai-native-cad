@@ -9,6 +9,7 @@ pub mod env;
 pub mod ids;
 pub mod log_dir;
 pub mod sanitize;
+pub mod schema_constants;
 #[cfg(feature = "sink")]
 pub mod sink;
 

@@ -209,6 +209,11 @@ export function translateWorkbenchCommand(
         skipped: [],
       };
     }
+    case "reorder_feature":
+      return {
+        commands: [{ command: "reorder_feature", args: { node_id: command.nodeId, before: command.beforeNodeId ?? null } }],
+        skipped: [],
+      };
     case "set_node_suppressed":
       return {
         commands: [

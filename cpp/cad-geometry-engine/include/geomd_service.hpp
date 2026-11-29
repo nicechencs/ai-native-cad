@@ -3,6 +3,7 @@
 #include "geomd_protocol.hpp"
 #include "ibrep_kernel.hpp"
 #include "iformat_adapter.hpp"
+#include "lazy_brep_hydrator.hpp"
 #include "worker_pool.hpp"
 
 #include <atomic>
@@ -45,13 +46,16 @@ private:
         const JsonValue* params,
         bool& out_should_shutdown);
 
+    struct AssemblySession;
+
     std::unique_ptr<IBRepKernel> kernel_;
     PluginRegistry plugins_;
     WorkerPool pool_;
+    LazyBRepHydrator hydrator_;
 
     std::atomic<uint64_t> next_session_id_{1};
     std::mutex sessions_mutex_;
-    std::unordered_map<uint64_t, Stage1AssemblyGraph> assembly_sessions_;
+    std::unordered_map<uint64_t, std::shared_ptr<AssemblySession>> assembly_sessions_;
 };
 
 } // namespace cad_geomd

@@ -1,5 +1,7 @@
 import { Component, Fragment, type ErrorInfo, type ReactNode } from "react";
+import type { UiLogRecord } from "../sync/workbenchBackend.ts";
 import {
+  buildErrorBoundaryLogRecord,
   deriveErrorBoundaryState,
   formatRenderErrorEvent,
   initialErrorBoundaryState,
@@ -11,6 +13,7 @@ import { TraceIdChip } from "./TraceIdChip.tsx";
 
 interface ErrorBoundaryProps {
   readonly children: ReactNode;
+  readonly onReportError?: (record: UiLogRecord, sourceError?: unknown) => void | Promise<void>;
 }
 
 export class ErrorBoundary extends Component<ErrorBoundaryProps, ErrorBoundaryState> {
@@ -23,6 +26,15 @@ export class ErrorBoundary extends Component<ErrorBoundaryProps, ErrorBoundarySt
   componentDidCatch(error: Error, info: ErrorInfo): void {
     const traceId = this.state.traceId ?? deriveErrorBoundaryState(error).traceId;
     console.error(JSON.stringify(formatRenderErrorEvent(traceId, error, info.componentStack ?? null)));
+    if (this.props.onReportError) {
+      try {
+        void Promise.resolve(
+          this.props.onReportError(buildErrorBoundaryLogRecord(traceId, error), error),
+        ).catch(() => {});
+      } catch {
+        // Never re-throw from error reporting inside ErrorBoundary.
+      }
+    }
     if (this.state.traceId !== traceId) this.setState({ traceId });
   }
 

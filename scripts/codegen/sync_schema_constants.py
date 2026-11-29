@@ -4,6 +4,8 @@
 Targets:
 - ``apps/studio-ui/src/types/schemaConstants.ts``
 - ``packages/python-sdk/src/aicad/_schema_constants.py``
+- ``crates/cad-observe/src/schema_constants.rs``
+- Enum definitions in ``schemas/graph-ir.schema.json`` and ``schemas/graph-patch.schema.json``
 """
 
 from __future__ import annotations
@@ -19,15 +21,55 @@ from typing import Any
 SSOT_REL_PATH = Path("schemas") / "contracts-ssot.json"
 TS_TARGET_REL_PATH = Path("apps") / "studio-ui" / "src" / "types" / "schemaConstants.ts"
 PY_TARGET_REL_PATH = Path("packages") / "python-sdk" / "src" / "aicad" / "_schema_constants.py"
+RUST_TARGET_REL_PATH = Path("crates") / "cad-observe" / "src" / "schema_constants.rs"
+
+GRAPH_SCHEMA_REL_PATH = Path("schemas") / "graph-ir.schema.json"
+PATCH_SCHEMA_REL_PATH = Path("schemas") / "graph-patch.schema.json"
+
+_GRAPH_ENUMS = {
+    "ir_types": ("ir_type", "enum"),
+    "unit_node_kinds": ("unit_node_kind", "properties", "kind", "enum"),
+    "length_units": ("length_unit", "enum"),
+}
+_PATCH_ENUMS = {**_GRAPH_ENUMS, "semantic_command_names": ("semantic_command_name", "enum")}
 
 _REQUIRED_VERSIONS = (
     "IR_SCHEMA_VERSION",
     "CONTAINER_FORMAT_VERSION",
     "VERIFICATION_REPORT_SCHEMA_VERSION",
+    "TELEMETRY_ENVELOPE_SCHEMA_VERSION",
 )
+_REQUIRED_RUN_MODES = ("online", "intranet-relay", "airgapped")
+_REQUIRED_ENV_VARS = (
+    "AICAD_TELEMETRY",
+    "DO_NOT_TRACK",
+    "AICAD_OFFLINE",
+    "AICAD_TELEMETRY_ENDPOINT",
+    "AICAD_LOG",
+    "AICAD_LOG_DIR",
+    "AICAD_TRACE_ID",
+    "AICAD_PARENT_SPAN_ID",
+)
+_REQUIRED_OBSERVE_LIMITS = (
+    "MAX_LOG_MESSAGE_CHARS",
+    "MAX_DIAGNOSTIC_CODE_CHARS",
+    "DEFAULT_LOG_MAX_BYTES",
+    "DEFAULT_LOG_KEEP_FILES",
+    "DEFAULT_LOG_DIR_QUOTA_BYTES",
+    "DEFAULT_LOG_CHANNEL_CAPACITY",
+    "SPOOL_MAX_BYTES_DEFAULT",
+    "SPOOL_TTL_SECONDS_DEFAULT",
+    "CIRCUIT_BREAKER_FAILURE_THRESHOLD",
+    "CIRCUIT_BREAKER_COOLDOWN_SECONDS",
+)
+_REQUIRED_REDACTION_TOKENS = ("GENERIC", "BEARER", "URL", "PATH")
 _VALID_LAYERS = frozenset({"L0", "L1", "L2", "L3", "L4"})
 _VALID_EXIT_STATUSES = frozenset({"ok", "error"})
+_VALID_FAILURE_CLASSES = frozenset(
+    {"env_blocked", "product_defect", "cancelled", "input_rejected", "degraded"}
+)
 _KEY_RE = re.compile(r"^[A-Z][A-Z0-9_]*$")
+_RUN_MODE_RE = re.compile(r"^[a-z0-9-]+$")
 _DIAG_CODE_RE = re.compile(r"^E(?:[0-9]{3})?_[A-Z0-9_]+$")
 _RUNTIME_CODE_RE = re.compile(r"^R[0-9]{3}_[A-Z0-9_]+$")
 
@@ -79,6 +121,13 @@ def validate_contracts_ssot(data: object) -> list[str]:
             elif not _is_non_bool_int(val) or val < 1:
                 errors.append(f"{prefix}: `versions.{key}` must be an integer >= 1")
 
+    for section in _PATCH_ENUMS:
+        entries = data.get(section)
+        if not isinstance(entries, list) or not entries or not all(map(_is_non_empty_str, entries)):
+            errors.append(f"{prefix}: `{section}` must be a non-empty list of non-empty strings")
+        elif len(entries) != len(set(entries)):
+            errors.append(f"{prefix}: `{section}` must contain unique strings")
+
     errors.extend(_validate_cli_exit_codes(data.get("cli_exit_codes"), prefix))
     errors.extend(
         _validate_code_entries(
@@ -98,6 +147,89 @@ def validate_contracts_ssot(data: object) -> list[str]:
             require_layer=False,
         )
     )
+    errors.extend(_validate_telemetry_run_modes(data.get("telemetry_run_modes"), prefix))
+    errors.extend(_validate_telemetry_env_vars(data.get("telemetry_env_vars"), prefix))
+    errors.extend(_validate_observe_limits(data.get("observe_limits"), prefix))
+    errors.extend(_validate_redaction_tokens(data.get("redaction_tokens"), prefix))
+    return errors
+
+
+def _validate_telemetry_run_modes(entry: object, prefix: str) -> list[str]:
+    if not isinstance(entry, dict):
+        return [f"{prefix}: `telemetry_run_modes` must be an object"]
+    errors: list[str] = []
+    modes = entry.get("modes")
+    default = entry.get("default")
+    if (
+        not isinstance(modes, list)
+        or not modes
+        or not all(isinstance(m, str) and bool(_RUN_MODE_RE.match(m)) for m in modes)
+    ):
+        errors.append(f"{prefix}: `telemetry_run_modes.modes` must be a non-empty list of mode identifiers")
+        return errors
+    if len(modes) != len(set(modes)):
+        errors.append(f"{prefix}: `telemetry_run_modes.modes` must contain unique values")
+    for required in _REQUIRED_RUN_MODES:
+        if required not in modes:
+            errors.append(f"{prefix}: `telemetry_run_modes.modes` missing `{required}`")
+    if not isinstance(default, str) or default not in modes:
+        errors.append(f"{prefix}: `telemetry_run_modes.default` must be one of `telemetry_run_modes.modes`")
+    return errors
+
+
+def _validate_telemetry_env_vars(entry: object, prefix: str) -> list[str]:
+    if not isinstance(entry, dict) or not entry:
+        return [f"{prefix}: `telemetry_env_vars` must be a non-empty object"]
+    errors: list[str] = []
+    seen_vals: set[str] = set()
+    for key, val in entry.items():
+        if not isinstance(key, str) or not _KEY_RE.match(key):
+            errors.append(f"{prefix}: `telemetry_env_vars` invalid key `{key}`")
+        if not isinstance(val, str) or not _KEY_RE.match(val):
+            errors.append(f"{prefix}: `telemetry_env_vars.{key}` must match ^[A-Z][A-Z0-9_]*$")
+        elif val in seen_vals:
+            errors.append(f"{prefix}: duplicate `telemetry_env_vars` value `{val}`")
+        else:
+            seen_vals.add(val)
+    for required in _REQUIRED_ENV_VARS:
+        if required not in entry:
+            errors.append(f"{prefix}: `telemetry_env_vars` missing `{required}`")
+    return errors
+
+
+def _validate_observe_limits(entry: object, prefix: str) -> list[str]:
+    if not isinstance(entry, dict) or not entry:
+        return [f"{prefix}: `observe_limits` must be a non-empty object"]
+    errors: list[str] = []
+    for key, val in entry.items():
+        if not isinstance(key, str) or not _KEY_RE.match(key):
+            errors.append(f"{prefix}: `observe_limits` invalid key `{key}`")
+        if not _is_non_bool_int(val) or val < 1:
+            errors.append(f"{prefix}: `observe_limits.{key}` must be a positive integer")
+    for required in _REQUIRED_OBSERVE_LIMITS:
+        if required not in entry:
+            errors.append(f"{prefix}: `observe_limits` missing `{required}`")
+    spool_bytes = entry.get("SPOOL_MAX_BYTES_DEFAULT")
+    if _is_non_bool_int(spool_bytes) and not (2 * 1024 * 1024 <= spool_bytes <= 5 * 1024 * 1024):
+        errors.append(f"{prefix}: `observe_limits.SPOOL_MAX_BYTES_DEFAULT` must be within 2..5 MiB")
+    spool_ttl = entry.get("SPOOL_TTL_SECONDS_DEFAULT")
+    if _is_non_bool_int(spool_ttl) and not (86400 <= spool_ttl <= 259200):
+        errors.append(f"{prefix}: `observe_limits.SPOOL_TTL_SECONDS_DEFAULT` must be within 24..72h")
+    return errors
+
+
+def _validate_redaction_tokens(entry: object, prefix: str) -> list[str]:
+    if not isinstance(entry, dict) or not entry:
+        return [f"{prefix}: `redaction_tokens` must be a non-empty object"]
+    errors: list[str] = []
+    for key, val in entry.items():
+        if not isinstance(key, str) or not _KEY_RE.match(key):
+            errors.append(f"{prefix}: `redaction_tokens` invalid key `{key}`")
+        if not _is_non_empty_str(val):
+            errors.append(f"{prefix}: `redaction_tokens.{key}` must be a non-empty string")
+    for required in _REQUIRED_REDACTION_TOKENS:
+        if required not in entry:
+            errors.append(f"{prefix}: `redaction_tokens` missing `{required}`")
     return errors
 
 
@@ -177,6 +309,14 @@ def _validate_code_entries(
         if not _is_non_empty_str(entry.get("description")):
             errors.append(f"{prefix}: {section}[{idx}].description must be a non-empty string")
 
+        if "failure_class" in entry:
+            failure_class = entry["failure_class"]
+            if not isinstance(failure_class, str) or failure_class not in _VALID_FAILURE_CLASSES:
+                errors.append(
+                    f"{prefix}: {section}[{idx}].failure_class must be one of "
+                    f"{sorted(_VALID_FAILURE_CLASSES)}"
+                )
+
     return errors
 
 
@@ -248,7 +388,47 @@ def render_typescript(data: dict[str, Any]) -> str:
     )
     for item in runtime_codes:
         lines.append(f"  RUNTIME_CODES.{item['code']},")
-    lines.extend(["] as const;", ""])
+    lines.append("] as const;")
+    for section in _GRAPH_ENUMS:
+        lines.extend(["", f"export const {section.upper()} = ["])
+        lines.extend(f"  {json.dumps(value)}," for value in data[section])
+        lines.append("] as const;")
+
+    run_modes: dict[str, Any] = data["telemetry_run_modes"]
+    lines.extend(["", "export const TELEMETRY_RUN_MODES = ["])
+    lines.extend(f"  {json.dumps(mode)}," for mode in run_modes["modes"])
+    lines.extend(
+        [
+            "] as const;",
+            "",
+            "export type TelemetryRunMode = (typeof TELEMETRY_RUN_MODES)[number];",
+            "",
+            f"export const DEFAULT_TELEMETRY_RUN_MODE: TelemetryRunMode = {json.dumps(run_modes['default'])};",
+            "",
+            "export const TELEMETRY_ENV_VARS = {",
+        ]
+    )
+    for key, val in data["telemetry_env_vars"].items():
+        lines.append(f"  {key}: {json.dumps(val)},")
+    lines.extend(
+        [
+            "} as const;",
+            "",
+            "export const OBSERVE_LIMITS = {",
+        ]
+    )
+    for key, val in data["observe_limits"].items():
+        lines.append(f"  {key}: {val},")
+    lines.extend(
+        [
+            "} as const;",
+            "",
+            "export const REDACTION_TOKENS = {",
+        ]
+    )
+    for key, val in data["redaction_tokens"].items():
+        lines.append(f"  {key}: {json.dumps(val)},")
+    lines.extend(["} as const;", ""])
 
     return "\n".join(lines)
 
@@ -309,11 +489,151 @@ def render_python(data: dict[str, Any]) -> str:
         [
             ")",
             "RUNTIME_CODE_SET: Final[frozenset[str]] = frozenset(RUNTIME_CODES)",
-            "",
         ]
     )
 
+    for section in _PATCH_ENUMS:
+        lines.extend(["", f"{section.upper()}: Final[frozenset[str]] = frozenset(("])
+        lines.extend(f"    {value!r}," for value in data[section])
+        lines.append("))")
+
+    run_modes: dict[str, Any] = data["telemetry_run_modes"]
+    lines.extend(["", "TELEMETRY_RUN_MODES: Final[tuple[str, ...]] = ("])
+    lines.extend(f"    {json.dumps(mode)}," for mode in run_modes["modes"])
+    lines.extend(
+        [
+            ")",
+            f"DEFAULT_TELEMETRY_RUN_MODE: Final[str] = {json.dumps(run_modes['default'])}",
+            "",
+            "TELEMETRY_ENV_VARS: Final[MappingProxyType[str, str]] = MappingProxyType(",
+            "    {",
+        ]
+    )
+    for key, val in data["telemetry_env_vars"].items():
+        lines.append(f'        "{key}": {json.dumps(val)},')
+    lines.extend(
+        [
+            "    }",
+            ")",
+            "",
+            "OBSERVE_LIMITS: Final[MappingProxyType[str, int]] = MappingProxyType(",
+            "    {",
+        ]
+    )
+    for key, val in data["observe_limits"].items():
+        lines.append(f'        "{key}": {val},')
+    lines.extend(
+        [
+            "    }",
+            ")",
+            "",
+            "REDACTION_TOKENS: Final[MappingProxyType[str, str]] = MappingProxyType(",
+            "    {",
+        ]
+    )
+    for key, val in data["redaction_tokens"].items():
+        lines.append(f'        "{key}": {json.dumps(val)},')
+    lines.extend(["    }", ")", ""])
     return "\n".join(lines)
+
+
+def _rust_limit_type(key: str) -> str:
+    if key.endswith(("_BYTES", "_SECONDS")):
+        return "u64"
+    if key.endswith(("_CHARS", "_FILES", "_CAPACITY")):
+        return "usize"
+    if key.endswith("_THRESHOLD"):
+        return "u32"
+    return "u64"
+
+
+def render_rust(data: dict[str, Any]) -> str:
+    """Render ``crates/cad-observe/src/schema_constants.rs`` from validated SSOT data."""
+    versions: dict[str, int] = data["versions"]
+    exit_codes: list[dict[str, Any]] = data["cli_exit_codes"]
+    runtime_codes: list[dict[str, Any]] = data["runtime_codes"]
+    run_modes: dict[str, Any] = data["telemetry_run_modes"]
+    env_vars: dict[str, str] = data["telemetry_env_vars"]
+    observe_limits: dict[str, int] = data["observe_limits"]
+    redaction_tokens: dict[str, str] = data["redaction_tokens"]
+
+    lines: list[str] = [
+        "//! Auto-generated cross-language schema constants from `schemas/contracts-ssot.json`.",
+        "//!",
+        "//! Generated by `scripts/codegen/sync_schema_constants.py --write`. Do not edit manually.",
+        "",
+        "#![allow(dead_code)]",
+        "",
+    ]
+
+    for key, val in versions.items():
+        lines.append(f"pub const {key}: u32 = {val};")
+
+    lines.extend(["", "pub mod cli_exit_codes {"])
+    for item in exit_codes:
+        lines.append(f"    pub const {item['key']}: i32 = {item['code']};")
+    lines.extend(["}", "", "pub mod runtime_codes {"])
+    for item in runtime_codes:
+        code = item["code"]
+        lines.append(f'    pub const {code}: &str = "{code}";')
+    lines.append(f"    pub const ALL: [&str; {len(runtime_codes)}] = [")
+    for item in runtime_codes:
+        lines.append(f"        {item['code']},")
+    lines.extend(
+        [
+            "    ];",
+            "}",
+            "",
+            f'pub const DEFAULT_TELEMETRY_RUN_MODE: &str = {json.dumps(run_modes["default"])};',
+            f'pub const TELEMETRY_RUN_MODES: [&str; {len(run_modes["modes"])}] = [',
+        ]
+    )
+    for mode in run_modes["modes"]:
+        lines.append(f"    {json.dumps(mode)},")
+    lines.extend(["];", "", "pub mod telemetry_env_vars {"])
+    for key, val in env_vars.items():
+        lines.append(f"    pub const {key}: &str = {json.dumps(val)};")
+    lines.append(f"    pub const ALL: [&str; {len(env_vars)}] = [")
+    for key in env_vars:
+        lines.append(f"        {key},")
+    lines.extend(["    ];", "}", "", "pub mod observe_limits {"])
+    for key, val in observe_limits.items():
+        lines.append(f"    pub const {key}: {_rust_limit_type(key)} = {val};")
+    lines.extend(["}", "", "pub mod redaction_tokens {"])
+    for key, val in redaction_tokens.items():
+        lines.append(f"    pub const {key}: &str = {json.dumps(val)};")
+    lines.extend(["}", ""])
+
+    return "\n".join(lines)
+
+
+def _render_schema(text: str, enums: dict[str, tuple[str, ...]], data: dict[str, Any]) -> str:
+    """Update the owned enum arrays while preserving surrounding schema formatting."""
+    definitions = json.loads(text)["$defs"]
+    for section, path in enums.items():
+        existing = definitions
+        for key in path:
+            existing = existing[key]
+        values = data[section]
+        if existing == values:
+            continue
+
+        definition = re.search(rf'^    "{path[0]}": \{{.*?^    \}}', text, re.M | re.S)
+        if definition is None:
+            raise ValueError(f"cannot locate definition {path[0]!r}")
+        enum = re.search(r'"enum"\s*:\s*', definition[0])
+        if enum is None:
+            raise ValueError(f"cannot locate enum in definition {path[0]!r}")
+        start = definition.start() + enum.end()
+        current, length = json.JSONDecoder().raw_decode(text[start:])
+        if current != existing:
+            raise ValueError(f"unexpected enum in definition {path[0]!r}")
+        end = start + length
+        closing_indent = re.search(r"\n( *)\]$", text[start:end])
+        indent = closing_indent[1] if closing_indent else " " * (2 * (len(path) + 1))
+        rendered = json.dumps(values, indent=2).replace("\n", "\n" + indent)
+        text = text[:start] + rendered + text[end:]
+    return text
 
 
 def render_outputs(repo_root: Path) -> tuple[dict[Path, str] | None, list[str]]:
@@ -321,14 +641,26 @@ def render_outputs(repo_root: Path) -> tuple[dict[Path, str] | None, list[str]]:
     data, errors = load_contracts_ssot(repo_root)
     if errors or data is None:
         return None, errors
-    return {
+    targets = {
         TS_TARGET_REL_PATH: render_typescript(data),
         PY_TARGET_REL_PATH: render_python(data),
-    }, []
+        RUST_TARGET_REL_PATH: render_rust(data),
+    }
+    for rel_path, enums in ((GRAPH_SCHEMA_REL_PATH, _GRAPH_ENUMS), (PATCH_SCHEMA_REL_PATH, _PATCH_ENUMS)):
+        try:
+            schema_path = repo_root / rel_path
+            if not schema_path.exists():
+                # A fresh output root can be bootstrapped from the checked-in schema.
+                schema_path = Path(__file__).resolve().parents[2] / rel_path
+            text = schema_path.read_text(encoding="utf-8")
+            targets[rel_path] = _render_schema(text, enums, data)
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            errors.append(f"{rel_path.as_posix()}: {exc}")
+    return (None, errors) if errors else (targets, [])
 
 
 def check_synced(repo_root: Path) -> list[str]:
-    """Verify generated TypeScript and Python constant files match ``schemas/contracts-ssot.json``."""
+    """Verify generated constants and schema enums match ``schemas/contracts-ssot.json``."""
     targets, errors = render_outputs(repo_root)
     if errors or targets is None:
         return errors
@@ -364,7 +696,7 @@ def check_synced(repo_root: Path) -> list[str]:
 
 
 def write_synced(repo_root: Path) -> list[str]:
-    """Write generated TypeScript and Python constant files from ``schemas/contracts-ssot.json``."""
+    """Write generated constants and schema enums from ``schemas/contracts-ssot.json``."""
     targets, errors = render_outputs(repo_root)
     if errors or targets is None:
         return errors
@@ -389,7 +721,7 @@ def main(argv: list[str] | None = None) -> int:
     mode.add_argument(
         "--write",
         action="store_true",
-        help="Regenerate TypeScript and Python constant files from schemas/contracts-ssot.json.",
+        help="Regenerate constants and synchronize schema enums from schemas/contracts-ssot.json.",
     )
     parser.add_argument(
         "--root",
@@ -406,10 +738,7 @@ def main(argv: list[str] | None = None) -> int:
             for err in errors:
                 print(err, file=sys.stderr)
             return 1
-        print(
-            "Synchronized schema constants to "
-            f"{TS_TARGET_REL_PATH.as_posix()} and {PY_TARGET_REL_PATH.as_posix()}."
-        )
+        print("Synchronized generated constants and graph schema enums.")
         return 0
 
     errors = check_synced(repo_root)

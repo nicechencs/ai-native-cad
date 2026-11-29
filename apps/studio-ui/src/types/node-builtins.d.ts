@@ -31,3 +31,7 @@ declare module "node:net" {
     port: number;
   }
 }
+
+interface ImportMeta {
+  readonly env?: Record<string, unknown>;
+}

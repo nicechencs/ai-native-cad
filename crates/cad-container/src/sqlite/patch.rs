@@ -1,8 +1,12 @@
-use std::{collections::BTreeMap, path::Path};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::Path,
+    time::Instant,
+};
 
 use cad_ir::{
     BlobHandle, CanonicalGraph, ExternalRefId, GraphPatch, IrError, NodeId, ParamId, PatchOp,
-    compute_node_merkle_hashes, validate_graph,
+    compute_dirty_node_merkle_hashes, validate_graph,
 };
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 
@@ -16,8 +20,9 @@ use super::{
     blobs::blob_kind_str,
     branches::ensure_branch_exists,
     project_io::{
-        load_branch_graph_from_conn, upsert_external_ref_row, upsert_node_row,
-        upsert_parameter_row, verification_reports_table_exists,
+        ensure_redo_stack_table, load_branch_graph_from_conn, load_stored_branch_graph,
+        redo_stack_table_exists, upsert_external_ref_row, upsert_node_row, upsert_parameter_row,
+        verification_reports_table_exists,
     },
     unix_now_ms,
 };
@@ -28,8 +33,32 @@ pub fn apply_patch_in_place(
     patch: &GraphPatch,
     branch_opt: Option<&str>,
 ) -> Result<OplogEntry, ContainerError> {
-    let mut container = SqliteContainer::open(path)?;
-    container.apply_patch(patch, branch_opt)
+    apply_patch_in_place_with_expected_seq(path, patch, branch_opt, OplogActor::HumanGui, None)
+}
+
+/// Apply an incremental `GraphPatch` in-place with an explicit provenance actor and atomic `expected_seq` guard.
+pub fn apply_patch_in_place_with_expected_seq(
+    path: &Path,
+    patch: &GraphPatch,
+    branch_opt: Option<&str>,
+    actor: OplogActor,
+    expected_seq: Option<u64>,
+) -> Result<OplogEntry, ContainerError> {
+    let started = Instant::now();
+    let res = (|| {
+        let mut container = SqliteContainer::open(path)?;
+        container.apply_patch_with_expected_seq(patch, branch_opt, actor, expected_seq)
+    })();
+    if let Err(err) = &res {
+        crate::log_container_error(
+            "cad-container.sqlite",
+            "apply_patch_in_place",
+            path,
+            started.elapsed().as_millis() as u64,
+            err,
+        );
+    }
+    res
 }
 
 impl SqliteContainer {
@@ -40,7 +69,7 @@ impl SqliteContainer {
         patch: &GraphPatch,
         branch_opt: Option<&str>,
     ) -> Result<OplogEntry, ContainerError> {
-        self.apply_patch_with_actor(patch, branch_opt, OplogActor::HumanGui)
+        self.apply_patch_with_expected_seq(patch, branch_opt, OplogActor::HumanGui, None)
     }
 
     /// Apply an atomic `GraphPatch` incrementally with an explicit provenance actor.
@@ -50,98 +79,254 @@ impl SqliteContainer {
         branch_opt: Option<&str>,
         actor: OplogActor,
     ) -> Result<OplogEntry, ContainerError> {
+        self.apply_patch_with_expected_seq(patch, branch_opt, actor, None)
+    }
+
+    /// Apply an atomic `GraphPatch` incrementally with an explicit provenance actor and
+    /// an atomic `expected_seq` optimistic concurrency guard checked inside `BEGIN IMMEDIATE`.
+    pub fn apply_patch_with_expected_seq(
+        &mut self,
+        patch: &GraphPatch,
+        branch_opt: Option<&str>,
+        actor: OplogActor,
+        expected_seq: Option<u64>,
+    ) -> Result<OplogEntry, ContainerError> {
+        let started = Instant::now();
+        let res = self.apply_patch_with_expected_seq_inner(patch, branch_opt, actor, expected_seq);
+        if let Err(err) = &res {
+            crate::log_container_error(
+                "cad-container.sqlite",
+                "apply_patch",
+                &self.path,
+                started.elapsed().as_millis() as u64,
+                err,
+            );
+        }
+        res
+    }
+
+    fn apply_patch_with_expected_seq_inner(
+        &mut self,
+        patch: &GraphPatch,
+        branch_opt: Option<&str>,
+        actor: OplogActor,
+        expected_seq: Option<u64>,
+    ) -> Result<OplogEntry, ContainerError> {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
 
-        let branch_name = match branch_opt {
-            Some(name) => {
-                ensure_branch_exists(&tx, name)?;
-                name.to_owned()
-            }
-            None => tx.query_row(
-                "SELECT active_branch FROM container_meta WHERE singleton_id = 1",
-                [],
-                |row| row.get::<_, String>(0),
-            )?,
-        };
+        let branch_name = resolve_branch_in_tx(&tx, branch_opt)?;
 
         let old_head_seq: i64 = tx.query_row(
             "SELECT head_seq FROM branches WHERE branch_name = ?1",
             params![branch_name],
             |row| row.get(0),
         )?;
-
-        let current_graph = load_branch_graph_from_conn(&tx, &branch_name)?;
-        let old_merkle_hashes = load_branch_merkle_map(&tx, &branch_name)?;
-
-        let (staged_graph, inverse_patch) = stage_patch_with_inverse(&current_graph, patch)?;
-        let new_merkle_hashes = compute_node_merkle_hashes(&staged_graph)?;
-
-        apply_incremental_sql_delta(
-            &tx,
-            &branch_name,
-            patch,
-            &current_graph,
-            &staged_graph,
-            &old_merkle_hashes,
-            &new_merkle_hashes,
-        )?;
-
-        let outputs_merkle = compute_outputs_merkle(&staged_graph, &new_merkle_hashes);
-        let now_ms = unix_now_ms();
-        let patch_json = serde_json::to_string(patch)?;
-        let inverse_patch_json = serde_json::to_string(&inverse_patch)?;
-
-        let parent_seq = (old_head_seq > 0).then_some(old_head_seq);
-        tx.execute(
-            "INSERT INTO oplog (
-                branch_name, parent_seq, patch_id, actor, description,
-                patch_json, inverse_patch_json, outputs_merkle, created_at_ms
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
-            params![
-                branch_name,
-                parent_seq,
-                patch.patch_id,
-                actor.as_str(),
-                patch.description,
-                patch_json,
-                inverse_patch_json,
-                outputs_merkle,
-                now_ms,
-            ],
-        )?;
-        let new_seq = tx.last_insert_rowid();
-
-        tx.execute(
-            "UPDATE branches SET head_seq = ?2 WHERE branch_name = ?1",
-            params![branch_name, new_seq],
-        )?;
-        // Invalidate any stale persisted verification report on this branch once its graph changes.
-        if verification_reports_table_exists(&tx)? {
-            tx.execute(
-                "DELETE FROM verification_reports WHERE branch_name = ?1",
-                params![branch_name],
-            )?;
+        let actual_seq = u64::try_from(old_head_seq).unwrap_or(0);
+        if let Some(expected) = expected_seq
+            && expected != actual_seq
+        {
+            return Err(ContainerError::RevisionConflict {
+                expected,
+                actual: actual_seq,
+            });
         }
+
+        let entry = apply_patch_in_tx(&tx, &branch_name, old_head_seq, patch, actor)?;
+        ensure_redo_stack_table(&tx)?;
         tx.execute(
-            "UPDATE container_meta SET updated_at_ms = ?1 WHERE singleton_id = 1",
-            params![now_ms],
+            "DELETE FROM redo_stack WHERE branch_name = ?1",
+            params![branch_name],
         )?;
 
         tx.commit()?;
+        Ok(entry)
+    }
 
-        Ok(OplogEntry {
-            seq: new_seq,
-            branch_name,
+    /// Undo the latest `oplog` commit on `branch_opt` (or active branch), pushing it onto `redo_stack`.
+    pub fn undo_latest(
+        &mut self,
+        branch_opt: Option<&str>,
+        expected_seq: Option<u64>,
+    ) -> Result<(OplogEntry, CanonicalGraph), ContainerError> {
+        let started = Instant::now();
+        let res = self.undo_latest_inner(branch_opt, expected_seq);
+        if let Err(err) = &res {
+            crate::log_container_error(
+                "cad-container.sqlite",
+                "undo_latest",
+                &self.path,
+                started.elapsed().as_millis() as u64,
+                err,
+            );
+        }
+        res
+    }
+
+    fn undo_latest_inner(
+        &mut self,
+        branch_opt: Option<&str>,
+        expected_seq: Option<u64>,
+    ) -> Result<(OplogEntry, CanonicalGraph), ContainerError> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let branch_name = resolve_branch_in_tx(&tx, branch_opt)?;
+
+        let (head_seq, base_seq): (i64, Option<i64>) = tx.query_row(
+            "SELECT head_seq, base_seq FROM branches WHERE branch_name = ?1",
+            params![branch_name],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        let actual_seq = u64::try_from(head_seq).unwrap_or(0);
+        if let Some(expected) = expected_seq
+            && expected != actual_seq
+        {
+            return Err(ContainerError::RevisionConflict {
+                expected,
+                actual: actual_seq,
+            });
+        }
+
+        if head_seq <= base_seq.unwrap_or(0) {
+            return Err(ContainerError::NothingToUndo(branch_name));
+        }
+
+        struct TipOplogRow {
+            seq: i64,
+            parent_seq: Option<i64>,
+            patch_id: String,
+            actor: String,
+            description: String,
+            patch_json: String,
+            outputs_merkle: String,
+            created_at_ms: i64,
+        }
+
+        let tip_row: Option<TipOplogRow> = tx
+            .query_row(
+                "SELECT seq, parent_seq, patch_id, actor, description, patch_json, outputs_merkle, created_at_ms
+                 FROM oplog
+                 WHERE branch_name = ?1 AND seq = ?2",
+                params![branch_name, head_seq],
+                |row| {
+                    Ok(TipOplogRow {
+                        seq: row.get(0)?,
+                        parent_seq: row.get(1)?,
+                        patch_id: row.get(2)?,
+                        actor: row.get(3)?,
+                        description: row.get(4)?,
+                        patch_json: row.get(5)?,
+                        outputs_merkle: row.get(6)?,
+                        created_at_ms: row.get(7)?,
+                    })
+                },
+            )
+            .optional()?;
+        let Some(TipOplogRow {
+            seq,
             parent_seq,
-            patch_id: patch.patch_id.clone(),
-            actor,
-            description: patch.description.clone(),
-            patch: patch.clone(),
+            patch_id,
+            actor: actor_str,
+            description,
+            patch_json,
             outputs_merkle,
-            created_at_ms: now_ms,
-        })
+            created_at_ms,
+        }) = tip_row
+        else {
+            return Err(ContainerError::NothingToUndo(branch_name));
+        };
+
+        let undone_entry = OplogEntry {
+            seq,
+            branch_name: branch_name.clone(),
+            parent_seq,
+            patch_id,
+            actor: OplogActor::parse(&actor_str),
+            description,
+            patch: serde_json::from_str(&patch_json)?,
+            outputs_merkle,
+            created_at_ms,
+        };
+        let target_seq = parent_seq.unwrap_or(0);
+        let restored_graph = rollback_branch_to_seq_in_tx(&tx, &branch_name, target_seq)?;
+        tx.commit()?;
+        Ok((undone_entry, restored_graph))
+    }
+
+    /// Re-apply the most recently undone entry from `redo_stack` on `branch_opt` (or active branch),
+    /// appending a new monotonic `oplog` commit and leaving older `redo_stack` entries intact.
+    pub fn redo_latest(
+        &mut self,
+        branch_opt: Option<&str>,
+        expected_seq: Option<u64>,
+    ) -> Result<(OplogEntry, CanonicalGraph), ContainerError> {
+        let started = Instant::now();
+        let res = self.redo_latest_inner(branch_opt, expected_seq);
+        if let Err(err) = &res {
+            crate::log_container_error(
+                "cad-container.sqlite",
+                "redo_latest",
+                &self.path,
+                started.elapsed().as_millis() as u64,
+                err,
+            );
+        }
+        res
+    }
+
+    fn redo_latest_inner(
+        &mut self,
+        branch_opt: Option<&str>,
+        expected_seq: Option<u64>,
+    ) -> Result<(OplogEntry, CanonicalGraph), ContainerError> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let branch_name = resolve_branch_in_tx(&tx, branch_opt)?;
+
+        let old_head_seq: i64 = tx.query_row(
+            "SELECT head_seq FROM branches WHERE branch_name = ?1",
+            params![branch_name],
+            |row| row.get(0),
+        )?;
+        let actual_seq = u64::try_from(old_head_seq).unwrap_or(0);
+        if let Some(expected) = expected_seq
+            && expected != actual_seq
+        {
+            return Err(ContainerError::RevisionConflict {
+                expected,
+                actual: actual_seq,
+            });
+        }
+
+        if !redo_stack_table_exists(&tx)? {
+            return Err(ContainerError::NothingToRedo(branch_name));
+        }
+
+        let top_redo: Option<(i64, String, String)> = tx
+            .query_row(
+                "SELECT redo_id, actor, patch_json
+                 FROM redo_stack
+                 WHERE branch_name = ?1
+                 ORDER BY redo_id DESC
+                 LIMIT 1",
+                params![branch_name],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .optional()?;
+        let Some((redo_id, actor_str, patch_json)) = top_redo else {
+            return Err(ContainerError::NothingToRedo(branch_name));
+        };
+
+        let patch: GraphPatch = serde_json::from_str(&patch_json)?;
+        let actor = OplogActor::parse(&actor_str);
+        let entry = apply_patch_in_tx(&tx, &branch_name, old_head_seq, &patch, actor)?;
+        tx.execute("DELETE FROM redo_stack WHERE redo_id = ?1", params![redo_id])?;
+        let graph = load_branch_graph_from_conn(&tx, &branch_name)?;
+        tx.commit()?;
+        Ok((entry, graph))
     }
 
     /// Roll the active branch back to `target_seq` by applying stored inverse patches atomically.
@@ -156,135 +341,295 @@ impl SqliteContainer {
         branch_name: &str,
         target_seq: i64,
     ) -> Result<CanonicalGraph, ContainerError> {
+        let started = Instant::now();
+        let res = self.rollback_branch_to_seq_inner(branch_name, target_seq);
+        if let Err(err) = &res {
+            crate::log_container_error(
+                "cad-container.sqlite",
+                "rollback",
+                &self.path,
+                started.elapsed().as_millis() as u64,
+                err,
+            );
+        }
+        res
+    }
+
+    fn rollback_branch_to_seq_inner(
+        &mut self,
+        branch_name: &str,
+        target_seq: i64,
+    ) -> Result<CanonicalGraph, ContainerError> {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let (head_seq, base_seq): (i64, Option<i64>) = tx
-            .query_row(
-                "SELECT head_seq, base_seq FROM branches WHERE branch_name = ?1",
-                params![branch_name],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
-            .optional()?
-            .ok_or_else(|| ContainerError::UnknownBranch(branch_name.to_owned()))?;
-
-        let floor_seq = base_seq.unwrap_or(0);
-        if target_seq < floor_seq || target_seq > head_seq {
-            return Err(ContainerError::InvalidRollbackTarget {
-                branch: branch_name.to_owned(),
-                target_seq,
-                head_seq,
-            });
-        }
-        if target_seq == head_seq {
-            let graph = load_branch_graph_from_conn(&tx, branch_name)?;
-            tx.commit()?;
-            return Ok(graph);
-        }
-
-        if target_seq > floor_seq {
-            let target_exists: Option<i64> = tx
-                .query_row(
-                    "SELECT 1 FROM oplog WHERE branch_name = ?1 AND seq = ?2",
-                    params![branch_name, target_seq],
-                    |row| row.get(0),
-                )
-                .optional()?;
-            if target_exists.is_none() {
-                return Err(ContainerError::InvalidRollbackTarget {
-                    branch: branch_name.to_owned(),
-                    target_seq,
-                    head_seq,
-                });
-            }
-        }
-
-        let entries_to_undo: Vec<(i64, Option<i64>, Option<String>)> = {
-            let mut stmt = tx.prepare(
-                "SELECT seq, parent_seq, inverse_patch_json
-                 FROM oplog
-                 WHERE branch_name = ?1 AND seq > ?2
-                 ORDER BY seq DESC",
-            )?;
-            let rows =
-                stmt.query_map(params![branch_name, target_seq], |row| {
-                    Ok((row.get(0)?, row.get(1)?, row.get(2)?))
-                })?;
-            rows.collect::<Result<Vec<_>, _>>()?
-        };
-
-        if entries_to_undo.is_empty() {
-            return Err(ContainerError::InvalidRollbackTarget {
-                branch: branch_name.to_owned(),
-                target_seq,
-                head_seq,
-            });
-        }
-
-        // Verify the undo chain reaches `target_seq` without any vacuum-pruned gap.
-        let mut expected_seq = head_seq;
-        for (seq, parent_seq, inv_opt) in &entries_to_undo {
-            if *seq != expected_seq || inv_opt.is_none() {
-                return Err(ContainerError::InvalidRollbackTarget {
-                    branch: branch_name.to_owned(),
-                    target_seq,
-                    head_seq,
-                });
-            }
-            expected_seq = parent_seq.unwrap_or(0);
-        }
-        if expected_seq != target_seq {
-            return Err(ContainerError::InvalidRollbackTarget {
-                branch: branch_name.to_owned(),
-                target_seq,
-                head_seq,
-            });
-        }
-
-        let mut graph = load_branch_graph_from_conn(&tx, branch_name)?;
-        let mut merkle_hashes = load_branch_merkle_map(&tx, branch_name)?;
-
-        for (_, _, inv_opt) in &entries_to_undo {
-            let inv_json = inv_opt.as_deref().expect("checked non-empty inverse_patch_json");
-            let inverse_patch: GraphPatch = serde_json::from_str(inv_json)?;
-            let prev_graph = graph.clone();
-            graph.apply_patch(&inverse_patch)?;
-            let next_merkle = compute_node_merkle_hashes(&graph)?;
-            apply_incremental_sql_delta(
-                &tx,
-                branch_name,
-                &inverse_patch,
-                &prev_graph,
-                &graph,
-                &merkle_hashes,
-                &next_merkle,
-            )?;
-            merkle_hashes = next_merkle;
-        }
-
-        tx.execute(
-            "DELETE FROM oplog WHERE branch_name = ?1 AND seq > ?2",
-            params![branch_name, target_seq],
-        )?;
-        tx.execute(
-            "UPDATE branches SET head_seq = ?2 WHERE branch_name = ?1",
-            params![branch_name, target_seq],
-        )?;
-        // Invalidate any stale persisted verification report on this branch after rollback.
-        if verification_reports_table_exists(&tx)? {
-            tx.execute(
-                "DELETE FROM verification_reports WHERE branch_name = ?1",
-                params![branch_name],
-            )?;
-        }
-        tx.execute(
-            "UPDATE container_meta SET updated_at_ms = ?1 WHERE singleton_id = 1",
-            params![unix_now_ms()],
-        )?;
-
+        let graph = rollback_branch_to_seq_in_tx(&tx, branch_name, target_seq)?;
         tx.commit()?;
         Ok(graph)
     }
+}
+
+fn resolve_branch_in_tx(
+    tx: &Connection,
+    branch_opt: Option<&str>,
+) -> Result<String, ContainerError> {
+    match branch_opt {
+        Some(name) => {
+            ensure_branch_exists(tx, name)?;
+            Ok(name.to_owned())
+        }
+        None => tx
+            .query_row(
+                "SELECT active_branch FROM container_meta WHERE singleton_id = 1",
+                [],
+                |row| row.get::<_, String>(0),
+            )
+            .map_err(Into::into),
+    }
+}
+
+fn apply_patch_in_tx(
+    tx: &Connection,
+    branch_name: &str,
+    old_head_seq: i64,
+    patch: &GraphPatch,
+    actor: OplogActor,
+) -> Result<OplogEntry, ContainerError> {
+    let current_graph = load_stored_branch_graph(tx, branch_name)?;
+    let old_merkle_hashes = load_branch_merkle_map(tx, branch_name)?;
+
+    let (staged_graph, inverse_patch) = stage_patch_with_inverse(&current_graph, patch)?;
+    let new_merkle_hashes = apply_incremental_sql_delta(
+        tx,
+        branch_name,
+        &patch.ops,
+        &current_graph,
+        &staged_graph,
+        &old_merkle_hashes,
+    )?;
+
+    let outputs_merkle = compute_outputs_merkle(&staged_graph, &new_merkle_hashes);
+    let now_ms = unix_now_ms();
+    let patch_json = serde_json::to_string(patch)?;
+    let inverse_patch_json = serde_json::to_string(&inverse_patch)?;
+
+    let parent_seq = (old_head_seq > 0).then_some(old_head_seq);
+    tx.execute(
+        "INSERT INTO oplog (
+            branch_name, parent_seq, patch_id, actor, description,
+            patch_json, inverse_patch_json, outputs_merkle, created_at_ms
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+        params![
+            branch_name,
+            parent_seq,
+            patch.patch_id,
+            actor.as_str(),
+            patch.description,
+            patch_json,
+            inverse_patch_json,
+            outputs_merkle,
+            now_ms,
+        ],
+    )?;
+    let new_seq = tx.last_insert_rowid();
+
+    tx.execute(
+        "UPDATE branches SET head_seq = ?2 WHERE branch_name = ?1",
+        params![branch_name, new_seq],
+    )?;
+    // Invalidate any stale persisted verification report on this branch once its graph changes.
+    if verification_reports_table_exists(tx)? {
+        tx.execute(
+            "DELETE FROM verification_reports WHERE branch_name = ?1",
+            params![branch_name],
+        )?;
+    }
+    tx.execute(
+        "UPDATE container_meta SET updated_at_ms = ?1 WHERE singleton_id = 1",
+        params![now_ms],
+    )?;
+
+    Ok(OplogEntry {
+        seq: new_seq,
+        branch_name: branch_name.to_owned(),
+        parent_seq,
+        patch_id: patch.patch_id.clone(),
+        actor,
+        description: patch.description.clone(),
+        patch: patch.clone(),
+        outputs_merkle,
+        created_at_ms: now_ms,
+    })
+}
+
+struct UndoOplogRow {
+    seq: i64,
+    parent_seq: Option<i64>,
+    actor: String,
+    description: String,
+    patch_json: String,
+    inverse_patch_json: Option<String>,
+}
+
+fn rollback_branch_to_seq_in_tx(
+    tx: &Connection,
+    branch_name: &str,
+    target_seq: i64,
+) -> Result<CanonicalGraph, ContainerError> {
+    let (head_seq, base_seq): (i64, Option<i64>) = tx
+        .query_row(
+            "SELECT head_seq, base_seq FROM branches WHERE branch_name = ?1",
+            params![branch_name],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?
+        .ok_or_else(|| ContainerError::UnknownBranch(branch_name.to_owned()))?;
+
+    let floor_seq = base_seq.unwrap_or(0);
+    if target_seq < floor_seq || target_seq > head_seq {
+        return Err(ContainerError::InvalidRollbackTarget {
+            branch: branch_name.to_owned(),
+            target_seq,
+            head_seq,
+        });
+    }
+    if target_seq == head_seq {
+        return load_branch_graph_from_conn(tx, branch_name);
+    }
+
+    if target_seq > floor_seq {
+        let target_exists: Option<i64> = tx
+            .query_row(
+                "SELECT 1 FROM oplog WHERE branch_name = ?1 AND seq = ?2",
+                params![branch_name, target_seq],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if target_exists.is_none() {
+            return Err(ContainerError::InvalidRollbackTarget {
+                branch: branch_name.to_owned(),
+                target_seq,
+                head_seq,
+            });
+        }
+    }
+
+    let entries_to_undo: Vec<UndoOplogRow> = {
+        let mut stmt = tx.prepare(
+            "SELECT seq, parent_seq, actor, description, patch_json, inverse_patch_json
+             FROM oplog
+             WHERE branch_name = ?1 AND seq > ?2
+             ORDER BY seq DESC",
+        )?;
+        let rows = stmt.query_map(params![branch_name, target_seq], |row| {
+            Ok(UndoOplogRow {
+                seq: row.get(0)?,
+                parent_seq: row.get(1)?,
+                actor: row.get(2)?,
+                description: row.get(3)?,
+                patch_json: row.get(4)?,
+                inverse_patch_json: row.get(5)?,
+            })
+        })?;
+        rows.collect::<Result<Vec<_>, _>>()?
+    };
+
+    if entries_to_undo.is_empty() {
+        return Err(ContainerError::InvalidRollbackTarget {
+            branch: branch_name.to_owned(),
+            target_seq,
+            head_seq,
+        });
+    }
+
+    // Verify the undo chain reaches `target_seq` without any vacuum-pruned gap.
+    let mut expected_seq = head_seq;
+    for row in &entries_to_undo {
+        if row.seq != expected_seq || row.inverse_patch_json.is_none() {
+            return Err(ContainerError::InvalidRollbackTarget {
+                branch: branch_name.to_owned(),
+                target_seq,
+                head_seq,
+            });
+        }
+        expected_seq = row.parent_seq.unwrap_or(0);
+    }
+    if expected_seq != target_seq {
+        return Err(ContainerError::InvalidRollbackTarget {
+            branch: branch_name.to_owned(),
+            target_seq,
+            head_seq,
+        });
+    }
+
+    let previous_graph = load_stored_branch_graph(tx, branch_name)?;
+    let old_merkle_hashes = load_branch_merkle_map(tx, branch_name)?;
+    let mut graph = previous_graph.clone();
+    graph.evaluate_formulas()?;
+    let mut undo_ops = Vec::new();
+
+    for row in &entries_to_undo {
+        let inv_json = row
+            .inverse_patch_json
+            .as_deref()
+            .expect("checked non-empty inverse_patch_json");
+        let inverse_patch: GraphPatch = serde_json::from_str(inv_json)?;
+        for op in &inverse_patch.ops {
+            apply_single_op_unchecked(&mut graph, op)?;
+        }
+        graph.evaluate_formulas()?;
+        validate_graph(&graph)?;
+        undo_ops.extend(inverse_patch.ops);
+    }
+    apply_incremental_sql_delta(
+        tx,
+        branch_name,
+        &undo_ops,
+        &previous_graph,
+        &graph,
+        &old_merkle_hashes,
+    )?;
+
+    ensure_redo_stack_table(tx)?;
+    let now_ms = unix_now_ms();
+    {
+        let mut redo_stmt = tx.prepare(
+            "INSERT INTO redo_stack (branch_name, actor, description, patch_json, created_at_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+        )?;
+        // `entries_to_undo` is `seq DESC`, so the entry closest to `target_seq` gets the highest `redo_id` (LIFO top).
+        for row in &entries_to_undo {
+            redo_stmt.execute(params![
+                branch_name,
+                row.actor,
+                row.description,
+                row.patch_json,
+                now_ms,
+            ])?;
+        }
+    }
+
+    tx.execute(
+        "DELETE FROM oplog WHERE branch_name = ?1 AND seq > ?2",
+        params![branch_name, target_seq],
+    )?;
+    tx.execute(
+        "UPDATE branches SET head_seq = ?2 WHERE branch_name = ?1",
+        params![branch_name, target_seq],
+    )?;
+    // Invalidate any stale persisted verification report on this branch after rollback.
+    if verification_reports_table_exists(tx)? {
+        tx.execute(
+            "DELETE FROM verification_reports WHERE branch_name = ?1",
+            params![branch_name],
+        )?;
+    }
+    tx.execute(
+        "UPDATE container_meta SET updated_at_ms = ?1 WHERE singleton_id = 1",
+        params![now_ms],
+    )?;
+
+    Ok(graph)
 }
 
 fn stage_patch_with_inverse(
@@ -292,6 +637,7 @@ fn stage_patch_with_inverse(
     patch: &GraphPatch,
 ) -> Result<(CanonicalGraph, GraphPatch), ContainerError> {
     let mut staged = original.clone();
+    staged.evaluate_formulas()?;
     let mut undo_ops_rev = Vec::with_capacity(patch.ops.len());
 
     for op in &patch.ops {
@@ -387,7 +733,6 @@ fn stage_patch_with_inverse(
     }
 
     staged.evaluate_formulas()?;
-    validate_graph(&staged)?;
     undo_ops_rev.reverse();
 
     let inverse_patch = GraphPatch {
@@ -482,19 +827,18 @@ fn apply_single_op_unchecked(staged: &mut CanonicalGraph, op: &PatchOp) -> Resul
 fn apply_incremental_sql_delta(
     conn: &Connection,
     branch_name: &str,
-    patch: &GraphPatch,
+    ops: &[PatchOp],
     previous_graph: &CanonicalGraph,
     staged_graph: &CanonicalGraph,
     old_merkle_hashes: &BTreeMap<NodeId, String>,
-    new_merkle_hashes: &BTreeMap<NodeId, String>,
-) -> Result<(), ContainerError> {
+) -> Result<BTreeMap<NodeId, String>, ContainerError> {
     let mut touched_params = BTreeMap::<String, bool>::new();
     let mut touched_blobs = BTreeMap::<String, bool>::new();
     let mut touched_ext_refs = BTreeMap::<String, bool>::new();
     let mut touched_nodes = BTreeMap::<String, bool>::new();
     let mut outputs_changed = false;
 
-    for op in &patch.ops {
+    for op in ops {
         match op {
             PatchOp::UpsertParameter(p) => {
                 touched_params.insert(p.name.0.clone(), true);
@@ -535,6 +879,16 @@ fn apply_incremental_sql_delta(
             touched_params.insert(name.clone(), true);
         }
     }
+
+    let dirty_seeds: BTreeSet<NodeId> = touched_nodes
+        .keys()
+        .chain(touched_params.keys())
+        .chain(touched_blobs.keys())
+        .chain(touched_ext_refs.keys())
+        .map(|id| NodeId(id.clone()))
+        .collect();
+    let (new_merkle_hashes, recomputed) =
+        compute_dirty_node_merkle_hashes(staged_graph, old_merkle_hashes, &dirty_seeds)?;
 
     for (name, present) in touched_params {
         if present {
@@ -633,11 +987,12 @@ fn apply_incremental_sql_delta(
     }
 
     // 4. Update `merkle_hash` only on downstream surviving nodes whose Merkle hash actually changed.
-    for (node_id, new_hash) in new_merkle_hashes {
+    for node_id in recomputed {
+        let new_hash = &new_merkle_hashes[&node_id];
         if touched_nodes.get(&node_id.0) == Some(&true) {
             continue;
         }
-        if old_merkle_hashes.get(node_id) != Some(new_hash) {
+        if old_merkle_hashes.get(&node_id) != Some(new_hash) {
             conn.execute(
                 "UPDATE graph_nodes SET merkle_hash = ?3 WHERE branch_name = ?1 AND node_id = ?2",
                 params![branch_name, node_id.0, new_hash],
@@ -645,7 +1000,7 @@ fn apply_incremental_sql_delta(
         }
     }
 
-    Ok(())
+    Ok(new_merkle_hashes)
 }
 
 fn load_branch_merkle_map(
@@ -653,8 +1008,8 @@ fn load_branch_merkle_map(
     branch_name: &str,
 ) -> Result<BTreeMap<NodeId, String>, ContainerError> {
     let mut map = BTreeMap::new();
-    let mut stmt = conn
-        .prepare("SELECT node_id, merkle_hash FROM graph_nodes WHERE branch_name = ?1")?;
+    let mut stmt =
+        conn.prepare("SELECT node_id, merkle_hash FROM graph_nodes WHERE branch_name = ?1")?;
     let rows = stmt.query_map(params![branch_name], |row| {
         Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
     })?;

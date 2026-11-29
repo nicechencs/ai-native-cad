@@ -1,5 +1,5 @@
 /**
- * TES-1-P0.5-UI-CONTAINER-UNDO
+ * Container Undo Policy
  *
  * After opening a SQLite `.aicad`, in-memory session Undo only undoes "打开".
  * Modeling Undo of a save made in this session must roll the container back.

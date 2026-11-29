@@ -459,7 +459,7 @@ fn poly_bounds(poly: &[[f64; 2]]) -> (f64, f64, f64, f64) {
     (min_x, max_x, min_y, max_y)
 }
 
-/// Phase 1 v0.2: Hollow shell operator with open-face detection & E206 validation.
+/// Hollow shell operator with open-face detection & E206 validation.
 pub fn shell_shape(
     shape: &SolidShape,
     thickness: f64,
@@ -550,7 +550,7 @@ pub fn shell_shape(
     Ok(out)
 }
 
-/// Phase 1 v0.2: Mirrors a solid across a datum plane (`YZ_PLANE`, `XZ_PLANE`, `XY_PLANE`)
+/// Mirrors a solid across a datum plane (`YZ_PLANE`, `XZ_PLANE`, `XY_PLANE`)
 /// and optionally merges with the original into a closed manifold union.
 pub fn mirror_shape(shape: &SolidShape, plane: SketchPlane, merge: bool) -> SolidShape {
     if matches!(shape.payload, KernelPayload::Occt(_)) {
@@ -600,7 +600,7 @@ pub fn mirror_shape(shape: &SolidShape, plane: SketchPlane, merge: bool) -> Soli
             lp.iter_mut().for_each(|pt| *pt = reflect_pt(*pt));
             lp.reverse();
         }
-        f.normal_hint = reflect_pt(f.normal_hint);
+        f.normal_hint = normalize_or(reflect_pt(f.normal_hint), [0.0, 0.0, 1.0]);
         f.center_hint = reflect_pt(f.center_hint);
     }
     for e in &mut mirrored.edges {

@@ -32,6 +32,10 @@ impl GatewayError {
         Self::new("E400_INVALID_ARGUMENT", message)
     }
 
+    pub fn unauthorized(message: impl Into<String>) -> Self {
+        Self::new("E403_UNAUTHORIZED", message)
+    }
+
     pub fn to_payload(&self) -> serde_json::Value {
         let mut payload = serde_json::json!({
             "code": self.code,
@@ -56,6 +60,7 @@ impl From<RuntimeError> for GatewayError {
             "E_CANCELLED" => "E_CANCELLED",
             "E_NOTHING_TO_UNDO" => "E_NOTHING_TO_UNDO",
             "E_NOTHING_TO_REDO" => "E_NOTHING_TO_REDO",
+            "E403_UNAUTHORIZED" => "E403_UNAUTHORIZED",
             "E_UNKNOWN_BRANCH" => "E_UNKNOWN_BRANCH",
             "E_BRANCH_EXISTS" => "E_BRANCH_EXISTS",
             "E_PROTECTED_BRANCH" => "E_PROTECTED_BRANCH",

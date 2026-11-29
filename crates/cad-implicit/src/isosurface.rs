@@ -181,6 +181,8 @@ impl Grid {
     }
 
     fn extract(&self, field: &dyn ScalarField) -> Result<ImplicitMesh, EmptyIsosurfaceReason> {
+        const PARALLEL_THRESHOLD: usize = 4_096;
+
         let [nx, ny, nz] = self.cells.map(|cells| cells.checked_add(1));
         let [nx, ny, nz] = [
             nx.ok_or(EmptyIsosurfaceReason::GridOverflow)?,
@@ -197,37 +199,150 @@ impl Grid {
         values
             .try_reserve_exact(total)
             .map_err(|_| EmptyIsosurfaceReason::GridOverflow)?;
-        for z in 0..nz {
-            for y in 0..ny {
-                for x in 0..nx {
-                    let value = field.eval(self.node_point([x, y, z]));
-                    if !value.is_finite() {
-                        return Err(EmptyIsosurfaceReason::NonFiniteSample);
+
+        if total >= PARALLEL_THRESHOLD && nz >= 2 {
+            values.resize(total, 0.0);
+            let workers = nz.min(
+                std::thread::available_parallelism()
+                    .map(usize::from)
+                    .unwrap_or(4)
+                    .max(1),
+            );
+            let z_per_worker = nz.div_ceil(workers);
+            let chunk_elems = z_per_worker * plane_size;
+            let sample_ok = std::thread::scope(|scope| {
+                let mut handles = Vec::new();
+                for (worker_idx, slab) in values.chunks_mut(chunk_elems).enumerate() {
+                    let z_start = worker_idx * z_per_worker;
+                    let z_len = slab.len() / plane_size;
+                    handles.push(scope.spawn(move || -> Result<(), EmptyIsosurfaceReason> {
+                        for lz in 0..z_len {
+                            let z = z_start + lz;
+                            for y in 0..ny {
+                                for x in 0..nx {
+                                    let value = field.eval(self.node_point([x, y, z]));
+                                    if !value.is_finite() {
+                                        return Err(EmptyIsosurfaceReason::NonFiniteSample);
+                                    }
+                                    slab[lz * plane_size + y * nx + x] = value;
+                                }
+                            }
+                        }
+                        Ok(())
+                    }));
+                }
+                let mut first_err = None;
+                for handle in handles {
+                    match handle.join() {
+                        Ok(Ok(())) => {}
+                        Ok(Err(e)) if first_err.is_none() => first_err = Some(e),
+                        _ => {}
                     }
-                    values.push(value);
+                }
+                match first_err {
+                    Some(err) => Err(err),
+                    None => Ok(()),
+                }
+            });
+            sample_ok?;
+        } else {
+            for z in 0..nz {
+                for y in 0..ny {
+                    for x in 0..nx {
+                        let value = field.eval(self.node_point([x, y, z]));
+                        if !value.is_finite() {
+                            return Err(EmptyIsosurfaceReason::NonFiniteSample);
+                        }
+                        values.push(value);
+                    }
                 }
             }
         }
 
         let mut builder = MeshBuilder::default();
-        for z in 0..self.cells[2] {
-            for y in 0..self.cells[1] {
-                for x in 0..self.cells[0] {
-                    let corners = CORNERS.map(|[dx, dy, dz]| {
-                        let coordinate = [x + dx, y + dy, z + dz];
-                        let id = coordinate[2] * plane_size + coordinate[1] * nx + coordinate[0];
-                        Node {
-                            id,
-                            coordinate,
-                            value: values[id],
-                        }
-                    });
-                    let inside_count = corners.iter().filter(|node| node.value < 0.0).count();
-                    if inside_count == 0 || inside_count == 8 {
-                        continue;
+        if total >= PARALLEL_THRESHOLD && self.cells[2] >= 2 {
+            let cz = self.cells[2];
+            let workers = cz.min(
+                std::thread::available_parallelism()
+                    .map(usize::from)
+                    .unwrap_or(4)
+                    .max(1),
+            );
+            let z_per_worker = cz.div_ceil(workers);
+            let slabs: Result<Vec<MeshBuilder>, EmptyIsosurfaceReason> =
+                std::thread::scope(|scope| {
+                    let mut handles = Vec::new();
+                    let mut z_start = 0usize;
+                    while z_start < cz {
+                        let z_end = (z_start + z_per_worker).min(cz);
+                        let values_ref = &values;
+                        handles.push(scope.spawn(move || -> Result<MeshBuilder, EmptyIsosurfaceReason> {
+                            let mut local = MeshBuilder::default();
+                            for z in z_start..z_end {
+                                for y in 0..self.cells[1] {
+                                    for x in 0..self.cells[0] {
+                                        let corners = CORNERS.map(|[dx, dy, dz]| {
+                                            let coordinate = [x + dx, y + dy, z + dz];
+                                            let id = coordinate[2] * plane_size
+                                                + coordinate[1] * nx
+                                                + coordinate[0];
+                                            Node {
+                                                id,
+                                                coordinate,
+                                                value: values_ref[id],
+                                            }
+                                        });
+                                        let inside_count =
+                                            corners.iter().filter(|node| node.value < 0.0).count();
+                                        if inside_count == 0 || inside_count == 8 {
+                                            continue;
+                                        }
+                                        for tetra in TETRAHEDRA {
+                                            local.add_tetra(
+                                                self,
+                                                tetra.map(|corner| corners[corner]),
+                                            )?;
+                                        }
+                                    }
+                                }
+                            }
+                            Ok(local)
+                        }));
+                        z_start = z_end;
                     }
-                    for tetra in TETRAHEDRA {
-                        builder.add_tetra(self, tetra.map(|corner| corners[corner]))?;
+                    let mut collected = Vec::with_capacity(handles.len());
+                    for handle in handles {
+                        collected.push(
+                            handle
+                                .join()
+                                .map_err(|_| EmptyIsosurfaceReason::NoZeroCrossings)??,
+                        );
+                    }
+                    Ok(collected)
+                });
+            for slab in slabs? {
+                builder.merge_slab(slab)?;
+            }
+        } else {
+            for z in 0..self.cells[2] {
+                for y in 0..self.cells[1] {
+                    for x in 0..self.cells[0] {
+                        let corners = CORNERS.map(|[dx, dy, dz]| {
+                            let coordinate = [x + dx, y + dy, z + dz];
+                            let id = coordinate[2] * plane_size + coordinate[1] * nx + coordinate[0];
+                            Node {
+                                id,
+                                coordinate,
+                                value: values[id],
+                            }
+                        });
+                        let inside_count = corners.iter().filter(|node| node.value < 0.0).count();
+                        if inside_count == 0 || inside_count == 8 {
+                            continue;
+                        }
+                        for tetra in TETRAHEDRA {
+                            builder.add_tetra(self, tetra.map(|corner| corners[corner]))?;
+                        }
                     }
                 }
             }
@@ -244,6 +359,8 @@ impl Grid {
     }
 
     fn solid_fraction(&self, field: &dyn ScalarField) -> f64 {
+        const PARALLEL_THRESHOLD: usize = 4_096;
+
         let [Some(nx), Some(ny), Some(nz)] = self.cells.map(|cells| cells.checked_mul(3)) else {
             return 0.0;
         };
@@ -253,18 +370,57 @@ impl Grid {
         let spacing = std::array::from_fn::<_, 3, _>(|axis| {
             self.extents_mm[axis] / [nx, ny, nz][axis] as f64
         });
-        let mut inside = 0;
-        for z in 0..nz {
-            for y in 0..ny {
-                for x in 0..nx {
-                    let point = std::array::from_fn(|axis| {
-                        ([x, y, z][axis] as f64 + 0.5).mul_add(spacing[axis], self.min_mm[axis])
-                    });
-                    let value = field.eval(point);
-                    inside += usize::from(value.is_finite() && value < 0.0);
+        let inside: usize = if total >= PARALLEL_THRESHOLD && nz >= 2 {
+            let workers = nz.min(
+                std::thread::available_parallelism()
+                    .map(usize::from)
+                    .unwrap_or(4)
+                    .max(1),
+            );
+            let z_per_worker = nz.div_ceil(workers);
+            std::thread::scope(|scope| {
+                let mut handles = Vec::new();
+                let mut z_start = 0usize;
+                while z_start < nz {
+                    let z_end = (z_start + z_per_worker).min(nz);
+                    handles.push(scope.spawn(move || -> usize {
+                        let mut local_inside = 0usize;
+                        for z in z_start..z_end {
+                            for y in 0..ny {
+                                for x in 0..nx {
+                                    let point = std::array::from_fn(|axis| {
+                                        ([x, y, z][axis] as f64 + 0.5)
+                                            .mul_add(spacing[axis], self.min_mm[axis])
+                                    });
+                                    let value = field.eval(point);
+                                    local_inside += usize::from(value.is_finite() && value < 0.0);
+                                }
+                            }
+                        }
+                        local_inside
+                    }));
+                    z_start = z_end;
+                }
+                handles
+                    .into_iter()
+                    .filter_map(|h| h.join().ok())
+                    .sum()
+            })
+        } else {
+            let mut count = 0usize;
+            for z in 0..nz {
+                for y in 0..ny {
+                    for x in 0..nx {
+                        let point = std::array::from_fn(|axis| {
+                            ([x, y, z][axis] as f64 + 0.5).mul_add(spacing[axis], self.min_mm[axis])
+                        });
+                        let value = field.eval(point);
+                        count += usize::from(value.is_finite() && value < 0.0);
+                    }
                 }
             }
-        }
+            count
+        };
         inside as f64 / total as f64
     }
 }
@@ -280,9 +436,35 @@ struct Node {
 struct MeshBuilder {
     mesh: ImplicitMesh,
     edge_vertices: HashMap<(usize, usize), u32>,
+    edge_keys_by_vertex: Vec<(usize, usize)>,
 }
 
 impl MeshBuilder {
+    fn merge_slab(&mut self, slab: MeshBuilder) -> Result<(), EmptyIsosurfaceReason> {
+        let mut remap = Vec::with_capacity(slab.mesh.vertices.len());
+        for (key, pos) in slab
+            .edge_keys_by_vertex
+            .into_iter()
+            .zip(slab.mesh.vertices.into_iter())
+        {
+            let global_id = match self.edge_vertices.entry(key) {
+                Entry::Occupied(entry) => *entry.get(),
+                Entry::Vacant(entry) => {
+                    let id = u32::try_from(self.mesh.vertices.len())
+                        .map_err(|_| EmptyIsosurfaceReason::IndexOverflow)?;
+                    self.mesh.vertices.push(pos);
+                    self.edge_keys_by_vertex.push(key);
+                    entry.insert(id);
+                    id
+                }
+            };
+            remap.push(global_id);
+        }
+        for local_idx in slab.mesh.indices {
+            self.mesh.indices.push(remap[local_idx as usize]);
+        }
+        Ok(())
+    }
     fn add_tetra(&mut self, grid: &Grid, nodes: [Node; 4]) -> Result<(), EmptyIsosurfaceReason> {
         let mut inside = [nodes[0]; 4];
         let mut outside = [nodes[0]; 4];
@@ -358,6 +540,7 @@ impl MeshBuilder {
                     }
                 });
                 self.mesh.vertices.push(point);
+                self.edge_keys_by_vertex.push(key);
                 entry.insert(id);
                 Ok(id)
             }
@@ -372,6 +555,8 @@ impl MeshBuilder {
     }
 
     fn finish(mut self, field: &dyn ScalarField, min_spacing: f64) -> ImplicitMesh {
+        const NORMAL_PAR_THRESHOLD: usize = 4_096;
+
         let mut geometric = vec![[0.0; 3]; self.mesh.vertices.len()];
         for triangle in self.mesh.indices.as_chunks::<3>().0 {
             let [a, b, c] = triangle.map(|id| self.mesh.vertices[id as usize]);
@@ -384,24 +569,58 @@ impl MeshBuilder {
             }
         }
 
-        self.mesh.normals = self
-            .mesh
-            .vertices
-            .iter()
-            .zip(geometric)
-            .map(|(&point, sum)| {
-                let coordinate_scale = point.map(f64::abs).into_iter().fold(0.0, f64::max);
-                let eps = (min_spacing * 1e-3)
-                    .max(coordinate_scale * (4.0 * f64::EPSILON))
-                    .max(f64::MIN_POSITIVE);
-                let sampled = normal(field, point, eps);
-                match unit_vector(sum) {
-                    Some(outward) if dot(sampled, outward) <= 0.0 => outward,
-                    _ if sampled != [0.0; 3] => sampled,
-                    _ => [0.0, 0.0, 1.0],
+        let compute_normal = |point: [f64; 3], sum: [f64; 3]| -> [f64; 3] {
+            let coordinate_scale = point.map(f64::abs).into_iter().fold(0.0, f64::max);
+            let eps = (min_spacing * 1e-3)
+                .max(coordinate_scale * (4.0 * f64::EPSILON))
+                .max(f64::MIN_POSITIVE);
+            let sampled = normal(field, point, eps);
+            match unit_vector(sum) {
+                Some(outward) if dot(sampled, outward) <= 0.0 => outward,
+                _ if sampled != [0.0; 3] => sampled,
+                _ => [0.0, 0.0, 1.0],
+            }
+        };
+
+        self.mesh.normals = if self.mesh.vertices.len() >= NORMAL_PAR_THRESHOLD {
+            let workers = self.mesh.vertices.len().min(
+                std::thread::available_parallelism()
+                    .map(usize::from)
+                    .unwrap_or(4)
+                    .max(1),
+            );
+            let chunk = self.mesh.vertices.len().div_ceil(workers);
+            std::thread::scope(|scope| {
+                let handles: Vec<_> = self
+                    .mesh
+                    .vertices
+                    .chunks(chunk)
+                    .zip(geometric.chunks(chunk))
+                    .map(|(pts, sums)| {
+                        scope.spawn(move || {
+                            pts.iter()
+                                .zip(sums.iter())
+                                .map(|(&p, &s)| compute_normal(p, s))
+                                .collect::<Vec<_>>()
+                        })
+                    })
+                    .collect();
+                let mut all = Vec::with_capacity(self.mesh.vertices.len());
+                for handle in handles {
+                    if let Ok(part) = handle.join() {
+                        all.extend(part);
+                    }
                 }
+                all
             })
-            .collect();
+        } else {
+            self.mesh
+                .vertices
+                .iter()
+                .zip(geometric)
+                .map(|(&point, sum)| compute_normal(point, sum))
+                .collect()
+        };
         self.mesh
     }
 }

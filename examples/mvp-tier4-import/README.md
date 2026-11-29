@@ -42,8 +42,8 @@ cargo run -p cad-cli -- build examples/mvp-tier4-import/open_shell_preview.kcl \
 ### Native OCCT (`--features occt-ffi`)
 
 ```sh
-./scripts/run-cad-cli-occt.sh -- inspect examples/mvp-tier4-import/assets/nema17_mm.step --json
-./scripts/run-cad-cli-occt.sh -- build examples/mvp-tier4-import/two_part_offset_asm.kcl \
+./scripts/run-cad-cli-occt.sh inspect examples/mvp-tier4-import/assets/nema17_mm.step --json
+./scripts/run-cad-cli-occt.sh build examples/mvp-tier4-import/two_part_offset_asm.kcl \
   --workspace-root examples/mvp-tier4-import \
   --out-mesh tmp_out/two_part_asm.mesh.json \
   --json

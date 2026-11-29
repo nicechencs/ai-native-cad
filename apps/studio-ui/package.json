@@ -2,6 +2,7 @@
   "name": "@ai-native-cad/studio-ui",
   "version": "0.1.0",
   "private": true,
+  "license": "LGPL-2.1-or-later",
   "type": "module",
   "description": "L5 Three-Column AI-Native CAD Workbench UI (React 19 + Monaco + Three/WebGPU Viewport Shell)",
   "scripts": {

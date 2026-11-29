@@ -2,6 +2,7 @@
   "name": "@ai-native-cad/desktop",
   "version": "0.1.0",
   "private": true,
+  "license": "LGPL-2.1-or-later",
   "type": "module",
   "description": "Tauri v2 standalone desktop host for AI-Native CAD Studio",
   "scripts": {

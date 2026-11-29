@@ -41,7 +41,7 @@ export function selectDisplayedSolid(
     };
   }
 
-  if (accepted && accepted.sceneMesh.faces.length > 0) {
+  if (accepted && hasGeometry(accepted)) {
     return {
       live,
       retained: accepted,
@@ -60,17 +60,24 @@ export function selectDisplayedSolid(
   };
 }
 
+function hasGeometry(model: WorkbenchModel): boolean {
+  return Boolean(model.compactScene && model.compactScene.instances.length > 0)
+    || model.sceneMesh.faces.length > 0;
+}
+
 function isAcceptedSolid(model: WorkbenchModel): boolean {
   return model.diagnostics.status === "ok"
     && !model.transportError
-    && model.sceneMesh.faces.length > 0;
+    && hasGeometry(model);
 }
 
-function withAcceptedGeometry(failed: WorkbenchModel, accepted: WorkbenchModel): WorkbenchModel {
+export function withAcceptedGeometry(failed: WorkbenchModel, accepted: WorkbenchModel): WorkbenchModel {
   return {
     origin: accepted.origin,
     sceneMesh: accepted.sceneMesh,
-    ...(accepted.compactScene ? { compactScene: accepted.compactScene } : {}),
+    ...(accepted.compactScene && accepted.compactScene.instances.length > 0
+      ? { compactScene: accepted.compactScene }
+      : {}),
     traceId: failed.traceId ?? accepted.traceId,
     diagnostics: {
       ...accepted.diagnostics,

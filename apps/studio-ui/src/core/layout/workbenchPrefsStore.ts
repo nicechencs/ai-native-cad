@@ -1,7 +1,20 @@
-import type { NavigationPresetId, SelectionIntentRule } from "../viewport/navigationPreset.ts";
+import type { CommandDefinition } from "../commands/commandRegistry.ts";
+import {
+  normalizeRadialMenuOverrides,
+  type NavigationPresetId,
+  type RadialMenuOverrides,
+  type SelectionIntentRule,
+} from "../viewport/navigationPreset.ts";
+import {
+  DEFAULT_FONT_PREFS,
+  sanitizeFontFamilyName,
+  type FontScaleId,
+  type MonoFontPresetId,
+  type UiFontPresetId,
+} from "./fontPrefs.ts";
 
-export type PersistedLeftTab = "model" | "assembly" | "source" | "assets" | "checks";
-export type PersistedRightTab = "ai" | "properties" | "export";
+export type PersistedLeftTab = "model" | "assembly" | "source" | "checks";
+export type PersistedRightTab = "ai" | "properties";
 export type PersistedRibbonTab =
   | "model"
   | "assembly"
@@ -28,7 +41,14 @@ export interface PersistedSectionCut {
   readonly flip?: boolean;
 }
 
-export interface WorkbenchUiPrefs {
+export type ShortcutOverrides = Readonly<Record<string, string>>;
+
+export interface WorkbenchControlPrefs {
+  readonly shortcutOverrides: ShortcutOverrides;
+  readonly radialMenuOverrides: RadialMenuOverrides;
+}
+
+export interface WorkbenchUiPrefs extends Partial<WorkbenchControlPrefs> {
   readonly leftTab: PersistedLeftTab;
   readonly rightTab: PersistedRightTab;
   readonly ribbonTab: PersistedRibbonTab;
@@ -51,11 +71,17 @@ export interface WorkbenchUiPrefs {
   readonly commandHistory: readonly string[];
   readonly navigationPreset: NavigationPresetId;
   readonly selectionIntent: SelectionIntentRule;
+  readonly uiFontPreset: UiFontPresetId;
+  readonly customUiFont: string;
+  readonly monoFontPreset: MonoFontPresetId;
+  readonly customMonoFont: string;
+  readonly fontScale: FontScaleId;
+  readonly quickStartBannerDismissed?: boolean;
 }
 
 const STORAGE_KEY = "ai_native_cad_studio_ui_prefs_v1";
 
-export const DEFAULT_WORKBENCH_UI_PREFS: WorkbenchUiPrefs = {
+export const DEFAULT_WORKBENCH_UI_PREFS: WorkbenchUiPrefs & WorkbenchControlPrefs = {
   leftTab: "model",
   rightTab: "ai",
   ribbonTab: "model",
@@ -76,8 +102,16 @@ export const DEFAULT_WORKBENCH_UI_PREFS: WorkbenchUiPrefs = {
   kclEditMode: "highlighted",
   showLspDrawer: false,
   commandHistory: [],
+  shortcutOverrides: {},
+  radialMenuOverrides: {},
   navigationPreset: "nx-creo",
   selectionIntent: "single",
+  uiFontPreset: DEFAULT_FONT_PREFS.uiFontPreset,
+  customUiFont: DEFAULT_FONT_PREFS.customUiFont,
+  monoFontPreset: DEFAULT_FONT_PREFS.monoFontPreset,
+  customMonoFont: DEFAULT_FONT_PREFS.customMonoFont,
+  fontScale: DEFAULT_FONT_PREFS.fontScale,
+  quickStartBannerDismissed: false,
 };
 
 function oneOf<T extends string>(value: unknown, allowed: readonly T[], fallback: T): T {
@@ -96,8 +130,8 @@ function migrateRibbonTab(value: unknown): PersistedRibbonTab {
 }
 
 function migrateRightTab(value: unknown): PersistedRightTab {
-  if (value === "assembly") return "properties";
-  return oneOf(value, ["ai", "properties", "export"] as const, DEFAULT_WORKBENCH_UI_PREFS.rightTab);
+  if (value === "assembly" || value === "export") return "properties";
+  return oneOf(value, ["ai", "properties"] as const, DEFAULT_WORKBENCH_UI_PREFS.rightTab);
 }
 
 function normalizeSectionCut(raw: unknown): PersistedSectionCut {
@@ -121,6 +155,102 @@ function normalizeCommandHistory(raw: unknown): readonly string[] {
     .slice(0, 30);
 }
 
+// Secondary industrial shortcuts are active only while their command uses defaults.
+export const DEFAULT_SHORTCUT_ALIASES: readonly (readonly [commandId: string, shortcut: string, allowEditable?: boolean])[] = [
+  ["command.openPalette", "F1", true],
+  ["edit.redo", "Ctrl+Shift+Z"],
+  ["view.fit", "Ctrl+F"],
+  ["view.fit", "0"],
+  ["view.normalTo", "N"],
+  ["display.hideSelected", "Y"],
+  ["display.showAll", "Shift+Y"],
+  ["layout.toggleLeft", "Alt+L"],
+  ["help.shortcuts", "Shift+?"],
+];
+
+const SHORTCUT_MODIFIERS = ["Ctrl", "Shift", "Alt"] as const;
+const SHORTCUT_KEYS = new Map<string, string>([
+  ["esc", "Esc"], ["escape", "Esc"], ["space", "Space"], ["spacebar", "Space"],
+  ...["Backspace", "Delete", "Insert", "Home", "End", "PageUp", "PageDown", "ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight"].map((key) => [key.toLowerCase(), key] as const),
+]);
+
+/** Canonical single key or chord; malformed values return null. Tab and Enter stay available to the UI. */
+export function normalizeShortcut(raw: unknown): string | null {
+  if (typeof raw !== "string" || raw.length > 64) return null;
+  const parts = raw.trim().split("+").map((part) => part.trim().toLowerCase());
+  const token = parts.pop() ?? "";
+  const key = SHORTCUT_KEYS.get(token) ?? (/^(?:[!-~]|f(?:[1-9]|1\d|2[0-4]))$/.test(token) ? token.toUpperCase() : null);
+  if (!key) return null;
+  const modifiers = new Set<string>();
+  for (const part of parts) {
+    const mod = /^(?:ctrl|cmd|meta|mod)$/.test(part) ? "Ctrl" : part === "shift" ? "Shift" : part === "alt" ? "Alt" : null;
+    if (!mod || modifiers.has(mod)) return null;
+    modifiers.add(mod);
+  }
+  return [...SHORTCUT_MODIFIERS.filter((mod) => modifiers.has(mod)), key].join("+");
+}
+
+export function shortcutFromKeyboardEvent(event: Pick<KeyboardEvent, "key" | "ctrlKey" | "metaKey" | "shiftKey" | "altKey">): string | null {
+  const key = event.key === " " ? "Space" : event.key;
+  return normalizeShortcut([
+    ...(event.ctrlKey || event.metaKey ? ["Ctrl"] : []),
+    ...(event.shiftKey ? ["Shift"] : []),
+    ...(event.altKey ? ["Alt"] : []),
+    key,
+  ].join("+"));
+}
+
+export function normalizeShortcutOverrides(raw: unknown): ShortcutOverrides {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return {};
+  const entries: [string, string][] = [];
+  for (const [id, value] of Object.entries(raw)) {
+    if (!/^[a-z][\w.-]{0,127}$/i.test(id)) continue;
+    const shortcut = value === "" ? "" : normalizeShortcut(value);
+    if (shortcut !== null) entries.push([id, shortcut]);
+  }
+  return Object.fromEntries(entries);
+}
+
+type ShortcutCommand = Pick<CommandDefinition, "id" | "shortcut">;
+
+/** Reject unknown command IDs and conflicts; default bindings take precedence. */
+export function resolveShortcutOverrides(commands: readonly ShortcutCommand[], raw: unknown): ShortcutOverrides {
+  const normalized = normalizeShortcutOverrides(raw);
+  const candidates = new Map<string, string>();
+  const claimed = new Set<string>();
+  for (const { id, shortcut } of commands) {
+    if (!Object.hasOwn(normalized, id)) continue;
+    const override = normalized[id];
+    if (override === (shortcut ? normalizeShortcut(shortcut) : "") || (override && claimed.has(override))) continue;
+    candidates.set(id, override);
+    if (override) claimed.add(override);
+  }
+
+  // A rejected override restores the default and may make another override conflict.
+  let changed: boolean;
+  do {
+    const defaults = new Map<string, string>();
+    for (const { id, shortcut } of commands) {
+      if (!candidates.has(id) && shortcut) {
+        const key = normalizeShortcut(shortcut);
+        if (key) defaults.set(key, id);
+      }
+    }
+    for (const [id, key] of DEFAULT_SHORTCUT_ALIASES) {
+      if (!candidates.has(id) && commands.some((command) => command.id === id)) defaults.set(key, id);
+    }
+    changed = false;
+    for (const [id, key] of candidates) {
+      if (defaults.has(key) && defaults.get(key) !== id) {
+        candidates.delete(id);
+        changed = true;
+      }
+    }
+  } while (changed);
+
+  return Object.fromEntries(candidates);
+}
+
 export function loadWorkbenchUiPrefs(storage?: Pick<Storage, "getItem"> | null): WorkbenchUiPrefs {
   const target = storage ?? (typeof window !== "undefined" ? window.localStorage : null);
   if (!target) return DEFAULT_WORKBENCH_UI_PREFS;
@@ -129,7 +259,7 @@ export function loadWorkbenchUiPrefs(storage?: Pick<Storage, "getItem"> | null):
     if (!raw) return DEFAULT_WORKBENCH_UI_PREFS;
     const parsed = JSON.parse(raw) as Partial<WorkbenchUiPrefs>;
     return {
-      leftTab: oneOf(parsed.leftTab, ["model", "assembly", "source", "assets", "checks"] as const, DEFAULT_WORKBENCH_UI_PREFS.leftTab),
+      leftTab: oneOf(parsed.leftTab, ["model", "assembly", "source", "checks"] as const, DEFAULT_WORKBENCH_UI_PREFS.leftTab),
       rightTab: migrateRightTab(parsed.rightTab),
       ribbonTab: migrateRibbonTab(parsed.ribbonTab),
       ribbonExpanded: typeof parsed.ribbonExpanded === "boolean" ? parsed.ribbonExpanded : DEFAULT_WORKBENCH_UI_PREFS.ribbonExpanded,
@@ -149,6 +279,7 @@ export function loadWorkbenchUiPrefs(storage?: Pick<Storage, "getItem"> | null):
       kclEditMode: oneOf(parsed.kclEditMode, ["highlighted", "raw"] as const, DEFAULT_WORKBENCH_UI_PREFS.kclEditMode),
       showLspDrawer: typeof parsed.showLspDrawer === "boolean" ? parsed.showLspDrawer : DEFAULT_WORKBENCH_UI_PREFS.showLspDrawer,
       commandHistory: normalizeCommandHistory(parsed.commandHistory),
+      ...normalizeControlPrefs(parsed),
       navigationPreset: oneOf(
         parsed.navigationPreset,
         ["nx-creo", "solidworks", "web-trackpad"] as const,
@@ -159,10 +290,41 @@ export function loadWorkbenchUiPrefs(storage?: Pick<Storage, "getItem"> | null):
         ["single", "tangent", "feature", "loop"] as const,
         DEFAULT_WORKBENCH_UI_PREFS.selectionIntent,
       ),
+      uiFontPreset: oneOf(
+        parsed.uiFontPreset,
+        ["system", "humanist", "classic", "mono-tech", "custom"] as const,
+        DEFAULT_WORKBENCH_UI_PREFS.uiFontPreset,
+      ),
+      customUiFont: typeof parsed.customUiFont === "string"
+        ? sanitizeFontFamilyName(parsed.customUiFont)
+        : DEFAULT_WORKBENCH_UI_PREFS.customUiFont,
+      monoFontPreset: oneOf(
+        parsed.monoFontPreset,
+        ["modern", "classic", "custom"] as const,
+        DEFAULT_WORKBENCH_UI_PREFS.monoFontPreset,
+      ),
+      customMonoFont: typeof parsed.customMonoFont === "string"
+        ? sanitizeFontFamilyName(parsed.customMonoFont)
+        : DEFAULT_WORKBENCH_UI_PREFS.customMonoFont,
+      fontScale: oneOf(
+        parsed.fontScale,
+        ["compact", "standard", "comfortable", "large"] as const,
+        DEFAULT_WORKBENCH_UI_PREFS.fontScale,
+      ),
+      ...(typeof parsed.quickStartBannerDismissed === "boolean"
+        ? { quickStartBannerDismissed: parsed.quickStartBannerDismissed }
+        : {}),
     };
   } catch {
     return DEFAULT_WORKBENCH_UI_PREFS;
   }
+}
+
+function normalizeControlPrefs(prefs: Partial<WorkbenchControlPrefs>): Partial<WorkbenchControlPrefs> {
+  return {
+    ...(prefs.shortcutOverrides !== undefined ? { shortcutOverrides: normalizeShortcutOverrides(prefs.shortcutOverrides) } : {}),
+    ...(prefs.radialMenuOverrides !== undefined ? { radialMenuOverrides: normalizeRadialMenuOverrides(prefs.radialMenuOverrides) } : {}),
+  };
 }
 
 export function saveWorkbenchUiPrefs(
@@ -172,7 +334,7 @@ export function saveWorkbenchUiPrefs(
   const target = storage ?? (typeof window !== "undefined" ? window.localStorage : null);
   if (!target) return;
   try {
-    target.setItem(STORAGE_KEY, JSON.stringify(prefs));
+    target.setItem(STORAGE_KEY, JSON.stringify({ ...prefs, ...normalizeControlPrefs(prefs) }));
   } catch {
     // Ignore storage quota or private-mode errors.
   }
@@ -182,7 +344,8 @@ export function updateWorkbenchUiPrefs(
   patch: Partial<WorkbenchUiPrefs>,
   storage?: Pick<Storage, "getItem" | "setItem"> | null,
 ): WorkbenchUiPrefs {
-  const next: WorkbenchUiPrefs = { ...loadWorkbenchUiPrefs(storage), ...patch };
+  const merged: WorkbenchUiPrefs = { ...loadWorkbenchUiPrefs(storage), ...patch };
+  const next: WorkbenchUiPrefs = { ...merged, ...normalizeControlPrefs(merged) };
   saveWorkbenchUiPrefs(next, storage);
   return next;
 }

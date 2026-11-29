@@ -9,6 +9,9 @@ on:
 permissions:
   contents: read
 
+env:
+  RUSTFLAGS: "-D warnings"
+
 jobs:
   rust-and-examples:
     name: Rust Build & Example Models
@@ -22,6 +25,8 @@ jobs:
           python-version: "3.12"
       - name: Check Rust workspace
         run: cargo check --workspace --locked
+      - name: Check wgpu slicer feature
+        run: cargo check --locked -p cad-slicer --features wgpu-slicer
       - name: Build cad-cli
         run: cargo build -p cad-cli --locked
       - name: Verify KCL golden examples
@@ -88,7 +93,7 @@ jobs:
         run: python3 examples/mvp-tier4-import/generate_fixtures.py --check
 
   frontend-build:
-    name: Studio UI Typecheck & Build
+    name: Studio UI Build & Tauri Check
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -102,3 +107,31 @@ jobs:
       - run: pnpm install
       - run: pnpm typecheck
       - run: pnpm build
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: apps/desktop/src-tauri
+      - name: Install Tauri Linux dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev librsvg2-dev patchelf
+      - name: Check Tauri desktop host
+        run: cargo check --locked --manifest-path apps/desktop/src-tauri/Cargo.toml --features custom-protocol
+
+  cpp-geomd:
+    name: C++ Geometry Engine (cad-geomd)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install CMake and Ninja
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends cmake ninja-build g++
+      - name: Configure and build cad-geomd
+        run: |
+          cmake -S cpp/cad-geometry-engine -B build/cad-geometry-engine -G Ninja -DCAD_GEOMD_WARNINGS_AS_ERRORS=ON
+          cmake --build build/cad-geometry-engine --parallel
+      - name: Smoke-check cad-geomd CLI
+        run: |
+          ./build/cad-geometry-engine/cad-geomd --version
+          ./build/cad-geometry-engine/cad-geomd --capabilities

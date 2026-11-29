@@ -1,5 +1,5 @@
 use cad_hir::{DimType, IrExpr};
-use cad_ir::{BuiltinFunc, IrType, IrValue, Quantity};
+use cad_ir::{AngleUnit, BuiltinFunc, IrType, IrValue, LengthUnit, Mat3, Quantity};
 use cad_syntax::{BinaryOp, Span, UnaryOp};
 
 use super::{Lowering, Result, at};
@@ -43,6 +43,9 @@ impl Lowering {
                 let literal = self.nominal(&operand);
                 let value = match (op, literal) {
                     (UnaryOp::Minus, IrValue::Vec3(v)) => IrValue::Vec3(v.map(|x| -x)),
+                    (UnaryOp::Minus, _) if *ty == DimType::Unknown => {
+                        numeric_like(-as_number(literal, span)?, literal, span)?
+                    }
                     (UnaryOp::Minus, _) => number(-as_number(literal, span)?, ty, span)?,
                     (UnaryOp::Not, IrValue::Bool(value)) => IrValue::Bool(!value),
                     _ => return Err(at(span, "invalid DSL unary operand")),
@@ -89,7 +92,7 @@ impl Lowering {
             }
             IrExpr::Call { callee, args, .. } => {
                 if let Some(func) = BuiltinFunc::parse(callee) {
-                    self.scalar_builtin(func, args, name, span)
+                    self.math_builtin(func, args, name, span)
                 } else {
                     self.call(callee, args, None, name, span)
                 }
@@ -223,8 +226,7 @@ impl Lowering {
         }
     }
 
-
-    pub(super) fn scalar_builtin(
+    pub(super) fn math_builtin(
         &mut self,
         func: BuiltinFunc,
         args: &[cad_hir::IrArg],
@@ -252,26 +254,202 @@ impl Lowering {
             .iter()
             .map(|arg| self.value(&arg.value, None))
             .collect::<Result<Vec<_>>>()?;
-        let literals: Vec<IrValue> = values
-            .iter()
-            .map(|value| self.nominal(value).clone())
-            .collect();
+        if matches!(
+            func,
+            BuiltinFunc::Dot
+                | BuiltinFunc::Cross
+                | BuiltinFunc::Norm
+                | BuiltinFunc::Normalize
+                | BuiltinFunc::Dist
+                | BuiltinFunc::RotateVec
+        ) {
+            return self.vector_builtin(func, &values, name, span);
+        }
+        let literals: Vec<&IrValue> = values.iter().map(|value| self.nominal(value)).collect();
         let result = eval_scalar_builtin(func, &literals, span)?;
-        let formula = Some(format!(
-            "{}({})",
-            func.as_str(),
-            values
+        let mut atoms = values
+            .iter()
+            .map(|value| self.formula_atom(value, span))
+            .collect::<Result<Vec<_>>>()?;
+        if matches!(func, BuiltinFunc::Sin | BuiltinFunc::Cos | BuiltinFunc::Tan)
+            && matches!(literals[0], IrValue::Scalar(_) | IrValue::Int(_))
+        {
+            // IR trig functions take Angle. DSL scalar arguments are in radians.
+            atoms[0] = format!("({} * 1rad)", atoms[0]);
+        }
+        let formula = format!("{}({})", func.as_str(), atoms.join(", "));
+        Ok(self.computed(name, result, Some(formula)))
+    }
+
+    fn vector_builtin(
+        &mut self,
+        func: BuiltinFunc,
+        values: &[IrValue],
+        name: Option<&str>,
+        span: Span,
+    ) -> Result<IrValue> {
+        use BuiltinFunc::{Cross, Dist, Dot, Norm, Normalize, RotateVec};
+        let a = self.math_vector(&values[0], span)?;
+        let mut atoms = vec![self.vector_atom(&values[0], &a, span)?];
+        let mut is_length = a.is_length;
+        let result = match func {
+            Dot | Cross | Dist | RotateVec => {
+                let b = self.math_vector(&values[1], span)?;
+                atoms.push(self.vector_atom(&values[1], &b, span)?);
+                if func == RotateVec {
+                    if b.dimensions != 3 || b.is_length {
+                        return Err(at(span, "`rotate_vec` requires a 3D dimensionless axis"));
+                    }
+                } else if a.dimensions != b.dimensions {
+                    return Err(at(
+                        span,
+                        format!("`{}` requires vectors of matching size", func.as_str()),
+                    ));
+                }
+                match func {
+                    Dot | Cross => {
+                        if a.is_length && b.is_length {
+                            return Err(at(
+                                span,
+                                format!(
+                                    "`{}` requires at least one dimensionless vector",
+                                    func.as_str()
+                                ),
+                            ));
+                        }
+                        is_length |= b.is_length;
+                        let [x, y, z] = a.coords;
+                        let [u, v, w] = b.coords;
+                        if func == Dot {
+                            numeric_result(x * u + y * v + z * w, is_length, span)?
+                        } else {
+                            IrValue::Vec3([y * w - z * v, z * u - x * w, x * v - y * u])
+                        }
+                    }
+                    Dist => {
+                        if a.is_length != b.is_length {
+                            return Err(at(span, "`dist` requires vectors of matching dimensions"));
+                        }
+                        let delta = std::array::from_fn(|i| a.coords[i] - b.coords[i]);
+                        numeric_result(vector_norm(delta), is_length, span)?
+                    }
+                    RotateVec => {
+                        let IrValue::Quantity(angle @ Quantity::Angle { .. }) =
+                            self.nominal(&values[2])
+                        else {
+                            return Err(at(span, "`rotate_vec` requires an Angle"));
+                        };
+                        atoms.push(self.formula_atom(&values[2], span)?);
+                        let axis = unit_vector(b.coords, "`rotate_vec` axis", span)?;
+                        let rotation =
+                            Mat3::from_axis_angle(axis, angle.canonical_value().to_radians())
+                                .map_err(|error| at(span, error.to_string()))?;
+                        IrValue::Vec3(rotation.mul_vec(a.coords))
+                    }
+                    _ => unreachable!(),
+                }
+            }
+            Norm => numeric_result(vector_norm(a.coords), is_length, span)?,
+            Normalize => {
+                let unit = unit_vector(a.coords, "`normalize`", span)?;
+                if a.dimensions == 2 {
+                    // Canonical parameters only support 3D vectors.
+                    let mut components = Vec::with_capacity(2);
+                    for (coord, axis) in unit.into_iter().zip(["[1, 0, 0]", "[0, 1, 0]"]) {
+                        let formula = format!("dot(normalize({}), {axis})", atoms[0]);
+                        components.push(self.computed(None, IrValue::Scalar(coord), Some(formula)));
+                    }
+                    return Ok(IrValue::List(components));
+                }
+                is_length = false;
+                IrValue::Vec3(unit)
+            }
+            _ => unreachable!(),
+        };
+        let formula = format!("{}({})", func.as_str(), atoms.join(", "));
+        if let IrValue::Vec3(coords) = result {
+            if !coords.iter().all(|coord| coord.is_finite()) {
+                return Err(at(span, "DSL expression produced a non-finite vector"));
+            }
+            let ty = if is_length {
+                IrType::Vec3Length
+            } else {
+                IrType::Vec3Dir
+            };
+            Ok(self.computed_typed(name, ty, result, formula))
+        } else {
+            Ok(self.computed(name, result, Some(formula)))
+        }
+    }
+
+    fn math_vector(&self, value: &IrValue, span: Span) -> Result<MathVector> {
+        match self.nominal(value) {
+            IrValue::Vec3(coords) => Ok(MathVector {
+                coords: *coords,
+                dimensions: 3,
+                is_length: self
+                    .parameter(value)
+                    .is_some_and(|param| param.ir_type == IrType::Vec3Length),
+            }),
+            IrValue::List(items) if matches!(items.len(), 2 | 3) => {
+                let is_length = matches!(
+                    self.nominal(&items[0]),
+                    IrValue::Quantity(Quantity::Length { .. })
+                );
+                let mut coords = [0.0; 3];
+                for (coord, item) in coords.iter_mut().zip(items) {
+                    *coord = match (is_length, self.nominal(item)) {
+                        (true, IrValue::Quantity(q @ Quantity::Length { .. })) => {
+                            q.canonical_value()
+                        }
+                        (false, IrValue::Scalar(value)) => *value,
+                        (false, IrValue::Int(value)) => *value as f64,
+                        _ => {
+                            return Err(at(
+                                span,
+                                "expected all scalar or all Length vector components",
+                            ));
+                        }
+                    };
+                }
+                Ok(MathVector {
+                    coords,
+                    dimensions: items.len(),
+                    is_length,
+                })
+            }
+            _ => Err(at(span, "expected a 2D or 3D scalar or Length vector")),
+        }
+    }
+
+    fn vector_atom(&self, value: &IrValue, vector: &MathVector, span: Span) -> Result<String> {
+        if let IrValue::List(items) = value {
+            let mut components = items
                 .iter()
-                .map(|value| self.formula_atom(value, span))
-                .collect::<Result<Vec<_>>>()?
-                .join(", ")
-        ));
-        Ok(self.computed(name, result, formula))
+                .map(|item| self.formula_atom(item, span))
+                .collect::<Result<Vec<_>>>()?;
+            if vector.dimensions == 2 {
+                components.push(if vector.is_length { "0mm" } else { "0.0" }.to_owned());
+            }
+            Ok(format!("[{}]", components.join(", ")))
+        } else {
+            self.formula_atom(value, span)
+        }
     }
 
     fn computed(&mut self, name: Option<&str>, value: IrValue, formula: Option<String>) -> IrValue {
         let Some(formula) = formula else { return value };
         let ty = literal_type(&value).expect("computed expressions have a literal type");
+        self.computed_typed(name, ty, value, formula)
+    }
+
+    fn computed_typed(
+        &mut self,
+        name: Option<&str>,
+        ty: IrType,
+        value: IrValue,
+        formula: String,
+    ) -> IrValue {
         let name = match name {
             Some(name) if !self.graph.parameters.contains_key(name) => name.to_owned(),
             _ => self.generated_id(),
@@ -288,6 +466,7 @@ impl Lowering {
             IrValue::Scalar(x) => model::format_scalar(*x),
             IrValue::Int(x) => x.to_string(),
             IrValue::Bool(x) => x.to_string(),
+            IrValue::Vec3([x, y, z]) => format!("[{x}, {y}, {z}]"),
             _ => return Err(at(span, "unsupported DSL formula operand")),
         })
     }
@@ -304,9 +483,12 @@ pub(super) fn parameter_symbol(name: &str) -> String {
 
 fn builtin(name: &str) -> Option<IrValue> {
     Some(match name {
-        "X" | "X_AXIS" => IrValue::Vec3([1.0, 0.0, 0.0]),
-        "Y" | "Y_AXIS" => IrValue::Vec3([0.0, 1.0, 0.0]),
-        "Z" | "Z_AXIS" => IrValue::Vec3([0.0, 0.0, 1.0]),
+        "X" | "X_AXIS" | "+X" => IrValue::Vec3([1.0, 0.0, 0.0]),
+        "Y" | "Y_AXIS" | "+Y" => IrValue::Vec3([0.0, 1.0, 0.0]),
+        "Z" | "Z_AXIS" | "+Z" => IrValue::Vec3([0.0, 0.0, 1.0]),
+        "-X" => IrValue::Vec3([-1.0, 0.0, 0.0]),
+        "-Y" => IrValue::Vec3([0.0, -1.0, 0.0]),
+        "-Z" => IrValue::Vec3([0.0, 0.0, -1.0]),
         "XY_PLANE" | "XZ_PLANE" | "YZ_PLANE" => IrValue::String(name.to_owned()),
         _ => return None,
     })
@@ -407,7 +589,39 @@ fn binary(
         Ge => return Ok(IrValue::Bool(a >= b)),
         _ => return Err(at(span, "invalid DSL numeric operation")),
     };
-    number(result, ty, span)
+    if *ty != DimType::Unknown {
+        return number(result, ty, span);
+    }
+    // HIR leaves builtin return types unknown. Use the lowered operands to
+    // recover the numeric dimension when composing calls with arithmetic.
+    let scalar = |value: &IrValue| matches!(value, IrValue::Scalar(_) | IrValue::Int(_));
+    match (op, left, right) {
+        (_, left, right) if scalar(left) && scalar(right) => numeric_result(result, false, span),
+        (Add | Sub | Rem, IrValue::Quantity(a), IrValue::Quantity(b))
+            if a.ir_type() == b.ir_type() =>
+        {
+            numeric_like(result, left, span)
+        }
+        (Div, IrValue::Quantity(a), IrValue::Quantity(b)) if a.ir_type() == b.ir_type() => {
+            numeric_result(result, false, span)
+        }
+        (Mul | Div, IrValue::Quantity(_), right) if scalar(right) => {
+            numeric_like(result, left, span)
+        }
+        (Mul, left, IrValue::Quantity(_)) if scalar(left) => numeric_like(result, right, span),
+        _ => Err(at(
+            span,
+            "incompatible numeric dimensions in DSL expression",
+        )),
+    }
+}
+
+fn numeric_like(value: f64, template: &IrValue, span: Span) -> Result<IrValue> {
+    if let IrValue::Quantity(quantity) = template {
+        quantity_with_canonical(*quantity, value, span).map(IrValue::Quantity)
+    } else {
+        numeric_result(value, false, span)
+    }
 }
 
 fn binary_symbol(op: BinaryOp) -> &'static str {
@@ -429,16 +643,50 @@ fn binary_symbol(op: BinaryOp) -> &'static str {
     }
 }
 
+struct MathVector {
+    coords: [f64; 3],
+    dimensions: usize,
+    is_length: bool,
+}
+
+fn vector_norm([x, y, z]: [f64; 3]) -> f64 {
+    x.hypot(y).hypot(z)
+}
+
+fn unit_vector(coords: [f64; 3], operation: &str, span: Span) -> Result<[f64; 3]> {
+    let scale = coords
+        .iter()
+        .fold(0.0_f64, |scale, coord| scale.max(coord.abs()));
+    if scale == 0.0 {
+        return Err(at(span, format!("{operation} requires a nonzero vector")));
+    }
+    let scaled = coords.map(|coord| coord / scale);
+    let length = vector_norm(scaled);
+    Ok(scaled.map(|coord| coord / length))
+}
+
+fn numeric_result(value: f64, is_length: bool, span: Span) -> Result<IrValue> {
+    if !value.is_finite() {
+        return Err(at(span, "DSL expression produced a non-finite number"));
+    }
+    if is_length {
+        Quantity::length(value, LengthUnit::Mm)
+            .map(IrValue::Quantity)
+            .map_err(|error| at(span, error.to_string()))
+    } else {
+        Ok(IrValue::Scalar(value))
+    }
+}
 
 fn eval_scalar_builtin(
     func: BuiltinFunc,
-    literals: &[IrValue],
+    literals: &[&IrValue],
     span: cad_syntax::Span,
 ) -> Result<IrValue> {
     match func {
         BuiltinFunc::Min | BuiltinFunc::Max => {
-            let left = &literals[0];
-            let right = &literals[1];
+            let left = literals[0];
+            let right = literals[1];
             let left_ty = literal_type(left);
             let right_ty = literal_type(right);
             if left_ty != right_ty || left_ty.is_none() {
@@ -457,19 +705,27 @@ fn eval_scalar_builtin(
             } else {
                 as_number(left, span)? >= as_number(right, span)?
             };
-            Ok(if pick_left { left.clone() } else { right.clone() })
+            Ok(if pick_left {
+                left.clone()
+            } else {
+                right.clone()
+            })
         }
         BuiltinFunc::Abs => {
-            let value = &literals[0];
+            let value = literals[0];
             match value {
                 IrValue::Scalar(x) => Ok(IrValue::Scalar(x.abs())),
                 IrValue::Int(x) => Ok(IrValue::Int(x.abs())),
-                IrValue::Quantity(q) => Ok(IrValue::Quantity(quantity_with_canonical(*q, q.canonical_value().abs(), span)?)),
+                IrValue::Quantity(q) => Ok(IrValue::Quantity(quantity_with_canonical(
+                    *q,
+                    q.canonical_value().abs(),
+                    span,
+                )?)),
                 _ => Err(at(span, "`abs` expected a numeric argument")),
             }
         }
         BuiltinFunc::Sqrt => {
-            let value = &literals[0];
+            let value = literals[0];
             if !matches!(value, IrValue::Scalar(_) | IrValue::Int(_)) {
                 return Err(at(span, "`sqrt` requires a dimensionless scalar argument"));
             }
@@ -479,10 +735,49 @@ fn eval_scalar_builtin(
             }
             Ok(IrValue::Scalar(x.sqrt()))
         }
-        BuiltinFunc::Sin | BuiltinFunc::Cos | BuiltinFunc::Tan => Err(at(
-            span,
-            format!("`{}` is not supported in CAD-DSL expressions yet", func.as_str()),
-        )),
+        BuiltinFunc::Sin | BuiltinFunc::Cos | BuiltinFunc::Tan => {
+            let radians = match literals[0] {
+                IrValue::Quantity(q @ Quantity::Angle { .. }) => q.canonical_value().to_radians(),
+                IrValue::Scalar(_) | IrValue::Int(_) => as_number(literals[0], span)?,
+                _ => {
+                    return Err(at(
+                        span,
+                        format!("`{}` requires an angle or scalar radians", func.as_str()),
+                    ));
+                }
+            };
+            let value = match func {
+                BuiltinFunc::Sin => radians.sin(),
+                BuiltinFunc::Cos => radians.cos(),
+                BuiltinFunc::Tan if radians.cos().abs() < 1.0e-12 => {
+                    return Err(at(
+                        span,
+                        "`tan` domain error: cosine is zero or too close to zero",
+                    ));
+                }
+                BuiltinFunc::Tan => radians.tan(),
+                _ => unreachable!(),
+            };
+            numeric_result(value, false, span)
+        }
+        BuiltinFunc::Atan2 => {
+            let [y, x] = [literals[0], literals[1]];
+            let matching = match (y, x) {
+                (IrValue::Quantity(y), IrValue::Quantity(x)) => y.ir_type() == x.ir_type(),
+                (IrValue::Scalar(_) | IrValue::Int(_), IrValue::Scalar(_) | IrValue::Int(_)) => {
+                    true
+                }
+                _ => false,
+            };
+            if !matching {
+                return Err(at(span, "`atan2` requires matching numeric dimensions"));
+            }
+            let degrees = as_number(y, span)?.atan2(as_number(x, span)?).to_degrees();
+            Quantity::angle(degrees, AngleUnit::Deg)
+                .map(IrValue::Quantity)
+                .map_err(|error| at(span, error.to_string()))
+        }
+        _ => unreachable!("vector builtins are evaluated separately"),
     }
 }
 

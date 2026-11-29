@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Offline CLI entrypoint for the H2-E08 Synthetic CAD SFT/GRPO Data Factory.
+"""Offline CLI entrypoint for the Synthetic CAD SFT/GRPO Data Factory.
 
 Example::
 

@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
+import json
 import math
 import re
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from copy import deepcopy
 from dataclasses import dataclass, field
 from typing import Any, Literal
@@ -660,6 +661,7 @@ class DesignContract:
     dfm_constraints: dict[str, Any] = field(default_factory=dict)
     part_archetype: str = "parametric_part"
     feature_params: dict[str, Any] = field(default_factory=dict)
+    attributes: dict[str, str] = field(default_factory=dict)
     # Set by local inspection, not by user/LLM contract JSON.
     external_context: ExternalInterfaceSummary | None = None
 
@@ -707,7 +709,21 @@ class DesignContract:
         elif self.units not in VALID_LENGTH_UNITS:
             errors.append(f"units must be one of {VALID_LENGTH_UNITS}, got {self.units!r}")
 
-        if not self.material_name.strip():
+        if isinstance(self.material, dict):
+            raw_name = self.material.get("name")
+            if not isinstance(raw_name, str) or not raw_name.strip():
+                errors.append("material.name must be a non-empty string")
+            for prop in ("yield_strength_mpa", "elastic_modulus_gpa", "density_g_cm3"):
+                if prop in self.material and self.material[prop] is not None:
+                    val = self.material[prop]
+                    if (
+                        isinstance(val, bool)
+                        or not isinstance(val, (int, float))
+                        or not math.isfinite(float(val))
+                        or float(val) <= 0.0
+                    ):
+                        errors.append(f"material.{prop} must be a finite number > 0")
+        elif not self.material_name.strip():
             errors.append("material must be non-empty")
         canonical_method = canonical_manufacturing_method(self.manufacturing_method)
         if canonical_method in VALID_MANUFACTURING_METHODS:
@@ -764,6 +780,8 @@ class DesignContract:
             payload["part_archetype"] = self.part_archetype
         if self.feature_params:
             payload["feature_params"] = dict(self.feature_params)
+        if self.attributes:
+            payload["attributes"] = dict(self.attributes)
         if self.external_context is not None:
             payload["external_context"] = self.external_context.to_dict()
         return payload
@@ -782,6 +800,48 @@ class DesignContract:
             dict(raw_material) if isinstance(raw_material, dict) else str(raw_material)
         )
 
+        dfm_constraints = dict(data.get("dfm_constraints") or {})
+        feature_params = dict(data.get("feature_params") or {})
+        attributes: dict[str, str] = {}
+        raw_attrs = data.get("attributes")
+        if isinstance(raw_attrs, Mapping):
+            for key, value in raw_attrs.items():
+                if value is None:
+                    continue
+                attributes[str(key)] = (
+                    value
+                    if isinstance(value, str)
+                    else (
+                        json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+                        if isinstance(value, (dict, list))
+                        else str(value)
+                    )
+                )
+
+        if data.get("max_mass_g") is not None:
+            raw_mass = data["max_mass_g"]
+            attributes.setdefault("max_mass_g", str(raw_mass))
+            if not isinstance(raw_mass, bool) and isinstance(raw_mass, (int, float)):
+                feature_params.setdefault("max_mass_g", float(raw_mass))
+
+        for wall_key in ("min_wall_thickness_mm", "min_wall_mm"):
+            if data.get(wall_key) is not None:
+                raw_wall = data[wall_key]
+                attributes.setdefault(wall_key, str(raw_wall))
+                if not isinstance(raw_wall, bool) and isinstance(raw_wall, (int, float)):
+                    dfm_constraints.setdefault("min_wall_thickness_mm", float(raw_wall))
+
+        if data.get("mate_specs") is not None:
+            raw_mates = data["mate_specs"]
+            attributes.setdefault(
+                "mate_specs",
+                raw_mates
+                if isinstance(raw_mates, str)
+                else json.dumps(raw_mates, ensure_ascii=False, separators=(",", ":")),
+            )
+            if isinstance(raw_mates, list):
+                feature_params.setdefault("mate_specs", list(raw_mates))
+
         return cls(
             part_name=str(data["part_name"]),
             units=units,
@@ -796,9 +856,10 @@ class DesignContract:
             notes=str(data.get("notes", "")),
             summary=str(data.get("summary", "")),
             contract_version=str(data.get("contract_version", "0.1")),
-            dfm_constraints=dict(data.get("dfm_constraints", {})),
+            dfm_constraints=dfm_constraints,
             part_archetype=str(data.get("part_archetype", "parametric_part")),
-            feature_params=dict(data.get("feature_params", {})),
+            feature_params=feature_params,
+            attributes=attributes,
         )
 
 

@@ -14,7 +14,7 @@ if(CAD_GEOMD_WITH_OCCT)
     set(OCCT_PREBUILT_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../occt-prebuilt" CACHE PATH "Path to prebuilt OCCT")
     list(PREPEND CMAKE_PREFIX_PATH "${OCCT_PREBUILT_DIR}" "${OCCT_PREBUILT_DIR}/Library")
     find_package(OpenCASCADE CONFIG REQUIRED COMPONENTS
-        FoundationClasses ModelingData ModelingAlgorithms
+        FoundationClasses ModelingData ModelingAlgorithms Visualization
         ApplicationFramework DataExchange)
     if(OpenCASCADE_MAJOR_VERSION LESS 7 OR
        (OpenCASCADE_MAJOR_VERSION EQUAL 7 AND OpenCASCADE_MINOR_VERSION LESS 9))
@@ -22,6 +22,15 @@ if(CAD_GEOMD_WITH_OCCT)
             "cad-geometry-engine requires OCCT 7.9+ when CAD_GEOMD_WITH_OCCT=ON (found ${OpenCASCADE_MAJOR_VERSION}.${OpenCASCADE_MINOR_VERSION})")
     endif()
 endif()
+
+# 3MF uses ZIP/Deflate and XML without depending on a geometry kernel.
+# Keep the analytic-only daemon buildable on machines without these packages.
+if(CAD_GEOMD_WITH_OCCT)
+    list(PREPEND CMAKE_PREFIX_PATH "${OpenCASCADE_INSTALL_PREFIX}")
+endif()
+set(ZLIB_USE_STATIC_LIBS ON)
+find_package(ZLIB QUIET)
+find_path(CAD_GEOMD_BOOST_INCLUDE_DIR boost/property_tree/xml_parser.hpp)
 
 function(cad_geomd_apply_warnings target_name)
     if(MSVC)
@@ -43,6 +52,7 @@ add_library(cad_geometry_engine STATIC
     src/occt_kernel_plugin.cpp
     src/format_adapters.cpp
     src/worker_pool.cpp
+    src/lazy_brep_hydrator.cpp
     src/geomd_protocol.cpp
     src/geomd_service.cpp
 )
@@ -56,6 +66,15 @@ target_link_libraries(cad_geometry_engine
     PUBLIC
         Threads::Threads
 )
+
+if(ZLIB_FOUND AND CAD_GEOMD_BOOST_INCLUDE_DIR)
+    target_compile_definitions(cad_geometry_engine PUBLIC CAD_GEOMD_HAS_3MF=1)
+    target_include_directories(cad_geometry_engine SYSTEM PRIVATE ${CAD_GEOMD_BOOST_INCLUDE_DIR})
+    target_link_libraries(cad_geometry_engine PRIVATE ZLIB::ZLIB)
+else()
+    target_compile_definitions(cad_geometry_engine PUBLIC CAD_GEOMD_HAS_3MF=0)
+    message(STATUS "3MF adapter unavailable (requires ZLIB and Boost headers)")
+endif()
 
 cad_geomd_apply_warnings(cad_geometry_engine)
 
@@ -81,7 +100,7 @@ target_link_libraries(cad-geomd
 cad_geomd_apply_warnings(cad-geomd)
 
 include(CTest)
-if(BUILD_TESTING)
+if(BUILD_TESTING AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/geomd_service_tests.cpp")
     add_executable(geomd_service_tests
         tests/geomd_service_tests.cpp
     )
@@ -95,4 +114,10 @@ if(BUILD_TESTING)
         NAME geomd_service_tests
         COMMAND geomd_service_tests $<TARGET_FILE:cad-geomd>
     )
+    set_tests_properties(geomd_service_tests PROPERTIES TIMEOUT 120)
+    if(WIN32 AND CAD_GEOMD_WITH_OCCT)
+        set_tests_properties(geomd_service_tests PROPERTIES
+            ENVIRONMENT_MODIFICATION
+                "PATH=path_list_prepend:$<TARGET_FILE_DIR:TKernel>/../..;PATH=path_list_prepend:$<TARGET_FILE_DIR:TKernel>")
+    endif()
 endif()

@@ -13,8 +13,8 @@ use cad_ir::{
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 
 use crate::{
-    AicadProject, AppearanceOverride, BomItem, ContainerError, ContainerManifest, DrawingSheet,
-    EngineeringMetadata, KclProjectionPolicy, KernelFingerprint, PmiAnnotation,
+    AicadProject, AppearanceOverride, BomItem, ContainerError, ContainerManifest, DocumentKind,
+    DrawingSheet, EngineeringMetadata, KclProjectionPolicy, KernelFingerprint, PmiAnnotation,
     blobs::{checked_blob_path, compute_sha256_hex},
     detect::JournalPolicy,
 };
@@ -82,58 +82,93 @@ impl AicadProject {
 }
 
 impl SqliteContainer {
-    /// Reconstruct the full `AicadProject` for the currently active branch (streaming & verifying all blobs).
-    pub fn load_project(&self) -> Result<AicadProject, ContainerError> {
-        let meta = read_meta_row(&self.conn)?;
-        let graph = load_branch_graph_from_conn(&self.conn, &meta.active_branch)?;
-        let engineering = load_engineering_from_conn(&self.conn, &meta.active_branch)?;
-        let drawings = load_drawings_from_conn(&self.conn, &meta.active_branch)?;
-
-        let mut manifest = ContainerManifest {
+    pub(crate) fn load_project_metadata(
+        conn: &Connection,
+        meta: &MetaRow,
+    ) -> Result<AicadProject, ContainerError> {
+        let materialized = meta.kcl_projection_policy == KclProjectionPolicy::MaterializedSynced;
+        let manifest = ContainerManifest {
             format_version: meta.format_version,
             ir_schema_version: meta.ir_schema_version,
-            project_name: meta.project_name,
-            created_with_kernel: meta.kernel,
-            entry_graph: meta.entry_graph,
-            kcl_view: meta.kcl_view_path,
+            project_name: meta.project_name.clone(),
+            document_kind: meta.document_kind,
+            created_with_kernel: meta.kernel.clone(),
+            entry_graph: meta.entry_graph.clone(),
+            kcl_view: if materialized {
+                meta.kcl_view_path.clone()
+            } else {
+                None
+            },
             kcl_projection_policy: meta.kcl_projection_policy,
         };
-        if manifest.kcl_projection_policy == KclProjectionPolicy::OnDemandDynamic {
-            manifest.kcl_view = None;
+        let branch = &meta.active_branch;
+        let mut project =
+            AicadProject::new(manifest, super::load_branch_graph_from_conn(conn, branch)?);
+        if materialized {
+            project.kcl_view = meta.kcl_view_text.clone();
         }
-
-        let mut project = AicadProject::new(manifest, graph);
-        if project.manifest.kcl_projection_policy == KclProjectionPolicy::MaterializedSynced {
-            project.kcl_view = meta.kcl_view_text;
-        }
-        project.engineering = engineering;
-        project.drawings = drawings;
-
-        for entry in project.graph.blobs.values() {
-            let rel_path = checked_blob_path(&entry.relative_path)?;
-            if let Entry::Vacant(slot) = project.blobs.entry(rel_path) {
-                let mut bytes = Vec::with_capacity(entry.byte_len as usize);
-                stream_blob_by_sha256(
-                    &self.conn,
-                    &entry.sha256,
-                    entry.byte_len,
-                    &entry.relative_path,
-                    &mut bytes,
-                )?;
-                slot.insert(bytes);
-            }
-        }
-        project.verify_all_blobs()?;
-
-        project.last_known_good =
-            load_whole_graph_cache_from_conn(&self.conn, &meta.active_branch)?;
-        if let Some(cadpack_sha) = meta.cadpack_sha256 {
-            project.cadpack_bytes = Some(read_raw_blob_by_sha256(&self.conn, &cadpack_sha)?);
-        }
-        project.verification_report =
-            load_verification_report_from_conn(&self.conn, &meta.active_branch)?;
-
+        project.engineering = super::load_engineering_from_conn(conn, branch)?;
+        project.drawings = super::load_drawings_from_conn(conn, branch)?;
+        project.verification_report = super::load_verification_report_from_conn(conn, branch)?;
         Ok(project)
+    }
+
+    /// Reconstruct the full `AicadProject` for the currently active branch (streaming & verifying all blobs).
+    pub fn load_project(&self) -> Result<AicadProject, ContainerError> {
+        let tx = self.conn.unchecked_transaction()?;
+        let meta = read_meta_row(&tx)?;
+        let mut project = Self::load_project_metadata(&tx, &meta)?;
+        project.blobs = load_graph_blobs_from_conn(&tx, &project.graph)?;
+        project.last_known_good = load_whole_graph_cache_from_conn(&tx, &meta.active_branch)?;
+        if let Some(cadpack_sha) = meta.cadpack_sha256 {
+            project.cadpack_bytes = Some(read_raw_blob_by_sha256(&tx, &cadpack_sha)?);
+        }
+        tx.commit()?;
+        Ok(project)
+    }
+
+    /// Load the active project metadata and graph without materializing any binary payloads.
+    pub fn load_project_lazy(&self) -> Result<AicadProject, ContainerError> {
+        let tx = self.conn.unchecked_transaction()?;
+        let meta = read_meta_row(&tx)?;
+        let project = Self::load_project_metadata(&tx, &meta)?;
+        crate::lazy::validate_blob_manifest_paths(&project.graph)?;
+        tx.commit()?;
+        Ok(project)
+    }
+
+    /// Stream and verify a single graph blob by its relative path on the active branch.
+    pub fn load_blob_on_demand(&self, relative_path: &str) -> Result<Vec<u8>, ContainerError> {
+        let path = checked_blob_path(relative_path)?;
+        let tx = self.conn.unchecked_transaction()?;
+        let (sha256, byte_len) = {
+            let mut stmt = tx.prepare(
+                "SELECT DISTINCT sha256, byte_len FROM graph_blobs
+                 WHERE branch_name = (SELECT active_branch FROM container_meta WHERE singleton_id = 1)
+                   AND relative_path = ?1",
+            )?;
+            let mut rows = stmt.query([&path])?;
+            let row = rows
+                .next()?
+                .ok_or_else(|| ContainerError::MissingBlob(path.clone()))?;
+            let entry = (row.get::<_, String>(0)?, row.get::<_, i64>(1)?);
+            if rows.next()?.is_some() {
+                return Err(ContainerError::BlobHashMismatch { path });
+            }
+            entry
+        };
+        let mut bytes = Vec::new();
+        stream_blob_by_sha256(&tx, &sha256, byte_len as u64, &path, &mut bytes)?;
+        tx.commit()?;
+        Ok(bytes)
+    }
+
+    /// Load and verify the blobs referenced by a graph using this container's connection.
+    pub fn load_graph_blobs(
+        &self,
+        graph: &CanonicalGraph,
+    ) -> Result<BTreeMap<String, Vec<u8>>, ContainerError> {
+        load_graph_blobs_from_conn(&self.conn, graph)
     }
 
     /// Load the `CanonicalGraph` of the active branch.
@@ -196,6 +231,23 @@ impl SqliteContainer {
         load_verification_report_from_conn(&self.conn, &branch_name)
     }
 
+    /// Update the persisted semantic [`DocumentKind`] (`part` or `assembly`) in place.
+    pub fn set_document_kind(&mut self, kind: DocumentKind) -> Result<(), ContainerError> {
+        if !container_meta_has_column(&self.conn, "document_kind")? {
+            self.conn.execute_batch(
+                "ALTER TABLE container_meta
+                 ADD COLUMN document_kind TEXT NOT NULL DEFAULT 'part'
+                 CHECK (document_kind IN ('part', 'assembly'));",
+            )?;
+        }
+        let now_ms = unix_now_ms();
+        self.conn.execute(
+            "UPDATE container_meta SET document_kind = ?1, updated_at_ms = ?2 WHERE singleton_id = 1",
+            params![kind.as_str(), now_ms],
+        )?;
+        Ok(())
+    }
+
     /// Delete any persisted [`VerificationReport`] on `branch_opt` (defaulting to active branch).
     pub fn clear_verification_report(
         &mut self,
@@ -219,10 +271,42 @@ impl SqliteContainer {
     }
 }
 
+fn load_graph_blobs_from_conn(
+    conn: &Connection,
+    graph: &CanonicalGraph,
+) -> Result<BTreeMap<String, Vec<u8>>, ContainerError> {
+    if graph.blobs.is_empty() {
+        return Ok(BTreeMap::new());
+    }
+
+    let mut blobs = BTreeMap::new();
+    for entry in graph.blobs.values() {
+        let path = checked_blob_path(&entry.relative_path)?;
+        match blobs.entry(path) {
+            Entry::Vacant(slot) => {
+                let mut bytes = Vec::new();
+                stream_blob_by_sha256(conn, &entry.sha256, entry.byte_len, slot.key(), &mut bytes)?;
+                slot.insert(bytes);
+            }
+            Entry::Occupied(slot) => {
+                let bytes = slot.get();
+                if bytes.len() as u64 != entry.byte_len || compute_sha256_hex(bytes) != entry.sha256
+                {
+                    return Err(ContainerError::BlobHashMismatch {
+                        path: slot.key().clone(),
+                    });
+                }
+            }
+        }
+    }
+    Ok(blobs)
+}
+
 pub(crate) struct MetaRow {
     pub(crate) format_version: u32,
     pub(crate) ir_schema_version: u32,
     pub(crate) project_name: String,
+    pub(crate) document_kind: DocumentKind,
     pub(crate) kernel: KernelFingerprint,
     pub(crate) entry_graph: String,
     pub(crate) kcl_view_path: Option<String>,
@@ -232,33 +316,51 @@ pub(crate) struct MetaRow {
     pub(crate) cadpack_sha256: Option<String>,
 }
 
+fn container_meta_has_column(conn: &Connection, column: &str) -> Result<bool, ContainerError> {
+    let mut stmt = conn.prepare("PRAGMA table_info(container_meta)")?;
+    let mut rows = stmt.query([])?;
+    while let Some(row) = rows.next()? {
+        let name: String = row.get(1)?;
+        if name == column {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 pub(crate) fn read_meta_row(conn: &Connection) -> Result<MetaRow, ContainerError> {
-    conn.query_row(
+    let has_document_kind = container_meta_has_column(conn, "document_kind")?;
+    let sql = if has_document_kind {
         "SELECT format_version, ir_schema_version, project_name, kernel_id, kernel_version,
                 entry_graph, kcl_view_path, active_branch, kcl_projection_policy,
-                kcl_view_text, cadpack_sha256
-         FROM container_meta WHERE singleton_id = 1",
-        [],
-        |row| {
-            let policy_str: String = row.get(8)?;
-            Ok(MetaRow {
-                format_version: row.get::<_, i64>(0)? as u32,
-                ir_schema_version: row.get::<_, i64>(1)? as u32,
-                project_name: row.get(2)?,
-                kernel: KernelFingerprint {
-                    kernel_id: row.get(3)?,
-                    kernel_version: row.get(4)?,
-                },
-                entry_graph: row.get(5)?,
-                kcl_view_path: row.get(6)?,
-                active_branch: row.get(7)?,
-                kcl_projection_policy: KclProjectionPolicy::parse_str(&policy_str)
-                    .unwrap_or_default(),
-                kcl_view_text: row.get(9)?,
-                cadpack_sha256: row.get(10)?,
-            })
-        },
-    )
+                kcl_view_text, cadpack_sha256, document_kind
+         FROM container_meta WHERE singleton_id = 1"
+    } else {
+        "SELECT format_version, ir_schema_version, project_name, kernel_id, kernel_version,
+                entry_graph, kcl_view_path, active_branch, kcl_projection_policy,
+                kcl_view_text, cadpack_sha256, 'part' AS document_kind
+         FROM container_meta WHERE singleton_id = 1"
+    };
+    conn.query_row(sql, [], |row| {
+        let policy_str: String = row.get(8)?;
+        let kind_str: String = row.get(11)?;
+        Ok(MetaRow {
+            format_version: row.get::<_, i64>(0)? as u32,
+            ir_schema_version: row.get::<_, i64>(1)? as u32,
+            project_name: row.get(2)?,
+            document_kind: DocumentKind::parse_str(&kind_str).unwrap_or_default(),
+            kernel: KernelFingerprint {
+                kernel_id: row.get(3)?,
+                kernel_version: row.get(4)?,
+            },
+            entry_graph: row.get(5)?,
+            kcl_view_path: row.get(6)?,
+            active_branch: row.get(7)?,
+            kcl_projection_policy: KclProjectionPolicy::parse_str(&policy_str).unwrap_or_default(),
+            kcl_view_text: row.get(9)?,
+            cadpack_sha256: row.get(10)?,
+        })
+    })
     .optional()?
     .ok_or_else(|| ContainerError::MissingEntry("container_meta".to_owned()))
 }
@@ -303,15 +405,16 @@ pub(super) fn populate_initial_project(
 
     tx.execute(
         "INSERT INTO container_meta (
-            singleton_id, format_version, ir_schema_version, project_name,
+            singleton_id, format_version, ir_schema_version, project_name, document_kind,
             kernel_id, kernel_version, entry_graph, kcl_view_path, graph_id,
             length_unit, angle_unit, active_branch, kcl_projection_policy,
             kcl_view_text, cadpack_sha256, created_at_ms, updated_at_ms
-         ) VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?15)",
+         ) VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?16)",
         params![
             i64::from(manifest.format_version),
             i64::from(manifest.ir_schema_version),
             manifest.project_name,
+            manifest.document_kind.as_str(),
             manifest.created_with_kernel.kernel_id,
             manifest.created_with_kernel.kernel_version,
             manifest.entry_graph,
@@ -480,6 +583,16 @@ pub(crate) fn load_branch_graph_from_conn(
     conn: &Connection,
     branch_name: &str,
 ) -> Result<CanonicalGraph, ContainerError> {
+    let mut graph = load_stored_branch_graph(conn, branch_name)?;
+    graph.evaluate_formulas()?;
+    Ok(graph)
+}
+
+// Patches need the persisted values to detect legacy formula values normalized on load.
+pub(super) fn load_stored_branch_graph(
+    conn: &Connection,
+    branch_name: &str,
+) -> Result<CanonicalGraph, ContainerError> {
     let ir_schema_version: u32 = conn.query_row(
         "SELECT ir_schema_version FROM container_meta WHERE singleton_id = 1",
         [],
@@ -572,8 +685,14 @@ pub(crate) fn load_branch_graph_from_conn(
             ))
         })?;
         for row in rows {
-            let (ref_id, container_path, expected_sha256, target_graph_id, policy_str, overrides_json) =
-                row?;
+            let (
+                ref_id,
+                container_path,
+                expected_sha256,
+                target_graph_id,
+                policy_str,
+                overrides_json,
+            ) = row?;
             let payload_policy = match policy_str.as_str() {
                 "deferred_payload" => PayloadPolicy::DeferredPayload,
                 _ => PayloadPolicy::Eager,
@@ -655,7 +774,7 @@ pub(crate) fn load_branch_graph_from_conn(
         }
     }
 
-    let mut graph = CanonicalGraph {
+    let graph = CanonicalGraph {
         ir_schema_version,
         graph_id,
         units,
@@ -666,7 +785,6 @@ pub(crate) fn load_branch_graph_from_conn(
         outputs,
     };
     validate_graph(&graph)?;
-    graph.evaluate_formulas()?;
     Ok(graph)
 }
 
@@ -766,6 +884,24 @@ pub(super) fn verification_reports_table_exists(conn: &Connection) -> Result<boo
         )
         .optional()?;
     Ok(exists.is_some())
+}
+
+pub(crate) fn redo_stack_table_exists(conn: &Connection) -> Result<bool, ContainerError> {
+    let exists: Option<i64> = conn
+        .query_row(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'redo_stack'",
+            [],
+            |row| row.get(0),
+        )
+        .optional()?;
+    Ok(exists.is_some())
+}
+
+pub(super) fn ensure_redo_stack_table(conn: &Connection) -> Result<(), ContainerError> {
+    if !redo_stack_table_exists(conn)? {
+        conn.execute_batch(super::schema::REDO_STACK_DDL)?;
+    }
+    Ok(())
 }
 
 pub(super) fn upsert_verification_report_row(

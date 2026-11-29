@@ -61,6 +61,15 @@ pub(crate) fn canonicalize_workspace(workspace_root: &Path) -> Result<PathBuf, R
 }
 
 fn escape(path: &Path, workspace_root: &Path) -> RuntimeError {
+    let safe_path = cad_observe::sanitize_path(path, Some(workspace_root));
+    cad_observe::tracing::warn!(
+        component = "cad-runtime.sandbox",
+        operation = "resolve_in_workspace",
+        diagnostic_code = "E_PATH_ESCAPE",
+        error_type = "PathEscape",
+        path = %safe_path,
+        "path escaped workspace sandbox"
+    );
     RuntimeError::PathEscape {
         path: path.display().to_string(),
         workspace_root: workspace_root.display().to_string(),

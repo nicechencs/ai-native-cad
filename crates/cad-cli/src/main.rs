@@ -4,14 +4,23 @@ mod cadpack_cmd;
 mod compare;
 mod daemon;
 mod decompile_cmd;
+mod doctor_cmd;
+mod drawing_cmd;
 mod inspect;
 mod live_proxy;
 mod mcp_cmd;
+mod progress;
 mod project;
 mod render_export;
+mod repair_cmd;
 mod runtime_host;
+mod split_cmd;
+mod telemetry_cmd;
 mod xcaf_cmd;
 
+use cad_evaluator::graph_eval::{
+    build_scene_mesh_with_pmi, component_world_to_local, transform_pmi_anchor,
+};
 use cad_evaluator::{
     AssetResolver, EvaluationOutput, FsAssetResolver, evaluate_graph_source_output,
 };
@@ -20,17 +29,20 @@ use cad_kcl_bridge::{
     EvalEngineMode, EvalPath, bridge_error_diagnostic, inspect_graph_eval_readiness,
 };
 use cad_kernel_occt::{
-    BBox3, CheckReport, GeometryKernel, PmiRecord, SolidShape, SurfaceType, default_brep_kernel,
+    BBox3, CheckReport, GeometryKernel, PmiRecord, SolidShape, StepExportPolicy, SurfaceType,
+    default_brep_kernel,
 };
 use cad_lsp::{LspPosition, LspServerState};
 use cad_render::{
-    DrawingOptions, build_scene_mesh, render_dxf, render_dxf_view, try_render_drawing_svg,
-    try_render_views_svg,
+    CompactScene, DrawingOptions, build_scene_mesh, encode_cms2_envelope, render_dxf,
+    render_dxf_view_with_kernel, try_render_drawing_svg_with_kernel,
+    try_render_views_svg_with_kernel,
 };
 use cad_syntax::{Annotation, Expr, Span, Stmt, TopItem};
 use clap::{Args, Parser, Subcommand};
 use serde::Serialize;
 use std::fs;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::thread;
@@ -43,6 +55,9 @@ use std::time::{Duration, Instant};
     about = "AI-Native CAD-DSL compiler and geometry gate CLI"
 )]
 struct Cli {
+    /// Progress output on stderr (`auto`, `bar`, `plain`, `json`, `off`; also via CAD_CLI_PROGRESS)
+    #[arg(long, global = true, value_enum)]
+    progress: Option<progress::ProgressMode>,
     #[command(subcommand)]
     command: Commands,
 }
@@ -62,10 +77,18 @@ enum Commands {
     },
     /// Compile a part or assembly and export manufacturing and viewport artifacts
     Build(Box<BuildArgs>),
-    /// Query completions, hover and symbol outline without evaluating geometry
+    /// Export a GB/T engineering drawing from a model or project
+    Drawing(drawing_cmd::DrawingArgs),
+    /// Serve the language server or query a source file without evaluating geometry
     Lsp {
-        #[command(flatten)]
-        source: SourceArgs,
+        #[arg(required_unless_present = "stdio")]
+        file: Option<PathBuf>,
+        /// Resolve assets relative to this directory, instead of the source file's directory
+        #[arg(long, value_name = "DIR")]
+        workspace_root: Option<PathBuf>,
+        /// Serve Content-Length framed LSP messages over stdin and stdout
+        #[arg(long)]
+        stdio: bool,
         /// Cursor line (one-based)
         #[arg(long, requires = "col", value_parser = clap::value_parser!(u32).range(1..))]
         line: Option<u32>,
@@ -77,11 +100,19 @@ enum Commands {
     },
     /// Summarize the geometry and mating features of an external CAD asset
     Inspect(inspect::InspectArgs),
+    /// Recognize and repair open shells, shared-face missing faces, and loose surfaces
+    Repair(repair_cmd::RepairArgs),
+    /// Split a multi-body or assembly B-Rep into standalone AP242 STEP files and/or a `.aicad` project
+    Split(split_cmd::SplitArgs),
     /// Compare a compiled solid and a reference STEP by exact volume difference
     Compare(compare::CompareArgs),
     /// Recognize prismatic B-Rep features and decompile into a parametric CanonicalGraph
     Decompile(decompile_cmd::DecompileArgs),
     Project(project::ProjectArgs),
+    /// Serve the local CAD HTTP API until stdin closes
+    Serve(ServeArgs),
+    /// Serve geometry worker requests on stdin and stdout
+    GeomWorker,
     /// Serve persistent JSON-RPC requests on stdin and stdout
     Daemon(daemon::DaemonArgs),
     /// Serve the MCP gateway, or print its OpenAI tool schema
@@ -96,6 +127,20 @@ enum Commands {
     Verify(agent_cmd::VerifyArgs),
     /// Check this binary, the MCP tool budget, workspace access, and live attach
     DoctorAgent(agent_cmd::DoctorArgs),
+    /// Diagnose hardware, OCCT runtime, logs, and privacy gate, or export a diagnostic ZIP bundle
+    Doctor(doctor_cmd::DoctorArgs),
+    /// Inspect, flush, preview, reset, or export anonymous usage telemetry
+    Telemetry(telemetry_cmd::TelemetryArgs),
+}
+
+#[derive(Args)]
+struct ServeArgs {
+    /// Loopback address (port 0 lets the OS choose a free port)
+    #[arg(long, default_value = "127.0.0.1:0")]
+    addr: String,
+    /// Store uploads here (defaults to a fresh directory under the system temp directory)
+    #[arg(long, value_name = "DIR")]
+    upload_dir: Option<PathBuf>,
 }
 
 #[derive(Args)]
@@ -156,9 +201,21 @@ struct BuildArgs {
     /// Write STEP AP242
     #[arg(long)]
     out_step: Option<PathBuf>,
+    /// Require an authoritative B-Rep kernel and exact solid for STEP export
+    #[arg(long, conflicts_with = "allow_non_authoritative_preview")]
+    require_authoritative_step: bool,
+    /// Allow non-authoritative preview STEP export when an exact B-Rep kernel is unavailable
+    #[arg(long, conflicts_with = "require_authoritative_step")]
+    allow_non_authoritative_preview: bool,
+    /// Add 3D PMI annotations from a JSON document to scene-mesh and CMS2 exports
+    #[arg(long, value_name = "FILE")]
+    pmi: Option<PathBuf>,
     /// Write scene-mesh JSON
     #[arg(long)]
     out_mesh: Option<PathBuf>,
+    /// Write binary CMS2 envelope (`CM2E`) for zero-copy GPU viewport transport
+    #[arg(long)]
+    out_cms2: Option<PathBuf>,
     /// Write 3MF triangle mesh
     #[arg(long)]
     out_3mf: Option<PathBuf>,
@@ -224,6 +281,8 @@ struct ArtifactsJson {
     step_path: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     mesh_path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cms2_path: Option<String>,
     #[serde(rename = "3mf_path", skip_serializing_if = "Option::is_none")]
     threemf_path: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -249,6 +308,36 @@ struct ExportArtifactJson {
     bytes: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     error: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    authoritative: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    message: Option<String>,
+}
+
+impl ExportArtifactJson {
+    fn ok(kind: &'static str, path: String, bytes: Option<u64>) -> Self {
+        Self {
+            kind,
+            path,
+            status: "ok",
+            bytes,
+            error: None,
+            authoritative: None,
+            message: None,
+        }
+    }
+
+    fn err(kind: &'static str, path: String, error: Option<String>) -> Self {
+        Self {
+            kind,
+            path,
+            status: "error",
+            bytes: None,
+            error,
+            authoritative: None,
+            message: None,
+        }
+    }
 }
 
 #[derive(Serialize)]
@@ -275,11 +364,16 @@ fn command_name(command: &Commands) -> &'static str {
     match command {
         Commands::Check { .. } => "check",
         Commands::Build(_) => "build",
+        Commands::Drawing(_) => "drawing",
         Commands::Lsp { .. } => "lsp",
         Commands::Inspect(_) => "inspect",
+        Commands::Repair(_) => "repair",
+        Commands::Split(_) => "split",
         Commands::Compare(_) => "compare",
         Commands::Decompile(_) => "decompile",
         Commands::Project(_) => "project",
+        Commands::Serve(_) => "serve",
+        Commands::GeomWorker => "geom-worker",
         Commands::Daemon(_) => "daemon",
         Commands::Mcp(_) => "mcp",
         Commands::Session(_) => "session",
@@ -287,14 +381,27 @@ fn command_name(command: &Commands) -> &'static str {
         Commands::Query(_) => "query",
         Commands::Verify(_) => "verify",
         Commands::DoctorAgent(_) => "doctor-agent",
+        Commands::Doctor(_) => "doctor",
+        Commands::Telemetry(_) => "telemetry",
     }
 }
 
 fn main() -> ExitCode {
-    // Runtime logs go to `cad-cli.jsonl` only; stdout stays the diagnostics contract.
-    if cad_observe::sink::init(cad_observe::sink::SinkConfig::new("cad-cli", "info")).is_err() {
-        cad_observe::ids::init_process_trace_id_from_env();
-    }
+    // Runtime logs go to `cad-cli-<pid>.jsonl` only; stdout stays the diagnostics contract.
+    let _observe_guard =
+        match cad_observe::sink::init(cad_observe::sink::SinkConfig::new("cad-cli", "info")) {
+            Ok(guard) => Some(guard),
+            Err(_) => {
+                cad_observe::ids::init_process_trace_id_from_env();
+                None
+            }
+        };
+    cad_observe::sink::install_panic_hook_with(
+        "cad-cli",
+        None,
+        None,
+        Some(env!("CARGO_PKG_VERSION").to_owned()),
+    );
     let cli = Cli::parse();
     let operation = command_name(&cli.command);
     let span = tracing::info_span!("cli", component = "cad-cli", operation = operation);
@@ -312,36 +419,129 @@ fn main() -> ExitCode {
 }
 
 fn run_cli(cli: Cli) -> ExitCode {
+    let command = match cli.command {
+        Commands::Lsp { stdio: true, .. } => return run_lsp_stdio(),
+        Commands::Serve(args) => {
+            return match run_serve(args) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(error) => {
+                    tracing::error!(
+                        code = cad_observe::codes::R016_IO_ERROR,
+                        error_type = "ServeFailed",
+                        "{error}"
+                    );
+                    eprintln!("error: serve: {error}");
+                    ExitCode::FAILURE
+                }
+            };
+        }
+        Commands::GeomWorker => {
+            return match cad_runtime::run_geom_worker_stdio() {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(error) => {
+                    tracing::error!(
+                        code = cad_observe::codes::R011_IPC_FAILED,
+                        error_type = "GeomWorkerFailed",
+                        "{error}"
+                    );
+                    eprintln!("error: geom-worker: {error}");
+                    ExitCode::FAILURE
+                }
+            };
+        }
+        Commands::Doctor(args) => return doctor_cmd::run(args),
+        Commands::Telemetry(args) => return telemetry_cmd::run(args),
+        command => command,
+    };
+
+    let progress_mode = progress::resolve_progress_mode(cli.progress);
     // `default_brep_kernel()` selects the authoritative OCCT kernel when built
     // with `--features occt-ffi` and the analytic kernel otherwise.
-    let kernel = default_brep_kernel();
-    let kernel: &dyn GeometryKernel = &*kernel;
-    match cli.command {
-        Commands::Check {
-            source,
-            external,
-            engine,
-            json,
-        } => run_check(source, external, engine, json, kernel),
-        Commands::Build(args) => run_build(*args, kernel),
-        Commands::Lsp {
-            source,
-            line,
-            col,
-            json,
-        } => run_lsp(source, line.zip(col), json),
-        Commands::Inspect(args) => inspect::run(args, kernel),
-        Commands::Compare(args) => compare::run(args, kernel),
-        Commands::Decompile(args) => decompile_cmd::run(args, kernel),
-        Commands::Project(args) => project::run(args, kernel),
-        Commands::Daemon(args) => daemon::run(args, kernel),
+    let kernel_arc: std::sync::Arc<dyn GeometryKernel + Send + Sync> =
+        std::sync::Arc::from(default_brep_kernel() as Box<dyn GeometryKernel + Send + Sync>);
+    let kernel: &dyn GeometryKernel = &*kernel_arc;
+    match command {
+        Commands::Daemon(args) => daemon::run(args, kernel_arc),
         Commands::Mcp(args) => mcp_cmd::run(args),
-        Commands::Session(args) => agent_cmd::run_session(args),
-        Commands::Api(args) => api_cmd::run(args),
-        Commands::Query(args) => agent_cmd::run_query(args),
-        Commands::Verify(args) => agent_cmd::run_verify(args),
-        Commands::DoctorAgent(args) => agent_cmd::run_doctor(args),
+        other => progress::run_with_progress(progress_mode, || match other {
+            Commands::Check {
+                source,
+                external,
+                engine,
+                json,
+            } => run_check(source, external, engine, json, kernel),
+            Commands::Build(args) => run_build(*args, kernel),
+            Commands::Drawing(args) => drawing_cmd::run_drawing(args, kernel),
+            Commands::Lsp {
+                file,
+                workspace_root,
+                line,
+                col,
+                json,
+                ..
+            } => {
+                let file = file.expect("clap requires a file outside stdio mode");
+                run_lsp(
+                    SourceArgs {
+                        file,
+                        workspace_root,
+                    },
+                    line.zip(col),
+                    json,
+                )
+            }
+            Commands::Inspect(args) => inspect::run(args, kernel),
+            Commands::Repair(args) => repair_cmd::run(args, kernel),
+            Commands::Split(args) => split_cmd::run(args, kernel),
+            Commands::Compare(args) => compare::run(args, kernel),
+            Commands::Decompile(args) => decompile_cmd::run(args, kernel),
+            Commands::Project(args) => project::run(args, kernel),
+            Commands::Session(args) => agent_cmd::run_session(args),
+            Commands::Api(args) => api_cmd::run(args),
+            Commands::Query(args) => agent_cmd::run_query(args),
+            Commands::Verify(args) => agent_cmd::run_verify(args),
+            Commands::DoctorAgent(args) => agent_cmd::run_doctor(args),
+            Commands::Daemon(_)
+            | Commands::Mcp(_)
+            | Commands::Serve(_)
+            | Commands::GeomWorker
+            | Commands::Doctor(_)
+            | Commands::Telemetry(_) => {
+                unreachable!()
+            }
+        }),
     }
+}
+
+fn run_serve(args: ServeArgs) -> anyhow::Result<()> {
+    let upload_dir = match args.upload_dir {
+        Some(path) => path,
+        None => {
+            let root = std::env::temp_dir().join("aicad-serve-uploads");
+            fs::create_dir_all(&root)?;
+            let nonce = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)?
+                .as_nanos();
+            let path = root.join(format!("{}-{nonce}", std::process::id()));
+            fs::create_dir(&path)?;
+            path
+        }
+    };
+    let handle = cad_runtime::CadLocalServer::bind(&args.addr, upload_dir)?;
+    {
+        let mut stdout = io::stdout().lock();
+        let ready = serde_json::json!({
+            "status": "ready",
+            "addr": handle.local_addr().to_string(),
+            "url": handle.base_url(),
+        });
+        writeln!(stdout, "{ready}")?;
+        stdout.flush()?;
+    }
+    let result = io::copy(&mut io::stdin().lock(), &mut io::sink());
+    handle.shutdown();
+    result?;
+    Ok(())
 }
 
 fn read_source(source: &SourceArgs) -> Result<(String, FsAssetResolver), String> {
@@ -593,6 +793,10 @@ fn run_build(args: BuildArgs, kernel: &dyn GeometryKernel) -> ExitCode {
         Ok(input) => input,
         Err(e) => return emit_io_error(&file_str, &e, args.json),
     };
+    let pmi = match args.pmi.as_deref().map(drawing_cmd::read_pmi).transpose() {
+        Ok(pmi) => pmi,
+        Err(e) => return emit_io_error(&file_str, &e, args.json),
+    };
     let ws_root = args
         .source
         .workspace_root
@@ -602,6 +806,9 @@ fn run_build(args: BuildArgs, kernel: &dyn GeometryKernel) -> ExitCode {
     let eval_path = unified.eval_path;
     let fallback_reasons = unified.fallback_reasons;
     let mut eval = unified.output;
+    if let Some(pmi) = pmi {
+        drawing_cmd::merge_annotations(&mut eval.scene_mesh.pmi_annotations, pmi.annotations);
+    }
     if let Some(id) = args.component.as_deref().filter(|_| eval.status_ok) {
         select_component(&mut eval, kernel, id);
     }
@@ -626,21 +833,61 @@ fn run_build(args: BuildArgs, kernel: &dyn GeometryKernel) -> ExitCode {
             content,
         );
     }
+    if let Some(path) = args.out_cms2.as_ref()
+        && (eval_ok || !eval.scene_mesh.faces.is_empty())
+    {
+        let trace_id = cad_observe::current_trace_id().map(str::to_owned);
+        let mut diag_output = build_cli_json_with_telemetry(
+            &file_str,
+            &eval,
+            None,
+            eval_path,
+            fallback_reasons.clone(),
+        );
+        diag_output
+            .pmi_records
+            .extend(bound_parameter_pmi(&src, &eval.solid));
+        let cms2_bytes = CompactScene::from_solid_shape(&eval.solid).encode_cms2();
+        let metadata = Cms2CliMetadata {
+            diagnostics: diag_output,
+            elapsed_ms: eval.compile_time_ms,
+            trace_id,
+            format_version: "0.1",
+            edit_handles: &eval.scene_mesh.edit_handles,
+            hole_offsets: &eval.scene_mesh.hole_offsets,
+            components: &eval.scene_mesh.components,
+            topo_node_ids: &eval.scene_mesh.topo_node_ids,
+            pmi_annotations: &eval.scene_mesh.pmi_annotations,
+            datum_overlay: eval.scene_mesh.datum_overlay.as_ref(),
+        };
+        let envelope = serde_json::to_vec(&metadata)
+            .map_err(|e| e.to_string())
+            .and_then(|meta_json| encode_cms2_envelope(&meta_json, &cms2_bytes));
+        artifacts.cms2_path = export_binary_artifact(
+            &mut eval,
+            &mut exports,
+            "cms2",
+            path,
+            "CMS2 binary envelope",
+            envelope,
+        );
+    }
+    let step_policy = if args.require_authoritative_step {
+        StepExportPolicy::RequireAuthoritative
+    } else {
+        StepExportPolicy::AllowNonAuthoritativePreview
+    };
     if eval_ok {
         if let Some(path) = args.out_step {
-            // Opt-in pause so a headless test can abort this process before STEP
-            // export returns. Unset in production, so normal exports are not delayed.
-            hold_real_step_export_for_test(&path, kernel.backend_name());
-            let content = kernel.export_step(&eval.solid);
             artifacts.step_path =
-                export_text_artifact(&mut eval, &mut exports, "step", &path, "STEP", content);
+                export_step_artifact(&mut eval, &mut exports, &path, kernel, step_policy);
         }
         if let Some(path) = args.out_3mf {
             artifacts.threemf_path = export_3mf_artifact(&mut eval, &mut exports, &path);
         }
         if let Some(dir) = args.out_views {
             let dir_str = dir.to_string_lossy().into_owned();
-            match try_render_views_svg(&eval.solid, &eval.check_report) {
+            match try_render_views_svg_with_kernel(kernel, &eval.solid, &eval.check_report) {
                 Ok(views) => {
                     let mut ok = true;
                     let mut total_bytes = 0_u64;
@@ -667,33 +914,15 @@ fn run_build(args: BuildArgs, kernel: &dyn GeometryKernel) -> ExitCode {
                     }
                     if ok {
                         artifacts.views_dir = Some(dir_str.clone());
-                        exports.push(ExportArtifactJson {
-                            kind: "views",
-                            path: dir_str,
-                            status: "ok",
-                            bytes: Some(total_bytes),
-                            error: None,
-                        });
+                        exports.push(ExportArtifactJson::ok("views", dir_str, Some(total_bytes)));
                     } else {
-                        exports.push(ExportArtifactJson {
-                            kind: "views",
-                            path: dir_str,
-                            status: "error",
-                            bytes: None,
-                            error: first_error,
-                        });
+                        exports.push(ExportArtifactJson::err("views", dir_str, first_error));
                     }
                 }
                 Err(e) => {
                     let message = format!("SVG view export: {e}");
                     export_error(&mut eval, message.clone());
-                    exports.push(ExportArtifactJson {
-                        kind: "views",
-                        path: dir_str,
-                        status: "error",
-                        bytes: None,
-                        error: Some(message),
-                    });
+                    exports.push(ExportArtifactJson::err("views", dir_str, Some(message)));
                 }
             }
         }
@@ -703,7 +932,7 @@ fn run_build(args: BuildArgs, kernel: &dyn GeometryKernel) -> ExitCode {
                 export_text_artifact(&mut eval, &mut exports, "dxf", &path, "DXF", content);
         }
         if let Some(path) = args.out_dxf_view {
-            let content = render_dxf_view(&eval.solid, &eval.check_report);
+            let content = render_dxf_view_with_kernel(kernel, &eval.solid, &eval.check_report);
             artifacts.dxf_view_path = export_text_artifact(
                 &mut eval,
                 &mut exports,
@@ -718,7 +947,8 @@ fn run_build(args: BuildArgs, kernel: &dyn GeometryKernel) -> ExitCode {
             let ann = &parsed.file.annotations;
             let attribute = |path, name| annotation_string(ann, path, name);
             let pmi = drawing_parameter_pmi(&parsed.file.items, &eval);
-            let content = try_render_drawing_svg(
+            let content = try_render_drawing_svg_with_kernel(
+                kernel,
                 &eval.solid,
                 &eval.check_report,
                 DrawingOptions {
@@ -752,21 +982,17 @@ fn run_build(args: BuildArgs, kernel: &dyn GeometryKernel) -> ExitCode {
             ) {
                 Ok(paths) => {
                     let render_bytes = path_byte_size(Path::new(&paths.output));
-                    exports.push(ExportArtifactJson {
-                        kind: "render",
-                        path: paths.output.clone(),
-                        status: "ok",
-                        bytes: render_bytes,
-                        error: None,
-                    });
+                    exports.push(ExportArtifactJson::ok(
+                        "render",
+                        paths.output.clone(),
+                        render_bytes,
+                    ));
                     if let Some(semantic) = &paths.semantic {
-                        exports.push(ExportArtifactJson {
-                            kind: "semantic",
-                            path: semantic.clone(),
-                            status: "ok",
-                            bytes: path_byte_size(Path::new(semantic)),
-                            error: None,
-                        });
+                        exports.push(ExportArtifactJson::ok(
+                            "semantic",
+                            semantic.clone(),
+                            path_byte_size(Path::new(semantic)),
+                        ));
                     }
                     artifacts.render_path = Some(paths.output);
                     artifacts.semantic_path = paths.semantic;
@@ -774,13 +1000,11 @@ fn run_build(args: BuildArgs, kernel: &dyn GeometryKernel) -> ExitCode {
                 Err(error) => {
                     let message = format!("render export: {error}");
                     export_error(&mut eval, message.clone());
-                    exports.push(ExportArtifactJson {
-                        kind: "render",
-                        path: path.to_string_lossy().into_owned(),
-                        status: "error",
-                        bytes: None,
-                        error: Some(message),
-                    });
+                    exports.push(ExportArtifactJson::err(
+                        "render",
+                        path.to_string_lossy().into_owned(),
+                        Some(message),
+                    ));
                 }
             }
         }
@@ -810,7 +1034,23 @@ fn select_component(eval: &mut EvaluationOutput, kernel: &dyn GeometryKernel, id
     } else if let Some(solid) = eval.component_solids.remove(id) {
         eval.part_name = solid.part_name.clone();
         eval.check_report = kernel.check_solid(&solid);
-        eval.scene_mesh = build_scene_mesh(&solid, Vec::new());
+        let local = eval
+            .solid
+            .components
+            .iter()
+            .find(|part| part.component_id == id)
+            .map(component_world_to_local);
+        let annotations = std::mem::take(&mut eval.scene_mesh.pmi_annotations)
+            .into_iter()
+            .filter(|ann| ann.anchor.component_id.as_deref() == Some(id))
+            .map(|mut ann| {
+                if let Some(transform) = local {
+                    transform_pmi_anchor(&mut ann.anchor, transform);
+                }
+                ann
+            })
+            .collect();
+        eval.scene_mesh = build_scene_mesh_with_pmi(&solid, Vec::new(), annotations);
         eval.solid = solid;
         eval.is_assembly = false;
         if !eval.check_report.watertight {
@@ -890,12 +1130,134 @@ fn hold_real_step_export_for_test(step_path: &Path, kernel_backend: &str) {
     }
 }
 
-fn write_text_file(path: &Path, content: &str) -> std::io::Result<u64> {
+#[derive(Serialize)]
+struct Cms2CliMetadata<'a, E, H, C, T, D> {
+    diagnostics: CliJsonOutput,
+    elapsed_ms: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    trace_id: Option<String>,
+    format_version: &'static str,
+    edit_handles: &'a E,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    hole_offsets: &'a Vec<H>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    components: &'a Vec<C>,
+    topo_node_ids: &'a T,
+    #[serde(default, skip_serializing_if = "<[cad_ir::PmiAnnotation3D]>::is_empty")]
+    pmi_annotations: &'a [cad_ir::PmiAnnotation3D],
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    datum_overlay: Option<&'a D>,
+}
+
+fn write_binary_file(path: &Path, bytes: &[u8]) -> std::io::Result<u64> {
     if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
         fs::create_dir_all(parent)?;
     }
-    fs::write(path, content)?;
-    Ok(content.len() as u64)
+    fs::write(path, bytes)?;
+    Ok(bytes.len() as u64)
+}
+
+fn write_text_file(path: &Path, content: &str) -> std::io::Result<u64> {
+    write_binary_file(path, content.as_bytes())
+}
+
+fn export_step_artifact(
+    eval: &mut EvaluationOutput,
+    exports: &mut Vec<ExportArtifactJson>,
+    path: &Path,
+    kernel: &dyn GeometryKernel,
+    step_policy: StepExportPolicy,
+) -> Option<String> {
+    let path_str = path.to_string_lossy().into_owned();
+    if let Err(msg) = cad_kernel_occt::check_step_export_policy(kernel, &eval.solid, step_policy) {
+        export_error(eval, msg.clone());
+        exports.push(ExportArtifactJson {
+            kind: "step",
+            path: path_str,
+            status: "error",
+            bytes: None,
+            error: Some(msg),
+            authoritative: Some(false),
+            message: None,
+        });
+        return None;
+    }
+    // Opt-in pause so a headless test can abort this process before STEP
+    // export returns. Unset in production, so normal exports are not delayed.
+    hold_real_step_export_for_test(path, kernel.backend_name());
+    let outcome = match cad_kernel_occt::export_step_with_policy(
+        kernel,
+        &eval.solid,
+        &eval.part_name,
+        true,
+        step_policy,
+    ) {
+        Ok(outcome) => outcome,
+        Err(msg) => {
+            export_error(eval, msg.clone());
+            exports.push(ExportArtifactJson {
+                kind: "step",
+                path: path_str,
+                status: "error",
+                bytes: None,
+                error: Some(msg),
+                authoritative: Some(false),
+                message: None,
+            });
+            return None;
+        }
+    };
+    match write_text_file(path, &outcome.step_text) {
+        Ok(bytes) => {
+            exports.push(ExportArtifactJson {
+                kind: "step",
+                path: path_str.clone(),
+                status: "ok",
+                bytes: Some(bytes),
+                error: None,
+                authoritative: Some(outcome.authoritative),
+                message: Some(outcome.message),
+            });
+            Some(path_str)
+        }
+        Err(e) => {
+            let message = format!("failed to export STEP to `{}`: {e}", path.display());
+            export_error(eval, message.clone());
+            exports.push(ExportArtifactJson {
+                kind: "step",
+                path: path_str,
+                status: "error",
+                bytes: None,
+                error: Some(message),
+                authoritative: Some(outcome.authoritative),
+                message: None,
+            });
+            None
+        }
+    }
+}
+
+fn record_binary_export(
+    eval: &mut EvaluationOutput,
+    exports: &mut Vec<ExportArtifactJson>,
+    kind: &'static str,
+    path: &Path,
+    format: &str,
+    result: Result<u64, String>,
+) -> Option<String> {
+    let path_str = path.to_string_lossy().into_owned();
+    match result {
+        Ok(bytes) => {
+            exports.push(ExportArtifactJson::ok(kind, path_str.clone(), Some(bytes)));
+            Some(path_str)
+        }
+        Err(e) => {
+            let message = format!("failed to export {format} to `{}`: {e}", path.display());
+            export_error(eval, message.clone());
+            exports.push(ExportArtifactJson::err(kind, path_str, Some(message)));
+            None
+        }
+    }
 }
 
 fn export_text_artifact(
@@ -906,31 +1268,21 @@ fn export_text_artifact(
     format: &str,
     data: Result<String, String>,
 ) -> Option<String> {
-    let path_str = path.to_string_lossy().into_owned();
-    match data.and_then(|content| write_text_file(path, &content).map_err(|e| e.to_string())) {
-        Ok(bytes) => {
-            exports.push(ExportArtifactJson {
-                kind,
-                path: path_str.clone(),
-                status: "ok",
-                bytes: Some(bytes),
-                error: None,
-            });
-            Some(path_str)
-        }
-        Err(e) => {
-            let message = format!("failed to export {format} to `{}`: {e}", path.display());
-            export_error(eval, message.clone());
-            exports.push(ExportArtifactJson {
-                kind,
-                path: path_str,
-                status: "error",
-                bytes: None,
-                error: Some(message),
-            });
-            None
-        }
-    }
+    let written = data.and_then(|content| write_text_file(path, &content).map_err(|e| e.to_string()));
+    record_binary_export(eval, exports, kind, path, format, written)
+}
+
+fn export_binary_artifact(
+    eval: &mut EvaluationOutput,
+    exports: &mut Vec<ExportArtifactJson>,
+    kind: &'static str,
+    path: &Path,
+    format: &str,
+    data: Result<Vec<u8>, String>,
+) -> Option<String> {
+    let written =
+        data.and_then(|bytes| write_binary_file(path, &bytes).map_err(|e| e.to_string()));
+    record_binary_export(eval, exports, kind, path, format, written)
 }
 
 fn path_byte_size(path: &Path) -> Option<u64> {
@@ -983,25 +1335,13 @@ fn export_3mf_artifact(
     })();
     match result {
         Ok(bytes) => {
-            exports.push(ExportArtifactJson {
-                kind: "3mf",
-                path: path_str.clone(),
-                status: "ok",
-                bytes: Some(bytes),
-                error: None,
-            });
+            exports.push(ExportArtifactJson::ok("3mf", path_str.clone(), Some(bytes)));
             Some(path_str)
         }
         Err(e) => {
             let message = format!("failed to export 3MF to `{}`: {e}", path.display());
             export_error(eval, message.clone());
-            exports.push(ExportArtifactJson {
-                kind: "3mf",
-                path: path_str,
-                status: "error",
-                bytes: None,
-                error: Some(message),
-            });
+            exports.push(ExportArtifactJson::err("3mf", path_str, Some(message)));
             None
         }
     }
@@ -1216,6 +1556,23 @@ fn cylinder_diameter_parameter(expr: &Expr, target: Span) -> Option<&str> {
             .iter()
             .find_map(|element| cylinder_diameter_parameter(element, target)),
         _ => None,
+    }
+}
+
+fn run_lsp_stdio() -> ExitCode {
+    let stdin = std::io::stdin();
+    let stdout = std::io::stdout();
+    match cad_lsp::serve_stdio(LspServerState::new(), stdin.lock(), stdout.lock()) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            tracing::error!(
+                code = cad_observe::codes::R011_IPC_FAILED,
+                error_type = "LspStdioFailed",
+                "{error}"
+            );
+            eprintln!("error: LSP stdio: {error}");
+            ExitCode::from(2)
+        }
     }
 }
 

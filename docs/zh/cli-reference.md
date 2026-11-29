@@ -2,28 +2,56 @@
 
 [English](../en/cli-reference.md) | **简体中文** | [文档索引](../README.md)
 
-`cad-cli`（`crates/cad-cli`）是 AI-Native CAD 的统一无头命令行工具、文档运行时代理与 MCP 网关入口，全部核心子命令均支持 `--json` 机器可读契约。
+`cad-cli` 是 AI-Native CAD 的统一命令行入口，覆盖模型检查与导出、`.aicad` 工程管理、外部模型修复、AI 网关（MCP）与五级验证。所有核心命令均支持 `--json` 输出结构化结果。
 
 ---
 
-## 1. 14 个顶层子命令总览
+## 1. 全部 19 个顶层子命令（按用途分组）
 
-| 子命令 | 核心职责 | 典型用法 |
+> 除下表 19 个面向用户的子命令外，`cad-cli` 还包含 `serve` 与 `geom-worker` 两个内部宿主命令。
+
+### 模型检查与导出
+| 子命令 | 用来做什么 | 常用写法 |
 | :--- | :--- | :--- |
-| `check` | 编译 `.kcl` 并校验语法、物理量纲、草图约束、水密性与可选干涉资产 | `cad-cli check model.kcl --json` |
-| `build` | 编译 `.kcl` 并按需导出 STEP、3MF、SceneMesh、DXF、SVG 工程图与离屏 PNG | `cad-cli build model.kcl --out-step out/part.step --json` |
-| `lsp` | 无需几何求值，查询指定行列的补全候选、量纲悬停与符号大纲 | `cad-cli lsp model.kcl --line 12 --col 10 --json` |
-| `inspect` | 检查外部 3D 资产（STEP / IGES / BREP / 3MF / STL / OBJ / glTF）并输出接口摘要 | `cad-cli inspect asset.step --json` |
-| `compare` | 对比编译实体与参考 STEP 文件的精确体积差 | `cad-cli compare model.kcl ref.step --json` |
-| `decompile` | 对棱柱形 B-Rep 执行特征识别并反编译为参数化 `CanonicalGraph`（实验性） | `cad-cli decompile part.step --json` |
-| `project` | `.aicad` 工程容器全生命周期管理（见第 3 节） | `cad-cli project inspect part.aicad --json` |
-| `daemon` | 在 `stdin`/`stdout` 上运行持久化 JSON-RPC 编译与会话服务 | `cad-cli daemon` |
-| `mcp` | 启动外部 Agent MCP 网关（stdio / 本地 Streamable HTTP）或导出 OpenAI 工具 Schema | `cad-cli mcp --workspace . --project part.aicad` |
-| `session` | 查询当前文档运行时会话上下文（`revision`、`mode`、活动分支、选中态） | `cad-cli session status --project part.aicad --json` |
-| `api` | 向文档运行时提交原子批量 `SemanticCommand` JSON | `cad-cli api apply --project part.aicad --commands cmds.json --json` |
-| `query` | 读取文档摘要、查询拓扑面/边、精确测量或追溯节点/参数血缘（`explain`） | `cad-cli query summary --project part.aicad --json` |
-| `verify` | 执行 L0–L4 五层三值验证（`fast` / `release`）并输出结构化报告 | `cad-cli verify --project part.aicad --json` |
-| `doctor-agent` | 自检 CLI 可执行文件、OCCT 权威状态、MCP Token 预算、工作区权限与 Live-Attach 状态 | `cad-cli doctor-agent --json` |
+| `check` | 编译 `.kcl` 并检查语法、物理单位、草图约束与封闭性 | `cad-cli check model.kcl --json` |
+| `build` | 编译 `.kcl` 并导出 STEP、3MF、网格、DXF、SVG 工程图与渲染图 | `cad-cli build model.kcl --out-step out/part.step --json` |
+| `lsp` | 不算几何，查询指定行列的代码补全/单位提示，或以 `--stdio` 启动完整 LSP 服务 | `cad-cli lsp model.kcl --line 12 --col 10 --json` / `cad-cli lsp --stdio` |
+| `drawing` | 生成 GB/T 工程图草稿，或导出图纸与带 PMI 的 STEP（详见第 4 节） | `cad-cli drawing auto-draft model.kcl --out drawing.json` |
+
+### `.aicad` 工程管理
+| 子命令 | 用来做什么 | 常用写法 |
+| :--- | :--- | :--- |
+| `project` | 管理 `.aicad` 工程的创建、查看、打包、分支与导出（详见第 3 节） | `cad-cli project inspect part.aicad --json` |
+
+### 外部模型检查、修复与拆分
+| 子命令 | 用来做什么 | 常用写法 |
+| :--- | :--- | :--- |
+| `inspect` | 检查外部 3D 模型（STEP / IGES / BREP / 3MF / STL / OBJ / glTF）并生成接口摘要 | `cad-cli inspect asset.step --json` |
+| `repair` | 修复开放壳体、共享面与缺失面，重建水密实体并可按体过滤或拆分保存 | `cad-cli repair model.step --out-step repaired.step --json` |
+| `split` | 把多体或装配体拆成世界坐标下的独立 AP242 `.stp` 零件，并可打包为 `.aicad` | `cad-cli split asm.step --out-dir out/parts --json` |
+| `compare` | 对比编译实体与参考 STEP 模型的精确体积差异 | `cad-cli compare model.kcl ref.step --json` |
+| `decompile` | 识别棱柱形 STEP 的特征并反编译为参数化工程图（实验性；仅 `pass` 返回 `0`，`fail` 与 `unknown` 均返回 `1`） | `cad-cli decompile part.step --json` |
+
+`cad-cli inspect asset.step --detailed --json` 报告逐体拓扑。支持精确 B-Rep 检查的 CLI 版本还会为原生 OCCT 几何输出 `issues` 和 `brep_diagnostics`。
+
+加上 `--check-interference` 可检查实体重叠，并可配合 `--min-clearance <MM>` 检查间隙是否低于指定值。最小间隙默认是 `0`，必须为有限的非负数。检查完成后，JSON 摘要会包含 `interferences`。无问题时为 `[]`，有问题时按实体对列出 `overlap` 或 `clearance_violation`。发现干涉时，`status` 为 `error`，退出码为 `1`，文本模式报告 `E411_ASSEMBLY_INTERFERENCE`。原生 OCCT 后端不可用时，检查报错 `E412_EXACT_INTERFERENCE_UNAVAILABLE`。
+
+### AI 接入、会话控制与质检
+| 子命令 | 用来做什么 | 常用写法 |
+| :--- | :--- | :--- |
+| `session` | 查看当前文档会话的版本号（`revision`）、模式、活动分支与选中面/边（传 `--project` 若与桌面联动工程不同则自动以无头隔离运行，可加 `--headless` 强制无头） | `cad-cli session status --project part.aicad --json` |
+| `api` | 向文档会话批量提交结构化建模指令（`SemanticCommand` JSON） | `cad-cli api apply --project part.aicad --commands @cmds.json --json` |
+| `query` | 读取工程摘要（`summary`）或追溯参数/特征血缘（`explain --target <ID>`）；面/边查询与测量由 MCP `cad_query_geometry` 提供 | `cad-cli query --project part.aicad summary --json` |
+| `verify` | 运行 L0–L4 五级三值检查（`fast` 或 `release`；默认 `PASS`/`UNKNOWN` 返回 `0`、`FAIL` 返回 `1`，加 `--require-pass` 时仅 `PASS` 返回 `0`） | `cad-cli verify --project part.aicad --require-pass --json` |
+| `mcp` | 启动外部 AI 助手网关（stdio / 本机 HTTP）或导出 OpenAI 工具 Schema（显式 `--project` 不匹配桌面活动工程时不会劫持桌面会话；`--headless` 强制无头） | `cad-cli mcp --workspace . --project part.aicad` |
+| `daemon` | 在 `stdin`/`stdout` 运行常驻 JSON-RPC 服务，供 Python SDK 与内置 Agent 复用 | `cad-cli daemon` |
+| `doctor-agent` | 自检 CLI、OCCT 状态、MCP Token 开销、目录权限与桌面联动状态 | `cad-cli doctor-agent --json` |
+
+### 故障诊断与隐私可控遥测
+| 子命令 | 用来做什么 | 常用写法 |
+| :--- | :--- | :--- |
+| `doctor` | 检测 OS/GPU/OCCT 运行时、日志与隐私闸门状态，或导出物理隔离的故障诊断 ZIP 包（详见第 5 节） | `cad-cli doctor --bundle out/diag.zip --json` |
+| `telemetry` | 管理运行模式（`online` / `intranet-relay` / `airgapped`）、Opt-in 开关、`install_id` 重置、待发样本预览、Spool 上报与纯明文使用摘要导出（详见第 5 节） | `cad-cli telemetry --export-summary out/usage.zip --json` |
 
 ---
 
@@ -34,6 +62,7 @@ cad-cli build examples/mvp-tier3-advanced/13_bearing_housing_assembly.kcl \
   --out-step tmp_out/asm.step \
   --out-3mf tmp_out/asm.3mf \
   --out-mesh tmp_out/asm.mesh.json \
+  --out-cms2 tmp_out/asm.cm2e \
   --out-dxf tmp_out/asm.dxf \
   --out-dxf-view tmp_out/asm_view.dxf \
   --out-drawing tmp_out/asm.drawing.svg \
@@ -41,34 +70,145 @@ cad-cli build examples/mvp-tier3-advanced/13_bearing_housing_assembly.kcl \
   --json
 ```
 
-- `--workspace-root <DIR>`：显式绑定导入资产的沙箱根目录（适用于脚本与资产位于不同目录时）。
-- `--component <ID>`：从装配体中按局部坐标单独导出指定子件。
-- `--out-render <PATH>`（需编译启用 `--features wgpu-renderer`）：配合 `--render-views iso,front,top,right`、`--render-size 1024x768` 与 `--emit-semantic-mask` 输出离屏多视角着色 PNG 与像素面 ID 语义掩码。
+- `--workspace-root <DIR>`：指定导入资产的根目录（当脚本与外部模型不在同一目录时使用）。
+- `--component <ID>`：从装配体中按局部坐标单独导出指定子零件。
+- `--require-authoritative-step` 要求 `--out-step` 使用精确 OCCT 几何。例如，`cad-cli build assembly.kcl --out-step assembly.step --require-authoritative-step` 会通过 XCAF 将原生 OCCT 装配体导出为 STEP AP242，保留组件层级、位置和朝向。使用 `--allow-non-authoritative-preview` 可明确允许导出解析内核生成的预览 STEP。
+- `--out-cms2 <PATH>`：输出紧凑二进制 `CM2E`/`CMS2` 网格包（含去重顶点缓冲与拓扑元数据，供工作台视口快速加载）。
+- `--pmi <FILE>`：读取 `PmiDocument` JSON，将文件中的标注与模型自身的标注一起写入 `--out-mesh` 和 `--out-cms2`。要把 PMI 导出到 STEP，请用 `drawing render --out-step-pmi`。
+- `--out-render <PATH>`（默认已开启离线渲染与 GPU 计算）：配合 `--render-views iso,front,top,right`、`--render-size 1024x768` 与 `--emit-semantic-mask`，生成多视角 PNG 与面 ID 语义掩码图。
+
+> **关于常驻服务 `cad-cli daemon`**：除了无状态的编译和查询接口（`ping`、`check_kcl`、`eval_project`、`dfm_check`、`cadpack_tree`、`cadpack_digest`），它还提供有状态会话接口（`session_status`、`api_apply`、`query_summary`、`query_slice`、`query_explain`、`verify_project`、`branch_op`、`batch_verify_branches`），供 `services/cad-agent` 和 Python SDK 进程池复用（设置 `AICAD_NO_DAEMON=1` 或 `CAD_AGENT_DISABLE_DAEMON=1` 可改为每次单独调用 CLI）。
 
 ---
 
-## 3. `project` 子命令速查
+## 3. `cad-cli project` 工程子命令速查
 
-| `cad-cli project ...` | 说明 |
+### 创建、查看与打包转换
+| 命令 | 说明 |
 | :--- | :--- |
-| `init <DIR> --name <NAME> [--format directory\|sqlite]` | 创建新的 `.aicad` 起步工程 |
-| `inspect <PATH> [--metadata-only] [--json]` | 检查 SQLite / 目录 / 分片目录 `.aicad` 元数据与节点概览 |
-| `emit-kcl <PATH> [--out <FILE>]` | 从 `CanonicalGraph` 1:1 投影输出 `.kcl 2.0` |
-| `pack <SRC_DIR> --out <FILE>` / `unpack <FILE> --out <DIR> [--sharded]` | 目录态与 SQLite 单文件态无损互转 |
-| `apply-patch <PATH> --patch <FILE> [--branch <NAME>]` | 以 ACID 事务方式应用结构化 `GraphPatch` |
-| `branch` / `checkout` | 管理 SQLite 容器内的轻量分支与回滚 |
-| `slice-context` | 围绕焦点节点/拓扑引用提取局部闭合上下文切片 |
-| `pack-and-go` / `vacuum` | 内联外部引用自包含打包 / 清理孤儿 Blob 与紧缩页面 |
-| `import-step-xcaf` / `export-step-xcaf` | 多组件 XCAF STEP 导入导出（需 `--features occt-ffi`） |
-| `stdlib` | 查询内置公制紧固件、轴承、ISO 286 公差与材料标准库 |
-| `dfm-check` / `render-drawing` / `slice` | 执行 DFM 检查、渲染关联 2D 工程图与增材直接切片 |
-| `export-cadpack` / `cadpack-tree` / `cadpack-digest` | 生成与查询 `.cadpack` 大装配流式缓存包 |
+| `init <DIR> --name <NAME> [--format directory\|sharded-dir\|sqlite]` | 新建 `.aicad` 起步工程（默认为目录形态） |
+| `inspect <PATH> [--metadata-only] [--json]` | 查看 SQLite / 目录 / 分片目录工程的元数据与节点数量 |
+| `open-document <PATH>` | 打开工作区内的 `.aicad` 文档并返回编译结果与状态摘要 |
+| `save-document <PATH> --name <NAME> [--kcl <FILE>] [--graph <FILE>] [--document-kind part\|assembly]` | 把 `.kcl` 源码或特征图 JSON 保存为 `.aicad` 并记录文档类型（保留原有撤销日志与分支） |
+| `emit-kcl <PATH> [--out <FILE>]` | 从特征图导出 1:1 对应的 `.kcl 2.0` 文本脚本 |
+| `pack <SRC_DIR> --out <FILE>` / `unpack <FILE> --out <DIR> [--sharded]` | 在目录形态与 SQLite 单文件之间转换**活动分支快照**（`unpack` 忽略非活动分支、`oplog` 与 `redo` 并提示告警；完整多分支与历史请保留 SQLite） |
+| `pack-and-go` / `vacuum` | 把外部引用内联打包进单个工程（需 `--workspace-root`） / 清理废弃附件并压缩文件 |
+
+### 分支、补丁与上下文切片
+| 命令 | 说明 |
+| :--- | :--- |
+| `apply-patch <PATH> --patch <FILE> [--branch <NAME>]` | 以事务方式把 `GraphPatch` 补丁写入工程 |
+| `branch <PATH> <list\|create\|checkout\|rollback>` | 管理 SQLite 工程内的轻量分支与回滚（`project checkout` 为兼容别名） |
+| `slice-context <PATH> --focus <NODE_ID>...` | 提取焦点特征周围的最小闭合上下文片段 |
+
+### 导出、转换与工程检查
+| 命令 | 说明 |
+| :--- | :--- |
+| `export-3mf <PATH> --out <FILE> [--resolution <N>] [--deflection <MM>] [--allow-non-manifold-preview]` | 直接从 `.aicad` 工程导出 `3MF` 三角网格 |
+| `import-step-xcaf` / `export-step-xcaf` | 带多组件与颜色属性的高级 STEP 交换（需 `--features occt-ffi`；导入支持 `--mount-geometry` / `--replace-outputs`） |
+| `decompile <INPUT> [--out-project <PATH>] [--out-kcl <PATH>] [--hybrid]` | 从 B-Rep/STL 模型反编译生成可编辑参数特征树（`--hybrid` 允许对自由曲面保留混合 `ImportAsset` 回退及 blob；`status == "pass"` 时返回 `0`，`fail`/`unknown` 返回 `1` 且保留已写出产物，I/O 错误返回 `2`） |
+| `import-profile <PATH> --input <FILE.dxf\|FILE.svg> [--extrude-mm <MM>]` | 导入 2D DXF / SVG 截面轮廓并自动识别内外环（可选直接拉伸成实体） |
+| `unfold <PATH> [--mode auto\|history\|brep] [--k-factor <K>] [--out-dxf <FILE>] [--out-json <FILE>]` | 对钣金工程（`.aicad` / `.kcl` 历史或 `.step` / `.brep` 模型）按中性层 K 因子展开并导出分层 DXF（`CUT_OUTER` / `CUT_HOLES` / `BEND_UP` / `BEND_DOWN` / `BEND_NOTE`） |
+| `stdlib` | 查询内置 7 类标准件与材料库（`cbore` / `csink` / `tap` / `bearing` / `material` / `profile` / `iso286`）；机电标准件（`electromech`）位于 `cad-stdlib` 与 Python 工具包目录中 |
+| `dfm-check` / `slice` | 运行可制造性检查或生成增材层片轮廓（支持 `--beam-offset-mm`、`--hatch-spacing-mm`、`--hatch-angle-deg`、`--verify-contours`） |
+| `render-drawing <PATH> --sheet <ID> --out-svg <FILE> [--out-dxf <FILE>] [--out-pdf <FILE>]` | 按 ID 导出已保存的图纸。必须指定 SVG 输出，DXF 和 PDF 可选。 |
+| `export-cadpack` / `cadpack-tree` / `cadpack-digest` | 生成并查询 `.cadpack` 大装配流式渲染包 |
 
 ---
 
-## 4. 关键环境变量与退出码
+## 4. GB/T 工程图与 3D PMI
 
-- **`CAD_CLI_BIN`**：指定自定义 `cad-cli` 路径（供 Web `dev-server.mjs`、Python SDK 与 `cad-agent` 优先选用，例如指向 OCCT 原生构建 `target/occt-ffi/debug/cad-cli(.exe)`）。
-- **`OCCT_BRIDGE_LIB_DIR`**：编译及运行 `--features occt-ffi` 时指向 `occt_bridge` 动态库目录；推荐使用 `./scripts/run-cad-cli-occt.ps1` / `.sh` 自动装配运行时路径。
+用 `drawing auto-draft` 生成可编辑的 GB/T 工程图定义，检查视图和标注后，再用 `drawing render` 导出。`MODEL` 可以是 `.kcl` 源文件或 `.aicad` 工程。
+
+```text
+cad-cli drawing auto-draft MODEL --out FILE [--paper A4|A3|A2|A1|A0]
+    [--scale FLOAT] [--title STR] [--drawing-number STR] [--material STR]
+    [--pmi FILE] [--json]
+cad-cli drawing render MODEL [--drawing FILE] [--pmi FILE] [--workspace-root DIR]
+    [--out-svg FILE] [--out-dxf FILE] [--out-pdf FILE] [--out-step-pmi FILE]
+    [--out-aicad FILE] [--json]
+```
+
+- `auto-draft --out` 写出工程图 JSON，按第一角投影布局放置主视图、俯视图和右视图，并加入等轴测图、外形尺寸和已有的 PMI 说明。默认图幅为 `A3`。不指定 `--scale` 时，选用能放入图幅的最大标准比例；例如 `--scale 1` 指定 1:1。`--title`、`--drawing-number`、`--material` 设置标题栏字段。
+- `render --drawing` 接受 `GbtDrawingDocument` JSON 文件，也兼容旧版 `DrawingSheetExt` 或 `DrawingSheet` JSON 文件。省略该选项时，使用工程中唯一的 GB/T 图纸；没有 GB/T 图纸时，可使用唯一的旧版图纸。如果有多张 GB/T 图纸，请指定图纸 JSON，或用 `project render-drawing --sheet <ID>` 按 ID 选择。只导出 STEP 时不需要图纸。
+- `--pmi` 接收 `PmiDocument` JSON 对象，必填 `part_name`，`annotations` 默认为空列表；`schema_version`、`material` 和 `general_tolerance` 可选。文件中的标注覆盖模型内 ID 相同的标注。不指定文件时，使用模型自身的标注和工程已有的 `pmi:document`（如果有）。
+- `render` 至少需要指定一种输出。`--out-svg`、`--out-dxf`、`--out-pdf` 写出矢量工程图；`--out-step-pmi` 写出带 PMI 的 STEP AP242，需要原生 OCCT（`occt-ffi`）。导出和往返交换的限制见[导入导出与五级验证](import-export-and-verification.md#4-导出格式与保留边界)。
+- `--out-aicad` 将工程图和 PMI 随模型保存。以 `.aicad` 结尾的路径默认写为 SQLite 文件，已有目录除外；无扩展名的路径写为目录工程。`--workspace-root` 指定外部资产的解析根目录；`--json` 返回结构化命令报告。
+
+```sh
+cad-cli drawing auto-draft bracket.kcl --out bracket.drawing.json --paper A3 --title "支架"
+cad-cli drawing render bracket.kcl --drawing bracket.drawing.json \
+  --out-svg bracket.svg --out-dxf bracket.dxf --out-pdf bracket.pdf --out-aicad bracket.aicad
+```
+
+---
+
+## 5. 故障诊断与隐私可控遥测（`doctor` 与 `telemetry`）
+
+AI-Native CAD 将**故障诊断包**与**匿名使用习惯遥测**严格拆分为两条物理隔离通道。
+
+### `cad-cli doctor`（硬件/OCCT 体检与故障诊断包）
+
+```text
+cad-cli doctor [--bundle [<OUT_ZIP>]] [--out <PATH>] [--log-dir <DIR>] [--telemetry-dir <DIR>] [--json]
+```
+
+- **不带 `--bundle`**：探测 OS/架构/CPU 核数分桶、OCCT 可用性、GPU 计算与渲染状态、本地日志/崩溃文件计数及当前隐私闸门状态，并返回待打包文件预览（`bundle_written: false`）。
+- **带 `--bundle [<OUT_ZIP>]`**：先刷盘缓冲日志，再生成独立故障诊断 `.zip` 压缩包，内容**仅包含** `hardware_occt_report.json`、脱敏后的 `logs/*.jsonl`（及轮转文件 `.jsonl.<N>`）、脱敏后的 `crashes/crash-*.json` 与 `manifest.json`。
+  - 仅传 `--bundle` 且未指定 `--out` 时，默认写入当前工作目录下的 `cad-diagnostic-bundle-<epoch_ms>.zip`。
+  - 仅传 `--out` 而未传 `--bundle`，或同时传入两个不同路径时，返回退出码 `2`（`E400_INVALID_ARGUMENT`）。
+  - **严格物理隔离**：`doctor --bundle` 绝不读取或混入 `usage-summary*`、`readme_privacy*`、`telemetry*`、`settings*`、`breaker*` 或 `spool*`。
+
+### `cad-cli telemetry`（运行模式、Opt-in 开关与使用摘要导出）
+
+```text
+cad-cli telemetry [OPTIONS] [export-summary <OUT_PATH> | status | flush | reset-install-id | preview | submit-rollup]
+```
+
+- **动作子命令（及等价参数）**：
+  - `status`（`--status`）：查看当前生效隐私闸门、`run_mode`、匿名 `install_id`、`network_allowed`、`updater_allowed`、`spool_allowed`、Spool 文件数/字节数及熔断器状态。
+  - `preview [--rollup-file <PATH>]`（`--preview`）：预览符合 [`schemas/telemetry-envelope.schema.json`](../../schemas/telemetry-envelope.schema.json) 契约的已脱敏 `rollup_envelope` 与 `usage_summary` JSON 载荷。
+  - `export-summary <OUT_PATH>`（`--export-summary [<OUT_PATH>] [--out <PATH>]`）：导出纯明文 `usage-summary.json` 与内网安全审计说明 `README_PRIVACY.txt`。路径以 `.zip` 结尾时写为 ZIP 压缩包，否则写为目录（省略路径与 `--out` 时默认输出至 `<telemetry_dir>/exports/usage-summary`）。绝不含运行日志、崩溃摘要、时间戳、路径或 Prompt。
+  - `flush`（`--flush`）：在隐私闸门和 3 次失败熔断器（`900s` 冷却）允许的前提下，将短期 Spool（`4 MiB` 上限、`48h` TTL）中待发 OTLP/HTTP JSON 载荷发往配置的 Endpoint。
+  - `submit-rollup --rollup-file <PATH>`（`--submit-rollup --rollup-file <PATH>`） / `--submit-sample`：校验并经由 `PrivacyGate` 提交匿名会话汇总载荷。
+  - `reset-install-id`（`--reset-install-id`）：轮换并重置本地匿名 `install_id`。
+- **持久化配置参数**（先保存设置再执行指定动作；单独传入时默认执行 `status`）：
+  - `--set-mode <online|intranet-relay|airgapped>`：持久化显式运行模式。
+  - `--endpoint <URL>` / `--clear-endpoint`：配置或清空显式 OTLP/HTTP 上报地址（校验为无认证凭据的 `http://` 或 `https://`；软件不硬编码任何公网地址）。
+  - `--usage <true|false>`、`--crash-report <true|false>`、`--local-summary <true|false>`：分别控制三个独立 Opt-in 开关（默认全部关闭）。
+  - `--telemetry-dir <DIR>`、`--log-dir <DIR>`、`--json`：覆盖默认存储目录并输出结构化 JSON。
+- **编译期裁剪（`--no-default-features`）**：关闭 `telemetry` Cargo feature 编译时，`status` 仍正常返回退出码 `0`（`"status": "disabled"`、`"compiled": false`）；`flush` 与 `--submit-sample` 返回 `E_FEATURE_DISABLED`（退出码 `1`）；`submit-rollup` 返回 `"compiled": false, "skipped": true` 并继续按 `--local-summary` 更新本地纯明文摘要；`export-summary`、`preview`、`reset-install-id` 与设置修改均保持可用。
+
+```sh
+# 1. 切换为离线隔离模式并核验零网络状态
+cad-cli telemetry --set-mode airgapped --json
+
+# 2. 分别导出互不混杂的故障诊断包与纯明文使用习惯包
+cad-cli doctor --bundle tmp_out/diagnostic-bundle.zip --json
+cad-cli telemetry --export-summary tmp_out/usage-summary.zip --json
+```
+
+---
+
+## 6. 关键环境变量与退出码
+
+- **`CAD_CLI_BIN`**：指定自定义 `cad-cli` 可执行文件路径（供网页服务 `dev-server.mjs`、Python SDK 与 `cad-agent` 优先调用，例如指向 `target/occt-ffi/debug/cad-cli(.exe)`）。未设置时，`dev-server.mjs` 也会自动查找 `CARGO_TARGET_DIR` / `CARGO_BUILD_TARGET_DIR` 与 `target/{release,debug}`。
+- **`CAD_CLI_PROGRESS`**：控制进度显示方式（等价于 `--progress auto|bar|plain|json|off`）。进度与 JSONL 事件只写往 `stderr`，不会混入 `--json` 的 `stdout` 输出。
+- **`OCCT_BRIDGE_LIB_DIR`**：编译或运行 `--features occt-ffi` 时指向 `occt_bridge` 动态库目录；建议直接使用 `./scripts/run-cad-cli-occt.ps1` 或 `.sh` 启动。
 - **`AICAD_MCP_TOKEN`**：`cad-cli mcp --transport http` 模式下的 Bearer 鉴权令牌。
-- **退出码语义**：`0` 表示命令正常完成且所请求校验通过；非零退出码表示编译/几何/门禁错误或参数/路径沙箱拒绝（结构化错误详情总以 `--json` 输出）。在多格式导出场景下，单个格式失败会明确标注状态而不静默伪装成功。
+- **`AICAD_OFFLINE`**：设为 `1` 时在 CLI、桌面端与网页服务中强制进入 `airgapped` 模式（物理零网络、不建 Spool，并抑制桌面端自动更新请求）。
+- **`AICAD_TELEMETRY` / `DO_NOT_TRACK`**：设置 `AICAD_TELEMETRY=0` 或 `DO_NOT_TRACK=1` 触发环境变量熔断，强制关闭使用习惯统计、崩溃上报、本地摘要更新与一切网络上报。
+- **`AICAD_TELEMETRY_ENDPOINT`**：显式配置 OTLP/HTTP 上报地址（`online` 或 `intranet-relay` 网络上报所需，未在环境变量或设置中配置时绝不上报）。
+- **`AICAD_TELEMETRY_DIR` / `AICAD_LOG_DIR`**：覆盖用户级遥测状态目录（`settings.json`、`usage-summary.json`、`breaker-state.json`、`spool/`）与运行日志目录（`<component>-<pid>.jsonl`、`crash-*.json`）。
+- **`AICAD_LOG` / `AICAD_TRACE_ID`**：控制运行日志级别过滤，并在 `cad-cli`、`cad-agent`、`aicad` Python SDK 与 `cad-geomd` 之间透传链路追踪 `trace_id`。
+- **退出码说明**：
+  - `0`：命令成功完成；其中 `cad-cli verify` 默认遵循三值语义，在 `overall_status` 为 `PASS` 或 `UNKNOWN` 时均返回 `0`（若发布门禁要求严格通过，请加 `--require-pass` 或检查 `report.overall_status == "PASS"`），`telemetry flush` / `submit-rollup` 被隐私闸门或熔断器正常拦截跳过以及无 `telemetry` feature 时的 `telemetry status` 也均返回 `0`。
+  - `1`：模型编译、几何求值、封闭性检查或验证 `FAIL`；`verify --require-pass` 遇到 `UNKNOWN`；`decompile` 结果为 `fail` 或 `unknown`（已生成的输出仍保留）；会话/运行时错误；或遥测运行时/网络/特性未启用报错（未编译 `telemetry` 时执行 `flush` 或 `--submit-sample` 返回 `E_FEATURE_DISABLED`）。
+  - `2`：CLI 参数解析错误（`clap`）或无效遥测模式/Endpoint（`E400_INVALID_ARGUMENT`）、文件读写错误（`E001_IO_ERROR` / `E_IO`）、沙箱路径拦截，以及 `build` / `project` / `decompile` 等命令错误（详细结构化报错见 `--json`）。导出多个格式时，单个格式失败会明确报错，已成功导出的其他格式会保留。
+
+---
+
+## 下一步
+
+- 查看如何把命令行和 MCP 接给外部 AI：[AI 生态、MCP 与 Python SDK 指南](agent-and-mcp-guide.md)
+- 查看导入导出边界与五级验证规则：[导入导出与五级验证](import-export-and-verification.md)

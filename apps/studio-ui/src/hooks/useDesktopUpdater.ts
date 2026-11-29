@@ -5,6 +5,7 @@ import type {
   AppUpdateInstallResult,
   AppUpdaterInfo,
   AppUpdaterProgressEvent,
+  TelemetryRunMode,
   WorkbenchBackend,
 } from "../sync/workbenchBackend.ts";
 
@@ -15,6 +16,7 @@ export type DesktopUpdaterStatus =
   | "available"
   | "up_to_date"
   | "unconfigured"
+  | "suppressed"
   | "downloading"
   | "installed"
   | "error";
@@ -22,6 +24,9 @@ export type DesktopUpdaterStatus =
 export interface DesktopUpdaterState {
   readonly supported: boolean;
   readonly configured: boolean;
+  readonly suppressed: boolean;
+  readonly suppressReason: string | null;
+  readonly effectiveRunMode?: TelemetryRunMode;
   readonly status: DesktopUpdaterStatus;
   readonly currentVersion: string;
   readonly endpoint: string;
@@ -40,6 +45,7 @@ export interface DesktopUpdaterController {
   readonly state: DesktopUpdaterState;
   checkForUpdates(): Promise<AppUpdateCheckResult | null>;
   installUpdate(): Promise<AppUpdateInstallResult | null>;
+  refreshInfo?(): Promise<AppUpdaterInfo | null>;
 }
 
 export function createInitialDesktopUpdaterState(supported: boolean): DesktopUpdaterState {
@@ -47,6 +53,8 @@ export function createInitialDesktopUpdaterState(supported: boolean): DesktopUpd
     return {
       supported: false,
       configured: false,
+      suppressed: false,
+      suppressReason: null,
       status: "unsupported",
       currentVersion: "web",
       endpoint: "",
@@ -64,6 +72,8 @@ export function createInitialDesktopUpdaterState(supported: boolean): DesktopUpd
   return {
     supported: true,
     configured: false,
+    suppressed: false,
+    suppressReason: null,
     status: "idle",
     currentVersion: "",
     endpoint: "",
@@ -79,17 +89,30 @@ export function createInitialDesktopUpdaterState(supported: boolean): DesktopUpd
   };
 }
 
+export function isUpdaterSuppressedInfo(info: Pick<AppUpdaterInfo, "suppressed" | "updaterAllowed">): boolean {
+  return Boolean(info.suppressed || info.updaterAllowed === false);
+}
+
 export function applyUpdaterInfo(
   state: DesktopUpdaterState,
   info: AppUpdaterInfo,
 ): DesktopUpdaterState {
+  const suppressed = isUpdaterSuppressedInfo(info);
+  const nextStatus: DesktopUpdaterStatus = suppressed
+    ? "suppressed"
+    : info.configured
+      ? (state.status === "unconfigured" || state.status === "suppressed" ? "idle" : state.status)
+      : "unconfigured";
   return {
     ...state,
     supported: true,
     configured: info.configured,
+    suppressed,
+    suppressReason: info.suppressReason ?? null,
+    effectiveRunMode: info.effectiveRunMode ?? state.effectiveRunMode,
     currentVersion: info.currentVersion,
     endpoint: info.endpoint,
-    status: info.configured ? (state.status === "unconfigured" ? "idle" : state.status) : "unconfigured",
+    status: nextStatus,
     message: info.message,
   };
 }
@@ -98,10 +121,13 @@ export function applyUpdateCheckResult(
   state: DesktopUpdaterState,
   result: AppUpdateCheckResult,
 ): DesktopUpdaterState {
+  const suppressed = result.status === "suppressed" || Boolean(result.suppressed);
   return {
     ...state,
     supported: true,
     configured: result.configured,
+    suppressed,
+    suppressReason: result.suppressReason ?? (suppressed ? state.suppressReason : null),
     currentVersion: result.currentVersion || state.currentVersion,
     status: result.status,
     availableVersion: result.availableVersion ?? null,
@@ -162,12 +188,17 @@ export function applyUpdateInstallResult(
   const status: DesktopUpdaterStatus =
     result.status === "installed"
       ? "installed"
-      : result.status === "unconfigured"
-        ? "unconfigured"
-        : "up_to_date";
+      : result.status === "suppressed"
+        ? "suppressed"
+        : result.status === "unconfigured"
+          ? "unconfigured"
+          : "up_to_date";
+  const suppressed = result.status === "suppressed" || Boolean(result.suppressed);
   return {
     ...state,
     status,
+    suppressed,
+    suppressReason: result.suppressReason ?? (suppressed ? state.suppressReason : null),
     busy: false,
     progressPercent: result.status === "installed" ? 100 : null,
     message: result.message,
@@ -203,6 +234,13 @@ export function formatByteProgress(downloadedBytes: number, totalBytes: number |
   return formatUnit(downloadedBytes);
 }
 
+export function shouldRunStartupUpdaterCheck(
+  info: Pick<AppUpdaterInfo, "configured" | "suppressed" | "updaterAllowed">,
+  alreadyChecked: boolean,
+): boolean {
+  return Boolean(info.configured) && !isUpdaterSuppressedInfo(info) && !alreadyChecked;
+}
+
 export function useDesktopUpdater(
   backend: WorkbenchBackend,
   notify?: (input: PushNotificationInput) => void,
@@ -219,6 +257,17 @@ export function useDesktopUpdater(
   const busyRef = useRef(false);
   const startupCheckedRef = useRef(false);
 
+  const refreshInfo = useCallback(async (): Promise<AppUpdaterInfo | null> => {
+    if (!supported || !backend.getAppUpdaterInfo) return null;
+    try {
+      const info = await backend.getAppUpdaterInfo();
+      setState((prev) => applyUpdaterInfo(prev, info));
+      return info;
+    } catch {
+      return null;
+    }
+  }, [backend, supported]);
+
   useEffect(() => {
     setState(createInitialDesktopUpdaterState(supported));
     startupCheckedRef.current = false;
@@ -229,7 +278,7 @@ export function useDesktopUpdater(
         const info = await backend.getAppUpdaterInfo!();
         if (cancelled) return;
         setState((prev) => applyUpdaterInfo(prev, info));
-        if (!info.configured || startupCheckedRef.current) return;
+        if (!shouldRunStartupUpdaterCheck(info, startupCheckedRef.current)) return;
         startupCheckedRef.current = true;
         const result = await backend.checkAppUpdate!();
         if (cancelled) return;
@@ -238,7 +287,7 @@ export function useDesktopUpdater(
           notify?.({
             level: "info",
             title: `发现新版本 v${result.availableVersion}`,
-            detail: "可前往「文件 › 键鼠与工作台偏好」查看更新说明并一键安装。",
+            detail: "可前往「文件 › 设置 › 软件更新与关于」查看更新说明并一键安装。",
             source: "更新",
           });
         }
@@ -333,5 +382,6 @@ export function useDesktopUpdater(
     state,
     checkForUpdates,
     installUpdate,
+    refreshInfo,
   };
 }

@@ -1,4 +1,4 @@
-"""Parametric Meta-Template Mutation Sampler & Synthetic CAD SFT/GRPO Data Factory (H2-E08).
+"""Parametric Meta-Template Mutation Sampler & Synthetic CAD SFT/GRPO Data Factory.
 
 Generates deterministic, seed-reproducible synthetic CAD design tasks across the 5
 industrial part families aligned with ``CAD-Eval V2``:
@@ -51,7 +51,7 @@ from .grpo_dataset_pipeline import (
     load_grpo_training_jsonl,
 )
 from .llm_semantic_planner import _SYSTEM_PROMPT, semantic_command_contract
-from .semantic_agent import dim_param, length_mm_value
+from .semantic_agent import _design_contract_command, dim_param, length_mm_value
 
 PART_CATEGORIES: tuple[str, ...] = (
     "mounting_plate",
@@ -265,17 +265,7 @@ def _upsert_length(name: str, value_mm: float) -> dict[str, Any]:
 
 def _set_contract_cmd(contract: DesignContract, *, category: str) -> dict[str, Any]:
     del category
-    return {
-        "command": "set_design_contract",
-        "args": {
-            "contract": {
-                "part_name": contract.part_name,
-                "summary": contract.summary,
-                "material": contract.material_name,
-                "manufacturing_method": contract.manufacturing_method,
-            }
-        },
-    }
+    return _design_contract_command(contract)
 
 
 def _standard_through_hole(
@@ -391,7 +381,7 @@ def _sample_mounting_plate(rng: random.Random, *, seed: int, index: int) -> Synt
         keep_in_bbox_mm=BBox3D(min=[0.0, 0.0, 0.0], max=[width, depth, thickness]),
         interfaces=interfaces,
         summary=prompt,
-        dfm_constraints={"min_wall_thickness_mm": min_wall, "accessible_axes": ["+Z"]},
+        dfm_constraints={"min_wall_thickness_mm": min_wall},
         part_archetype="mounting_plate",
         feature_params=dict(params),
     )
@@ -501,7 +491,7 @@ def _sample_bracket(rng: random.Random, *, seed: int, index: int) -> SyntheticTa
             )
         ],
         summary=prompt,
-        dfm_constraints={"min_wall_thickness_mm": min_wall, "accessible_axes": ["+Z", "+Y"]},
+        dfm_constraints={"min_wall_thickness_mm": min_wall},
         part_archetype="bracket",
         feature_params=dict(params),
     )
@@ -633,7 +623,7 @@ def _sample_motor_mount(rng: random.Random, *, seed: int, index: int) -> Synthet
             ),
         ],
         summary=prompt,
-        dfm_constraints={"min_wall_thickness_mm": min_wall, "accessible_axes": ["+Z"]},
+        dfm_constraints={"min_wall_thickness_mm": min_wall},
         part_archetype="motor_mount",
         feature_params=dict(params),
     )
@@ -749,7 +739,7 @@ def _sample_enclosure(rng: random.Random, *, seed: int, index: int) -> Synthetic
             )
         ],
         summary=prompt,
-        dfm_constraints={"min_wall_thickness_mm": min_wall, "accessible_axes": ["+Z"]},
+        dfm_constraints={"min_wall_thickness_mm": min_wall},
         part_archetype="enclosure",
         feature_params=dict(params),
     )
@@ -871,7 +861,7 @@ def _sample_fixture_jig(rng: random.Random, *, seed: int, index: int) -> Synthet
             )
         ],
         summary=prompt,
-        dfm_constraints={"min_wall_thickness_mm": min_wall, "accessible_axes": ["+Z"]},
+        dfm_constraints={"min_wall_thickness_mm": min_wall},
         part_archetype="fixture_jig",
         feature_params=dict(params),
     )

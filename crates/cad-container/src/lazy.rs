@@ -12,8 +12,9 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::{
-    CacheStatus, ContainerError, ContainerManifest, DrawingSheet, EngineeringMetadata,
-    KclProjectionPolicy, KernelFingerprint, LastKnownGoodCache, SqliteContainer, StorageKind,
+    AicadProject, CacheStatus, ContainerError, ContainerManifest, DocumentKind, DrawingSheet,
+    EngineeringMetadata, KclProjectionPolicy, KernelFingerprint, LastKnownGoodCache,
+    SqliteContainer, StorageKind,
     blobs::checked_blob_path,
     cache::evaluate_cache_status,
     detect::detect_storage_kind,
@@ -26,10 +27,8 @@ use crate::{
     manifest::{self, SHARDED_ENTRY_GRAPH_PATH},
     sharded,
     sqlite::{
-        load_branch_graph_from_conn, load_drawings_from_conn, load_engineering_from_conn,
-        load_verification_report_from_conn, load_whole_graph_cache_from_conn,
-        load_whole_graph_cache_metadata_from_conn, read_meta_row, read_raw_blob_by_sha256,
-        stream_blob_by_sha256,
+        load_whole_graph_cache_from_conn, load_whole_graph_cache_metadata_from_conn, read_meta_row,
+        read_raw_blob_by_sha256, stream_blob_by_sha256,
     },
 };
 
@@ -40,6 +39,7 @@ const STREAM_BUF_SIZE: usize = 64 * 1024;
 pub struct ProjectInspectionSummary {
     pub storage_kind: StorageKind,
     pub project_name: String,
+    pub document_kind: DocumentKind,
     pub format_version: u32,
     pub ir_schema_version: u32,
     pub active_branch: String,
@@ -203,36 +203,25 @@ impl LazyProjectReader {
 
     fn open_sqlite(path: &Path) -> Result<Self, ContainerError> {
         let container = SqliteContainer::open(path)?;
-        let conn = container.connection();
-        let meta = read_meta_row(conn)?;
-        let graph = load_branch_graph_from_conn(conn, &meta.active_branch)?;
-        let engineering = load_engineering_from_conn(conn, &meta.active_branch)?;
-        let drawings = load_drawings_from_conn(conn, &meta.active_branch)?;
-
+        let tx = container.connection().unchecked_transaction()?;
+        let meta = read_meta_row(&tx)?;
+        let AicadProject {
+            manifest,
+            graph,
+            kcl_view,
+            engineering,
+            drawings,
+            verification_report,
+            ..
+        } = SqliteContainer::load_project_metadata(&tx, &meta)?;
         validate_blob_manifest_paths(&graph)?;
 
-        let mut manifest = ContainerManifest {
-            format_version: meta.format_version,
-            ir_schema_version: meta.ir_schema_version,
-            project_name: meta.project_name,
-            created_with_kernel: meta.kernel,
-            entry_graph: meta.entry_graph,
-            kcl_view: meta.kcl_view_path,
-            kcl_projection_policy: meta.kcl_projection_policy,
-        };
-        let kcl_view = if manifest.kcl_projection_policy == KclProjectionPolicy::OnDemandDynamic {
-            manifest.kcl_view = None;
-            None
-        } else {
-            meta.kcl_view_text
-        };
-
-        let cache_meta = load_whole_graph_cache_metadata_from_conn(conn, &meta.active_branch)?;
-        let verification_report = load_verification_report_from_conn(conn, &meta.active_branch)?;
+        let cache_meta = load_whole_graph_cache_metadata_from_conn(&tx, &meta.active_branch)?;
         let node_brep_cache_count = container.count_node_brep_cache()?;
         let bundled_ref_count: i64 =
-            conn.query_row("SELECT COUNT(*) FROM bundled_refs", [], |r| r.get(0))?;
+            tx.query_row("SELECT COUNT(*) FROM bundled_refs", [], |r| r.get(0))?;
         let has_cadpack = meta.cadpack_sha256.is_some();
+        tx.commit()?;
 
         Ok(Self {
             path: path.to_path_buf(),
@@ -305,13 +294,11 @@ impl LazyProjectReader {
     }
 
     /// Produce a zero-blob-allocation inspection summary of the project.
-    pub fn inspect_summary(
-        &self,
-        current_kernel: &KernelFingerprint,
-    ) -> ProjectInspectionSummary {
+    pub fn inspect_summary(&self, current_kernel: &KernelFingerprint) -> ProjectInspectionSummary {
         ProjectInspectionSummary {
             storage_kind: self.storage_kind,
             project_name: self.manifest.project_name.clone(),
+            document_kind: self.manifest.document_kind,
             format_version: self.manifest.format_version,
             ir_schema_version: self.manifest.ir_schema_version,
             active_branch: self.active_branch.clone(),
@@ -332,8 +319,13 @@ impl LazyProjectReader {
 
     /// Read and SHA-256 verify a single blob on demand by `BlobHandle` name or `relative_path`.
     pub fn read_blob(&self, handle_or_path: &str) -> Result<Vec<u8>, ContainerError> {
+        self.read_blob_on_demand(handle_or_path)
+    }
+
+    /// Collect a single verified blob on demand by handle or relative path.
+    pub fn read_blob_on_demand(&self, handle_or_path: &str) -> Result<Vec<u8>, ContainerError> {
         let entry = self.resolve_blob_entry(handle_or_path)?;
-        let mut out = Vec::with_capacity(entry.byte_len as usize);
+        let mut out = Vec::new();
         self.stream_blob_entry(entry, &mut out)?;
         Ok(out)
     }
@@ -397,7 +389,10 @@ impl LazyProjectReader {
         }
     }
 
-    fn resolve_blob_entry(&self, handle_or_path: &str) -> Result<&BlobManifestEntry, ContainerError> {
+    fn resolve_blob_entry(
+        &self,
+        handle_or_path: &str,
+    ) -> Result<&BlobManifestEntry, ContainerError> {
         if let Some(entry) = self.graph.blobs.get(handle_or_path) {
             return Ok(entry);
         }
@@ -409,7 +404,10 @@ impl LazyProjectReader {
         {
             return Ok(entry);
         }
-        if handle_or_path.contains('/') || handle_or_path.contains('\\') || handle_or_path.contains(':') {
+        if handle_or_path.contains('/')
+            || handle_or_path.contains('\\')
+            || handle_or_path.contains(':')
+        {
             checked_blob_path(handle_or_path)?;
         }
         Err(ContainerError::MissingBlob(handle_or_path.to_owned()))
@@ -447,7 +445,7 @@ impl LazyProjectReader {
     }
 }
 
-fn validate_blob_manifest_paths(graph: &CanonicalGraph) -> Result<(), ContainerError> {
+pub(crate) fn validate_blob_manifest_paths(graph: &CanonicalGraph) -> Result<(), ContainerError> {
     let mut unique_paths = BTreeMap::new();
     for blob in graph.blobs.values() {
         let path = checked_blob_path(&blob.relative_path)?;

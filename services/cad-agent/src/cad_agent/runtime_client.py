@@ -6,18 +6,30 @@ Unit tests inject a ``CliTransport`` so no live binary or model key is required.
 
 from __future__ import annotations
 
+import atexit
+import inspect
 import json
 import os
 import re
+import shutil
 import subprocess
 import tempfile
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Protocol
 
 from . import observe
-from .compiler_bridge import discover_cad_cli
+from .daemon_client import (
+    CadDaemonClient,
+    CadDaemonError,
+    DaemonMethodUnsupported,
+    DaemonProtocolError,
+    DaemonTimeoutError,
+    _DaemonDisconnected,
+    _SharedDaemonPool,
+    find_cad_cli,
+)
 
 _DEFAULT_TIMEOUT_S = 120.0
 _MAX_INLINE_COMMANDS_BYTES = 8192
@@ -93,6 +105,164 @@ class SubprocessCliTransport:
             errors="replace",
             check=False,
             env=observe.subprocess_env(),
+        )
+
+
+_DEFAULT_SUBPROCESS_TRANSPORT = SubprocessCliTransport
+_RUNTIME_ERR_CODE_RE = re.compile(r"\b(E(?:\d+)?_[A-Z0-9_]+)\b")
+
+
+class PersistentDaemonPool(_SharedDaemonPool):
+    """Configure the shared pool to create Agent clients by default."""
+
+    def __init__(self, *, client_factory: Callable[..., CadDaemonClient] | None = None) -> None:
+        super().__init__(client_factory=client_factory or CadDaemonClient)
+
+
+DEFAULT_DAEMON_POOL = PersistentDaemonPool()
+atexit.register(DEFAULT_DAEMON_POOL.close_all)
+
+
+def close_all_daemons() -> None:
+    """Close every warm ``cad-cli daemon`` managed by ``DEFAULT_DAEMON_POOL``."""
+    DEFAULT_DAEMON_POOL.close_all()
+
+
+def _call_daemon_with_timeout(
+    client: Any,
+    method: str,
+    params: dict[str, Any],
+    timeout_s: float,
+) -> dict[str, Any]:
+    try:
+        sig = inspect.signature(client.call)
+        accepts_timeout = "timeout" in sig.parameters or any(
+            param.kind == inspect.Parameter.VAR_KEYWORD
+            for param in sig.parameters.values()
+        )
+    except (TypeError, ValueError):
+        accepts_timeout = False
+    if accepts_timeout:
+        return client.call(method, params, timeout=timeout_s)
+    return client.call(method, params)
+
+
+def _strip_windows_verbatim(raw: str) -> str:
+    if raw.startswith("\\\\?\\UNC\\"):
+        return "\\\\" + raw[len("\\\\?\\UNC\\") :]
+    if raw.startswith("\\\\?\\"):
+        return raw[len("\\\\?\\") :]
+    return raw
+
+
+def _normalize_path_for_compare(workspace_root: Path, candidate: str | Path) -> Path | None:
+    text = _strip_windows_verbatim(str(candidate).strip())
+    if not text:
+        return None
+    raw = Path(text)
+    base = Path(_strip_windows_verbatim(str(workspace_root)))
+    resolved = (raw if raw.is_absolute() else base / raw).resolve()
+    stripped = _strip_windows_verbatim(str(resolved))
+    if os.name == "nt":
+        return Path(stripped.replace("/", "\\").lower())
+    return Path(stripped)
+
+
+def _discovery_mismatches_project(workspace_root: Path, project_path: Path) -> bool:
+    discovery = workspace_root / ".aicad-runtime.json"
+    if not discovery.is_file():
+        return False
+    try:
+        payload = json.loads(discovery.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return False
+    if not isinstance(payload, Mapping):
+        return False
+    active = payload.get("active_project")
+    if not isinstance(active, str) or not active.strip():
+        return True
+    norm_active = _normalize_path_for_compare(workspace_root, active)
+    norm_target = _normalize_path_for_compare(workspace_root, project_path)
+    return norm_active is None or norm_target is None or norm_active != norm_target
+
+
+class DaemonBackedCliTransport:
+    """``CliTransport`` that routes V2 runtime commands through a persistent ``cad-cli daemon``.
+
+    Falls back seamlessly to ``SubprocessCliTransport`` when the daemon cannot start,
+    returns ``-32601 Method not found`` (e.g. older binary), or receives an argv shape
+    not handled by the daemon RPC surface.
+    """
+
+    def __init__(
+        self,
+        *,
+        workspace_root: Path,
+        cli_bin: str | Path,
+        pool: PersistentDaemonPool | None = None,
+        fallback: CliTransport | None = None,
+    ) -> None:
+        self.workspace_root = Path(workspace_root).resolve()
+        self.cli_bin = str(cli_bin)
+        self.pool = pool if pool is not None else DEFAULT_DAEMON_POOL
+        self.fallback: CliTransport = fallback if fallback is not None else _DEFAULT_SUBPROCESS_TRANSPORT()
+
+    def run(
+        self,
+        argv: Sequence[str],
+        *,
+        cwd: Path,
+        timeout_s: float,
+    ) -> subprocess.CompletedProcess[str]:
+        mapped = _map_cli_argv_to_rpc(argv)
+        if mapped is None:
+            return self.fallback.run(argv, cwd=cwd, timeout_s=timeout_s)
+        cli_path = Path(self.cli_bin)
+        if not cli_path.is_file() and shutil.which(self.cli_bin) is None:
+            return self.fallback.run(argv, cwd=cwd, timeout_s=timeout_s)
+
+        method, params, is_mutating = mapped
+        if self.pool.is_method_unsupported(self.cli_bin, self.workspace_root, method):
+            return self.fallback.run(argv, cwd=cwd, timeout_s=timeout_s)
+
+        client = self.pool.get_or_create(self.cli_bin, self.workspace_root)
+        try:
+            result = _call_daemon_with_timeout(client, method, params, timeout_s)
+        except DaemonMethodUnsupported:
+            self.pool.mark_method_unsupported(self.cli_bin, self.workspace_root, method)
+            return self.fallback.run(argv, cwd=cwd, timeout_s=timeout_s)
+        except DaemonTimeoutError as exc:
+            # Never fall back or replay after a deadline expires, especially for mutating RPCs.
+            payload = json.dumps(
+                {
+                    "status": "error",
+                    "code": "E_TIMEOUT",
+                    "message": str(exc),
+                    "uncertain_outcome": bool(is_mutating),
+                },
+                ensure_ascii=False,
+            )
+            raise subprocess.TimeoutExpired(list(argv), timeout_s, output=payload) from exc
+        except (_DaemonDisconnected, DaemonProtocolError) as exc:
+            if not is_mutating:
+                return self.fallback.run(argv, cwd=cwd, timeout_s=timeout_s)
+            return subprocess.CompletedProcess(
+                list(argv),
+                1,
+                json.dumps({"status": "error", "code": "E_IO", "message": str(exc)}),
+                str(exc),
+            )
+        except CadDaemonError as exc:
+            if exc.code is None and exc.data is None:
+                # Daemon could not be located or failed to spawn; fall back to subprocess.
+                return self.fallback.run(argv, cwd=cwd, timeout_s=timeout_s)
+            return _completed_from_daemon_error(argv, exc)
+
+        return subprocess.CompletedProcess(
+            list(argv),
+            0,
+            json.dumps(result, ensure_ascii=False),
+            "",
         )
 
 
@@ -203,6 +373,8 @@ class RuntimeToolClient:
         cli_bin: str | Path | None = None,
         transport: CliTransport | None = None,
         timeout_s: float = _DEFAULT_TIMEOUT_S,
+        use_daemon: bool = True,
+        headless: bool = False,
     ) -> None:
         root = Path(workspace_root)
         if not root.is_dir():
@@ -212,34 +384,75 @@ class RuntimeToolClient:
             )
         self.workspace_root = root.resolve()
         self.project_path = self._confine_project(project)
+        self.headless = bool(headless)
         if timeout_s <= 0:
             raise ValueError("timeout_s must be > 0")
         self.timeout_s = float(timeout_s)
-        self.transport: CliTransport = transport if transport is not None else SubprocessCliTransport()
         if cli_bin is not None:
             self.cli_bin = str(cli_bin)
         elif transport is not None:
             self.cli_bin = "cad-cli"
         else:
-            discovered = discover_cad_cli(workspace_root=self.workspace_root)
+            discovered = find_cad_cli(workspace_root=self.workspace_root)
             self.cli_bin = str(discovered) if discovered is not None else "cad-cli"
 
+        if transport is not None:
+            self.transport: CliTransport = transport
+        elif SubprocessCliTransport is not _DEFAULT_SUBPROCESS_TRANSPORT:
+            # Respect tests that monkeypatch cad_agent.runtime_client.SubprocessCliTransport.
+            self.transport = SubprocessCliTransport()
+        elif (
+            use_daemon
+            and os.environ.get("AICAD_NO_DAEMON") != "1"
+            and os.environ.get("CAD_AGENT_DISABLE_DAEMON") != "1"
+        ):
+            self.transport = DaemonBackedCliTransport(
+                workspace_root=self.workspace_root,
+                cli_bin=self.cli_bin,
+                fallback=SubprocessCliTransport(),
+            )
+        else:
+            self.transport = SubprocessCliTransport()
+
+    def _use_headless_flag(self) -> bool:
+        return self.headless or _discovery_mismatches_project(self.workspace_root, self.project_path)
+
+    def _validate_returned_project_path(self, payload: Mapping[str, Any]) -> None:
+        raw_project = payload.get("project_path")
+        if not isinstance(raw_project, str) or not raw_project.strip():
+            return
+        norm_actual = _normalize_path_for_compare(self.workspace_root, raw_project)
+        norm_expected = _normalize_path_for_compare(self.workspace_root, self.project_path)
+        if norm_actual is not None and norm_expected is not None and norm_actual != norm_expected:
+            raise RuntimeToolError(
+                f"runtime attached to {raw_project!r} instead of explicit project {str(self.project_path)!r}",
+                code="E_PROJECT_MISMATCH",
+                payload={
+                    "expected_project": str(norm_expected),
+                    "actual_project": str(norm_actual),
+                },
+            )
+
     def session_status(self) -> SessionStatus:
+        argv = [
+            self.cli_bin,
+            "session",
+            "status",
+            "--project",
+            self._project_arg(),
+            "--workspace",
+            str(self.workspace_root),
+        ]
+        if self._use_headless_flag():
+            argv.append("--headless")
+        argv.append("--json")
         payload = self._invoke(
-            [
-                self.cli_bin,
-                "session",
-                "status",
-                "--project",
-                self._project_arg(),
-                "--workspace",
-                str(self.workspace_root),
-                "--json",
-            ],
+            argv,
             operation="session_status",
         )
         if not isinstance(payload, dict):
             raise RuntimeToolError("session status did not return a JSON object", code="E_IO")
+        self._validate_returned_project_path(payload)
         viewport = payload.get("viewport")
         viewport_dict = dict(viewport) if isinstance(viewport, dict) else {}
         contract = payload.get("design_contract")
@@ -305,6 +518,8 @@ class RuntimeToolClient:
             argv.extend(["--expected-revision", str(expected_revision)])
         if branch is not None and branch.strip():
             argv.extend(["--branch", branch.strip()])
+        if self._use_headless_flag():
+            argv.append("--headless")
         argv.append("--json")
         try:
             payload = self._invoke(argv, operation="api_apply")
@@ -333,6 +548,7 @@ class RuntimeToolClient:
         payload = self._invoke(self._query_argv("summary"), operation="query_summary")
         if not isinstance(payload, dict):
             raise RuntimeToolError("query summary did not return a JSON object", code="E_IO")
+        self._validate_returned_project_path(payload)
         return payload
 
     def query_explain(self, target: str) -> dict[str, Any]:
@@ -347,16 +563,19 @@ class RuntimeToolClient:
         return payload
 
     def verify(self) -> dict[str, Any]:
+        argv = [
+            self.cli_bin,
+            "verify",
+            "--project",
+            self._project_arg(),
+            "--workspace",
+            str(self.workspace_root),
+        ]
+        if self._use_headless_flag():
+            argv.append("--headless")
+        argv.append("--json")
         payload = self._invoke(
-            [
-                self.cli_bin,
-                "verify",
-                "--project",
-                self._project_arg(),
-                "--workspace",
-                str(self.workspace_root),
-                "--json",
-            ],
+            argv,
             operation="verify",
         )
         if not isinstance(payload, dict):
@@ -408,6 +627,30 @@ class RuntimeToolClient:
         )
         if not isinstance(payload, dict):
             raise RuntimeToolError("branch checkout did not return a JSON object", code="E_IO")
+        return payload
+
+    def rollback_branch(self, branch: str, *, to_seq: int) -> dict[str, Any]:
+        """Reset an agent branch back to a prior sequence number (`to_seq`)."""
+        name = branch.strip()
+        if not name:
+            raise ValueError("branch name must not be empty")
+        payload = self._invoke(
+            [
+                self.cli_bin,
+                "project",
+                "--json",
+                "branch",
+                self._project_arg(),
+                "rollback",
+                "--to-seq",
+                str(int(to_seq)),
+                "--branch",
+                name,
+            ],
+            operation="rollback_branch",
+        )
+        if not isinstance(payload, dict):
+            raise RuntimeToolError("branch rollback did not return a JSON object", code="E_IO")
         return payload
 
     def emit_kcl(self, out_path: str | Path) -> dict[str, Any]:
@@ -470,16 +713,18 @@ class RuntimeToolClient:
 
     def _query_argv(self, subcommand: str) -> list[str]:
         # ``--project`` and ``--workspace`` must precede the query subcommand.
-        return [
+        argv = [
             self.cli_bin,
             "query",
             "--project",
             self._project_arg(),
             "--workspace",
             str(self.workspace_root),
-            "--json",
-            subcommand,
         ]
+        if self._use_headless_flag():
+            argv.append("--headless")
+        argv.extend(["--json", subcommand])
+        return argv
 
     def _invoke(self, argv: Sequence[str], *, operation: str) -> Any:
         try:
@@ -489,6 +734,14 @@ class RuntimeToolClient:
                 timeout_s=self.timeout_s,
             )
         except subprocess.TimeoutExpired as exc:
+            timeout_payload: dict[str, Any] = {}
+            raw_output = getattr(exc, "output", None)
+            if isinstance(raw_output, bytes):
+                raw_output = raw_output.decode("utf-8", errors="replace")
+            if isinstance(raw_output, str):
+                parsed = _parse_json_document(raw_output)
+                if isinstance(parsed, dict):
+                    timeout_payload = parsed
             observe.log(
                 "error",
                 "cad-agent",
@@ -497,8 +750,9 @@ class RuntimeToolClient:
                 code="E_TIMEOUT",
             )
             raise RuntimeToolError(
-                f"cad-cli timed out after {self.timeout_s:.0f}s during {operation}",
+                str(timeout_payload.get("message") or f"cad-cli timed out after {self.timeout_s:.0f}s during {operation}"),
                 code="E_TIMEOUT",
+                payload=timeout_payload or None,
             ) from exc
         except OSError as exc:
             observe.log(
@@ -518,6 +772,12 @@ class RuntimeToolClient:
         stdout = completed.stdout or ""
         payload = _parse_json_document(stdout)
         if completed.returncode != 0:
+            if (
+                operation == "verify"
+                and isinstance(payload, dict)
+                and isinstance(payload.get("report"), dict)
+            ):
+                return payload
             if isinstance(payload, dict):
                 error = _error_from_payload(
                     payload,
@@ -595,3 +855,234 @@ def _node_id_list(value: Any) -> list[str]:
             if isinstance(node_id, str) and node_id.strip():
                 found.append(node_id)
     return found
+
+
+def _flag_value(tokens: Sequence[str], flag: str) -> str | None:
+    for idx, token in enumerate(tokens):
+        if token == flag and idx + 1 < len(tokens):
+            return str(tokens[idx + 1])
+    return None
+
+
+def _positional_tokens(
+    tokens: Sequence[str],
+    *,
+    value_flags: frozenset[str],
+    bool_flags: frozenset[str],
+) -> list[str]:
+    positional: list[str] = []
+    idx = 0
+    while idx < len(tokens):
+        tok = str(tokens[idx])
+        if tok in value_flags:
+            idx += 2
+            continue
+        if tok in bool_flags:
+            idx += 1
+            continue
+        positional.append(tok)
+        idx += 1
+    return positional
+
+
+def _load_commands_arg(commands_arg: str) -> list[dict[str, Any]] | None:
+    text = commands_arg
+    if commands_arg.startswith("@"):
+        path_str = commands_arg[1:]
+        if not path_str:
+            return None
+        try:
+            text = Path(path_str).read_text(encoding="utf-8")
+        except OSError:
+            return None
+    try:
+        parsed = json.loads(text)
+    except json.JSONDecodeError:
+        return None
+    if isinstance(parsed, dict):
+        return [parsed]
+    if isinstance(parsed, list):
+        return [dict(item) for item in parsed if isinstance(item, dict)]
+    return None
+
+
+def _map_cli_argv_to_rpc(argv: Sequence[str]) -> tuple[str, dict[str, Any], bool] | None:
+    if len(argv) < 2:
+        return None
+    tokens = [str(item) for item in argv[1:]]
+    head = tokens[0]
+
+    if head == "session" and len(tokens) >= 2 and tokens[1] == "status":
+        project = _flag_value(tokens[2:], "--project")
+        if project is None:
+            return None
+        return ("session_status", {"project_path": project}, False)
+
+    if head == "api" and len(tokens) >= 2 and tokens[1] == "apply":
+        project = _flag_value(tokens[2:], "--project")
+        commands_arg = _flag_value(tokens[2:], "--commands")
+        if project is None or commands_arg is None:
+            return None
+        commands = _load_commands_arg(commands_arg)
+        if commands is None:
+            return None
+        params: dict[str, Any] = {"project_path": project, "commands": commands}
+        expected_raw = _flag_value(tokens[2:], "--expected-revision")
+        if expected_raw is not None:
+            try:
+                params["expected_revision"] = int(expected_raw)
+            except ValueError:
+                return None
+        branch = _flag_value(tokens[2:], "--branch")
+        if branch is not None and branch.strip():
+            params["branch"] = branch.strip()
+        return ("api_apply", params, True)
+
+    if head == "query":
+        project = _flag_value(tokens[1:], "--project")
+        if project is None:
+            return None
+        pos = _positional_tokens(
+            tokens[1:],
+            value_flags=frozenset({"--project", "--workspace", "--target"}),
+            bool_flags=frozenset({"--json", "--headless"}),
+        )
+        if pos == ["summary"]:
+            return ("query_summary", {"project_path": project}, False)
+        if pos == ["explain"]:
+            target = _flag_value(tokens[1:], "--target")
+            if target is None:
+                return None
+            return ("query_explain", {"project_path": project, "target": target}, False)
+        return None
+
+    if head == "verify":
+        project = _flag_value(tokens[1:], "--project")
+        if project is None:
+            return None
+        params = {"project_path": project}
+        profile = _flag_value(tokens[1:], "--profile")
+        if profile is not None and profile.strip():
+            params["profile"] = profile.strip()
+        return ("verify_project", params, False)
+
+    if head == "project":
+        pos = _positional_tokens(
+            tokens[1:],
+            value_flags=frozenset(
+                {
+                    "--from",
+                    "--purpose",
+                    "--to-seq",
+                    "--branch",
+                    "--focus",
+                    "--up",
+                    "--upstream-depth",
+                    "--down",
+                    "--downstream-depth",
+                    "--out-graph",
+                    "--out-kcl",
+                }
+            ),
+            bool_flags=frozenset({"--json", "--no-closure"}),
+        )
+        if len(pos) >= 3 and pos[0] == "branch":
+            project = pos[1]
+            action = pos[2]
+            if action == "list" and len(pos) == 3:
+                return ("branch_op", {"project_path": project, "action": "list"}, False)
+            if action == "create" and len(pos) >= 4:
+                params = {
+                    "project_path": project,
+                    "action": "create",
+                    "branch_name": pos[3],
+                }
+                from_branch = _flag_value(tokens[1:], "--from")
+                if from_branch is not None:
+                    params["from_branch"] = from_branch
+                purpose = _flag_value(tokens[1:], "--purpose")
+                if purpose is not None:
+                    params["purpose"] = purpose
+                return ("branch_op", params, True)
+            if action == "checkout" and len(pos) >= 4:
+                return (
+                    "branch_op",
+                    {"project_path": project, "action": "checkout", "branch_name": pos[3]},
+                    True,
+                )
+            if action == "rollback" and len(pos) == 3:
+                to_seq_raw = _flag_value(tokens[1:], "--to-seq")
+                if to_seq_raw is None:
+                    return None
+                try:
+                    to_seq = int(to_seq_raw)
+                except ValueError:
+                    return None
+                params = {
+                    "project_path": project,
+                    "action": "rollback",
+                    "to_seq": to_seq,
+                }
+                branch_name = _flag_value(tokens[1:], "--branch")
+                if branch_name is not None:
+                    params["branch_name"] = branch_name
+                return ("branch_op", params, True)
+            return None
+
+        if len(pos) == 2 and pos[0] == "slice-context":
+            if "--no-closure" in tokens or "--out-graph" in tokens or "--out-kcl" in tokens:
+                return None
+            focus_raw = _flag_value(tokens[1:], "--focus")
+            if not focus_raw:
+                return None
+            focus_nodes = [item.strip() for item in focus_raw.split(",") if item.strip()]
+            if not focus_nodes:
+                return None
+            up_raw = _flag_value(tokens[1:], "--up") or _flag_value(tokens[1:], "--upstream-depth") or "1"
+            down_raw = _flag_value(tokens[1:], "--down") or _flag_value(tokens[1:], "--downstream-depth") or "1"
+            try:
+                up = int(up_raw)
+                down = int(down_raw)
+            except ValueError:
+                return None
+            return (
+                "query_slice",
+                {
+                    "project_path": pos[1],
+                    "focus_nodes": focus_nodes,
+                    "upstream_depth": up,
+                    "downstream_depth": down,
+                },
+                False,
+            )
+
+    return None
+
+
+def _completed_from_daemon_error(
+    argv: Sequence[str],
+    exc: CadDaemonError,
+) -> subprocess.CompletedProcess[str]:
+    message = str(exc)
+    if isinstance(exc.data, Mapping):
+        payload = dict(exc.data)
+        if "report" not in payload and "status" not in payload:
+            payload["status"] = "error"
+        if "message" not in payload:
+            payload["message"] = message
+    else:
+        match = _RUNTIME_ERR_CODE_RE.search(message)
+        code = match.group(1) if match else (
+            "E400_INVALID_ARGUMENT" if exc.code == -32602 else "E_RUNTIME"
+        )
+        payload = {
+            "status": "error",
+            "code": code,
+            "message": message,
+        }
+    return subprocess.CompletedProcess(
+        list(argv),
+        1,
+        json.dumps(payload, ensure_ascii=False),
+        message,
+    )

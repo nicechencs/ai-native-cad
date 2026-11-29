@@ -1,4 +1,4 @@
-import { useCallback, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { AssemblyTreeMountProvider, FeatureTreeMountProvider } from "./components/LeftPanel.tsx";
 import { WorkbenchLayout } from "./components/WorkbenchLayout.tsx";
 import {
@@ -17,14 +17,16 @@ import {
   CadSessionTransportError,
   createSessionTransport,
   type HlodLevel,
+  type PrototypeChunkMap,
+  type PrototypeHlodChunkIds,
   type RoiInterfaceDigest,
   type VirtualTreeNode,
 } from "./sync/cadSessionTransport.ts";
-import { HlodChunkStreamer } from "./sync/hlodStreamer.ts";
+import { HlodChunkStreamer, selectHlodLevelForDistance, type HlodPrefetchCandidate } from "./sync/hlodStreamer.ts";
 import { createWorkbenchBackend, type WorkbenchBackend } from "./sync/workbenchBackend.ts";
-import type { CacheStatus, CanonicalGraph, GraphPatch, ParameterDef } from "./types/graphIr.ts";
+import type { CacheStatus, GraphPatch, ParameterDef } from "./types/graphIr.ts";
 import type { SceneMeshPayload } from "./types/scene.ts";
-import { createProgressiveViewportController } from "./utils/hlodViewportBridge.ts";
+import { createProgressiveViewportController, hlodChunkToSceneMesh } from "./utils/hlodViewportBridge.ts";
 
 /** Remote bridge succeeded, or the dev server was unreachable and the in-memory graph stays usable. */
 export interface RemoteProjectActionResult {
@@ -65,6 +67,10 @@ export function retainWorkspaceRelativePath(reported: string, fallback: string):
   return fallback;
 }
 
+export interface RemoteProjectClientOptions extends ProjectClientOptions {
+  readonly backend?: WorkbenchBackend;
+}
+
 /**
  * Create a workspace `.aicad` project.
  * When the dev server is offline, keep the relative directory so later syncs can retry.
@@ -72,7 +78,7 @@ export function retainWorkspaceRelativePath(reported: string, fallback: string):
 export async function initRemoteProjectWithFallback(
   relativeDir: string,
   name: string,
-  options?: ProjectClientOptions,
+  options?: RemoteProjectClientOptions,
 ): Promise<RemoteProjectActionResult> {
   const relative = relativeDir.trim();
   const projectName = name.trim();
@@ -86,21 +92,36 @@ export async function initRemoteProjectWithFallback(
     };
   }
   try {
-    const created = await initAicadProject(relative, projectName, options);
-    const projectPath = retainWorkspaceRelativePath(created.path, relative);
-    const located = projectPath === created.path ? "" : "（" + created.path + "）";
-    const traceId = actionTraceId(created);
+    let rawPath: string;
+    let createdName: string;
+    let traceId: string | undefined;
+    if (options?.backend?.initAicadProject) {
+      const created = await options.backend.initAicadProject({ relativeDir: relative, name: projectName });
+      rawPath = created.projectPath;
+      createdName = created.projectName;
+      traceId = actionTraceId(created);
+    } else {
+      const created = await initAicadProject(relative, projectName, options);
+      rawPath = created.path;
+      createdName = created.project_name;
+      traceId = actionTraceId(created);
+    }
+    const projectPath = retainWorkspaceRelativePath(rawPath, relative);
+    const located = projectPath === rawPath ? "" : "（" + rawPath + "）";
     return {
       mode: "remote",
       accepted: true,
       projectPath,
-      notice: "已初始化远程工程 " + created.project_name + located,
+      notice: "已初始化远程工程 " + createdName + located,
       kcl: null,
       ...(traceId ? { traceId } : {}),
     };
   } catch (error) {
     const traceId = actionTraceId(error);
-    if (isOfflineProjectError(error)) {
+    const offline =
+      isOfflineProjectError(error) ||
+      (error instanceof Error && (error.name === "WorkbenchUnavailableError" || error.name === "TypeError"));
+    if (offline) {
       return {
         mode: "local_fallback",
         accepted: true,
@@ -129,7 +150,7 @@ export async function initRemoteProjectWithFallback(
 export async function syncRemotePatchWithFallback(
   relativePath: string,
   patch: GraphPatch,
-  options?: ProjectClientOptions,
+  options?: RemoteProjectClientOptions,
 ): Promise<RemoteProjectActionResult> {
   const relative = relativePath.trim();
   if (!relative) {
@@ -141,12 +162,27 @@ export async function syncRemotePatchWithFallback(
       kcl: null,
     };
   }
-  let patched: Awaited<ReturnType<typeof applyAicadGraphPatch>>;
+  let rawPatchedPath: string;
+  let patchId: string;
+  let patchTraceId: string | undefined;
   try {
-    patched = await applyAicadGraphPatch(relative, patch, options);
+    if (options?.backend?.applyAicadPatch) {
+      const patched = await options.backend.applyAicadPatch({ projectPath: relative, patch });
+      rawPatchedPath = patched.projectPath;
+      patchId = patched.patchId;
+      patchTraceId = actionTraceId(patched);
+    } else {
+      const patched = await applyAicadGraphPatch(relative, patch, options);
+      rawPatchedPath = patched.path;
+      patchId = patched.patch_id;
+      patchTraceId = actionTraceId(patched);
+    }
   } catch (error) {
     const traceId = actionTraceId(error);
-    if (isOfflineProjectError(error)) {
+    const offline =
+      isOfflineProjectError(error) ||
+      (error instanceof Error && (error.name === "WorkbenchUnavailableError" || error.name === "TypeError"));
+    if (offline) {
       return {
         mode: "local_fallback",
         accepted: true,
@@ -167,36 +203,44 @@ export async function syncRemotePatchWithFallback(
     };
   }
 
-  const projectPath = retainWorkspaceRelativePath(patched.path, relative);
+  const projectPath = retainWorkspaceRelativePath(rawPatchedPath, relative);
   try {
-    const emitted = await emitAicadKcl(projectPath, options);
-    const traceId = actionTraceId(emitted) ?? actionTraceId(patched);
+    const emitted = options?.backend?.emitAicadKcl
+      ? await options.backend.emitAicadKcl({ projectPath })
+      : await emitAicadKcl(projectPath, options);
+    const traceId = actionTraceId(emitted) ?? patchTraceId;
     return {
       mode: "remote",
       accepted: true,
       projectPath,
-      notice: "已同步补丁 " + patched.patch_id + "，已导出 KCL",
+      notice: "已同步补丁 " + patchId + "，已导出 KCL",
       kcl: emitted.kcl,
       ...(traceId ? { traceId } : {}),
     };
   } catch (error) {
-    const offline = isOfflineProjectError(error);
+    const offline =
+      isOfflineProjectError(error) ||
+      (error instanceof Error && (error.name === "WorkbenchUnavailableError" || error.name === "TypeError"));
     const message = error instanceof Error ? error.message : String(error);
-    const traceId = actionTraceId(error) ?? actionTraceId(patched);
+    const traceId = actionTraceId(error) ?? patchTraceId;
     return {
       mode: "remote",
       accepted: true,
       projectPath,
       notice: offline
-        ? "已同步补丁 " + patched.patch_id + "，导出 KCL 时开发服务断开。"
-        : "已同步补丁 " + patched.patch_id + "，KCL 尚未导出：" + message,
+        ? "已同步补丁 " + patchId + "，导出 KCL 时开发服务断开。"
+        : "已同步补丁 " + patchId + "，KCL 尚未导出：" + message,
       kcl: null,
       ...(traceId ? { traceId } : {}),
     };
   }
 }
 
-const defaultBackend = createWorkbenchBackend();
+export const defaultBackend = createWorkbenchBackend();
+
+export function getDefaultWorkbenchBackend(): WorkbenchBackend {
+  return defaultBackend;
+}
 
 /**
  * Choose the host session for the virtual assembly tree.
@@ -232,9 +276,30 @@ export function formatAssemblyInstanceNotice(node: VirtualTreeNode): string {
   return "已选择装配实例 #" + String(node.instance_id);
 }
 
-export function chunkIdsForPrototype(prototypeId: number): Readonly<Record<HlodLevel, number>> {
-  const base = prototypeId * 10;
-  return { hlod0: base, hlod1: base + 1, hlod2: base + 2 };
+export function resolvePrototypeChunkIds(
+  prototypeChunks: PrototypeChunkMap,
+  prototypeId: number,
+): PrototypeHlodChunkIds | null {
+  const entry = prototypeChunks[prototypeId];
+  if (!entry) return null;
+  if (entry.hlod0 === undefined && entry.hlod1 === undefined && entry.hlod2 === undefined) {
+    return null;
+  }
+  return entry;
+}
+
+export function prefetchCandidatesForPrototype(
+  node: VirtualTreeNode,
+  chunkIdsByLevel: PrototypeHlodChunkIds,
+  cameraDistanceMm: number,
+): HlodPrefetchCandidate[] {
+  const { bbox_min_mm: min, bbox_max_mm: max } = node;
+  const bboxDiagMm = Math.hypot(max[0] - min[0], max[1] - min[1], max[2] - min[2]);
+  const targetLevel = selectHlodLevelForDistance(cameraDistanceMm, bboxDiagMm);
+  // The progressive request already fetches the coarse and target levels.
+  return (["hlod0", "hlod1"] as const)
+    .filter((level) => level !== targetLevel && chunkIdsByLevel[level] !== undefined)
+    .map((level) => ({ chunkId: chunkIdsByLevel[level]!, distanceMm: cameraDistanceMm }));
 }
 
 export interface AssemblyDigestNotice {
@@ -269,12 +334,12 @@ function WorkbenchApp({ backend }: { readonly backend: WorkbenchBackend }) {
     graphIr,
     revision,
     activeProjectPath,
+    savedSequence,
     setActiveProjectPath,
     selectedNodeId,
     selectedTopoRefs,
     applySemanticCommands,
     dispatchSemanticCommand,
-    getStore,
   } = useEngineeringSession();
   const graphCacheStatus: CacheStatus = revision === 0 ? "fresh_exact_match" : "graph_modified";
   // Toasts stay in WorkbenchLayout. This log is the feature-tree notice source.
@@ -296,7 +361,22 @@ function WorkbenchApp({ backend }: { readonly backend: WorkbenchBackend }) {
     [activeProjectPath],
   );
 
-  const [, setAssemblyPreview] = useState<{ scene: SceneMeshPayload; level: HlodLevel } | null>(null);
+  const [assemblyPreview, setAssemblyPreview] = useState<{
+    scene: SceneMeshPayload; level: HlodLevel; sessionId: string;
+  } | null>(null);
+  const assemblyFocus = useRef<{ node: VirtualTreeNode; sessionId: string; level?: HlodLevel } | null>(null);
+  const prototypeChunksRef = useRef<PrototypeChunkMap>({});
+  const [requestedAssemblyLevel, setRequestedAssemblyLevel] = useState<HlodLevel>();
+  useEffect(() => {
+    assemblyFocus.current = null;
+    prototypeChunksRef.current = {};
+    setAssemblyPreview(null);
+    setRequestedAssemblyLevel(undefined);
+  }, [assemblySessionId]);
+
+  const onPrototypeChunksChange = useCallback((chunks: PrototypeChunkMap) => {
+    prototypeChunksRef.current = { ...prototypeChunksRef.current, ...chunks };
+  }, []);
 
   const logNotice = useCallback((
     level: "info" | "error",
@@ -319,45 +399,111 @@ function WorkbenchApp({ backend }: { readonly backend: WorkbenchBackend }) {
   const progressiveController = useMemo(() => createProgressiveViewportController({
     streamer: hlodStreamer,
     onSceneReady(scene, level) {
-      setAssemblyPreview({ scene, level });
+      const current = assemblyFocus.current;
+      if (!current || current.sessionId !== assemblySessionId || current.level) return;
+      setAssemblyPreview({ scene, level, sessionId: current.sessionId });
       if (level !== "hlod2") logNotice("info", "装配预览已细化", level.toUpperCase(), "装配树");
     },
     onError(error) {
       if (error instanceof CadSessionTransportError && (error.status === 0 || error.status === 404)) return;
       logNotice("error", "装配预览加载失败", error instanceof Error ? error.message : String(error), "装配树", actionTraceId(error));
     },
-  }), [hlodStreamer, logNotice]);
+  }), [assemblySessionId, hlodStreamer, logNotice]);
+
+  const ensurePrototypeChunkIds = useCallback(async (
+    sessionId: string,
+    prototypeId: number,
+  ): Promise<PrototypeHlodChunkIds> => {
+    const existing = resolvePrototypeChunkIds(prototypeChunksRef.current, prototypeId);
+    if (existing) return existing;
+    const page = await sessionTransport.fetchTreeSlice(sessionId, 0, 1);
+    if (page.prototype_chunks) {
+      prototypeChunksRef.current = { ...prototypeChunksRef.current, ...page.prototype_chunks };
+    }
+    const fetched = resolvePrototypeChunkIds(prototypeChunksRef.current, prototypeId);
+    if (!fetched) {
+      throw new Error(`Prototype ${prototypeId} 缺少 HLOD chunk 映射`);
+    }
+    return fetched;
+  }, [sessionTransport]);
 
   const onSelectAssemblyInstance = useCallback((node: VirtualTreeNode) => {
     logNotice("info", formatAssemblyInstanceNotice(node), undefined, "装配树");
     if (!assemblySessionId) return;
-    void progressiveController.focusInstance({
-      sessionId: assemblySessionId,
-      node,
-      chunkIdsByLevel: chunkIdsForPrototype(node.prototype_id),
-      cameraDistanceMm: 120,
-    }).catch(() => { /* The controller's onError handles the active request. */ });
-  }, [assemblySessionId, logNotice, progressiveController]);
+    const request = { node, sessionId: assemblySessionId };
+    assemblyFocus.current = request;
+    setRequestedAssemblyLevel(undefined);
+    const cameraDistanceMm = 120;
+    void ensurePrototypeChunkIds(assemblySessionId, node.prototype_id).then((chunkIdsByLevel) => {
+      if (assemblyFocus.current !== request) return;
+      return progressiveController.focusInstance({
+        sessionId: request.sessionId,
+        node,
+        chunkIdsByLevel,
+        cameraDistanceMm,
+        prefetchCandidates: prefetchCandidatesForPrototype(node, chunkIdsByLevel, cameraDistanceMm),
+      });
+    }).catch((error: unknown) => {
+      if (assemblyFocus.current !== request) return;
+      if (error instanceof CadSessionTransportError && (error.status === 0 || error.status === 404)) return;
+      if (error instanceof Error && error.message.includes("缺少 HLOD chunk 映射")) {
+        logNotice("error", "装配预览加载失败", error.message, "装配树", actionTraceId(error));
+      }
+      /* Other progressive request errors are handled by progressiveController.onError. */
+    });
+  }, [assemblySessionId, ensurePrototypeChunkIds, logNotice, progressiveController]);
+
+  const onSelectAssemblyHlodLevel = useCallback((level: HlodLevel) => {
+    const current = assemblyFocus.current;
+    if (!current || current.sessionId !== assemblySessionId) return;
+    const request = { ...current, level };
+    assemblyFocus.current = request;
+    setRequestedAssemblyLevel(level);
+    void ensurePrototypeChunkIds(request.sessionId, request.node.prototype_id).then((chunkIdsByLevel) => {
+      const chunkId = chunkIdsByLevel[level];
+      if (chunkId === undefined) {
+        throw new Error(`Prototype ${request.node.prototype_id} 缺少 ${level.toUpperCase()} chunk 映射`);
+      }
+      return hlodStreamer.loadChunk(request.sessionId, chunkId, undefined, {
+        expectedPrototypeId: request.node.prototype_id,
+        expectedLevel: level,
+      });
+    }).then((chunk) => {
+      if (assemblyFocus.current !== request) return;
+      setAssemblyPreview({ scene: hlodChunkToSceneMesh(chunk, { node: request.node }), level: chunk.level, sessionId: request.sessionId });
+    }).catch((error: unknown) => {
+      if (assemblyFocus.current !== request) return;
+      setRequestedAssemblyLevel(undefined);
+      logNotice("error", "装配预览加载失败", error instanceof Error ? error.message : String(error), "装配树", actionTraceId(error));
+    });
+  }, [assemblySessionId, ensurePrototypeChunkIds, hlodStreamer, logNotice]);
 
   const onAssemblyDigestReady = useCallback((digest: RoiInterfaceDigest) => {
     const notice = formatAssemblyDigestNotice(digest.component_count);
     logNotice("info", notice.title, notice.detail, "装配树");
   }, [logNotice]);
 
-  const [pendingEdit, setPendingEdit] = useState<{
-    patch: GraphPatch;
-    graph: CanonicalGraph | null;
-    projectPath: string;
+  const [pendingState, setPendingState] = useState<{
+    readonly projectPath: string;
+    readonly patches: readonly GraphPatch[];
   } | null>(null);
-  const pendingGraphPatch = pendingEdit?.projectPath === activeProjectPath && pendingEdit.graph === graphIr
-    ? pendingEdit.patch
-    : null;
+  const pendingPatches = useMemo(
+    () => (activeProjectPath && pendingState?.projectPath === activeProjectPath ? pendingState.patches : []),
+    [activeProjectPath, pendingState],
+  );
+  const pendingGraphPatch = pendingPatches.length > 0 ? pendingPatches[pendingPatches.length - 1] : null;
+
+  useEffect(() => {
+    setPendingState(null);
+  }, [activeProjectPath, savedSequence]);
 
   const queueGraphPatch = useCallback((patch: GraphPatch) => {
-    if (activeProjectPath) {
-      setPendingEdit({ patch, graph: getStore().state.graphIr, projectPath: activeProjectPath });
-    }
-  }, [activeProjectPath, getStore]);
+    if (!activeProjectPath) return;
+    setPendingState((current) => {
+      const existing = current?.projectPath === activeProjectPath ? current.patches : [];
+      return { projectPath: activeProjectPath, patches: [...existing, patch] };
+    });
+  }, [activeProjectPath]);
 
   const onEmitGraphPatch = useCallback((patch: GraphPatch) => {
     try {
@@ -428,21 +574,51 @@ function WorkbenchApp({ backend }: { readonly backend: WorkbenchBackend }) {
   }, [dispatchSemanticCommand]);
 
   const onInitRemoteProject = useCallback((relativeDir: string, name: string) => {
-    return initRemoteProjectWithFallback(relativeDir, name).then((result) => {
+    return initRemoteProjectWithFallback(relativeDir, name, { backend }).then((result) => {
       if (result.projectPath) setActiveProjectPath(result.projectPath);
       logNotice(result.accepted ? "info" : "error", result.notice, undefined, "特征图", result.traceId);
     });
-  }, [logNotice]);
+  }, [backend, logNotice, setActiveProjectPath]);
 
-  const onSyncRemotePatch = useCallback((patch: GraphPatch) => {
-    return syncRemotePatchWithFallback(activeProjectPath ?? "", patch).then((result) => {
-      if (result.projectPath) setActiveProjectPath(result.projectPath);
-      if (result.mode === "remote") {
-        setPendingEdit((current) => current?.patch === patch ? null : current);
+  const onSyncRemotePatch = useCallback(async (patch: GraphPatch) => {
+    const patchesToFlush = pendingPatches.includes(patch)
+      ? pendingPatches
+      : [...pendingPatches, patch];
+    let latestPath: string | null = activeProjectPath;
+    let latestKcl: string | null = null;
+    let lastResult: RemoteProjectActionResult | null = null;
+    const flushed = new Set<GraphPatch>();
+
+    for (const item of patchesToFlush) {
+      const result = await syncRemotePatchWithFallback(latestPath ?? "", item, { backend });
+      lastResult = result;
+      if (!result.accepted) break;
+      if (result.projectPath) {
+        latestPath = result.projectPath;
+        setActiveProjectPath(result.projectPath);
       }
-      logNotice(result.accepted ? "info" : "error", result.notice, undefined, "特征图", result.traceId);
-    });
-  }, [activeProjectPath, logNotice]);
+      if (result.kcl) latestKcl = result.kcl;
+      if (result.mode === "remote") {
+        flushed.add(item);
+      } else {
+        break;
+      }
+    }
+
+    if (flushed.size > 0) {
+      setPendingState((current) => {
+        if (!current) return null;
+        const remaining = current.patches.filter((item) => !flushed.has(item));
+        return remaining.length > 0 ? { ...current, patches: remaining } : null;
+      });
+    }
+    if (latestKcl) {
+      dispatchSemanticCommand({ op: "sync_kcl_view", source: latestKcl, recordHistory: false }, "同步远端 KCL 视图");
+    }
+    if (lastResult) {
+      logNotice(lastResult.accepted ? "info" : "error", lastResult.notice, undefined, "特征图", lastResult.traceId);
+    }
+  }, [activeProjectPath, backend, dispatchSemanticCommand, logNotice, pendingPatches, setActiveProjectPath]);
 
   const featureTree = useMemo(() => ({
     graphIr,
@@ -481,19 +657,29 @@ function WorkbenchApp({ backend }: { readonly backend: WorkbenchBackend }) {
     selectedTopoRefs,
   ]);
 
+  const activeAssemblyPreview = assemblyPreview?.sessionId === assemblySessionId ? assemblyPreview : null;
+  const assemblyHlodLevel = requestedAssemblyLevel ?? activeAssemblyPreview?.level;
   const assemblyTree = useMemo(() => ({
     sessionTransport,
     assemblySessionId,
     onSelectAssemblyInstance,
+    onSelectAssemblyHlodLevel,
+    assemblyHlodLevel,
+    assemblyPreview: activeAssemblyPreview,
     onAssemblyDigestReady,
+    onPrototypeChunksChange,
     assemblyNotice,
     assemblyTraceId,
   }), [
     assemblyNotice,
     assemblyTraceId,
     assemblySessionId,
+    assemblyHlodLevel,
+    activeAssemblyPreview,
     onAssemblyDigestReady,
+    onPrototypeChunksChange,
     onSelectAssemblyInstance,
+    onSelectAssemblyHlodLevel,
     sessionTransport,
   ]);
 

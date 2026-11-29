@@ -1,13 +1,22 @@
 use crate::ViewKind;
-use cad_kernel_occt::{SolidShape, hlr::HlrProjection};
+use cad_kernel_occt::{GeometryKernel, SolidShape, hlr::HlrProjection};
 use std::collections::BTreeSet;
 use std::fmt::Write;
 
-const DEFLECTION_MM: f64 = 0.01;
+pub(crate) const DEFLECTION_MM: f64 = 0.01;
 // Match the OCCT confusion tolerance when suppressing wholly coincident paths.
-const MERGE_MM: f64 = 1e-7;
+pub(crate) const MERGE_MM: f64 = 1e-7;
 
+#[allow(dead_code, reason = "Retain the default-kernel projection entry point")]
 pub(super) fn project(shape: &SolidShape, view: ViewKind) -> Result<Option<HlrProjection>, String> {
+    project_with_kernel(&*cad_kernel_occt::default_brep_kernel(), shape, view)
+}
+
+pub(super) fn project_with_kernel(
+    kernel: &dyn GeometryKernel,
+    shape: &SolidShape,
+    view: ViewKind,
+) -> Result<Option<HlrProjection>, String> {
     let (toward_eye, view_x) = match view {
         ViewKind::Front => ([0.0, -1.0, 0.0], [1.0, 0.0, 0.0]),
         ViewKind::Top => ([0.0, 0.0, 1.0], [1.0, 0.0, 0.0]),
@@ -15,17 +24,32 @@ pub(super) fn project(shape: &SolidShape, view: ViewKind) -> Result<Option<HlrPr
         // Use a right-handed camera for the engineering isometric view.
         ViewKind::Iso => ([1.0, 1.0, 1.0], [-1.0, 1.0, 0.0]),
     };
-    let Some(mut projection) =
-        cad_kernel_occt::hlr::compute_hlr(shape, toward_eye, view_x, DEFLECTION_MM)
-            .map_err(|e| format!("{}: {e}", view.title()))?
+    let Some(mut projection) = kernel
+        .compute_hlr(shape, toward_eye, view_x, DEFLECTION_MM)
+        .map_err(|e| {
+            let msg = format!("{}: {e}", view.title());
+            cad_observe::tracing::error!(
+                component = "cad-render.hlr",
+                operation = "project_with_kernel",
+                code = cad_observe::codes::R012_KERNEL_NATIVE,
+                error_type = "KernelHlrError",
+                "{}",
+                cad_observe::sanitize_message(&msg)
+            );
+            msg
+        })?
     else {
         return Ok(None);
     };
     if projection.visible.is_empty() {
-        return Err(format!(
-            "{}: exact HLR produced no visible edges",
-            view.title()
-        ));
+        let msg = format!("{}: exact HLR produced no visible edges", view.title());
+        cad_observe::tracing::warn!(
+            component = "cad-render.hlr",
+            operation = "project_with_kernel",
+            error_type = "HlrEmpty",
+            "{msg}"
+        );
+        return Err(msg);
     }
     // OCCT may report coincident back edges independently of visible edges
     // (e.g. the two rectangular rims in a top view of a box). Keep the visible

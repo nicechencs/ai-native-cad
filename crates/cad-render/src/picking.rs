@@ -1,14 +1,17 @@
 //! Deterministic 1-pixel picking and section-plane / render-pass configuration
 //! over `CompactScene`. Works in both GPU (`wgpu-renderer`) and headless CPU modes.
 
+use crate::bvh::{BARYCENTRIC_EPSILON, PrototypeBvh, triangle_positions};
 use crate::camera::{Camera, ProjectionMode};
-use crate::compact_scene::{CompactScene, PartPrototype, SceneInstance};
+use crate::compact_scene::CompactScene;
 use cad_kernel_occt::Mat4;
+use cad_math::distance::closest_point_on_segment_2d;
 use cad_syntax::Span;
 use serde::{Deserialize, Serialize};
+use std::sync::OnceLock;
 
 const EDGE_PICK_RADIUS_PX: f64 = 1.5;
-const EDGE_DEPTH_BIAS_MM: f64 = 1e-2;
+pub(crate) const EDGE_DEPTH_BIAS_MM: f64 = 1e-2;
 const RAY_EPSILON: f64 = 1e-9;
 
 /// World-space clipping plane (`a*x + b*y + c*z + d > 0` is clipped away)
@@ -99,11 +102,17 @@ pub enum PickTargetMode {
 }
 
 /// Unified render pass & picking configuration shared by GPU and CPU paths.
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RenderPassOptions {
     pub section_plane: Option<SectionPlane>,
     pub show_edges: bool,
     pub pick_target_mode: PickTargetMode,
+    /// World-space offsets in millimetres, indexed by the original scene instance index.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub explode_offsets_mm: Vec<[f64; 3]>,
+    /// Color-pass opacity by scene instance index. Missing entries are opaque.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub instance_opacities: Vec<f32>,
 }
 
 impl Default for RenderPassOptions {
@@ -112,6 +121,8 @@ impl Default for RenderPassOptions {
             section_plane: None,
             show_edges: true,
             pick_target_mode: PickTargetMode::FacesAndEdges,
+            explode_offsets_mm: Vec::new(),
+            instance_opacities: Vec::new(),
         }
     }
 }
@@ -130,6 +141,34 @@ impl RenderPassOptions {
     pub fn with_pick_target_mode(mut self, mode: PickTargetMode) -> Self {
         self.pick_target_mode = mode;
         self
+    }
+
+    pub fn with_explode_offsets(mut self, offsets_mm: Vec<[f64; 3]>) -> Self {
+        self.explode_offsets_mm = offsets_mm;
+        self
+    }
+
+    /// Sets color opacity by instance. Finite values are clamped to the range 0–1.
+    pub fn with_instance_opacities(mut self, opacities: Vec<f32>) -> Self {
+        self.instance_opacities = opacities;
+        self
+    }
+
+    #[cfg(feature = "wgpu-renderer")]
+    pub(crate) fn instance_opacity(&self, instance_index: usize) -> f32 {
+        self.instance_opacities
+            .get(instance_index)
+            .copied()
+            .filter(|opacity| opacity.is_finite())
+            .unwrap_or(1.0)
+            .clamp(0.0, 1.0)
+    }
+
+    pub fn explode_offset_mm(&self, instance_index: usize) -> [f64; 3] {
+        self.explode_offsets_mm
+            .get(instance_index)
+            .copied()
+            .unwrap_or([0.0; 3])
     }
 }
 
@@ -248,7 +287,24 @@ pub fn project_world_point_to_pixel(
     }
 }
 
-pub(crate) fn project_world_point_subpixel(
+/// Projects an unexploded world point after applying the instance display offset.
+pub fn project_world_point_to_pixel_with_options(
+    camera: &Camera,
+    width: u32,
+    height: u32,
+    world_point_mm: [f64; 3],
+    instance_index: usize,
+    options: &RenderPassOptions,
+) -> Option<(u32, u32)> {
+    project_world_point_to_pixel(
+        camera,
+        width,
+        height,
+        add3(world_point_mm, options.explode_offset_mm(instance_index)),
+    )
+}
+
+fn project_world_point_subpixel(
     camera: &Camera,
     width: u32,
     height: u32,
@@ -350,216 +406,224 @@ pub fn pick_pixel_with_options(
     y: u32,
     options: &RenderPassOptions,
 ) -> Option<PickHit> {
-    let ray = pixel_ray(camera, width, height, x, y)?;
-    let proto_bounds: Vec<Option<([f64; 3], [f64; 3])>> = scene
-        .prototypes
-        .iter()
-        .map(prototype_local_bounds)
-        .collect();
+    ScenePicker::new(scene).pick_pixel_with_options(camera, width, height, x, y, options)
+}
 
-    let mut best_face: Option<PickHit> = None;
+/// A CPU picker that builds prototype BVHs on demand and reuses them across queries.
+pub struct ScenePicker<'a> {
+    scene: &'a CompactScene,
+    bvhs: Vec<OnceLock<PrototypeBvh>>,
+}
 
-    // Even in EdgesOnly mode we still evaluate face depth to avoid picking occluded back edges.
-    for (instance_idx, instance) in scene.instances.iter().enumerate() {
-        let proto_idx = instance.prototype_index as usize;
-        let Some(prototype) = scene.prototypes.get(proto_idx) else {
-            continue;
-        };
-        if prototype.vertices.is_empty() || prototype.indices.is_empty() {
-            continue;
-        }
-        let rot = Mat4::rotate_euler_deg(
-            instance.rotation_deg[0],
-            instance.rotation_deg[1],
-            instance.rotation_deg[2],
-        );
-        let local_ray = ray_to_anchor_local(ray, instance, prototype.anchor_mm, &rot);
-        if let Some((bmin, bmax)) = proto_bounds[proto_idx] {
-            let max_t = best_face.as_ref().map_or(f64::INFINITY, |hit| hit.depth);
-            if !ray_intersects_aabb(local_ray, bmin, bmax, max_t) {
-                continue;
-            }
-        }
-
-        for tri in prototype.indices.chunks_exact(3) {
-            let (i0, i1, i2) = (tri[0] as usize, tri[1] as usize, tri[2] as usize);
-            let (Some(v0), Some(v1), Some(v2)) = (
-                prototype.vertices.get(i0),
-                prototype.vertices.get(i1),
-                prototype.vertices.get(i2),
-            ) else {
-                continue;
-            };
-            let p0 = [
-                f64::from(v0.position[0]),
-                f64::from(v0.position[1]),
-                f64::from(v0.position[2]),
-            ];
-            let p1 = [
-                f64::from(v1.position[0]),
-                f64::from(v1.position[1]),
-                f64::from(v1.position[2]),
-            ];
-            let p2 = [
-                f64::from(v2.position[0]),
-                f64::from(v2.position[1]),
-                f64::from(v2.position[2]),
-            ];
-            let Some(t) = ray_triangle_intersect(local_ray, p0, p1, p2) else {
-                continue;
-            };
-            if t < 0.0 || best_face.as_ref().is_some_and(|hit| t >= hit.depth) {
-                continue;
-            }
-            let local_hit = add3(local_ray.origin_mm, scale3(local_ray.direction, t));
-            let world_point_mm = anchor_local_to_world(local_hit, instance, prototype.anchor_mm, &rot);
-            if options
-                .section_plane
-                .is_some_and(|plane| plane.is_clipped(world_point_mm))
-            {
-                continue;
-            }
-            let face_slot = v0.face_slot_id;
-            let Some(face_rec) = prototype.face_table.get(face_slot as usize) else {
-                continue;
-            };
-            best_face = Some(PickHit {
-                instance_index: instance_idx as u32,
-                prototype_index: instance.prototype_index,
-                face_slot_id: Some(face_slot),
-                face_id: face_rec.face_id.clone(),
-                edge_slot_id: None,
-                world_point_mm,
-                depth: t,
-                ast_span: face_rec.ast_span,
-                is_edge: false,
-            });
+impl<'a> ScenePicker<'a> {
+    pub fn new(scene: &'a CompactScene) -> Self {
+        Self {
+            scene,
+            bvhs: (0..scene.prototypes.len())
+                .map(|_| OnceLock::new())
+                .collect(),
         }
     }
 
-    let allow_edges = options.show_edges
-        && matches!(
-            options.pick_target_mode,
-            PickTargetMode::FacesAndEdges | PickTargetMode::EdgesOnly
-        );
-    let mut best_edge: Option<(f64, PickHit)> = None;
-    if allow_edges {
-        let target_px = [f64::from(x) + 0.5, f64::from(y) + 0.5];
-        let face_depth_limit = best_face
-            .as_ref()
-            .map_or(f64::INFINITY, |hit| hit.depth + EDGE_DEPTH_BIAS_MM);
+    pub fn pick_pixel_with_options(
+        &self,
+        camera: &Camera,
+        width: u32,
+        height: u32,
+        x: u32,
+        y: u32,
+        options: &RenderPassOptions,
+    ) -> Option<PickHit> {
+        let ray = pixel_ray(camera, width, height, x, y)?;
+        let scene = self.scene;
+        let mut best_face: Option<PickHit> = None;
+
+        // EdgesOnly still needs the nearest visible face to occlude back edges.
         for (instance_idx, instance) in scene.instances.iter().enumerate() {
             let proto_idx = instance.prototype_index as usize;
             let Some(prototype) = scene.prototypes.get(proto_idx) else {
                 continue;
             };
-            if prototype.edges.is_empty() {
-                continue;
-            }
             let rot = Mat4::rotate_euler_deg(
                 instance.rotation_deg[0],
                 instance.rotation_deg[1],
                 instance.rotation_deg[2],
             );
-            for segment in &prototype.edges {
-                let a_local = [
-                    f64::from(segment.point_a[0]),
-                    f64::from(segment.point_a[1]),
-                    f64::from(segment.point_a[2]),
-                ];
-                let b_local = [
-                    f64::from(segment.point_b[0]),
-                    f64::from(segment.point_b[1]),
-                    f64::from(segment.point_b[2]),
-                ];
-                let a_world = anchor_local_to_world(a_local, instance, prototype.anchor_mm, &rot);
-                let b_world = anchor_local_to_world(b_local, instance, prototype.anchor_mm, &rot);
-                let (Some((ax, ay, az)), Some((bx, by, bz))) = (
-                    project_world_point_subpixel(camera, width, height, a_world),
-                    project_world_point_subpixel(camera, width, height, b_world),
-                ) else {
-                    continue;
+            let offset = options.explode_offset_mm(instance_idx);
+            let local_ray =
+                ray_to_anchor_local(ray, instance.origin_mm, prototype.anchor_mm, &rot, offset);
+            let bvh = self.bvhs[proto_idx].get_or_init(|| PrototypeBvh::build(prototype));
+            let max_t = best_face.as_ref().map_or(f64::INFINITY, |hit| hit.depth);
+            let mut winner = None;
+            bvh.visit_ray_candidates(local_ray, max_t, |ordinal, max_t| {
+                let start = ordinal * 3;
+                let indices = &prototype.indices[start..start + 3];
+                let [p0, p1, p2] = triangle_positions(prototype, indices)
+                    .expect("BVH stores only valid triangle indices");
+                let Some(t) = ray_triangle_intersect(local_ray, p0, p1, p2) else {
+                    return max_t;
                 };
-                let (dist_px, seg_t) =
-                    point_to_segment_2d(target_px, [ax, ay], [bx, by]);
-                if dist_px > EDGE_PICK_RADIUS_PX {
-                    continue;
+                // Keep the first instance and triangle in scene/index order on equal depth.
+                let ordinal_wins = winner
+                    .as_ref()
+                    .map_or(best_face.is_none(), |&(previous, _, _, _, _)| {
+                        ordinal < previous
+                    });
+                if t > max_t || (t == max_t && !ordinal_wins) {
+                    return max_t;
                 }
-                let world_point_mm = lerp3(a_world, b_world, seg_t);
+                let face_slot = prototype.vertices[indices[0] as usize].face_slot_id;
+                let Some(face) = prototype.face_table.get(face_slot as usize) else {
+                    return max_t;
+                };
+                let local_hit = add3(local_ray.origin_mm, scale3(local_ray.direction, t));
+                let world_point = anchor_local_to_world(
+                    local_hit,
+                    instance.origin_mm,
+                    prototype.anchor_mm,
+                    &rot,
+                    offset,
+                );
                 if options
                     .section_plane
-                    .is_some_and(|plane| plane.is_clipped(world_point_mm))
+                    .is_some_and(|plane| plane.is_clipped(world_point))
                 {
-                    continue;
+                    return max_t;
                 }
-                let depth = az + (bz - az) * seg_t;
-                if depth > face_depth_limit {
-                    continue;
-                }
-                let is_better = best_edge.as_ref().is_none_or(|(best_dist, best_hit)| {
-                    depth + 1e-4 < best_hit.depth
-                        || ((depth - best_hit.depth).abs() <= 1e-4 && dist_px < *best_dist)
+                winner = Some((ordinal, t, face_slot, face, world_point));
+                t
+            });
+            if let Some((_, depth, face_slot, face, world_point_mm)) = winner {
+                best_face = Some(PickHit {
+                    instance_index: instance_idx as u32,
+                    prototype_index: instance.prototype_index,
+                    face_slot_id: Some(face_slot),
+                    face_id: face.face_id.clone(),
+                    edge_slot_id: None,
+                    world_point_mm,
+                    depth,
+                    ast_span: face.ast_span,
+                    is_edge: false,
                 });
-                if !is_better {
-                    continue;
-                }
-                let Some(edge_rec) = prototype.edge_table.get(segment.edge_slot_id as usize) else {
+            }
+        }
+
+        let allow_edges = options.show_edges
+            && matches!(
+                options.pick_target_mode,
+                PickTargetMode::FacesAndEdges | PickTargetMode::EdgesOnly
+            );
+        let mut best_edge: Option<(f64, PickHit)> = None;
+        if allow_edges {
+            let target_px = [f64::from(x) + 0.5, f64::from(y) + 0.5];
+            let face_depth_limit = best_face
+                .as_ref()
+                .map_or(f64::INFINITY, |hit| hit.depth + EDGE_DEPTH_BIAS_MM);
+            for (instance_idx, instance) in scene.instances.iter().enumerate() {
+                let proto_idx = instance.prototype_index as usize;
+                let Some(prototype) = scene.prototypes.get(proto_idx) else {
                     continue;
                 };
-                best_edge = Some((
-                    dist_px,
-                    PickHit {
-                        instance_index: instance_idx as u32,
-                        prototype_index: instance.prototype_index,
-                        face_slot_id: None,
-                        face_id: edge_rec.edge_id.clone(),
-                        edge_slot_id: Some(segment.edge_slot_id),
-                        world_point_mm,
-                        depth,
-                        ast_span: edge_rec.ast_span,
-                        is_edge: true,
-                    },
-                ));
+                if prototype.edges.is_empty() {
+                    continue;
+                }
+                let rot = Mat4::rotate_euler_deg(
+                    instance.rotation_deg[0],
+                    instance.rotation_deg[1],
+                    instance.rotation_deg[2],
+                );
+                let offset = options.explode_offset_mm(instance_idx);
+                for segment in &prototype.edges {
+                    let a_local = [
+                        f64::from(segment.point_a[0]),
+                        f64::from(segment.point_a[1]),
+                        f64::from(segment.point_a[2]),
+                    ];
+                    let b_local = [
+                        f64::from(segment.point_b[0]),
+                        f64::from(segment.point_b[1]),
+                        f64::from(segment.point_b[2]),
+                    ];
+                    let a_world = anchor_local_to_world(
+                        a_local,
+                        instance.origin_mm,
+                        prototype.anchor_mm,
+                        &rot,
+                        offset,
+                    );
+                    let b_world = anchor_local_to_world(
+                        b_local,
+                        instance.origin_mm,
+                        prototype.anchor_mm,
+                        &rot,
+                        offset,
+                    );
+                    let (Some((ax, ay, az)), Some((bx, by, bz))) = (
+                        project_world_point_subpixel(camera, width, height, a_world),
+                        project_world_point_subpixel(camera, width, height, b_world),
+                    ) else {
+                        continue;
+                    };
+                    let (dist_px, seg_t) = point_to_segment_2d(target_px, [ax, ay], [bx, by]);
+                    if dist_px > EDGE_PICK_RADIUS_PX {
+                        continue;
+                    }
+                    let world_point_mm = lerp3(a_world, b_world, seg_t);
+                    if options
+                        .section_plane
+                        .is_some_and(|plane| plane.is_clipped(world_point_mm))
+                    {
+                        continue;
+                    }
+                    let depth = az + (bz - az) * seg_t;
+                    if depth > face_depth_limit {
+                        continue;
+                    }
+                    let is_better = best_edge.as_ref().is_none_or(|(best_dist, best_hit)| {
+                        depth + 1e-4 < best_hit.depth
+                            || ((depth - best_hit.depth).abs() <= 1e-4 && dist_px < *best_dist)
+                    });
+                    if !is_better {
+                        continue;
+                    }
+                    let Some(edge_rec) = prototype.edge_table.get(segment.edge_slot_id as usize)
+                    else {
+                        continue;
+                    };
+                    best_edge = Some((
+                        dist_px,
+                        PickHit {
+                            instance_index: instance_idx as u32,
+                            prototype_index: instance.prototype_index,
+                            face_slot_id: None,
+                            face_id: edge_rec.edge_id.clone(),
+                            edge_slot_id: Some(segment.edge_slot_id),
+                            world_point_mm,
+                            depth,
+                            ast_span: edge_rec.ast_span,
+                            is_edge: true,
+                        },
+                    ));
+                }
             }
         }
-    }
 
-    match options.pick_target_mode {
-        PickTargetMode::FacesOnly => best_face,
-        PickTargetMode::EdgesOnly => best_edge.map(|(_, hit)| hit),
-        PickTargetMode::FacesAndEdges => best_edge.map(|(_, hit)| hit).or(best_face),
-    }
-}
-
-fn prototype_local_bounds(prototype: &PartPrototype) -> Option<([f64; 3], [f64; 3])> {
-    let first = prototype.vertices.first()?;
-    let mut min = [
-        f64::from(first.position[0]),
-        f64::from(first.position[1]),
-        f64::from(first.position[2]),
-    ];
-    let mut max = min;
-    for v in &prototype.vertices[1..] {
-        for axis in 0..3 {
-            let val = f64::from(v.position[axis]);
-            if val < min[axis] {
-                min[axis] = val;
-            }
-            if val > max[axis] {
-                max[axis] = val;
-            }
+        match options.pick_target_mode {
+            PickTargetMode::FacesOnly => best_face,
+            PickTargetMode::EdgesOnly => best_edge.map(|(_, hit)| hit),
+            PickTargetMode::FacesAndEdges => best_edge.map(|(_, hit)| hit).or(best_face),
         }
     }
-    Some((min, max))
 }
 
 fn ray_to_anchor_local(
     ray: PickRay,
-    instance: &SceneInstance,
+    origin_mm: [f64; 3],
     anchor_mm: [f64; 3],
     rot: &Mat4,
+    offset_mm: [f64; 3],
 ) -> PickRay {
-    let shifted = sub3(ray.origin_mm, instance.origin_mm);
+    let shifted = sub3(sub3(ray.origin_mm, origin_mm), offset_mm);
     let local_origin_part = mul_transpose3(rot, shifted);
     let origin_mm = sub3(local_origin_part, anchor_mm);
     let direction = mul_transpose3(rot, ray.direction);
@@ -571,47 +635,21 @@ fn ray_to_anchor_local(
 
 fn anchor_local_to_world(
     local_pos: [f64; 3],
-    instance: &SceneInstance,
+    origin_mm: [f64; 3],
     anchor_mm: [f64; 3],
     rot: &Mat4,
+    offset_mm: [f64; 3],
 ) -> [f64; 3] {
     let part_pos = add3(local_pos, anchor_mm);
     let rotated = mul_mat3(rot, part_pos);
-    add3(rotated, instance.origin_mm)
-}
-
-fn ray_intersects_aabb(ray: PickRay, min: [f64; 3], max: [f64; 3], max_t: f64) -> bool {
-    let mut t_min = 0.0_f64;
-    let mut t_max = max_t;
-    for axis in 0..3 {
-        let dir = ray.direction[axis];
-        if dir.abs() < 1e-12 {
-            if ray.origin_mm[axis] < min[axis] - 1e-6 || ray.origin_mm[axis] > max[axis] + 1e-6 {
-                return false;
-            }
-        } else {
-            let inv = 1.0 / dir;
-            let mut t0 = (min[axis] - ray.origin_mm[axis]) * inv;
-            let mut t1 = (max[axis] - ray.origin_mm[axis]) * inv;
-            if t0 > t1 {
-                std::mem::swap(&mut t0, &mut t1);
-            }
-            t_min = t_min.max(t0);
-            t_max = t_max.min(t1);
-            if t_max < t_min {
-                return false;
-            }
-        }
+    if offset_mm == [0.0; 3] {
+        add3(rotated, origin_mm)
+    } else {
+        add3(add3(rotated, offset_mm), origin_mm)
     }
-    true
 }
 
-fn ray_triangle_intersect(
-    ray: PickRay,
-    v0: [f64; 3],
-    v1: [f64; 3],
-    v2: [f64; 3],
-) -> Option<f64> {
+fn ray_triangle_intersect(ray: PickRay, v0: [f64; 3], v1: [f64; 3], v2: [f64; 3]) -> Option<f64> {
     let e1 = sub3(v1, v0);
     let e2 = sub3(v2, v0);
     let pvec = cross3(ray.direction, e2);
@@ -622,12 +660,12 @@ fn ray_triangle_intersect(
     let inv_det = 1.0 / det;
     let tvec = sub3(ray.origin_mm, v0);
     let u = dot3(tvec, pvec) * inv_det;
-    if !(-1e-6..=1.0 + 1e-6).contains(&u) {
+    if !(-BARYCENTRIC_EPSILON..=1.0 + BARYCENTRIC_EPSILON).contains(&u) {
         return None;
     }
     let qvec = cross3(tvec, e1);
     let v = dot3(ray.direction, qvec) * inv_det;
-    if v < -1e-6 || u + v > 1.0 + 1e-6 {
+    if v < -BARYCENTRIC_EPSILON || u + v > 1.0 + BARYCENTRIC_EPSILON {
         return None;
     }
     let t = dot3(e2, qvec) * inv_det;
@@ -635,14 +673,7 @@ fn ray_triangle_intersect(
 }
 
 fn point_to_segment_2d(p: [f64; 2], a: [f64; 2], b: [f64; 2]) -> (f64, f64) {
-    let ab = [b[0] - a[0], b[1] - a[1]];
-    let len_sq = ab[0] * ab[0] + ab[1] * ab[1];
-    let t = if len_sq < 1e-12 {
-        0.0
-    } else {
-        (((p[0] - a[0]) * ab[0] + (p[1] - a[1]) * ab[1]) / len_sq).clamp(0.0, 1.0)
-    };
-    let proj = [a[0] + ab[0] * t, a[1] + ab[1] * t];
+    let (proj, t) = closest_point_on_segment_2d(p, a, b);
     let dx = p[0] - proj[0];
     let dy = p[1] - proj[1];
     ((dx * dx + dy * dy).sqrt(), t)

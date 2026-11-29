@@ -6,6 +6,33 @@ fail() {
     exit 1
 }
 
+strip_win_verbatim() {
+    local raw=$1
+    local unc_prefix='\\?\UNC\'
+    local dos_prefix='\\?\'
+    if [[ "$raw" == "$unc_prefix"* ]]; then
+        printf '\\\\%s\n' "${raw#"$unc_prefix"}"
+    elif [[ "$raw" == "$dos_prefix"* ]]; then
+        printf '%s\n' "${raw#"$dos_prefix"}"
+    else
+        printf '%s\n' "$raw"
+    fi
+}
+
+to_shell_path() {
+    local raw
+    raw=$(strip_win_verbatim "$1")
+    if command -v cygpath >/dev/null 2>&1; then
+        case "$raw" in
+            [a-zA-Z]:/*|[a-zA-Z]:\\*|\\\\*)
+                cygpath -u "$raw"
+                return 0
+                ;;
+        esac
+    fi
+    printf '%s\n' "$raw"
+}
+
 out_dir=dist/release
 profile=release
 skip_frontend=false
@@ -13,6 +40,13 @@ skip_build=false
 cli_only=false
 with_occt=true
 occt_flag_set=false
+with_python=
+python_flag_set=false
+python_runtime_dir=
+python_deps_dir=
+python_wheelhouse=
+skip_python_deps=false
+require_python_deps=false
 no_zip=false
 dry_run=false
 
@@ -43,22 +77,64 @@ while (($#)); do
             occt_flag_set=true
             shift
             ;;
+        --with-python)
+            $python_flag_set && fail "Pass only one of --with-python or --without-python."
+            with_python=true
+            python_flag_set=true
+            shift
+            ;;
+        --without-python)
+            $python_flag_set && fail "Pass only one of --with-python or --without-python."
+            with_python=false
+            python_flag_set=true
+            shift
+            ;;
+        --python-runtime-dir)
+            (($# >= 2)) && [[ -n "$2" ]] || fail "--python-runtime-dir requires a path"
+            python_runtime_dir=$2
+            shift 2
+            ;;
+        --python-deps-dir)
+            (($# >= 2)) && [[ -n "$2" ]] || fail "--python-deps-dir requires a path"
+            python_deps_dir=$2
+            shift 2
+            ;;
+        --wheelhouse)
+            (($# >= 2)) && [[ -n "$2" ]] || fail "--wheelhouse requires a path"
+            python_wheelhouse=$2
+            shift 2
+            ;;
+        --skip-python-deps) skip_python_deps=true; shift ;;
+        --require-python-deps) require_python_deps=true; shift ;;
         --no-zip) no_zip=true; shift ;;
         --dry-run) dry_run=true; shift ;;
         *) fail "Unknown option: $1" ;;
     esac
 done
+if $skip_python_deps && $require_python_deps; then
+    fail "Pass only one of --skip-python-deps or --require-python-deps."
+fi
 case "$profile" in
     release|debug) ;;
     *) fail "Invalid profile: $profile (expected release or debug)" ;;
 esac
+out_dir=$(to_shell_path "$out_dir")
 case "$out_dir" in
-    /*|[a-zA-Z]:/*|[a-zA-Z]:\\*) ;;
+    /*) ;;
     *) out_dir="$PWD/$out_dir" ;;
 esac
 
 repo_root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 cd -- "$repo_root"
+
+resolve_path_from_repo() {
+    local raw
+    raw=$(to_shell_path "$1")
+    case "$raw" in
+        /*) printf '%s\n' "$raw" ;;
+        *) printf '%s\n' "$repo_root/$raw" ;;
+    esac
+}
 version=$(node -p "require('./package.json').version")
 [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+([-+][0-9A-Za-z.-]+)*$ ]] || fail "Invalid package version: $version"
 
@@ -82,6 +158,31 @@ case "$(uname -m)" in
     *) fail "Unsupported architecture: $(uname -m)" ;;
 esac
 
+has_python_exe() {
+    local dir=$1
+    if [[ "$platform" == windows ]]; then
+        [[ -f "$dir/python.exe" ]]
+    else
+        [[ -f "$dir/bin/python3" || -f "$dir/bin/python" ]]
+    fi
+}
+
+resolved_python_dir=
+default_python_dir="$repo_root/runtime/python-standalone/$platform-$arch"
+if [[ "$with_python" != "false" ]]; then
+    if [[ -n "$python_runtime_dir" ]]; then
+        candidate_python_dir=$(resolve_path_from_repo "$python_runtime_dir")
+        if ! $dry_run && ! has_python_exe "$candidate_python_dir"; then
+            fail "Standalone Python runtime executable not found under $candidate_python_dir"
+        fi
+        resolved_python_dir=$candidate_python_dir
+    elif has_python_exe "$default_python_dir"; then
+        resolved_python_dir=$default_python_dir
+    elif [[ "$with_python" == "true" ]] && ! $dry_run; then
+        fail "Standalone Python runtime not found under $default_python_dir. Run scripts/fetch-python-standalone.py --platform $platform-$arch or pass --python-runtime-dir."
+    fi
+fi
+
 bundle_name="ai-native-cad-v$version-$platform-$arch"
 bundle_path="$out_dir/$bundle_name"
 archive_path=
@@ -102,6 +203,32 @@ if $with_occt; then
     cli_cmd+=(--features occt-ffi)
     desktop_cmd+=(--features occt-ffi)
 fi
+
+resolve_cargo_artifact() {
+    local bin_name=$1
+    local default_rel=$2
+    local candidates=()
+    if [[ -n "${CARGO_TARGET_DIR:-}" ]]; then
+        local target_base
+        target_base=$(resolve_path_from_repo "$CARGO_TARGET_DIR")
+        if $with_occt; then
+            candidates+=("$target_base/occt-ffi/$profile/$bin_name")
+        fi
+        candidates+=("$target_base/$profile/$bin_name")
+    fi
+    if $with_occt; then
+        candidates+=("$repo_root/target/occt-ffi/$profile/$bin_name")
+    fi
+    candidates+=("$repo_root/$default_rel")
+    local candidate
+    for candidate in "${candidates[@]}"; do
+        if [[ -f "$candidate" ]]; then
+            printf '%s\n' "$candidate"
+            return 0
+        fi
+    done
+    printf '%s\n' "${candidates[0]}"
+}
 
 binary_sources=("target/$profile/cad-cli$exe_suffix")
 if ! $cli_only; then
@@ -126,6 +253,17 @@ if $dry_run; then
         else
             steps+=("Stage available $bridge_name and $runtime_dir/$library_glob")
         fi
+    fi
+    if [[ -d "$repo_root/docs/public" || -d "$repo_root/docs" ]]; then
+        steps+=("Stage docs/ into $bundle_path/docs")
+    fi
+    steps+=("Stage packages/python-sdk/src/aicad into $bundle_path/packages/python-sdk/src/aicad")
+    steps+=("Stage schemas/materials.json into $bundle_path/schemas/materials.json")
+    if [[ -d "$repo_root/skills/aicad-engineering" ]]; then
+        steps+=("Stage skills/aicad-engineering/ into $bundle_path/skills/aicad-engineering")
+    fi
+    if [[ "$with_python" != "false" ]] && [[ "$with_python" == "true" || -n "$resolved_python_dir" ]]; then
+        steps+=("Stage standalone Python runtime into $bundle_path/python")
     fi
     steps+=("Write README-PORTABLE.txt, BUILD-MANIFEST.json and SHA256SUMS.txt")
     if [[ -n "$archive_path" ]]; then
@@ -181,6 +319,11 @@ if ! $skip_build; then
     fi
 fi
 
+binary_sources=("$(resolve_cargo_artifact "cad-cli$exe_suffix" "target/$profile/cad-cli$exe_suffix")")
+if ! $cli_only; then
+    binary_sources+=("$(resolve_cargo_artifact "ai-native-cad-desktop$exe_suffix" "apps/desktop/src-tauri/target/$profile/ai-native-cad-desktop$exe_suffix")")
+fi
+
 for source in "${binary_sources[@]}"; do
     [[ -f "$source" ]] || fail "Missing binary: $source. Build the selected profile before using --skip-build."
 done
@@ -190,25 +333,59 @@ if $with_occt; then
     if [[ "$profile" == debug ]]; then
         profile_title=Debug
     fi
-    bridge_dirs=("${OCCT_BRIDGE_LIB_DIR:-}" "build/occt-bridge/$profile" "build/occt-bridge/$profile_title"
+    raw_runtime_dirs=()
+    if [[ -n "${OCCT_RUNTIME_BIN_DIR:-}" ]]; then
+        raw_runtime_dirs+=("$(resolve_path_from_repo "$OCCT_RUNTIME_BIN_DIR")")
+    fi
+    if [[ -n "${OCCT_ROOT:-}" ]]; then
+        occt_root_resolved=$(resolve_path_from_repo "$OCCT_ROOT")
+        if [[ "$platform" == windows ]]; then
+            raw_runtime_dirs+=("$occt_root_resolved/Library/bin" "$occt_root_resolved/bin" "$occt_root_resolved")
+        else
+            raw_runtime_dirs+=("$occt_root_resolved/lib" "$occt_root_resolved/bin" "$occt_root_resolved")
+        fi
+    fi
+    if ((${#raw_runtime_dirs[@]} == 0)); then
+        raw_runtime_dirs=("$runtime_dir")
+        if [[ "$platform" == windows ]]; then
+            raw_runtime_dirs+=("cpp/occt-prebuilt")
+        fi
+    fi
+    runtime_dirs=()
+    for dir in "${raw_runtime_dirs[@]}"; do
+        dup_dir=false
+        for seen_dir in ${runtime_dirs[@]+"${runtime_dirs[@]}"}; do
+            if [[ "$seen_dir" == "$dir" ]]; then
+                dup_dir=true
+                break
+            fi
+        done
+        if ! $dup_dir; then
+            runtime_dirs+=("$dir")
+        fi
+    done
+
+    normalized_bridge_env=
+    if [[ -n "${OCCT_BRIDGE_LIB_DIR:-}" ]]; then
+        normalized_bridge_env=$(resolve_path_from_repo "$OCCT_BRIDGE_LIB_DIR")
+    fi
+    bridge_dirs=("$normalized_bridge_env" "build/occt-bridge/$profile" "build/occt-bridge/$profile_title"
         "build/occt-bridge/Release" "build/occt-bridge/RelWithDebInfo" "build/occt-bridge/MinSizeRel"
         "build/occt-bridge/Debug" "build/occt-bridge" "target/$profile"
         "apps/desktop/src-tauri/target/$profile" "cpp/occt-bridge/build/$profile"
         "cpp/occt-bridge/build/Release" "cpp/occt-bridge/build/RelWithDebInfo"
         "cpp/occt-bridge/build/MinSizeRel" "cpp/occt-bridge/build/Debug"
-        "cpp/occt-bridge/build" "$runtime_dir")
+        "cpp/occt-bridge/build" "${runtime_dirs[@]}")
     for directory in "${bridge_dirs[@]}"; do
         if [[ -n "$directory" && -f "$directory/$bridge_name" ]]; then
             binary_sources+=("$directory/$bridge_name")
             break
         fi
     done
-    runtime_dirs=("$runtime_dir")
-    if [[ "$platform" == windows ]]; then
-        runtime_dirs+=("cpp/occt-prebuilt")
-    fi
     staged_libs=()
+    shopt -s nullglob
     for dir in "${runtime_dirs[@]}"; do
+        [[ -d "$dir" ]] || continue
         for library in "$dir"/$library_glob; do
             lib_name="${library##*/}"
             if [[ -f "$library" && "$lib_name" != "$bridge_name" ]]; then
@@ -226,6 +403,7 @@ if $with_occt; then
             fi
         done
     done
+    shopt -u nullglob
     bridge_found=false
     for source in "${binary_sources[@]}"; do
         if [[ "${source##*/}" == "$bridge_name" ]]; then
@@ -234,7 +412,7 @@ if $with_occt; then
         fi
     done
     $bridge_found || fail "OCCT bridge library $bridge_name was not found. Build cpp/occt-bridge or set OCCT_BRIDGE_LIB_DIR."
-    ((${#staged_libs[@]} > 0)) || fail "No OCCT runtime libraries found under $runtime_dir."
+    ((${#staged_libs[@]} > 0)) || fail "No OCCT runtime libraries found under ${runtime_dirs[*]}."
 fi
 
 mkdir -p -- "$out_dir"
@@ -252,7 +430,7 @@ stage_cad_agent() {
     local src_cli="$repo_root/services/cad-agent/src/cad_agent/cli.py"
     [[ -f "$src_cli" ]] || fail "cad_agent.cli source not found at $src_cli"
     mkdir -p -- "$stage_dir/services/cad-agent/src"
-    tar -C "$repo_root/services/cad-agent/src" --exclude='__pycache__' --exclude='*.pyc' --exclude='*.pyo' -cf - cad_agent \
+    tar -C "$repo_root/services/cad-agent/src" --exclude='__pycache__' --exclude='*.pyc' --exclude='*.pyo' --exclude='.pytest_cache' -cf - cad_agent \
         | tar -C "$stage_dir/services/cad-agent/src" -xf -
     if [[ -f "$repo_root/services/cad-agent/pyproject.toml" ]]; then
         cp -p -- "$repo_root/services/cad-agent/pyproject.toml" "$stage_dir/services/cad-agent/"
@@ -260,6 +438,221 @@ stage_cad_agent() {
     [[ -f "$stage_dir/services/cad-agent/src/cad_agent/cli.py" ]] || fail "Failed to stage cad_agent.cli into the portable bundle."
 }
 stage_cad_agent
+
+stage_python_sdk() {
+    local src_sdk="$repo_root/packages/python-sdk/src/aicad"
+    [[ -f "$src_sdk/__init__.py" ]] || fail "aicad SDK package not found at $src_sdk/__init__.py"
+    mkdir -p -- "$stage_dir/packages/python-sdk/src"
+    tar -C "$repo_root/packages/python-sdk/src" --exclude='__pycache__' --exclude='*.pyc' --exclude='*.pyo' --exclude='.pytest_cache' -cf - aicad \
+        | tar -C "$stage_dir/packages/python-sdk/src" -xf -
+    if [[ -f "$repo_root/packages/python-sdk/pyproject.toml" ]]; then
+        cp -p -- "$repo_root/packages/python-sdk/pyproject.toml" "$stage_dir/packages/python-sdk/"
+    fi
+    [[ -f "$stage_dir/packages/python-sdk/src/aicad/__init__.py" ]] || fail "Failed to stage aicad SDK into the portable bundle."
+}
+stage_python_sdk
+
+stage_materials_catalog() {
+    local src_materials="$repo_root/schemas/materials.json"
+    [[ -f "$src_materials" ]] || fail "Materials catalog not found at $src_materials"
+    mkdir -p -- "$stage_dir/schemas"
+    cp -p -- "$src_materials" "$stage_dir/schemas/materials.json"
+}
+stage_materials_catalog
+
+stage_docs() {
+    local src_docs=
+    if [[ -d "$repo_root/docs/public" ]]; then
+        src_docs="$repo_root/docs/public"
+    elif [[ -d "$repo_root/docs" ]]; then
+        src_docs="$repo_root/docs"
+    else
+        return 0
+    fi
+    mkdir -p -- "$stage_dir/docs"
+    tar -C "$src_docs" --exclude='internal' --exclude='qa' --exclude='__pycache__' --exclude='.DS_Store' --exclude='*.pyc' --exclude='*.pyo' -cf - . \
+        | tar -C "$stage_dir/docs" -xf -
+}
+stage_docs
+
+stage_skills() {
+    local src_skills="$repo_root/skills/aicad-engineering"
+    [[ -d "$src_skills" ]] || return 0
+    mkdir -p -- "$stage_dir/skills/aicad-engineering"
+    tar -C "$src_skills" --exclude='__pycache__' --exclude='.DS_Store' --exclude='*.pyc' --exclude='*.pyo' -cf - . \
+        | tar -C "$stage_dir/skills/aicad-engineering" -xf -
+}
+stage_skills
+
+stage_python_runtime() {
+    [[ -n "$resolved_python_dir" ]] || return 0
+    mkdir -p -- "$stage_dir/python"
+    tar -C "$resolved_python_dir" --exclude='__pycache__' --exclude='.DS_Store' --exclude='*.pyc' --exclude='*.pyo' --exclude='.pytest_cache' -cf - . \
+        | tar -C "$stage_dir/python" -xf -
+    has_python_exe "$stage_dir/python" || fail "Failed to stage standalone Python runtime into $stage_dir/python"
+}
+stage_python_runtime
+
+has_pdf_deps() {
+    local site_dir=$1
+    [[ -d "$site_dir/fitz" || -f "$site_dir/fitz.py" ]] && [[ -d "$site_dir/PIL" ]]
+}
+
+find_host_pip_python() {
+    local cand
+    for cand in python3 python; do
+        if command -v "$cand" >/dev/null 2>&1 && "$cand" -m pip --version >/dev/null 2>&1; then
+            printf '%s\n' "$cand"
+            return 0
+        fi
+    done
+    fail "No Python interpreter with pip available to stage [pdf] dependencies."
+}
+
+stage_python_deps() {
+    local resolved_deps_dir=
+    if [[ -n "$python_deps_dir" ]]; then
+        resolved_deps_dir=$(resolve_path_from_repo "$python_deps_dir")
+    elif [[ -n "${CAD_PYTHON_DEPS_DIR:-}" ]]; then
+        resolved_deps_dir=$(resolve_path_from_repo "$CAD_PYTHON_DEPS_DIR")
+    fi
+
+    local resolved_wheelhouse=
+    if [[ -n "$python_wheelhouse" ]]; then
+        resolved_wheelhouse=$(resolve_path_from_repo "$python_wheelhouse")
+    elif [[ -n "${CAD_PYTHON_WHEELHOUSE:-}" ]]; then
+        resolved_wheelhouse=$(resolve_path_from_repo "$CAD_PYTHON_WHEELHOUSE")
+    elif [[ -d "$repo_root/runtime/python-wheelhouse" ]]; then
+        shopt -s nullglob
+        local wh_files=("$repo_root/runtime/python-wheelhouse"/*.whl)
+        shopt -u nullglob
+        if ((${#wh_files[@]} > 0)); then
+            resolved_wheelhouse="$repo_root/runtime/python-wheelhouse"
+        fi
+    fi
+
+    local py_ver=3.12
+    local is_runnable=false
+    local target_site=
+    if [[ -n "$resolved_python_dir" ]]; then
+        local bundled_py=
+        if [[ "$platform" == windows ]]; then
+            bundled_py="$stage_dir/python/python.exe"
+        elif [[ -f "$stage_dir/python/bin/python3" ]]; then
+            bundled_py="$stage_dir/python/bin/python3"
+        else
+            bundled_py="$stage_dir/python/bin/python"
+        fi
+        if [[ -f "$bundled_py" ]]; then
+            local py_size=0
+            py_size=$(wc -c < "$bundled_py" | tr -d '[:space:]')
+            if ((py_size >= 4096)); then
+                local detected_ver=
+                if detected_ver=$("$bundled_py" -c "import sys; print(f'{sys.version_info[0]}.{sys.version_info[1]}')" 2>/dev/null); then
+                    detected_ver=$(printf '%s' "$detected_ver" | tr -d '\r[:space:]')
+                    if [[ "$detected_ver" =~ ^[0-9]+\.[0-9]+$ ]]; then
+                        py_ver=$detected_ver
+                        is_runnable=true
+                    fi
+                fi
+            fi
+        fi
+        if ! $is_runnable && [[ -d "$stage_dir/python/lib" ]]; then
+            shopt -s nullglob
+            local py_lib_dirs=("$stage_dir/python/lib"/python3.*)
+            shopt -u nullglob
+            if ((${#py_lib_dirs[@]} > 0)); then
+                local base_py_dir="${py_lib_dirs[0]##*/}"
+                py_ver="${base_py_dir#python}"
+            fi
+        fi
+        if [[ "$platform" == windows ]]; then
+            target_site="$stage_dir/python/Lib/site-packages"
+            mkdir -p -- "$target_site"
+            printf '../../../services/cad-agent/src\n../../../packages/python-sdk/src\n' > "$target_site/aicad_bundle.pth"
+        else
+            target_site="$stage_dir/python/lib/python$py_ver/site-packages"
+            mkdir -p -- "$target_site"
+            printf '../../../../services/cad-agent/src\n../../../../packages/python-sdk/src\n' > "$target_site/aicad_bundle.pth"
+        fi
+    else
+        if $skip_python_deps || { [[ -z "$resolved_deps_dir" && -z "$resolved_wheelhouse" ]] && ! $require_python_deps; }; then
+            return 0
+        fi
+        target_site="$stage_dir/python-deps"
+    fi
+
+    $skip_python_deps && return 0
+
+    if [[ -n "$resolved_deps_dir" ]]; then
+        [[ -d "$resolved_deps_dir" ]] || fail "Python deps directory not found: $resolved_deps_dir"
+        mkdir -p -- "$target_site"
+        tar -C "$resolved_deps_dir" --exclude='__pycache__' --exclude='.DS_Store' --exclude='*.pyc' --exclude='*.pyo' --exclude='.pytest_cache' -cf - . \
+            | tar -C "$target_site" -xf -
+        has_pdf_deps "$target_site" || fail "Staged Python deps from $resolved_deps_dir are missing 'fitz' or 'PIL' in $target_site"
+        return 0
+    fi
+
+    if has_pdf_deps "$target_site"; then
+        return 0
+    fi
+
+    if [[ -n "$resolved_python_dir" ]] && ! $is_runnable && [[ -z "$resolved_wheelhouse" ]] && ! $require_python_deps; then
+        return 0
+    fi
+
+    local pip_py
+    pip_py=$(find_host_pip_python)
+    local reqs=()
+    local pyproject="$repo_root/services/cad-agent/pyproject.toml"
+    if [[ -f "$pyproject" ]]; then
+        while IFS= read -r req; do
+            req=$(printf '%s' "$req" | tr -d '\r')
+            [[ -n "$req" ]] && reqs+=("$req")
+        done < <("$pip_py" - "$pyproject" <<'PY'
+import sys, tomllib
+from pathlib import Path
+data = tomllib.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
+for item in data.get("project", {}).get("optional-dependencies", {}).get("pdf", []):
+    if isinstance(item, str) and item.strip():
+        print(item.strip())
+PY
+        )
+    fi
+    if ((${#reqs[@]} == 0)); then
+        reqs=("pymupdf>=1.24.0" "pillow>=10.0.0")
+    fi
+
+    local pip_plat=manylinux_2_28_x86_64
+    if [[ "$platform" == windows ]]; then
+        pip_plat=win_amd64
+    elif [[ "$platform" == macos ]]; then
+        pip_plat=$([[ "$arch" == arm64 ]] && echo macosx_14_0_arm64 || echo macosx_11_0_x86_64)
+    elif [[ "$arch" == arm64 ]]; then
+        pip_plat=manylinux_2_28_aarch64
+    fi
+    local abi_tag="cp${py_ver//./}"
+    mkdir -p -- "$target_site"
+    local pip_args=(
+        -m pip install
+        --disable-pip-version-check
+        --only-binary :all:
+        --python-version "$py_ver"
+        --platform "$pip_plat"
+        --implementation cp
+        --abi "$abi_tag"
+        --upgrade
+        --target "$target_site"
+    )
+    if [[ -n "$resolved_wheelhouse" ]]; then
+        [[ -d "$resolved_wheelhouse" ]] || fail "Python wheelhouse directory not found: $resolved_wheelhouse"
+        pip_args+=(--no-index --find-links "$resolved_wheelhouse")
+    fi
+    pip_args+=("${reqs[@]}")
+    "$pip_py" "${pip_args[@]}"
+    has_pdf_deps "$target_site" || fail "Python [pdf] dependency installation completed but 'fitz' or 'PIL' is missing in $target_site"
+}
+stage_python_deps
 
 {
     printf 'AI-Native CAD %s portable bundle\n\n' "$version"
@@ -275,6 +668,15 @@ stage_cad_agent
         esac
     fi
     printf 'This bundle includes services/cad-agent for the desktop AI assistant. The workbench locates it next to the executable.\n'
+    printf 'Documentation is included under docs/ (see docs/zh/getting-started.md and docs/zh/workbench-guide.md).\n'
+    printf 'External AI (MCP) guide and skill templates are under docs/zh/agent-and-mcp-guide.md and skills/aicad-engineering/SKILL.md.\n'
+    if [[ -n "$resolved_python_dir" ]]; then
+        if [[ "$platform" == windows ]]; then
+            printf 'A standalone Python 3.12 runtime is bundled under python/ (python/python.exe).\n'
+        else
+            printf 'A standalone Python 3.12 runtime is bundled under python/ (python/bin/python3).\n'
+        fi
+    fi
     printf 'Use SHA256SUMS.txt to verify the packaged binaries.\n'
 } > "$stage_dir/README-PORTABLE.txt"
 

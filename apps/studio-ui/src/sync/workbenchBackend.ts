@@ -1,27 +1,60 @@
 import {
+  AI_AGENT_PROGRESS_EVENT,
   Cms2IpcUnavailableError,
   StepExportDiscardError,
   ThreeMfExportDiscardError,
   createDesktopIpcClient,
+  isExportDiscardError,
   isTauriRuntime,
   type AiAgentProgressEvent,
   type AiAgentRunRequest,
   type AiAgentRunResult,
+  type AnalyzeKclLspResult,
   type AppUpdateCheckResult,
   type AppUpdateInstallResult,
   type AppUpdaterInfo,
   type AppUpdaterProgressEvent,
   type DesktopIpcClient,
+  type ExportUsageSummaryOptions,
   type InstallAppUpdateRequest,
+  type McpConfigTarget,
+  type McpSetupInfo,
+  type WriteMcpConfigResult,
 } from "../../../desktop/src/ipcBridge.ts";
+import type { CadApiSemanticCommand } from "../../../../packages/workbench-shared/src/apiCommands.ts";
 import {
-  compactSceneToSceneMesh,
-  decodeCms2Envelope,
+  isValidClearLocalLogsResult,
+  isValidExportBundleResult,
+  isValidExportSummaryResult,
+  isValidLocalLogStats,
+  isValidPrivacySettingsState,
+  isValidTelemetryFlushResult,
+  isValidTelemetrySamplePreview,
+  type ClearLocalLogsResult,
+  type ExportBundleResult,
+  type ExportSummaryResult,
+  type HardwareOcctReport,
+  type LocalLogFileEntry,
+  type LocalLogStats,
+  type PrivacySettingsPatch,
+  type PrivacySettingsState,
+  type SessionRollup,
+  type SessionRollupPayload,
+  type TelemetryFlushResult,
+  type TelemetryRunMode,
+  type TelemetrySamplePreview,
+  type TelemetrySettings,
+  type UiLogRecord,
+} from "../../../../packages/workbench-shared/src/telemetry.ts";
+import {
+  createLazyCms2SceneMesh,
   type Cms2ArtifactMetadata,
   type DecodedCompactScene,
-} from "./cms2Decoder.ts";
+} from "../../../../packages/workbench-shared/src/cms2Decoder.ts";
+import { decodeCms2EnvelopeAny, splitCms2Envelope } from "../../../../packages/workbench-shared/src/cms2V2Delta.ts";
+import { Cms2DecodeWorkerClient } from "./cms2DecodeWorker.ts";
 
-export { StepExportDiscardError, ThreeMfExportDiscardError };
+export { StepExportDiscardError, ThreeMfExportDiscardError, isExportDiscardError };
 
 export function classifyNativeAgentError(error: unknown): { readonly error_code: string; readonly error: string } {
   const message = error instanceof Error && error.message.trim() ? error.message : String(error);
@@ -42,6 +75,8 @@ export function classifyNativeAgentError(error: unknown): { readonly error_code:
 import { evaluateDemoKclModel } from "../data/demoWorkbenchState.ts";
 import { browserStepBlockedMessage, previewBrowserStep } from "../preview/stepPreview.ts";
 import { DIAGNOSTIC_CODES } from "../types/schemaConstants.ts";
+import type { CanonicalGraph, GraphPatch } from "../types/graphIr.ts";
+import type { VerificationReport } from "../types/verification.ts";
 import type {
   AiConfigStatus,
   AiProfileDraftInput,
@@ -49,6 +84,7 @@ import type {
   AiTestConnectionPayload,
   AiTestConnectionResult,
   DiagnosticsReport,
+  LspQueryResponse,
   SceneMeshPayload,
   WorkspaceAsset,
 } from "../types/scene.ts";
@@ -71,7 +107,26 @@ export type {
   AppUpdateInstallResult,
   AppUpdaterInfo,
   AppUpdaterProgressEvent,
+  ClearLocalLogsResult,
+  ExportBundleResult,
+  ExportSummaryResult,
+  ExportUsageSummaryOptions,
+  HardwareOcctReport,
   InstallAppUpdateRequest,
+  LocalLogFileEntry,
+  LocalLogStats,
+  McpConfigTarget,
+  McpSetupInfo,
+  PrivacySettingsPatch,
+  PrivacySettingsState,
+  SessionRollup,
+  SessionRollupPayload,
+  TelemetryFlushResult,
+  TelemetryRunMode,
+  TelemetrySamplePreview,
+  TelemetrySettings,
+  UiLogRecord,
+  WriteMcpConfigResult,
   WorkspaceAsset,
   TransportError,
 };
@@ -93,8 +148,26 @@ export interface WorkbenchModel {
   readonly transportError?: TransportError;
 }
 
-export type ExportKind = "step" | "dxf" | "drawing" | "3mf" | "mesh";
+export interface WorkbenchGraphCompileRequest {
+  readonly fileName: string;
+  readonly graph: CanonicalGraph;
+  readonly componentId?: string;
+}
+
+export interface WorkbenchGraphCompilation {
+  readonly kcl: string;
+  readonly graph: CanonicalGraph;
+  readonly model: WorkbenchModel;
+}
+
+export interface WorkbenchLspAnalysis extends Omit<LspQueryResponse, "backend">,
+  Partial<Pick<AnalyzeKclLspResult, "file" | "status" | "variables" | "symbols" | "diagnostics">> {
+  readonly backend: LspQueryResponse["backend"] | AnalyzeKclLspResult["backend"];
+}
+
+export type ExportKind = "step" | "dxf" | "drawing" | "pdf" | "3mf" | "mesh";
 type HostExportKind = Exclude<ExportKind, "mesh">;
+type HttpExportKind = Exclude<HostExportKind, "pdf">;
 
 export interface WorkbenchExport {
   readonly message: string;
@@ -122,11 +195,36 @@ export interface PreviewBranchActionResult {
   readonly traceId?: string;
 }
 
+interface LiveAttachUiResult {
+  readonly revision: number;
+  readonly active_branch: string;
+}
+
+type LiveAttachStatus = LiveAttachUiResult;
+
+export interface SubmitTelemetryRollupOptions {
+  readonly signal?: AbortSignal;
+  readonly keepalive?: boolean;
+}
+
 export interface WorkbenchBackend {
   readonly kind: "tauri" | "http";
+  readonly liveAttach?: {
+    start(projectPath: string): Promise<void>;
+    stop(projectPath: string): Promise<void>;
+    closeDocument(projectPath: string): Promise<void>;
+    getActiveProject(): Promise<string | null>;
+    updateSelection?(selectedTopoRefs: readonly string[], selectedNodeIds: readonly string[]): Promise<void>;
+    getStatus?(): Promise<LiveAttachStatus>;
+    applyUiCommands?(expectedRevision: number, commands: readonly CadApiSemanticCommand[]): Promise<LiveAttachUiResult>;
+  };
   compile(document: WorkbenchDocument, signal: AbortSignal): Promise<WorkbenchModel>;
+  compileGraph?(request: WorkbenchGraphCompileRequest, signal: AbortSignal): Promise<WorkbenchGraphCompilation>;
+  verify?(source: string, signal: AbortSignal): Promise<{ report: VerificationReport; graph: CanonicalGraph }>;
+  analyzeLsp?(source: string, line: number, col: number, signal: AbortSignal, fileName?: string): Promise<WorkbenchLspAnalysis>;
   listAssets(): Promise<readonly WorkspaceAsset[]>;
   uploadAsset(name: string, bytes: ArrayBuffer): Promise<WorkspaceAsset>;
+  registerAssetHandle?(relativePath: string): Promise<WorkspaceAsset>;
   inspectAsset(asset: WorkspaceAsset): Promise<unknown>;
   exportArtifact(kind: HostExportKind, document: WorkbenchDocument, model: WorkbenchModel, signal: AbortSignal, options?: { allowNonAuthoritativePreview?: boolean }): Promise<WorkbenchExport>;
   getAiConfig(signal: AbortSignal): Promise<AiConfigStatus | null>;
@@ -140,15 +238,97 @@ export interface WorkbenchBackend {
   diffPreviewBranch?(request: PreviewBranchRequest, signal?: AbortSignal): Promise<PreviewBranchActionResult>;
   commitPreviewBranch?(request: PreviewBranchRequest, signal?: AbortSignal): Promise<PreviewBranchActionResult>;
   discardPreviewBranch?(request: PreviewBranchRequest, signal?: AbortSignal): Promise<PreviewBranchActionResult>;
-  importAicadDocument?(fileName: string, contentsBase64: string): Promise<{ projectPath: string; projectName: string; source: string; history?: { canRollback: boolean; oplogLen: number; headSeq: number | null; previousSeq: number | null } }>;
-  saveAicadDocument?(request: { projectPath: string; projectName: string; source: string }): Promise<{ projectPath: string; projectName: string; history?: { canRollback: boolean; oplogLen: number; headSeq: number | null; previousSeq: number | null } }>;
-  undoAicadContainer?(request: { projectPath: string }): Promise<{ projectPath: string; projectName: string; source: string; history: { canRollback: boolean; oplogLen: number; headSeq: number | null; previousSeq: number | null } }>;
+  initAicadProject?(req: {
+    relativeDir: string;
+    name: string;
+    format?: "directory" | "sharded_directory" | "sqlite" | "archive";
+  }): Promise<{ projectName: string; projectPath: string }>;
+  applyAicadPatch?(req: {
+    projectPath: string;
+    patch: GraphPatch;
+    branch?: string;
+  }): Promise<{ patchId: string; projectPath: string }>;
+  emitAicadKcl?(req: { projectPath: string }): Promise<{ kcl: string }>;
+  openAicadDocument?(req: { projectPath: string }): Promise<{
+    projectPath: string;
+    projectName: string;
+    documentKind?: "part" | "assembly";
+    documentId?: string;
+    savedRevision?: number;
+    sourceHash?: string;
+    source: string;
+    graph: CanonicalGraph;
+    history: { canRollback: boolean; oplogLen: number; headSeq: number | null; previousSeq: number | null };
+  }>;
+  importAicadDocument?(fileName: string, contentsBase64: string): Promise<{
+    projectPath: string;
+    projectName: string;
+    documentKind?: "part" | "assembly";
+    documentId?: string;
+    savedRevision?: number;
+    sourceHash?: string;
+    source: string;
+    graph: CanonicalGraph;
+    history?: { canRollback: boolean; oplogLen: number; headSeq: number | null; previousSeq: number | null };
+  }>;
+  saveAicadDocument?(request: {
+    projectPath: string;
+    projectName: string;
+    source: string;
+    graph?: CanonicalGraph;
+    documentKind?: "part" | "assembly";
+    requestId?: string;
+    traceId?: string;
+    documentId?: string;
+    clientRevision?: number;
+  }): Promise<{
+    projectPath: string;
+    projectName: string;
+    documentKind?: "part" | "assembly";
+    documentId?: string;
+    savedRevision?: number;
+    sourceHash?: string;
+    requestId?: string;
+    traceId?: string;
+    clientRevision?: number;
+    source?: string;
+    graph?: CanonicalGraph;
+    contentsBase64?: string;
+    history?: { canRollback: boolean; oplogLen: number; headSeq: number | null; previousSeq: number | null };
+  }>;
+  undoAicadContainer?(request: { projectPath: string }): Promise<{
+    projectPath: string;
+    projectName: string;
+    documentKind?: "part" | "assembly";
+    documentId?: string;
+    savedRevision?: number;
+    sourceHash?: string;
+    source: string;
+    graph: CanonicalGraph;
+    history: { canRollback: boolean; oplogLen: number; headSeq: number | null; previousSeq: number | null };
+  }>;
+  cancelActiveExports?(): Promise<void>;
   getAppUpdaterInfo?(): Promise<AppUpdaterInfo>;
   checkAppUpdate?(): Promise<AppUpdateCheckResult>;
   installAppUpdate?(
     request?: InstallAppUpdateRequest,
     onProgress?: (event: AppUpdaterProgressEvent) => void,
   ): Promise<AppUpdateInstallResult>;
+  getMcpSetupInfo?(): Promise<McpSetupInfo>;
+  writeWorkspaceMcpConfig?(target: McpConfigTarget): Promise<WriteMcpConfigResult>;
+  recordUiLog?(event: UiLogRecord, signal?: AbortSignal): Promise<void>;
+  getPrivacySettings?(signal?: AbortSignal): Promise<PrivacySettingsState>;
+  updatePrivacySettings?(patch: PrivacySettingsPatch, signal?: AbortSignal): Promise<PrivacySettingsState>;
+  resetInstallId?(signal?: AbortSignal): Promise<PrivacySettingsState>;
+  submitTelemetryRollup?(
+    rollup: SessionRollupPayload,
+    signalOrOptions?: AbortSignal | SubmitTelemetryRollupOptions,
+  ): Promise<TelemetryFlushResult>;
+  previewTelemetrySample?(signal?: AbortSignal): Promise<TelemetrySamplePreview>;
+  exportDiagnosticBundle?(destPath?: string, signal?: AbortSignal): Promise<ExportBundleResult>;
+  exportUsageSummary?(options?: string | ExportUsageSummaryOptions, signal?: AbortSignal): Promise<ExportSummaryResult>;
+  getLocalLogStats?(signal?: AbortSignal): Promise<LocalLogStats>;
+  clearLocalLogs?(signal?: AbortSignal): Promise<ClearLocalLogsResult>;
 }
 
 export class WorkbenchUnavailableError extends Error {
@@ -237,11 +417,21 @@ export function transportFailureModel(file: string, error: TransportError): Work
   };
 }
 
+interface HttpGraphBuild extends HttpBuild {
+  readonly graph: CanonicalGraph;
+  readonly kcl: string;
+  readonly cms2Base64?: string;
+}
+
 interface HttpBuild {
   readonly ok?: boolean;
+  readonly code?: string;
+  readonly transport_error?: string;
   readonly diagnostics?: DiagnosticsReport;
   readonly sceneMesh?: SceneMeshPayload | null;
   readonly stepContent?: string;
+  readonly stepAuthoritative?: boolean;
+  readonly stepMessage?: string;
   readonly dxfContent?: string;
   readonly dxfIsCutProfile?: boolean;
   readonly drawingSvg?: string;
@@ -250,16 +440,27 @@ interface HttpBuild {
   readonly traceId?: string;
 }
 
+function hasLazyOrArrayProp(mesh: SceneMeshPayload, key: "faces" | "edges"): boolean {
+  const desc = Object.getOwnPropertyDescriptor(mesh, key);
+  if (desc && typeof desc.get === "function") return true;
+  return Array.isArray(mesh[key]);
+}
+
 function isValidSceneMesh(mesh: SceneMeshPayload | null | undefined): mesh is SceneMeshPayload {
   return Boolean(
     mesh &&
-    Array.isArray(mesh.faces) &&
-    Array.isArray(mesh.edges) &&
+    hasLazyOrArrayProp(mesh, "faces") &&
+    hasLazyOrArrayProp(mesh, "edges") &&
     Array.isArray(mesh.edit_handles),
   );
 }
 
-function hostModel(diagnostics: DiagnosticsReport, sceneMesh: SceneMeshPayload | null | undefined, traceId: string): WorkbenchModel {
+function hostModel(
+  diagnostics: DiagnosticsReport,
+  sceneMesh: SceneMeshPayload | null | undefined,
+  traceId: string,
+  compactScene?: DecodedCompactScene,
+): WorkbenchModel {
   if (!Array.isArray(diagnostics?.diagnostics) || !diagnostics.metrics?.bbox_mm) {
     throw new WorkbenchTransportError({
       code: TRANSPORT_IPC_FAILED,
@@ -271,8 +472,17 @@ function hostModel(diagnostics: DiagnosticsReport, sceneMesh: SceneMeshPayload |
   if (diagnostics.status === "error") {
     // Keep a rolled-back solid when the compiler still sent its mesh. An error
     // with no faces stays an empty viewport instead of a demo stand-in.
+    if (compactScene && compactScene.instances.length > 0 && isValidSceneMesh(sceneMesh)) {
+      return { diagnostics, sceneMesh, compactScene, origin: "host", traceId };
+    }
     if (isValidSceneMesh(sceneMesh) && sceneMesh.faces.length > 0) {
-      return { diagnostics, sceneMesh, origin: "host", traceId };
+      return {
+        diagnostics,
+        sceneMesh,
+        ...(compactScene ? { compactScene } : {}),
+        origin: "host",
+        traceId,
+      };
     }
     return { diagnostics, sceneMesh: EMPTY_SCENE, origin: "host", traceId };
   }
@@ -284,12 +494,18 @@ function hostModel(diagnostics: DiagnosticsReport, sceneMesh: SceneMeshPayload |
       operation: "compile",
     });
   }
-  return { diagnostics, sceneMesh, origin: "host", traceId };
+  return {
+    diagnostics,
+    sceneMesh,
+    ...(compactScene ? { compactScene } : {}),
+    origin: "host",
+    traceId,
+  };
 }
 
 /** Bytes for one requested format. A DXF rejection does not discard STEP, 3MF, or SVG that this build already wrote. */
 export function selectHostExport(
-  kind: HostExportKind,
+  kind: HttpExportKind,
   build: HttpBuild,
 ): { content: string; message: string } | { error: string } {
   const failure = build.diagnostics?.diagnostics?.find((item) => item.severity === "error")?.message
@@ -307,6 +523,15 @@ export function selectHostExport(
   }
   if (kind === "step") {
     if (!build.stepContent) return { error: failure };
+    if (typeof build.stepMessage === "string" && build.stepMessage.trim()) {
+      return { content: build.stepContent, message: build.stepMessage };
+    }
+    if (build.stepAuthoritative === false || build.diagnostics?.metrics?.kernel_authoritative === false) {
+      return {
+        content: build.stepContent,
+        message: "已导出非权威预览 STEP。该文件不是精确 OCCT B-Rep。",
+      };
+    }
     return { content: build.stepContent, message: "已下载 STEP 文件。" };
   }
   if (!build.drawingSvg) return { error: failure };
@@ -316,9 +541,19 @@ export function selectHostExport(
 function httpModel(build: HttpBuild, traceId: string): WorkbenchModel {
   // `traceId` is already header, then body, then the id this call sent.
   const finalTraceId = normalizeTraceId(traceId) ?? readTraceId(undefined, build, traceId);
+  const transportCode = transportCodeFrom(build);
+  const rawTransportMsg = typeof build.transport_error === "string" ? build.transport_error.trim() : "";
+  if (transportCode === TRANSPORT_IPC_FAILED || rawTransportMsg) {
+    throw new WorkbenchTransportError({
+      code: transportCode ?? TRANSPORT_IPC_FAILED,
+      message: rawTransportMsg || transportMessageFrom(build, "工作台 IPC 调用失败。"),
+      traceId: finalTraceId,
+      operation: "compile",
+    });
+  }
   if (!build.diagnostics || (build.ok === false && build.diagnostics.status === "ok")) {
     throw new WorkbenchTransportError({
-      code: transportCodeFrom(build) ?? TRANSPORT_IPC_FAILED,
+      code: transportCode ?? TRANSPORT_IPC_FAILED,
       message: "编译服务未返回有效诊断。",
       traceId: finalTraceId,
       operation: "compile",
@@ -374,8 +609,16 @@ const EXPORT_FILES = {
   step: { suffix: ".step", mimeType: "application/step" },
   dxf: { suffix: ".dxf", mimeType: "application/dxf" },
   drawing: { suffix: "_drawing.svg", mimeType: "image/svg+xml" },
+  pdf: { suffix: "_drawing.pdf", mimeType: "application/pdf" },
   "3mf": { suffix: ".3mf", mimeType: "model/3mf" },
   mesh: { suffix: ".mesh.json", mimeType: "application/json" },
+} as const;
+
+const NATIVE_EXPORT_METHODS = {
+  dxf: "exportDxfDrawing",
+  drawing: "exportDrawingSvg",
+  pdf: "exportDrawingPdf",
+  "3mf": "exportThreeMf",
 } as const;
 
 function decodeBase64Bytes(base64: string): Uint8Array<ArrayBuffer> {
@@ -428,6 +671,7 @@ export async function exportWorkbenchModel(backend: WorkbenchBackend, kind: Expo
   if (origin === "host") return backend.exportArtifact(kind, document, model, signal, options);
   if (kind === "step") throw new Error("STEP 导出需要已编译模型及支持该格式的工作台服务。");
   if (kind === "3mf") throw new Error("3MF 导出需要已编译模型及支持该格式的工作台服务。");
+  if (kind === "pdf") throw new Error("工程图 PDF 导出需要桌面端已编译的模型。");
   return previewExport(kind, model);
 }
 
@@ -487,19 +731,106 @@ export function createHttpWorkbenchBackend(fetcher: typeof fetch = fetch): Workb
     previewOnly: boolean,
     signal: AbortSignal,
     operation: string,
-    exportKind?: HostExportKind,
+    exportKind?: HttpExportKind,
+    allowNonAuthoritativePreview?: boolean,
   ): Promise<{ value: HttpBuild; traceId: string }> {
     const payload = exportKind
-      ? { file: document.fileName, source: document.source, previewOnly, exportKind }
+      ? {
+          file: document.fileName,
+          source: document.source,
+          previewOnly,
+          exportKind,
+          ...(exportKind === "step"
+            ? { allowNonAuthoritativePreview: Boolean(allowNonAuthoritativePreview) }
+            : {}),
+        }
       : { file: document.fileName, source: document.source, previewOnly };
     return json<HttpBuild>("/api/compile", jsonPost(payload, signal), operation);
+  }
+
+  async function loadAicadDocument(path: string, projectPath: string, operation: string) {
+    const { value } = await json<AicadDocumentWire>(path, jsonPost({ project_path: projectPath }), operation);
+    return normalizeAicadDocument(value);
   }
 
   return {
     kind: "http",
     async compile(document, signal) {
-      const built = await build(document, true, signal, "compile");
-      return httpModel(built.value, built.traceId);
+      const payload = { file: document.fileName, source: document.source, previewOnly: true };
+      const init: RequestInit = {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Accept: "application/vnd.aicad.cm2e, application/json",
+        },
+        body: JSON.stringify(payload),
+        signal,
+      };
+      const { response, traceId } = await request("/api/compile", init, "compile");
+      const type = (response.headers.get("content-type") ?? "").toLowerCase();
+      if (
+        response.ok &&
+        (type.includes("application/octet-stream") || type.includes("application/vnd.aicad.cm2e"))
+      ) {
+        const buffer = await response.arrayBuffer();
+        return decodeCms2WorkbenchModelAsync(buffer, { fallbackTraceId: traceId, signal });
+      }
+      const body = await response.json().catch(() => null);
+      const finalTraceId = readTraceId(response.headers.get(TRACE_HEADER), body, traceId);
+      signal.throwIfAborted();
+      if (
+        (!type.includes("json") && [404, 405].includes(response.status)) ||
+        (response.ok && type.includes("text/html"))
+      ) {
+        throw new WorkbenchUnavailableError(OFFLINE_MESSAGE, finalTraceId);
+      }
+      if (!response.ok || !body) {
+        throw new WorkbenchTransportError({
+          code: transportCodeFrom(body) ?? TRANSPORT_IPC_FAILED,
+          message: transportMessageFrom(body, `工作台服务请求失败 (HTTP ${response.status})`),
+          traceId: finalTraceId,
+          operation: "compile",
+        });
+      }
+      return httpModel(body as HttpBuild, finalTraceId);
+    },
+    async compileGraph({ fileName, graph, componentId }, signal) {
+      signal.throwIfAborted();
+      const { value, traceId } = await json<HttpGraphBuild>(
+        "/api/compile-graph",
+        jsonPost({ file: fileName, graph, componentId, previewOnly: true, format: "cms2" }, signal),
+        "compile-graph",
+      );
+      try {
+        if (typeof value.kcl !== "string" || !value.kcl.trim() ||
+            typeof value.graph?.graph_id !== "string" || !value.graph.graph_id.trim()) {
+          throw new Error("编译服务未返回有效的图结构或 KCL 源码。");
+        }
+        const model = value.cms2Base64
+          ? {
+              ...await decodeCms2WorkbenchModelAsync(decodeBase64Bytes(value.cms2Base64), {
+                fallbackTraceId: traceId,
+                signal,
+              }),
+              traceId,
+            }
+          : httpModel(value, traceId);
+        return { kcl: value.kcl, graph: value.graph, model };
+      } catch (error) {
+        signal.throwIfAborted();
+        throw new WorkbenchTransportError({ ...transportErrorFrom(error, traceId, "compile-graph"), traceId, operation: "compile-graph" });
+      }
+    },
+    async verify(source, signal) {
+      return (await json<{ report: VerificationReport; graph: CanonicalGraph }>(
+        "/api/verify", jsonPost({ source }, signal), "verify",
+      )).value;
+    },
+    async analyzeLsp(source, line, col, signal, fileName) {
+      signal.throwIfAborted();
+      return (await json<WorkbenchLspAnalysis>(
+        "/api/lsp", jsonPost({ file: fileName, source, line, col }, signal), "analyze-lsp",
+      )).value;
     },
     async listAssets() {
       return (await json<{ assets: WorkspaceAsset[] }>("/api/assets", undefined, "list-assets")).value.assets;
@@ -509,15 +840,32 @@ export function createHttpWorkbenchBackend(fetcher: typeof fetch = fetch): Workb
         method: "POST", headers: { "Content-Type": "application/octet-stream" }, body: bytes,
       }, "upload-asset")).value.asset;
     },
+    async registerAssetHandle(relativePath) {
+      return (await json<{ asset: WorkspaceAsset }>(
+        "/api/assets/handle",
+        jsonPost({ path: relativePath }),
+        "register-asset-handle",
+      )).value.asset;
+    },
     async inspectAsset(asset) {
       return (await json("/api/inspect-asset", jsonPost({ path: asset.path }), "inspect-asset")).value;
     },
-    async exportArtifact(kind, document, model, signal) {
-      const built = await build(document, false, signal, "export", kind);
+    async exportArtifact(kind, document, model, signal, options) {
+      signal.throwIfAborted();
+      // The Web compile route publishes SVG but has no PDF export.
+      if (kind === "pdf") throw new Error("工程图 PDF 导出仅在桌面端可用。");
+      const built = await build(
+        document,
+        false,
+        signal,
+        "export",
+        kind,
+        options?.allowNonAuthoritativePreview,
+      );
       const traceId = normalizeTraceId(built.traceId) ?? built.traceId;
       const selected = selectHostExport(kind, built.value);
       if ("error" in selected) {
-        throw new Error(selected.error);
+        throw Object.assign(new Error(selected.error), traceId ? { traceId } : {});
       }
       const content = kind === "3mf" ? decodeBase64Bytes(selected.content) : selected.content;
       return downloadArtifact(kind, model.sceneMesh.part_name || "model", content, selected.message, traceId);
@@ -614,6 +962,314 @@ export function createHttpWorkbenchBackend(fetcher: typeof fetch = fetch): Workb
       );
       return normalizePreviewBranchResult("discard_preview", req.branchName, value, traceId);
     },
+    async initAicadProject(req) {
+      const { value } = await json<{ project_name: string; path: string }>(
+        "/api/project/init",
+        jsonPost({
+          relativeDir: req.relativeDir,
+          name: req.name,
+          ...(req.format ? { format: req.format } : {}),
+        }),
+        "init-aicad",
+      );
+      return { projectName: value.project_name, projectPath: value.path };
+    },
+    async applyAicadPatch(req) {
+      const { value } = await json<{ patch_id: string; path: string }>(
+        "/api/project/apply-patch",
+        jsonPost({
+          relativePath: req.projectPath,
+          patch: req.patch,
+          ...(req.branch ? { branch: req.branch } : {}),
+        }),
+        "apply-aicad-patch",
+      );
+      return { patchId: value.patch_id, projectPath: value.path };
+    },
+    async emitAicadKcl(req) {
+      const { value } = await json<{ kcl: string }>(
+        "/api/project/emit-kcl",
+        jsonPost({ relativePath: req.projectPath }),
+        "emit-aicad-kcl",
+      );
+      return { kcl: value.kcl };
+    },
+    openAicadDocument(req) {
+      return loadAicadDocument("/api/project/open-aicad", req.projectPath, "open-aicad");
+    },
+    undoAicadContainer(req) {
+      return loadAicadDocument("/api/project/undo-aicad", req.projectPath, "undo-aicad-container");
+    },
+    async importAicadDocument(fileName, contentsBase64) {
+      const { value } = await json<AicadDocumentWire>(
+        "/api/project/import-aicad",
+        jsonPost({ file_name: fileName, contents_base64: contentsBase64 }),
+        "import-aicad",
+      );
+      return normalizeAicadDocument(value);
+    },
+    async saveAicadDocument(req) {
+      const { value, traceId } = await json<{
+        project_path: string;
+        project_name: string;
+        document_kind?: "part" | "assembly";
+        document_id?: string;
+        saved_revision?: number;
+        source_hash?: string;
+        request_id?: string;
+        trace_id?: string;
+        client_revision?: number;
+        source?: string;
+        graph?: CanonicalGraph;
+        contents_base64?: string;
+        history?: { can_rollback?: boolean; oplog_len?: number; head_seq?: number | null; previous_seq?: number | null };
+      }>(
+        "/api/project/save-aicad",
+        jsonPost({
+          project_path: req.projectPath,
+          project_name: req.projectName,
+          source: req.source,
+          ...(req.graph ? { graph: req.graph } : {}),
+          ...(req.documentKind ? { document_kind: req.documentKind } : {}),
+          ...(req.requestId ? { request_id: req.requestId } : {}),
+          ...(req.traceId ? { trace_id: req.traceId } : {}),
+          ...(req.documentId ? { document_id: req.documentId } : {}),
+          ...(req.clientRevision !== undefined ? { client_revision: req.clientRevision } : {}),
+        }),
+        "save-aicad",
+      );
+      const resolvedTraceId = readTraceId(undefined, value, traceId);
+      return {
+        projectPath: value.project_path,
+        projectName: value.project_name,
+        documentKind: value.document_kind === "assembly" ? "assembly" : "part",
+        ...(typeof value.document_id === "string" && value.document_id.trim() ? { documentId: value.document_id } : {}),
+        ...(typeof value.saved_revision === "number" && Number.isSafeInteger(value.saved_revision)
+          ? { savedRevision: value.saved_revision }
+          : {}),
+        ...(typeof value.source_hash === "string" && value.source_hash.trim() ? { sourceHash: value.source_hash } : {}),
+        ...(typeof value.request_id === "string" && value.request_id.trim() ? { requestId: value.request_id } : {}),
+        ...(resolvedTraceId ? { traceId: resolvedTraceId } : {}),
+        ...(typeof value.client_revision === "number" && Number.isSafeInteger(value.client_revision)
+          ? { clientRevision: value.client_revision }
+          : {}),
+        ...(typeof value.source === "string" ? { source: value.source } : {}),
+        ...(value.graph && typeof value.graph === "object" ? { graph: value.graph } : {}),
+        ...(typeof value.contents_base64 === "string" ? { contentsBase64: value.contents_base64 } : {}),
+        history: {
+          canRollback: value.history?.can_rollback === true,
+          oplogLen: value.history?.oplog_len ?? 0,
+          headSeq: value.history?.head_seq ?? null,
+          previousSeq: value.history?.previous_seq ?? null,
+        },
+      };
+    },
+    async recordUiLog(event, signal) {
+      await json("/api/ui-log", jsonPost(event, signal), "record-ui-log");
+    },
+    async getPrivacySettings(signal) {
+      const { value, traceId } = await json<unknown>("/api/telemetry/settings", { signal }, "get-privacy-settings");
+      if (!isValidPrivacySettingsState(value)) {
+        throw new WorkbenchTransportError({
+          code: TRANSPORT_IPC_FAILED,
+          message: "隐私设置接口返回格式无效。",
+          traceId,
+          operation: "get-privacy-settings",
+        });
+      }
+      return value;
+    },
+    async updatePrivacySettings(patch, signal) {
+      const { value, traceId } = await json<unknown>(
+        "/api/telemetry/settings",
+        {
+          method: "PUT",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(patch),
+          signal,
+        },
+        "update-privacy-settings",
+      );
+      if (!isValidPrivacySettingsState(value)) {
+        throw new WorkbenchTransportError({
+          code: TRANSPORT_IPC_FAILED,
+          message: "更新隐私设置接口返回格式无效。",
+          traceId,
+          operation: "update-privacy-settings",
+        });
+      }
+      return value;
+    },
+    async resetInstallId(signal) {
+      const { value, traceId } = await json<unknown>(
+        "/api/telemetry/reset-install-id",
+        jsonPost({}, signal),
+        "reset-install-id",
+      );
+      if (!isValidPrivacySettingsState(value)) {
+        throw new WorkbenchTransportError({
+          code: TRANSPORT_IPC_FAILED,
+          message: "重置 install_id 接口返回格式无效。",
+          traceId,
+          operation: "reset-install-id",
+        });
+      }
+      return value;
+    },
+    async submitTelemetryRollup(rollup, signalOrOptions) {
+      const opts =
+        signalOrOptions instanceof AbortSignal
+          ? { signal: signalOrOptions }
+          : (signalOrOptions ?? {});
+      const { value, traceId } = await json<unknown>(
+        "/api/telemetry/rollup",
+        {
+          ...jsonPost(rollup, opts.signal),
+          ...(opts.keepalive ? { keepalive: true } : {}),
+        },
+        "submit-telemetry-rollup",
+      );
+      if (!isValidTelemetryFlushResult(value)) {
+        throw new WorkbenchTransportError({
+          code: TRANSPORT_IPC_FAILED,
+          message: "遥测汇总提交接口返回格式无效。",
+          traceId,
+          operation: "submit-telemetry-rollup",
+        });
+      }
+      return value;
+    },
+    async previewTelemetrySample(signal) {
+      const { value, traceId } = await json<unknown>(
+        "/api/telemetry/preview",
+        { signal },
+        "preview-telemetry-sample",
+      );
+      if (!isValidTelemetrySamplePreview(value)) {
+        throw new WorkbenchTransportError({
+          code: TRANSPORT_IPC_FAILED,
+          message: "待发样本预览接口返回格式无效。",
+          traceId,
+          operation: "preview-telemetry-sample",
+        });
+      }
+      return value;
+    },
+    async exportDiagnosticBundle(destPath, signal) {
+      const { value, traceId } = await json<unknown>(
+        "/api/doctor/bundle",
+        jsonPost(destPath ? { destPath } : {}, signal),
+        "export-diagnostic-bundle",
+      );
+      if (!isValidExportBundleResult(value)) {
+        throw new WorkbenchTransportError({
+          code: TRANSPORT_IPC_FAILED,
+          message: "故障诊断包导出接口返回格式无效。",
+          traceId,
+          operation: "export-diagnostic-bundle",
+        });
+      }
+      return value;
+    },
+    async exportUsageSummary(options, signal) {
+      const body =
+        typeof options === "string"
+          ? { destPath: options }
+          : options
+            ? {
+                ...(options.destPath !== undefined ? { destPath: options.destPath } : {}),
+                ...(options.format !== undefined ? { format: options.format } : {}),
+                ...(options.includeArchiveBase64 !== undefined
+                  ? { includeArchiveBase64: options.includeArchiveBase64 }
+                  : {}),
+              }
+            : {};
+      const { value, traceId } = await json<unknown>(
+        "/api/telemetry/export-summary",
+        jsonPost(body, signal),
+        "export-usage-summary",
+      );
+      if (!isValidExportSummaryResult(value)) {
+        throw new WorkbenchTransportError({
+          code: TRANSPORT_IPC_FAILED,
+          message: "匿名使用习惯导出接口返回格式无效。",
+          traceId,
+          operation: "export-usage-summary",
+        });
+      }
+      return value;
+    },
+    async getLocalLogStats(signal) {
+      const { value, traceId } = await json<unknown>(
+        "/api/telemetry/logs",
+        { signal },
+        "get-local-log-stats",
+      );
+      if (!isValidLocalLogStats(value)) {
+        throw new WorkbenchTransportError({
+          code: TRANSPORT_IPC_FAILED,
+          message: "本地日志统计接口返回格式无效。",
+          traceId,
+          operation: "get-local-log-stats",
+        });
+      }
+      return value;
+    },
+    async clearLocalLogs(signal) {
+      const { value, traceId } = await json<unknown>(
+        "/api/telemetry/logs",
+        { method: "DELETE", signal },
+        "clear-local-logs",
+      );
+      if (!isValidClearLocalLogsResult(value)) {
+        throw new WorkbenchTransportError({
+          code: TRANSPORT_IPC_FAILED,
+          message: "清理本地日志接口返回格式无效。",
+          traceId,
+          operation: "clear-local-logs",
+        });
+      }
+      return value;
+    },
+  };
+}
+
+interface AicadDocumentWire {
+  readonly project_path: string;
+  readonly project_name: string;
+  readonly document_kind?: "part" | "assembly";
+  readonly document_id?: string;
+  readonly saved_revision?: number;
+  readonly source_hash?: string;
+  readonly source: string;
+  readonly graph: CanonicalGraph;
+  readonly history?: {
+    readonly can_rollback?: boolean;
+    readonly oplog_len?: number;
+    readonly head_seq?: number | null;
+    readonly previous_seq?: number | null;
+  };
+}
+
+function normalizeAicadDocument(value: AicadDocumentWire) {
+  const documentKind: "part" | "assembly" = value.document_kind === "assembly" ? "assembly" : "part";
+  return {
+    projectPath: value.project_path,
+    projectName: value.project_name,
+    documentKind,
+    ...(typeof value.document_id === "string" && value.document_id.trim() ? { documentId: value.document_id } : {}),
+    ...(typeof value.saved_revision === "number" && Number.isSafeInteger(value.saved_revision)
+      ? { savedRevision: value.saved_revision }
+      : {}),
+    ...(typeof value.source_hash === "string" && value.source_hash.trim() ? { sourceHash: value.source_hash } : {}),
+    source: value.source,
+    graph: value.graph,
+    history: {
+      canRollback: value.history?.can_rollback === true,
+      oplogLen: value.history?.oplog_len ?? 0,
+      headSeq: value.history?.head_seq ?? null,
+      previousSeq: value.history?.previous_seq ?? null,
+    },
   };
 }
 
@@ -665,7 +1321,15 @@ function readStringArray(value: unknown): readonly string[] | undefined {
   return items.length > 0 ? items : undefined;
 }
 
-function toNativeAiRunRequest(body: unknown, traceId: string): AiAgentRunRequest {
+// These fields are accepted by the native command but the shared Desktop
+// bridge's AI request serializer predates them.
+interface NativeAiRunRequest extends AiAgentRunRequest {
+  readonly preview_branch?: string;
+  readonly context_asset?: string;
+  readonly session_id?: string;
+}
+
+function toNativeAiRunRequest(body: unknown, traceId: string): NativeAiRunRequest {
   const raw = isRecord(body) ? body : {};
   const prompt = typeof raw.prompt === "string" ? raw.prompt : "";
   const mode = raw.mode === "edit" ? "edit" : "generate";
@@ -693,6 +1357,14 @@ function toNativeAiRunRequest(body: unknown, traceId: string): AiAgentRunRequest
       : typeof raw.projectPath === "string"
         ? raw.projectPath
         : undefined;
+  const referenceImages = Array.isArray(raw.referenceImages)
+    ? raw.referenceImages
+    : Array.isArray(raw.reference_images)
+      ? raw.reference_images
+      : undefined;
+  const previewBranch = raw.preview_branch ?? raw.previewBranch;
+  const contextAsset = raw.context_asset ?? raw.contextAsset;
+  const sessionId = raw.session_id ?? raw.sessionId;
   const selectedTopoRefs = readStringArray(raw.selected_topo_refs ?? raw.selectedTopoRefs);
   const selectedNodeIds = readStringArray(raw.selected_node_ids ?? raw.selectedNodeIds);
   const llm = isRecord(raw.llm) ? (raw.llm as AiAgentRunRequest["llm"]) : undefined;
@@ -706,8 +1378,12 @@ function toNativeAiRunRequest(body: unknown, traceId: string): AiAgentRunRequest
     ...(existingSource ? { existing_source: existingSource } : {}),
     ...(workspaceRoot ? { workspace_root: workspaceRoot } : {}),
     ...(projectPath ? { project_path: projectPath } : {}),
+    ...(typeof previewBranch === "string" ? { preview_branch: previewBranch } : {}),
+    ...(typeof contextAsset === "string" ? { context_asset: contextAsset } : {}),
+    ...(typeof sessionId === "string" ? { session_id: sessionId } : {}),
     ...(selectedTopoRefs ? { selected_topo_refs: selectedTopoRefs } : {}),
     ...(selectedNodeIds ? { selected_node_ids: selectedNodeIds } : {}),
+    ...(referenceImages ? { reference_images: referenceImages } : {}),
     ...(llm ? { llm } : {}),
   };
 }
@@ -792,6 +1468,11 @@ async function normalizeNativeAiEvent(
     (typeof raw.error_code === "string" && raw.error_code.trim().length > 0);
   const changePreview = buildNativeChangePreview(raw, request);
   const agentSummary = buildNativeAgentSummary(raw, mode);
+  const rawDiffBundle =
+    raw.diff_bundle ??
+    raw.drawing_diff_bundle ??
+    (isRecord(raw.agentSummary) ? raw.agentSummary.diff_bundle : undefined) ??
+    (isRecord(raw.changePreview) ? raw.changePreview.diff_bundle : undefined);
 
   if (explicitError) {
     const errorText =
@@ -811,6 +1492,7 @@ async function normalizeNativeAiEvent(
         ...(typeof raw.error_code === "string" ? { error_code: raw.error_code } : {}),
         agentSummary,
         ...(changePreview ? { changePreview } : {}),
+        ...(rawDiffBundle !== undefined ? { diff_bundle: rawDiffBundle } : {}),
       },
     };
   }
@@ -835,6 +1517,7 @@ async function normalizeNativeAiEvent(
         error_code: mode === "edit" ? "edit_validation_failed" : "verification_failed",
         agentSummary,
         ...(changePreview ? { changePreview } : {}),
+        ...(rawDiffBundle !== undefined ? { diff_bundle: rawDiffBundle } : {}),
       },
     };
   }
@@ -866,8 +1549,19 @@ async function normalizeNativeAiEvent(
       source,
       agentSummary,
       ...(changePreview ? { changePreview } : {}),
+      ...(rawDiffBundle !== undefined ? { diff_bundle: rawDiffBundle } : {}),
     },
   };
+}
+
+function cms2WorkbenchModel(
+  metadata: Cms2ArtifactMetadata,
+  scene: DecodedCompactScene,
+  fallbackTraceId: string,
+): WorkbenchModel {
+  const sceneMesh = createLazyCms2SceneMesh(scene, metadata);
+  const traceId = readTraceId(undefined, metadata, fallbackTraceId);
+  return hostModel(metadata.diagnostics, sceneMesh, traceId, scene);
 }
 
 /** Decodes a `CM2E` binary CMS2 artifact envelope directly into a `WorkbenchModel`. */
@@ -875,16 +1569,30 @@ export function decodeCms2WorkbenchModel(
   payload: ArrayBuffer | ArrayBufferView | readonly number[],
   fallbackTraceId = createTraceId(),
 ): WorkbenchModel {
-  const { metadata, scene } = decodeCms2Envelope<Cms2ArtifactMetadata>(payload);
-  const sceneMesh = compactSceneToSceneMesh(scene, {
-    diagnostics: metadata.diagnostics,
-    edit_handles: metadata.edit_handles,
-    hole_offsets: metadata.hole_offsets,
-    components: metadata.components,
-  });
-  const traceId = readTraceId(undefined, metadata, fallbackTraceId);
-  const model = hostModel(metadata.diagnostics, sceneMesh, traceId);
-  return { ...model, compactScene: scene };
+  const { metadata, scene } = decodeCms2EnvelopeAny<Cms2ArtifactMetadata>(payload);
+  return cms2WorkbenchModel(metadata, scene, fallbackTraceId);
+}
+
+let sharedCms2DecodeWorker: Cms2DecodeWorkerClient | undefined;
+
+function getSharedCms2DecodeWorker(): Cms2DecodeWorkerClient {
+  return sharedCms2DecodeWorker ??= new Cms2DecodeWorkerClient();
+}
+
+/** Decodes the embedded scene in a worker when available, transferring the envelope's backing buffer. */
+export async function decodeCms2WorkbenchModelAsync(
+  payload: ArrayBuffer | ArrayBufferView | readonly number[],
+  { fallbackTraceId = createTraceId(), signal, workerClient }: {
+    readonly fallbackTraceId?: string;
+    readonly signal?: AbortSignal;
+    readonly workerClient?: Cms2DecodeWorkerClient;
+  } = {},
+): Promise<WorkbenchModel> {
+  signal?.throwIfAborted();
+  const { metadata, cms2Bytes } = splitCms2Envelope<Cms2ArtifactMetadata>(payload);
+  const scene = await (workerClient ?? getSharedCms2DecodeWorker()).decodeScene(cms2Bytes, signal);
+  signal?.throwIfAborted();
+  return cms2WorkbenchModel(metadata, scene, fallbackTraceId);
 }
 
 function shouldFallbackFromCms2(error: unknown): boolean {
@@ -897,6 +1605,64 @@ export interface TauriWorkbenchBackendOptions {
   readonly preferCms2?: boolean;
 }
 
+interface StudioTauriInvoker {
+  invoke<T>(command: string, args?: Readonly<Record<string, unknown>>): Promise<T>;
+  transformCallback?(callback: (event: { payload?: AiAgentProgressEvent }) => void): number;
+}
+
+function studioTauriInvoker(): StudioTauriInvoker | undefined {
+  const host = (globalThis as { window?: {
+    readonly __TAURI_INTERNALS__?: StudioTauriInvoker;
+    readonly __TAURI__?: { readonly core?: StudioTauriInvoker };
+  } }).window;
+  return typeof host?.__TAURI_INTERNALS__?.invoke === "function" ? host.__TAURI_INTERNALS__ : host?.__TAURI__?.core;
+}
+
+async function invokeStudioTauri<T>(command: string, args?: Readonly<Record<string, unknown>>): Promise<T> {
+  const invoker = studioTauriInvoker();
+  if (!invoker) throw new WorkbenchUnavailableError("桌面工作台未连接。");
+  return invoker.invoke<T>(command, args);
+}
+
+// Only use the supplement for contextual runs. Ordinary AI runs, including
+// the injected transport used by tests/embedders, keep the existing bridge.
+async function runStudioNativeAi(
+  ipc: DesktopIpcClient,
+  request: NativeAiRunRequest,
+  signal: AbortSignal,
+  onProgress: (progress: AiAgentProgressEvent) => void,
+): Promise<AiAgentRunResult> {
+  const invoker = studioTauriInvoker();
+  if (!invoker || (request.preview_branch === undefined && request.context_asset === undefined && request.session_id === undefined)) {
+    return ipc.runAiAgent(request, signal, onProgress);
+  }
+  signal.throwIfAborted();
+  let eventId: number | undefined;
+  if (invoker.transformCallback) {
+    try {
+      const handler = invoker.transformCallback(({ payload }) => {
+        if (payload && payload.trace_id === request.trace_id) onProgress(payload);
+      });
+      eventId = await invoker.invoke<number>("plugin:event|listen", {
+        event: AI_AGENT_PROGRESS_EVENT, target: { kind: "Any" }, handler,
+      });
+    } catch (error) {
+      // Missing event permissions must not prevent the native run.
+      console.warn("Tauri event listen failed; continuing without streaming progress.", error);
+    }
+  }
+  try {
+    signal.throwIfAborted();
+    const result = await invoker.invoke<AiAgentRunResult>("run_ai_agent", { request });
+    signal.throwIfAborted();
+    return result;
+  } finally {
+    if (eventId !== undefined) {
+      void invoker.invoke("plugin:event|unlisten", { event: AI_AGENT_PROGRESS_EVENT, eventId }).catch(() => {});
+    }
+  }
+}
+
 export function createTauriWorkbenchBackend(
   ipc: DesktopIpcClient,
   _deprecatedHttpAi?: Pick<WorkbenchBackend, "getAiConfig" | "getAiProfiles" | "saveAiProfiles" | "testAiConnection" | "requestAi">,
@@ -904,6 +1670,20 @@ export function createTauriWorkbenchBackend(
 ): WorkbenchBackend {
   void _deprecatedHttpAi;
   const preferCms2 = options?.preferCms2 !== false;
+
+  async function runRead<T>(operation: string, signal: AbortSignal | undefined, invoke: (traceId: string) => Promise<T>): Promise<T> {
+    signal?.throwIfAborted();
+    const traceId = createTraceId();
+    try {
+      const result = await invoke(traceId);
+      signal?.throwIfAborted();
+      return result;
+    } catch (error) {
+      signal?.throwIfAborted();
+      rethrowIpc(error, traceId, operation);
+    }
+  }
+
   return {
     kind: "tauri",
     async compile(document, signal) {
@@ -914,12 +1694,12 @@ export function createTauriWorkbenchBackend(
           try {
             const cms2Artifact = await ipc.buildCadArtifactCms2(request, signal);
             signal.throwIfAborted();
-            const model = hostModel(
+            return hostModel(
               cms2Artifact.diagnostics,
               cms2Artifact.scene_mesh,
               readTraceId(undefined, cms2Artifact, traceId),
+              cms2Artifact.compact_scene,
             );
-            return { ...model, compactScene: cms2Artifact.compact_scene };
           } catch (cms2Error) {
             signal.throwIfAborted();
             if (!shouldFallbackFromCms2(cms2Error)) {
@@ -934,6 +1714,24 @@ export function createTauriWorkbenchBackend(
         signal.throwIfAborted();
         rethrowIpc(error, traceId, "compile");
       }
+    },
+    compileGraph({ fileName, graph, componentId }, signal) {
+      return runRead("compile-graph", signal, async (traceId) => {
+        const artifact = await ipc.compileGraphIr({ fileName, graph, ...(componentId !== undefined ? { componentId } : {}), traceId }, signal);
+        return {
+          kcl: artifact.kcl,
+          graph: artifact.graph,
+          model: hostModel(artifact.diagnostics, artifact.scene_mesh, readTraceId(undefined, artifact, traceId), artifact.compact_scene),
+        };
+      });
+    },
+    verify(source, signal) {
+      return runRead("verify", signal, (traceId) => ipc.verifyKclDocument({ source, traceId }, signal));
+    },
+    analyzeLsp(source, line, col, signal, fileName) {
+      return runRead("analyze-lsp", signal, (traceId) => ipc.analyzeKclLsp({
+        source, line, col, ...(fileName !== undefined ? { fileName } : {}), traceId,
+      }, signal));
     },
     async listAssets() {
       const traceId = createTraceId();
@@ -951,46 +1749,51 @@ export function createTauriWorkbenchBackend(
         rethrowIpc(error, traceId, "upload-asset");
       }
     },
-    async inspectAsset(asset) {
+    async registerAssetHandle(relativePath) {
       const traceId = createTraceId();
       try {
-        const request = { source: asset.source, file_name: `${asset.name}.kcl`, trace_id: traceId };
-        const report = await ipc.compileKcl(request);
-        return report.status === "ok" ? report.metrics : report.diagnostics;
+        if (!ipc.registerWorkspaceAssetHandle) {
+          throw new Error("Desktop asset handle registration is unavailable");
+        }
+        return await ipc.registerWorkspaceAssetHandle({
+          relative_path: relativePath,
+          trace_id: traceId,
+        });
       } catch (error) {
-        rethrowIpc(error, traceId, "inspect-asset");
+        rethrowIpc(error, traceId, "register-asset-handle");
       }
+    },
+    inspectAsset(asset) {
+      return runRead("inspect-asset", undefined, (traceId) => ipc.inspectWorkspaceAsset({ path: asset.path, traceId }));
     },
     async exportArtifact(kind, document, model, signal, options) {
       signal.throwIfAborted();
-      // The native DXF/SVG commands return output paths, not bytes. Keep the existing
-      // downloadable mesh-based previews without requiring a writable install directory.
-      if (kind !== "step" && kind !== "3mf") return previewExport(kind, model);
       const traceId = createTraceId();
       try {
         const partName = model.sceneMesh.part_name || "model";
         const safePart = partName.replace(/[^A-Za-z0-9_-]/g, "_");
-        const result = kind === "step"
-          ? await ipc.exportStepAp242(
-              {
-                ...nativeCompileRequest(document, traceId),
-                out_path: `out/${safePart}.step`,
-                include_pmi: true,
-                allow_non_authoritative_preview: options?.allowNonAuthoritativePreview,
-              },
-              signal,
-            )
-          : await ipc.exportThreeMf(
-              {
-                ...nativeCompileRequest(document, traceId),
-                out_path: `out/${safePart}.3mf`,
-              },
-              signal,
-            );
+        const request = {
+          ...nativeCompileRequest(document, traceId),
+          out_path: `out/${safePart}${EXPORT_FILES[kind].suffix}`,
+        };
+        const result = await (kind === "step"
+          ? ipc.exportStepAp242({
+              ...request,
+              include_pmi: true,
+              allow_non_authoritative_preview: options?.allowNonAuthoritativePreview,
+            }, signal)
+          : ipc[NATIVE_EXPORT_METHODS[kind]](request, signal));
         signal.throwIfAborted();
-        return { message: `${result.message} → ${result.out_path}`, traceId: readTraceId(undefined, result, traceId) };
+        if (kind === "step" && result.authoritative === false && !options?.allowNonAuthoritativePreview) {
+          throw new Error("当前为解析预览内核，不能将结果作为权威 STEP AP242 导出。若仅需非权威预览 STEP，请在界面确认后再导出。");
+        }
+        const message =
+          kind === "step" && result.authoritative === false && !result.message.includes("非权威预览")
+            ? `已导出非权威预览 STEP。该文件不是精确 OCCT B-Rep。 → ${result.out_path}`
+            : `${result.message} → ${result.out_path}`;
+        return { message, traceId: readTraceId(undefined, result, traceId) };
       } catch (error) {
-        if (error instanceof StepExportDiscardError || error instanceof ThreeMfExportDiscardError) throw error;
+        if (isExportDiscardError(error)) throw error;
         signal.throwIfAborted();
         if (error instanceof Error && error.name === "AbortError") throw error;
         rethrowIpc(error, traceId, "export");
@@ -1090,8 +1893,7 @@ export function createTauriWorkbenchBackend(
           };
           signal.addEventListener("abort", onAbort, { once: true });
 
-          void ipc
-            .runAiAgent(nativeRequest, signal, (progress: AiAgentProgressEvent) => {
+          void runStudioNativeAi(ipc, nativeRequest, signal, (progress) => {
               enqueueEvent("progress", progress);
             })
             .then(async (result) => {
@@ -1245,6 +2047,64 @@ export function createTauriWorkbenchBackend(
         rethrowIpc(error, traceId, "preview-discard");
       }
     },
+    liveAttach: {
+      start: (projectPath) => ipc.startLiveAttach(projectPath),
+      stop: (projectPath) => ipc.stopLiveAttach(projectPath),
+      closeDocument: (projectPath) => ipc.closeLiveAttachDocument(projectPath),
+      getActiveProject: () => ipc.getLiveAttachActiveProject(),
+      getStatus: () => invokeStudioTauri<LiveAttachStatus>("live_attach_get_status"),
+      applyUiCommands: (expectedRevision, commands) =>
+        invokeStudioTauri<LiveAttachUiResult>("live_attach_apply_ui_commands", {
+          expectedRevision, commandsJson: JSON.stringify(commands),
+        }),
+      updateSelection: (selectedTopoRefs, selectedNodeIds) =>
+        ipc.updateLiveAttachSelection(selectedTopoRefs, selectedNodeIds),
+    },
+    async initAicadProject(req) {
+      const traceId = createTraceId();
+      try {
+        const format = req.format === "archive" ? undefined : req.format;
+        const created = await ipc.initAicadProject({
+          project_path: req.relativeDir,
+          project_name: req.name,
+          ...(format ? { format } : {}),
+        });
+        return { projectName: created.project_name, projectPath: created.path };
+      } catch (error) {
+        rethrowIpc(error, traceId, "init-aicad");
+      }
+    },
+    async applyAicadPatch(req) {
+      const traceId = createTraceId();
+      try {
+        const patched = await ipc.applyAicadPatch({
+          project_path: req.projectPath,
+          patch: req.patch,
+          ...(req.branch ? { branch: req.branch } : {}),
+        });
+        return { patchId: patched.patch_id, projectPath: patched.path };
+      } catch (error) {
+        rethrowIpc(error, traceId, "apply-aicad-patch");
+      }
+    },
+    async emitAicadKcl(req) {
+      const traceId = createTraceId();
+      try {
+        const kcl = await ipc.emitAicadKcl({ project_path: req.projectPath });
+        return { kcl };
+      } catch (error) {
+        rethrowIpc(error, traceId, "emit-aicad-kcl");
+      }
+    },
+    async openAicadDocument(req) {
+      const traceId = createTraceId();
+      try {
+        const opened = await ipc.openAicadDocument({ project_path: req.projectPath });
+        return normalizeAicadDocument(opened);
+      } catch (error) {
+        rethrowIpc(error, traceId, "open-aicad");
+      }
+    },
     async importAicadDocument(fileName, contentsBase64) {
       const traceId = createTraceId();
       try {
@@ -1252,32 +2112,41 @@ export function createTauriWorkbenchBackend(
           file_name: fileName,
           contents_base64: contentsBase64,
         });
-        return {
-          projectPath: opened.project_path,
-          projectName: opened.project_name,
-          source: opened.source,
-          history: {
-            canRollback: opened.history?.can_rollback === true,
-            oplogLen: opened.history?.oplog_len ?? 0,
-            headSeq: opened.history?.head_seq ?? null,
-            previousSeq: opened.history?.previous_seq ?? null,
-          },
-        };
+        return normalizeAicadDocument(opened);
       } catch (error) {
         rethrowIpc(error, traceId, "import-aicad");
       }
     },
     async saveAicadDocument(request) {
-      const traceId = createTraceId();
+      const traceId = request.traceId ?? createTraceId();
       try {
         const saved = await ipc.saveAicadDocument({
           project_path: request.projectPath,
           project_name: request.projectName,
           source: request.source,
+          ...(request.graph ? { graph: request.graph } : {}),
+          ...(request.documentKind ? { document_kind: request.documentKind } : {}),
+          ...(request.requestId ? { request_id: request.requestId } : {}),
+          trace_id: traceId,
+          ...(request.documentId ? { document_id: request.documentId } : {}),
+          ...(request.clientRevision !== undefined ? { client_revision: request.clientRevision } : {}),
         });
         return {
           projectPath: saved.project_path,
           projectName: saved.project_name,
+          documentKind: saved.document_kind === "assembly" ? "assembly" : "part",
+          ...(typeof saved.document_id === "string" && saved.document_id.trim() ? { documentId: saved.document_id } : {}),
+          ...(typeof saved.saved_revision === "number" && Number.isSafeInteger(saved.saved_revision)
+            ? { savedRevision: saved.saved_revision }
+            : {}),
+          ...(typeof saved.source_hash === "string" && saved.source_hash.trim() ? { sourceHash: saved.source_hash } : {}),
+          ...(typeof saved.request_id === "string" && saved.request_id.trim() ? { requestId: saved.request_id } : {}),
+          traceId,
+          ...(typeof saved.client_revision === "number" && Number.isSafeInteger(saved.client_revision)
+            ? { clientRevision: saved.client_revision }
+            : {}),
+          ...(typeof saved.source === "string" ? { source: saved.source } : {}),
+          ...(saved.graph && typeof saved.graph === "object" ? { graph: saved.graph } : {}),
           history: {
             canRollback: saved.history?.can_rollback === true,
             oplogLen: saved.history?.oplog_len ?? 0,
@@ -1295,20 +2164,13 @@ export function createTauriWorkbenchBackend(
         const undone = await ipc.undoAicadContainer({
           project_path: request.projectPath,
         });
-        return {
-          projectPath: undone.project_path,
-          projectName: undone.project_name,
-          source: undone.source,
-          history: {
-            canRollback: undone.history?.can_rollback === true,
-            oplogLen: undone.history?.oplog_len ?? 0,
-            headSeq: undone.history?.head_seq ?? null,
-            previousSeq: undone.history?.previous_seq ?? null,
-          },
-        };
+        return normalizeAicadDocument(undone);
       } catch (error) {
         rethrowIpc(error, traceId, "undo-aicad-container");
       }
+    },
+    async cancelActiveExports() {
+      await ipc.cancelActiveExports?.();
     },
     async getAppUpdaterInfo() {
       return ipc.getAppUpdaterInfo();
@@ -1319,9 +2181,146 @@ export function createTauriWorkbenchBackend(
     async installAppUpdate(request, onProgress) {
       return ipc.installAppUpdate(request, onProgress);
     },
+    async getMcpSetupInfo() {
+      return ipc.getMcpSetupInfo();
+    },
+    async writeWorkspaceMcpConfig(target) {
+      return ipc.writeWorkspaceMcpConfig(target);
+    },
+    recordUiLog(event, signal) {
+      return runRead("record-ui-log", signal, () => ipc.recordUiLog(event, signal));
+    },
+    getPrivacySettings(signal) {
+      return runRead("get-privacy-settings", signal, () => ipc.getPrivacySettings(signal));
+    },
+    updatePrivacySettings(patch, signal) {
+      return runRead("update-privacy-settings", signal, () => ipc.updatePrivacySettings(patch, signal));
+    },
+    resetInstallId(signal) {
+      return runRead("reset-install-id", signal, () => ipc.resetInstallId(signal));
+    },
+    submitTelemetryRollup(rollup, signalOrOptions) {
+      const signal = signalOrOptions instanceof AbortSignal ? signalOrOptions : signalOrOptions?.signal;
+      return runRead("submit-telemetry-rollup", signal, () => ipc.submitTelemetryRollup(rollup, signal));
+    },
+    previewTelemetrySample(signal) {
+      return runRead("preview-telemetry-sample", signal, () => ipc.previewTelemetrySample(signal));
+    },
+    exportDiagnosticBundle(destPath, signal) {
+      return runRead("export-diagnostic-bundle", signal, () => ipc.exportDiagnosticBundle(destPath, signal));
+    },
+    exportUsageSummary(options, signal) {
+      return runRead("export-usage-summary", signal, () => ipc.exportUsageSummary(options, signal));
+    },
+    getLocalLogStats(signal) {
+      return runRead("get-local-log-stats", signal, () => ipc.getLocalLogStats(signal));
+    },
+    clearLocalLogs(signal) {
+      return runRead("clear-local-logs", signal, () => ipc.clearLocalLogs(signal));
+    },
   };
 }
 
 export function createWorkbenchBackend(): WorkbenchBackend {
   return isTauriRuntime() ? createTauriWorkbenchBackend(createDesktopIpcClient()) : createHttpWorkbenchBackend();
+}
+
+export type OptimisticPrivacyToggles = Pick<
+  PrivacySettingsPatch,
+  "usage_telemetry_enabled" | "crash_report_enabled" | "local_usage_summary_enabled"
+>;
+
+export interface SequencedPrivacyPatchDeps {
+  readonly seqRef: { current: number };
+  readonly backend: Pick<
+    WorkbenchBackend,
+    "updatePrivacySettings" | "previewTelemetrySample" | "getLocalLogStats"
+  >;
+  readonly refreshUpdaterInfo?: () => Promise<unknown>;
+  readonly setOptimisticToggles: (
+    updater:
+      | OptimisticPrivacyToggles
+      | null
+      | ((prev: OptimisticPrivacyToggles | null) => OptimisticPrivacyToggles | null),
+  ) => void;
+  readonly setBusyAction: (value: string | null) => void;
+  readonly setErrorMsg: (value: string | null) => void;
+  readonly setStatusMsg: (value: string | null) => void;
+  readonly setPrivacyState: (state: PrivacySettingsState) => void;
+  readonly setDraftMode: (mode: TelemetryRunMode) => void;
+  readonly setEndpointDraft: (endpoint: string) => void;
+  readonly onPrivacySettingsChanged?: (state: PrivacySettingsState) => void;
+  readonly setPreview: (preview: TelemetrySamplePreview | null) => void;
+  readonly setLogStats: (stats: LocalLogStats | null) => void;
+}
+
+export async function applySequencedPrivacyPatch(
+  deps: SequencedPrivacyPatchDeps,
+  patch: PrivacySettingsPatch,
+  feedbackLabel: string,
+): Promise<boolean> {
+  if (!deps.backend.updatePrivacySettings) return false;
+  const seq = ++deps.seqRef.current;
+  if (
+    patch.usage_telemetry_enabled !== undefined ||
+    patch.crash_report_enabled !== undefined ||
+    patch.local_usage_summary_enabled !== undefined
+  ) {
+    deps.setOptimisticToggles((prev) => ({
+      ...prev,
+      ...(patch.usage_telemetry_enabled !== undefined
+        ? { usage_telemetry_enabled: patch.usage_telemetry_enabled }
+        : {}),
+      ...(patch.crash_report_enabled !== undefined
+        ? { crash_report_enabled: patch.crash_report_enabled }
+        : {}),
+      ...(patch.local_usage_summary_enabled !== undefined
+        ? { local_usage_summary_enabled: patch.local_usage_summary_enabled }
+        : {}),
+    }));
+  }
+  deps.setBusyAction(feedbackLabel);
+  deps.setErrorMsg(null);
+  deps.setStatusMsg(null);
+  try {
+    const updated = await deps.backend.updatePrivacySettings(patch);
+    if (seq !== deps.seqRef.current) {
+      return false;
+    }
+    deps.setPrivacyState(updated);
+    deps.setOptimisticToggles(null);
+    if (patch.run_mode !== undefined) {
+      deps.setDraftMode(updated.settings.run_mode);
+    }
+    if (patch.endpoint !== undefined || patch.clear_endpoint !== undefined) {
+      deps.setEndpointDraft(updated.settings.endpoint ?? "");
+    }
+    deps.onPrivacySettingsChanged?.(updated);
+    const [, previewRes, statsRes] = await Promise.allSettled([
+      deps.refreshUpdaterInfo ? deps.refreshUpdaterInfo() : Promise.resolve(),
+      deps.backend.previewTelemetrySample ? deps.backend.previewTelemetrySample() : Promise.resolve(null),
+      deps.backend.getLocalLogStats ? deps.backend.getLocalLogStats() : Promise.resolve(null),
+    ]);
+    if (seq !== deps.seqRef.current) {
+      return false;
+    }
+    if (previewRes.status === "fulfilled" && deps.backend.previewTelemetrySample) {
+      deps.setPreview(previewRes.value);
+    }
+    if (statsRes.status === "fulfilled" && deps.backend.getLocalLogStats) {
+      deps.setLogStats(statsRes.value);
+    }
+    deps.setStatusMsg(feedbackLabel);
+    return true;
+  } catch (error) {
+    if (seq === deps.seqRef.current) {
+      deps.setErrorMsg(error instanceof Error ? error.message : String(error));
+    }
+    return false;
+  } finally {
+    if (seq === deps.seqRef.current) {
+      deps.setOptimisticToggles(null);
+      deps.setBusyAction(null);
+    }
+  }
 }

@@ -255,9 +255,10 @@ def find_workspace_root(start: Path | None = None) -> Path:
         cur = cur.parent
     for candidate in (cur, *cur.parents):
         if (
-            (candidate / "dsl-spec").is_dir()
-            or (candidate / "Cargo.toml").is_file()
+            (candidate / "Cargo.toml").is_file()
             or (candidate / ".git").exists()
+            or (candidate / "docs" / "internal" / "dsl-spec").is_dir()
+            or (candidate / "dsl-spec").is_dir()
         ):
             return candidate.resolve()
     return Path.cwd().resolve()

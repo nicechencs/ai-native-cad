@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { memo, useEffect, useMemo, useRef, useState } from "react";
 import { COMMAND_LINE_SUGGESTIONS } from "../../core/commands/commandLineParser.ts";
 import { loadWorkbenchUiPrefs, updateWorkbenchUiPrefs } from "../../core/layout/workbenchPrefsStore.ts";
 import {
@@ -9,6 +9,8 @@ import {
 import { CadIcon } from "../icons/CadIcons.tsx";
 
 export interface CommandStatusBarProps {
+  readonly viewportTab: "3d" | "drawing";
+  readonly onSelectViewportTab: (tab: "3d" | "drawing") => void;
   readonly onSubmitCommandLine: (raw: string) => void;
   readonly compiling: boolean;
   readonly statusOk: boolean;
@@ -18,6 +20,7 @@ export interface CommandStatusBarProps {
   readonly faceCount: number;
   readonly edgeCount: number;
   readonly compileTimeMs?: number;
+  readonly runtimeBadge?: string;
   readonly activeModeLabel: string | null;
   readonly onExitActiveMode?: () => void;
   readonly unreadNotifications: number;
@@ -32,7 +35,9 @@ export interface CommandStatusBarProps {
   readonly onRegenerate?: () => void;
 }
 
-export function CommandStatusBar({
+export const CommandStatusBar = memo(function CommandStatusBar({
+  viewportTab,
+  onSelectViewportTab,
   onSubmitCommandLine,
   compiling,
   statusOk,
@@ -42,6 +47,7 @@ export function CommandStatusBar({
   faceCount,
   edgeCount,
   compileTimeMs,
+  runtimeBadge,
   activeModeLabel,
   onExitActiveMode,
   unreadNotifications,
@@ -60,6 +66,51 @@ export function CommandStatusBar({
   const [historyCursor, setHistoryCursor] = useState(-1);
   const [showHints, setShowHints] = useState(false);
   const inputRef = useRef<HTMLInputElement>(null);
+  const blurTimerRef = useRef<number | null>(null);
+  const tab3dRef = useRef<HTMLButtonElement>(null);
+  const tabDrawingRef = useRef<HTMLButtonElement>(null);
+
+  useEffect(() => {
+    return () => {
+      if (blurTimerRef.current !== null) {
+        window.clearTimeout(blurTimerRef.current);
+        blurTimerRef.current = null;
+      }
+    };
+  }, []);
+
+  const filteredHints = useMemo(() => {
+    const query = value.trim().toLowerCase();
+    if (!query) return COMMAND_LINE_SUGGESTIONS.slice(0, 8);
+    const prefixMatches: typeof COMMAND_LINE_SUGGESTIONS[number][] = [];
+    const containsMatches: typeof COMMAND_LINE_SUGGESTIONS[number][] = [];
+    for (const item of COMMAND_LINE_SUGGESTIONS) {
+      const syntaxLower = item.syntax.toLowerCase();
+      const descLower = item.description.toLowerCase();
+      const tokens = syntaxLower.split(/\s*\/\s*|\s+/);
+      if (syntaxLower.startsWith(query) || tokens.some((token) => token.startsWith(query))) {
+        prefixMatches.push(item);
+      } else if (syntaxLower.includes(query) || descLower.includes(query)) {
+        containsMatches.push(item);
+      }
+    }
+    return [...prefixMatches, ...containsMatches].slice(0, 8);
+  }, [value]);
+
+  const handleSheetTabKeyDown = (event: React.KeyboardEvent<HTMLButtonElement>) => {
+    let nextTab: "3d" | "drawing" | null = null;
+    if (event.key === "ArrowLeft" || event.key === "ArrowRight") {
+      nextTab = viewportTab === "3d" ? "drawing" : "3d";
+    } else if (event.key === "Home") {
+      nextTab = "3d";
+    } else if (event.key === "End") {
+      nextTab = "drawing";
+    }
+    if (!nextTab) return;
+    event.preventDefault();
+    onSelectViewportTab(nextTab);
+    (nextTab === "3d" ? tab3dRef : tabDrawingRef).current?.focus();
+  };
 
   useEffect(() => {
     const handleGlobalKeyDown = (event: KeyboardEvent) => {
@@ -100,7 +151,39 @@ export function CommandStatusBar({
 
   return (
     <footer className="studio-statusbar" aria-label="命令与状态栏">
-      <form className="cmdline-form" onSubmit={handleSubmit}>
+      <div className="statusbar-left">
+        <div className="statusbar-sheet-tabs" role="tablist" aria-label="视口视图切换">
+          <button
+            ref={tab3dRef}
+            type="button"
+            role="tab"
+            aria-selected={viewportTab === "3d"}
+            tabIndex={viewportTab === "3d" ? 0 : -1}
+            className={`statusbar-sheet-tab${viewportTab === "3d" ? " is-active" : ""}`}
+            title="切换到三维模型视图"
+            onClick={() => onSelectViewportTab("3d")}
+            onKeyDown={handleSheetTabKeyDown}
+          >
+            <CadIcon name="view3d" size={12} />
+            <span>三维模型</span>
+          </button>
+          <button
+            ref={tabDrawingRef}
+            type="button"
+            role="tab"
+            aria-selected={viewportTab === "drawing"}
+            tabIndex={viewportTab === "drawing" ? 0 : -1}
+            className={`statusbar-sheet-tab${viewportTab === "drawing" ? " is-active" : ""}`}
+            title="切换到 2D 关联工程图视图"
+            onClick={() => onSelectViewportTab("drawing")}
+            onKeyDown={handleSheetTabKeyDown}
+          >
+            <CadIcon name="drawing2d" size={12} />
+            <span>2D 工程图</span>
+          </button>
+        </div>
+
+        <form className="cmdline-form" onSubmit={handleSubmit}>
         <span className="cmdline-prompt" aria-hidden="true">
           <CadIcon name="terminal" size={13} />
         </span>
@@ -109,13 +192,28 @@ export function CommandStatusBar({
           type="text"
           className="cmdline-input"
           aria-label="交互式命令行"
-          placeholder="输入命令 (ext 20 / hole 8 / fillet 2 / shell 2.5 / sketch / iso / /ai 加4个M4孔)…"
+          placeholder="输入快捷命令或 /ai 指令（按 / 聚焦）…"
           value={value}
-          onFocus={() => setShowHints(true)}
-          onBlur={() => window.setTimeout(() => setShowHints(false), 160)}
+          onFocus={() => {
+            if (blurTimerRef.current !== null) {
+              window.clearTimeout(blurTimerRef.current);
+              blurTimerRef.current = null;
+            }
+            setShowHints(true);
+          }}
+          onBlur={() => {
+            if (blurTimerRef.current !== null) {
+              window.clearTimeout(blurTimerRef.current);
+            }
+            blurTimerRef.current = window.setTimeout(() => {
+              blurTimerRef.current = null;
+              setShowHints(false);
+            }, 160);
+          }}
           onChange={(event) => {
             setValue(event.target.value);
             setHistoryCursor(-1);
+            setShowHints(true);
           }}
           onKeyDown={(event) => {
             if (event.key === "ArrowUp" && history.length > 0) {
@@ -140,10 +238,12 @@ export function CommandStatusBar({
             }
           }}
         />
-        {showHints && !value && (
+        {showHints && filteredHints.length > 0 && (
           <div className="cmdline-hints-popover" role="region" aria-label="常用命令提示">
-            <div className="cmdline-hints-title">快捷命令语法（按 / 聚焦）</div>
-            {COMMAND_LINE_SUGGESTIONS.slice(0, 8).map((item) => (
+            <div className="cmdline-hints-title">
+              {value.trim() ? `匹配命令建议 (${filteredHints.length})` : "快捷命令语法（按 / 聚焦）"}
+            </div>
+            {filteredHints.map((item) => (
               <button
                 key={item.syntax}
                 type="button"
@@ -161,6 +261,7 @@ export function CommandStatusBar({
           </div>
         )}
       </form>
+      </div>
 
       <div className="statusbar-right">
         {activeModeLabel && (
@@ -186,16 +287,16 @@ export function CommandStatusBar({
                 : " is-ok";
           const openChecks = Boolean((!statusOk || preview) && onOpenDiagnostics);
           const statusTitle = !statusOk
-            ? "打开诊断面板查看编译错误"
+            ? "点击查看编译与几何错误详情"
             : preview
-              ? kernelFallbackReason || "当前为解析预览内核，不是权威 OCCT B-Rep"
-              : "点击重新再生与验证 (Ctrl+G)";
+              ? kernelFallbackReason || "当前为快速预览模式，导出精确工程文件请连接桌面内核"
+              : `${runtimeBadge ? `${runtimeBadge} · ` : ""}点击重新生成并检查模型 (Ctrl+G)`;
           const statusLabel = compiling
-            ? "再生中…"
+            ? "更新中…"
             : !statusOk
               ? `${errorCount} 项错误`
               : preview
-                ? "解析预览 · 非权威"
+                ? "快速预览"
                 : `就绪${compileTimeMs !== undefined ? ` · ${compileTimeMs.toFixed(0)}ms` : ""}`;
           return (
             <button
@@ -216,18 +317,18 @@ export function CommandStatusBar({
             className={`status-pill${kernelAuthoritative !== false && watertight ? " is-ok-subtle" : " is-warn"}`}
             title={
               kernelAuthoritative === false
-                ? `网格闭合仅为解析预览，不能代表权威 B-Rep 水密${kernelBackend ? `（内核 ${kernelBackend}）` : ""}`
+                ? `预览网格已闭合，精确实体检查需使用桌面核心引擎${kernelBackend ? `（当前：${kernelBackend}）` : ""}`
                 : watertight
-                  ? "零开放边水密流形"
-                  : `存在 ${openEdgeCount ?? "未知"} 条开放边`
+                  ? "模型表面完全闭合（无开放破边，可正常导出 3D 打印或加工文件）"
+                  : `存在 ${openEdgeCount ?? "未知"} 条未闭合的开放边`
             }
           >
             {kernelAuthoritative === false
               ? watertight
-                ? "网格闭合（预览）"
+                ? "预览已闭合"
                 : `开放边 ${openEdgeCount ?? "!"}`
               : watertight
-                ? "水密 ✔"
+                ? "模型闭合 ✔"
                 : `开放边 ${openEdgeCount ?? "!"}`}
           </span>
         )}
@@ -271,4 +372,4 @@ export function CommandStatusBar({
       </div>
     </footer>
   );
-}
+});

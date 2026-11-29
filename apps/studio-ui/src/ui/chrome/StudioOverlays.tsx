@@ -1,10 +1,85 @@
-import { useEffect, useRef } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
+import { useModalFocusTrap, type UseModalFocusTrapOptions } from "../../hooks/useModalFocusTrap.ts";
 import { handleConfirmBackdropMouseDown } from "./confirmDialogPolicy.ts";
+import { recordConfirmObserve } from "./confirmDialogObserve.ts";
 import { COMMAND_LINE_SUGGESTIONS } from "../../core/commands/commandLineParser.ts";
 import type { CommandDefinition } from "../../core/commands/commandRegistry.ts";
-import { NAVIGATION_PRESETS, RADIAL_MENU_SLOTS } from "../../core/viewport/navigationPreset.ts";
+import { NAVIGATION_PRESETS, RADIAL_MENU_SLOTS, type RadialMenuSlot } from "../../core/viewport/navigationPreset.ts";
 import { CadIcon, type CadIconName } from "../icons/CadIcons.tsx";
+
+export interface StudioModalFocusOptions extends UseModalFocusTrapOptions {
+  readonly onEscape?: () => void;
+}
+
+interface ActiveStudioModal {
+  readonly dialog: HTMLElement;
+  readonly onEscape: () => (() => void) | undefined;
+  launcher: HTMLElement | null;
+}
+
+const modalStack: ActiveStudioModal[] = [];
+const capture = { capture: true };
+
+function handleModalEscape(event: KeyboardEvent) {
+  if (event.key !== "Escape" || event.defaultPrevented) return;
+  const close = modalStack.at(-1)?.onEscape();
+  if (!close) return;
+  event.preventDefault();
+  // Stop later window capture listeners as well as viewport bubble listeners.
+  event.stopImmediatePropagation();
+  close();
+}
+
+/** Route Escape to the latest modal and let only that modal's existing Tab trap run. */
+export function useStudioModalFocus(options: StudioModalFocusOptions) {
+  const { open, dialogRef, initialFocusRef, resolveFallbackFocus, onEscape } = options;
+  const escape = useRef(onEscape);
+  escape.current = onEscape;
+  const topDialogRef = useMemo(() => ({
+    get current() {
+      const top = modalStack.at(-1);
+      return top?.dialog === dialogRef.current ? top.dialog : null;
+    },
+  }), [dialogRef]);
+
+  useEffect(() => {
+    const dialog = dialogRef.current;
+    if (!open || !dialog || typeof window === "undefined") return;
+    const doc = dialog.ownerDocument;
+    const active = doc.activeElement;
+    const entry: ActiveStudioModal = {
+      dialog,
+      onEscape: () => escape.current,
+      launcher: active instanceof HTMLElement && active !== doc.body && active !== doc.documentElement ? active : null,
+    };
+    if (modalStack.length === 0) window.addEventListener("keydown", handleModalEscape, capture);
+    modalStack.push(entry);
+
+    return () => {
+      const index = modalStack.indexOf(entry);
+      const above = modalStack[index + 1];
+      modalStack.splice(index, 1);
+      if (above && dialog.contains(above.launcher)) above.launcher = entry.launcher;
+      const top = modalStack.at(-1);
+      if (!top) window.removeEventListener("keydown", handleModalEscape, capture);
+      const launcher = entry.launcher;
+      if (!above) {
+        if (launcher?.isConnected && (!top || top.dialog.contains(launcher))) launcher.focus();
+        else top?.dialog.focus();
+      }
+      if (top) {
+        // The base trap can restore focus during the same close commit. Keep it in
+        // the surviving dialog even if the closed modal was lower in the stack.
+        queueMicrotask(() => {
+          if (modalStack.at(-1) === top && !top.dialog.contains(doc.activeElement)) top.dialog.focus();
+        });
+      }
+    };
+  }, [dialogRef, open]);
+
+  useModalFocusTrap({ open, dialogRef: topDialogRef, initialFocusRef, resolveFallbackFocus });
+}
 
 export interface ContextMenuItem {
   readonly id: string;
@@ -28,41 +103,157 @@ export function ContextMenu({
   readonly items: readonly ContextMenuItem[];
   readonly onClose: () => void;
 }) {
+  const menuRef = useRef<HTMLDivElement | null>(null);
+  const itemRefs = useRef<(HTMLButtonElement | null)[]>([]);
+  const itemsRef = useRef(items);
+  itemsRef.current = items;
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
+
+  const [activeIndex, setActiveIndex] = useState(-1);
+  const activeIndexRef = useRef(activeIndex);
+  activeIndexRef.current = activeIndex;
+
+  const [coords, setCoords] = useState<{ readonly left: number; readonly top: number }>({
+    left: position?.x ?? 8,
+    top: position?.y ?? 8,
+  });
+
+  useEffect(() => {
+    if (!position) {
+      setActiveIndex(-1);
+      return;
+    }
+    const firstEnabled = itemsRef.current.findIndex((item) => !item.disabled);
+    setActiveIndex(firstEnabled);
+  }, [position]);
+
+  useLayoutEffect(() => {
+    if (!position) return;
+    const margin = 8;
+    const bottomReserve = 36;
+    const rect = menuRef.current?.getBoundingClientRect();
+    const menuWidth = rect && rect.width > 0 ? rect.width : 230;
+    const menuHeight = rect && rect.height > 0 ? rect.height : 280;
+    const viewportWidth = typeof window !== "undefined" ? window.innerWidth : 1280;
+    const viewportHeight = typeof window !== "undefined" ? window.innerHeight : 800;
+
+    const maxLeft = Math.max(margin, viewportWidth - menuWidth - margin);
+    const maxTop = Math.max(margin, viewportHeight - menuHeight - bottomReserve);
+    setCoords({
+      left: Math.min(Math.max(margin, position.x), maxLeft),
+      top: Math.min(Math.max(margin, position.y), maxTop),
+    });
+  }, [position, items.length, title]);
+
   useEffect(() => {
     if (!position) return;
-    const handlePointerDown = () => onClose();
-    const handleKeyDown = (event: KeyboardEvent) => {
-      if (event.key === "Escape") onClose();
+
+    const findAdjacentEnabled = (fromIndex: number, step: 1 | -1): number => {
+      const list = itemsRef.current;
+      if (list.length === 0) return -1;
+      for (let offset = 1; offset <= list.length; offset += 1) {
+        const candidate = (fromIndex + step * offset + list.length) % list.length;
+        if (!list[candidate]?.disabled) return candidate;
+      }
+      return -1;
     };
+
+    const handlePointerDown = () => onCloseRef.current();
+    const handleKeyDown = (event: KeyboardEvent) => {
+      const list = itemsRef.current;
+      if (event.key === "Escape") {
+        event.preventDefault();
+        onCloseRef.current();
+        return;
+      }
+      if (event.key === "ArrowDown") {
+        event.preventDefault();
+        const start = activeIndexRef.current < 0 ? -1 : activeIndexRef.current;
+        const next = findAdjacentEnabled(start, 1);
+        if (next >= 0) {
+          setActiveIndex(next);
+          itemRefs.current[next]?.focus();
+        }
+        return;
+      }
+      if (event.key === "ArrowUp") {
+        event.preventDefault();
+        const start = activeIndexRef.current < 0 ? 0 : activeIndexRef.current;
+        const prev = findAdjacentEnabled(start, -1);
+        if (prev >= 0) {
+          setActiveIndex(prev);
+          itemRefs.current[prev]?.focus();
+        }
+        return;
+      }
+      if (event.key === "Home") {
+        event.preventDefault();
+        const first = list.findIndex((item) => !item.disabled);
+        if (first >= 0) {
+          setActiveIndex(first);
+          itemRefs.current[first]?.focus();
+        }
+        return;
+      }
+      if (event.key === "End") {
+        event.preventDefault();
+        for (let i = list.length - 1; i >= 0; i -= 1) {
+          if (!list[i]?.disabled) {
+            setActiveIndex(i);
+            itemRefs.current[i]?.focus();
+            break;
+          }
+        }
+        return;
+      }
+      if (event.key === "Enter") {
+        const current = activeIndexRef.current >= 0 ? list[activeIndexRef.current] : undefined;
+        if (current && !current.disabled) {
+          event.preventDefault();
+          onCloseRef.current();
+          current.onSelect();
+        }
+      }
+    };
+
     window.addEventListener("pointerdown", handlePointerDown);
     window.addEventListener("keydown", handleKeyDown);
     return () => {
       window.removeEventListener("pointerdown", handlePointerDown);
       window.removeEventListener("keydown", handleKeyDown);
     };
-  }, [position, onClose]);
+  }, [position]);
 
   if (!position) return null;
 
-  const clampedX = typeof window !== "undefined" ? Math.min(position.x, window.innerWidth - 230) : position.x;
-  const clampedY = typeof window !== "undefined" ? Math.min(position.y, window.innerHeight - 280) : position.y;
-
   return (
     <div
+      ref={menuRef}
       className="studio-context-menu"
       role="menu"
-      style={{ left: Math.max(8, clampedX), top: Math.max(8, clampedY) }}
+      style={{ left: coords.left, top: coords.top, maxHeight: "calc(100vh - 44px)", overflowY: "auto" }}
       onPointerDown={(event) => event.stopPropagation()}
     >
       {title && <div className="context-menu-title">{title}</div>}
-      {items.map((item) => (
+      {items.map((item, index) => (
         <div key={item.id}>
           {item.separatorBefore && <div className="dropdown-separator" role="separator" />}
           <button
+            ref={(el) => {
+              itemRefs.current[index] = el;
+            }}
             type="button"
             role="menuitem"
             disabled={item.disabled}
-            className={`dropdown-item${item.danger ? " is-danger" : ""}`}
+            tabIndex={index === activeIndex ? 0 : -1}
+            className={`dropdown-item${item.danger ? " is-danger" : ""}${index === activeIndex ? " is-active" : ""}`}
+            onMouseEnter={() => {
+              if (!item.disabled) setActiveIndex(index);
+            }}
+            onFocus={() => {
+              if (!item.disabled) setActiveIndex(index);
+            }}
             onClick={() => {
               onClose();
               item.onSelect();
@@ -97,36 +288,77 @@ export function ConfirmDialog({
   readonly onConfirm: () => void;
   readonly onCancel: () => void;
 }) {
+  const dialogRef = useRef<HTMLDivElement>(null);
   const openedAtRef = useRef(0);
+  const titleRef = useRef(title);
+  titleRef.current = title;
+
+  const recordEventTime = () =>
+    typeof performance !== "undefined" ? performance.now() : Date.now();
+
   useEffect(() => {
     if (!open) return;
-    openedAtRef.current = typeof performance !== "undefined" ? performance.now() : Date.now();
-    const handleKey = (event: KeyboardEvent) => {
-      if (event.key === "Escape") onCancel();
-    };
-    window.addEventListener("keydown", handleKey);
-    return () => window.removeEventListener("keydown", handleKey);
-  }, [open, onCancel]);
+    const openedAt = typeof performance !== "undefined" ? performance.now() : Date.now();
+    openedAtRef.current = openedAt;
+    recordConfirmObserve({
+      kind: "confirm_opened",
+      title: titleRef.current,
+      performanceNowMs: openedAt,
+      openedAtMs: openedAt,
+    });
+  }, [open]);
+
+  const handleCancelClick = () => {
+    const now = recordEventTime();
+    recordConfirmObserve({
+      kind: "confirm_cancelled",
+      title,
+      performanceNowMs: now,
+      openedAtMs: openedAtRef.current,
+    });
+    onCancel();
+  };
+
+  const handleConfirmClick = () => {
+    const now = recordEventTime();
+    recordConfirmObserve({
+      kind: "confirm_confirmed",
+      title,
+      performanceNowMs: now,
+      openedAtMs: openedAtRef.current,
+    });
+    onConfirm();
+  };
+
+  useStudioModalFocus({ open, dialogRef, onEscape: handleCancelClick });
 
   if (!open) return null;
   if (typeof document === "undefined") return null;
 
   return createPortal(
     <div
+      ref={dialogRef}
+      tabIndex={-1}
       className="modal-backdrop confirm-dialog-backdrop"
       role="dialog"
       aria-modal="true"
       aria-label={title}
       onMouseDown={(event) => {
-        const now = typeof performance !== "undefined" ? performance.now() : Date.now();
-        if (
-          handleConfirmBackdropMouseDown({
-            openedAtMs: openedAtRef.current,
-            eventTimeMs: now,
-            target: event.target,
-            currentTarget: event.currentTarget,
-          }) === "cancel"
-        ) {
+        const now = recordEventTime();
+        const action = handleConfirmBackdropMouseDown({
+          openedAtMs: openedAtRef.current,
+          eventTimeMs: now,
+          target: event.target,
+          currentTarget: event.currentTarget,
+        });
+        recordConfirmObserve({
+          kind: "confirm_backdrop_mousedown",
+          title,
+          performanceNowMs: now,
+          openedAtMs: openedAtRef.current,
+          action,
+        });
+        if (action === "cancel") {
           onCancel();
         }
       }}
@@ -134,16 +366,16 @@ export function ConfirmDialog({
       <div className="confirm-dialog">
         <div className="modal-header">
           <strong>{title}</strong>
-          <button type="button" className="icon-ghost-btn" onClick={onCancel} aria-label="关闭">
+          <button type="button" className="icon-ghost-btn" onClick={handleCancelClick} aria-label="关闭">
             <CadIcon name="close" size={14} />
           </button>
         </div>
         <p className="confirm-description">{description}</p>
         <div className="confirm-actions">
-          <button type="button" className="studio-btn" onClick={onCancel}>
+          <button type="button" className="studio-btn" onClick={handleCancelClick}>
             {cancelLabel}
           </button>
-          <button type="button" className="studio-btn studio-btn-primary" onClick={onConfirm}>
+          <button type="button" className="studio-btn studio-btn-primary" onClick={handleConfirmClick}>
             {confirmLabel}
           </button>
         </div>
@@ -156,20 +388,16 @@ export function ConfirmDialog({
 export function ShortcutsModal({
   open,
   commands,
+  radialMenuSlots = RADIAL_MENU_SLOTS,
   onClose,
 }: {
   readonly open: boolean;
   readonly commands: readonly CommandDefinition[];
+  readonly radialMenuSlots?: readonly RadialMenuSlot[];
   readonly onClose: () => void;
 }) {
-  useEffect(() => {
-    if (!open) return;
-    const handleKey = (event: KeyboardEvent) => {
-      if (event.key === "Escape") onClose();
-    };
-    window.addEventListener("keydown", handleKey);
-    return () => window.removeEventListener("keydown", handleKey);
-  }, [open, onClose]);
+  const dialogRef = useRef<HTMLDivElement>(null);
+  useStudioModalFocus({ open, dialogRef, onEscape: onClose });
 
   if (!open) return null;
 
@@ -177,6 +405,8 @@ export function ShortcutsModal({
 
   return (
     <div
+      ref={dialogRef}
+      tabIndex={-1}
       className="modal-backdrop"
       role="dialog"
       aria-modal="true"
@@ -197,7 +427,7 @@ export function ShortcutsModal({
         </div>
         <div className="shortcuts-grid">
           <section className="shortcuts-section">
-            <h4>鼠标导航方案（默认 NX / Creo，可在状态栏切换）</h4>
+            <h4>鼠标操作方式（可在右下角切换）</h4>
             <div className="shortcuts-list">
               {NAVIGATION_PRESETS.map((preset) => (
                 <div key={preset.id} className="shortcut-row shortcut-row-stacked">
@@ -211,13 +441,13 @@ export function ShortcutsModal({
                 </div>
               ))}
               <div className="shortcut-row shortcut-row-stacked">
-                <strong>右键长按 8 向径向手势 (Radial Menu)</strong>
+                <strong>按住右键划动快捷手势</strong>
                 <span className="shortcut-desc">
-                  {RADIAL_MENU_SLOTS.map((slot) => `${slot.direction}:${slot.label}`).join(" · ")}
+                  {radialMenuSlots.map((slot) => `${slot.direction}:${slot.label}`).join(" · ")}
                 </span>
               </div>
             </div>
-            <h4 style={{ marginTop: 14 }}>底部命令行语法</h4>
+            <h4 style={{ marginTop: 14 }}>底部命令行快捷语法</h4>
             <div className="shortcuts-list">
               {COMMAND_LINE_SUGGESTIONS.map((item) => (
                 <div key={item.syntax} className="shortcut-row">

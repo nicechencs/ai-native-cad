@@ -1,29 +1,135 @@
 //! Tauri IPC for reading `.cadpack` sessions and seeding the built-in demo.
 
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fs::{self, File};
 use std::io::{self, ErrorKind, Read, Seek, SeekFrom};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::SystemTime;
 
 use cad_cadpack::{
-    AssemblyTreeNode, CadpackReader, CadpackWriter, ChunkId, ChunkKind, HlodLevel,
-    PrototypeHlodChunk, VirtualAssemblyIndex, build_roi_interface_digest,
+    AssemblyTreeNode, BINARY_INSTANCE_RECORD_BYTES, CadpackReader, CadpackWriter, ChunkId,
+    ChunkKind, HlodLevel, PrototypeHlodChunk, VirtualAssemblyIndex, build_roi_interface_digest,
+    decode_binary_instance_records,
 };
 use serde::{Deserialize, Serialize};
 use tauri::{State, ipc::Response};
 
-use crate::{DesktopWorkspace, project_commands::resolve_project_path};
+use crate::{
+    DesktopWorkspace,
+    live_attach::inspect_cadpack_roi_digest,
+    project_commands::resolve_project_path,
+};
 
 const DEFAULT_SEARCH_LIMIT: usize = 100;
 const MAX_HLOD_CHUNK_BYTES: u64 = 16 * 1024 * 1024;
+const CADPACK_CACHE_ENTRIES: usize = 8;
 
-pub type VirtualTreeNode = AssemblyTreeNode;
+#[derive(Clone, PartialEq, Eq)]
+struct CadpackFileStamp {
+    modified: SystemTime,
+    len: u64,
+}
+
+struct SessionTreeIndex {
+    tree: VirtualAssemblyIndex,
+    prototype_chunks: Option<BTreeMap<String, PrototypeHlodChunkIds>>,
+    poses: Vec<(Option<[f64; 3]>, Option<[f64; 3]>)>,
+    position_by_instance_id: HashMap<u32, usize>,
+    duplicate_positions: HashMap<u32, Vec<usize>>,
+}
+
+impl SessionTreeIndex {
+    fn new(
+        tree: VirtualAssemblyIndex,
+        prototype_chunks: Option<BTreeMap<String, PrototypeHlodChunkIds>>,
+        poses: Vec<(Option<[f64; 3]>, Option<[f64; 3]>)>,
+    ) -> Self {
+        let mut position_by_instance_id = HashMap::with_capacity(tree.len());
+        let mut duplicate_positions = HashMap::<u32, Vec<usize>>::new();
+        for (position, node) in tree.nodes().iter().enumerate() {
+            if let Some(&first_pos) = position_by_instance_id.get(&node.instance_id) {
+                duplicate_positions
+                    .entry(node.instance_id)
+                    .or_insert_with(|| vec![first_pos])
+                    .push(position);
+            } else {
+                position_by_instance_id.insert(node.instance_id, position);
+            }
+        }
+        Self {
+            tree,
+            prototype_chunks,
+            poses,
+            position_by_instance_id,
+            duplicate_positions,
+        }
+    }
+}
+
+pub struct CachedCadpackSession {
+    path: PathBuf,
+    stamp: CadpackFileStamp,
+    index: Arc<SessionTreeIndex>,
+}
+
+pub type CadpackSessionCache = Arc<Mutex<VecDeque<CachedCadpackSession>>>;
+
+pub fn new_cadpack_session_cache() -> CadpackSessionCache {
+    Arc::new(Mutex::new(VecDeque::new()))
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+pub struct PrototypeHlodChunkIds {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hlod0: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hlod1: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hlod2: Option<u32>,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+pub struct VirtualTreeNode {
+    pub instance_id: u32,
+    pub parent_id: Option<u32>,
+    pub prototype_id: u32,
+    pub name: String,
+    pub part_number: String,
+    pub bbox_min_mm: [f64; 3],
+    pub bbox_max_mm: [f64; 3],
+    pub frozen_lightweight: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin_mm: Option<[f64; 3]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rotation_deg: Option<[f64; 3]>,
+}
+
+impl From<AssemblyTreeNode> for VirtualTreeNode {
+    fn from(node: AssemblyTreeNode) -> Self {
+        Self {
+            instance_id: node.instance_id,
+            parent_id: node.parent_id,
+            prototype_id: node.prototype_id,
+            name: node.name,
+            part_number: node.part_number,
+            bbox_min_mm: node.bbox_min_mm,
+            bbox_max_mm: node.bbox_max_mm,
+            frozen_lightweight: node.frozen_lightweight,
+            origin_mm: None,
+            rotation_deg: None,
+        }
+    }
+}
 
 #[derive(Debug, PartialEq, Serialize)]
 pub struct TreePageSlice {
     pub offset: usize,
     pub limit: usize,
     pub total_count: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prototype_chunks: Option<BTreeMap<String, PrototypeHlodChunkIds>>,
     pub nodes: Vec<VirtualTreeNode>,
 }
 
@@ -81,9 +187,16 @@ pub async fn fetch_tree_slice(
     workspace: State<'_, DesktopWorkspace>,
 ) -> Result<TreePageSlice, String> {
     let trace_id = request.trace_id.clone();
+    let cache = workspace.cadpack_cache().clone();
     in_workspace(&workspace, request.workspace_root.clone(), move |root| {
         crate::observe::traced("fetch_tree_slice", trace_id.as_deref(), |_| {
-            fetch_tree_slice_in(root, &request.session_id, request.offset, request.limit)
+            fetch_tree_slice_cached(
+                root,
+                &request.session_id,
+                request.offset,
+                request.limit,
+                Some(&cache),
+            )
         })
     })
     .await
@@ -96,15 +209,14 @@ pub async fn search_assembly_tree(
     workspace: State<'_, DesktopWorkspace>,
 ) -> Result<Vec<u32>, String> {
     let trace_id = request.trace_id.clone();
+    let cache = workspace.cadpack_cache().clone();
     in_workspace(&workspace, request.workspace_root.clone(), move |root| {
         crate::observe::traced("search_assembly_tree", trace_id.as_deref(), |_| {
-            let page =
-                search_assembly_tree_in(root, &request.session_id, &request.query, request.limit)?;
-            Ok(page
-                .nodes
-                .into_iter()
-                .map(|node| node.instance_id)
-                .collect())
+            let query = assembly_search_query(&request.query)?;
+            let index = load_tree_index(root, &request.session_id, Some(&cache))?;
+            Ok(index
+                .tree
+                .search_by_name(query, request.limit.unwrap_or(DEFAULT_SEARCH_LIMIT)))
         })
     })
     .await
@@ -135,12 +247,14 @@ pub async fn fetch_interface_digest(
     request: FetchInterfaceDigestRequest,
     workspace: State<'_, DesktopWorkspace>,
 ) -> Result<RoiInterfaceDigest, String> {
+    let cache = workspace.cadpack_cache().clone();
     in_workspace(&workspace, request.workspace_root, move |root| {
-        fetch_interface_digest_in(
+        fetch_interface_digest_cached(
             root,
             &request.session_id,
             request.roi_min_mm,
             request.roi_max_mm,
+            Some(&cache),
         )
     })
     .await
@@ -165,12 +279,52 @@ pub fn fetch_tree_slice_in(
     offset: usize,
     limit: usize,
 ) -> Result<TreePageSlice, String> {
-    let tree = load_tree(root, session_id)?;
+    fetch_tree_slice_cached(root, session_id, offset, limit, None)
+}
+
+fn build_virtual_tree_node(
+    node: &AssemblyTreeNode,
+    (origin_mm, rotation_deg): (Option<[f64; 3]>, Option<[f64; 3]>),
+) -> VirtualTreeNode {
+    VirtualTreeNode {
+        instance_id: node.instance_id,
+        parent_id: node.parent_id,
+        prototype_id: node.prototype_id,
+        name: node.name.clone(),
+        part_number: node.part_number.clone(),
+        bbox_min_mm: node.bbox_min_mm,
+        bbox_max_mm: node.bbox_max_mm,
+        frozen_lightweight: node.frozen_lightweight,
+        origin_mm,
+        rotation_deg,
+    }
+}
+
+pub fn fetch_tree_slice_cached(
+    root: &Path,
+    session_id: &str,
+    offset: usize,
+    limit: usize,
+    cache: Option<&CadpackSessionCache>,
+) -> Result<TreePageSlice, String> {
+    let index = load_tree_index(root, session_id, cache)?;
+    let page = index.tree.page_slice(offset, limit);
+    let start = page.offset.min(index.tree.len());
+    let nodes = page
+        .nodes
+        .iter()
+        .enumerate()
+        .map(|(idx, node)| {
+            let pose = index.poses.get(start + idx).copied().unwrap_or((None, None));
+            build_virtual_tree_node(node, pose)
+        })
+        .collect();
     Ok(TreePageSlice {
-        offset,
+        offset: page.offset,
         limit,
-        total_count: tree.len(),
-        nodes: tree.into_iter().skip(offset).take(limit).collect(),
+        total_count: page.total,
+        prototype_chunks: index.prototype_chunks.clone(),
+        nodes,
     })
 }
 
@@ -180,26 +334,62 @@ pub fn search_assembly_tree_in(
     query: &str,
     limit: Option<usize>,
 ) -> Result<TreePageSlice, String> {
-    let query = query.trim().to_lowercase();
+    search_assembly_tree_cached(root, session_id, query, limit, None)
+}
+
+pub fn search_assembly_tree_cached(
+    root: &Path,
+    session_id: &str,
+    query: &str,
+    limit: Option<usize>,
+    cache: Option<&CadpackSessionCache>,
+) -> Result<TreePageSlice, String> {
+    let query = assembly_search_query(query)?;
+    let limit = limit.unwrap_or(DEFAULT_SEARCH_LIMIT);
+    let index = load_tree_index(root, session_id, cache)?;
+    let ids = index.tree.search_by_name(query, usize::MAX);
+    let query = query.to_lowercase();
+    let mut duplicate_cursors = HashMap::new();
+    let nodes = ids
+        .iter()
+        .take(limit)
+        .map(|&id| {
+            let position = if let Some(positions) = index.duplicate_positions.get(&id) {
+                // Search returns IDs. Recover the matching occurrence when a pack reuses an ID.
+                let remaining = duplicate_cursors
+                    .entry(id)
+                    .or_insert_with(|| positions.iter());
+                remaining
+                    .copied()
+                    .find(|&position| {
+                        let node = &index.tree.nodes()[position];
+                        node.name.to_lowercase().contains(&query)
+                            || node.part_number.to_lowercase().contains(&query)
+                    })
+                    .expect("indexed search match")
+            } else {
+                index.position_by_instance_id[&id]
+            };
+            let node = &index.tree.nodes()[position];
+            let pose = index.poses.get(position).copied().unwrap_or((None, None));
+            build_virtual_tree_node(node, pose)
+        })
+        .collect();
+    Ok(TreePageSlice {
+        offset: 0,
+        limit,
+        total_count: ids.len(),
+        prototype_chunks: index.prototype_chunks.clone(),
+        nodes,
+    })
+}
+
+fn assembly_search_query(query: &str) -> Result<&str, String> {
+    let query = query.trim();
     if query.is_empty() {
         return Err("Assembly search query must be non-empty".into());
     }
-    let limit = limit.unwrap_or(DEFAULT_SEARCH_LIMIT);
-    let mut page = TreePageSlice {
-        offset: 0,
-        limit,
-        total_count: 0,
-        nodes: Vec::new(),
-    };
-    for node in load_tree(root, session_id)? {
-        if node.name.to_lowercase().contains(&query) {
-            page.total_count += 1;
-            if page.nodes.len() < limit {
-                page.nodes.push(node);
-            }
-        }
-    }
-    Ok(page)
+    Ok(query)
 }
 
 pub fn fetch_hlod_chunk_in(
@@ -260,6 +450,16 @@ pub fn fetch_interface_digest_in(
     roi_min_mm: [f64; 3],
     roi_max_mm: [f64; 3],
 ) -> Result<RoiInterfaceDigest, String> {
+    fetch_interface_digest_cached(root, session_id, roi_min_mm, roi_max_mm, None)
+}
+
+pub fn fetch_interface_digest_cached(
+    root: &Path,
+    session_id: &str,
+    roi_min_mm: [f64; 3],
+    roi_max_mm: [f64; 3],
+    cache: Option<&CadpackSessionCache>,
+) -> Result<RoiInterfaceDigest, String> {
     if roi_min_mm
         .into_iter()
         .chain(roi_max_mm)
@@ -267,8 +467,18 @@ pub fn fetch_interface_digest_in(
     {
         return Err("ROI coordinates must be finite".into());
     }
-    let tree = VirtualAssemblyIndex::new(load_tree(root, session_id)?);
-    let digest = build_roi_interface_digest(&tree, roi_min_mm, roi_max_mm);
+    let reversed = roi_min_mm
+        .into_iter()
+        .zip(roi_max_mm)
+        .any(|(min, max)| min > max);
+    let digest = if cache.is_some() || reversed {
+        let tree = load_tree_index(root, session_id, cache)?;
+        build_roi_interface_digest(&tree.tree, roi_min_mm, roi_max_mm)
+    } else {
+        let (path, _) = session_path_and_stamp(root, session_id)?;
+        inspect_cadpack_roi_digest(root, &path, roi_min_mm, roi_max_mm)
+            .map_err(|err| err.to_string())?
+    };
     Ok(RoiInterfaceDigest {
         roi_min_mm,
         roi_max_mm,
@@ -277,28 +487,40 @@ pub fn fetch_interface_digest_in(
     })
 }
 
+#[derive(Clone, Debug, Deserialize)]
+struct VirtualTreeNodePayload {
+    #[serde(flatten)]
+    node: AssemblyTreeNode,
+    #[serde(default)]
+    origin_mm: Option<[f64; 3]>,
+    #[serde(default)]
+    rotation_deg: Option<[f64; 3]>,
+}
+
 #[derive(Deserialize)]
 struct VirtualTreePage {
     offset: usize,
     total: usize,
-    nodes: Vec<VirtualTreeNode>,
+    #[serde(default)]
+    prototype_chunks: Option<BTreeMap<String, PrototypeHlodChunkIds>>,
+    nodes: Vec<VirtualTreeNodePayload>,
 }
 
-fn decode_tree_page(bytes: &[u8]) -> Result<VirtualTreePage, serde_json::Error> {
-    if bytes.iter().find(|byte| !byte.is_ascii_whitespace()) == Some(&b'[') {
-        let nodes: Vec<_> = serde_json::from_slice(bytes)?;
-        return Ok(VirtualTreePage {
-            offset: 0,
-            total: nodes.len(),
-            nodes,
-        });
-    }
-    serde_json::from_slice(bytes)
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum VirtualTreeChunk {
+    Page(VirtualTreePage),
+    Nodes(Vec<VirtualTreeNodePayload>),
 }
 
-fn load_tree(root: &Path, session_id: &str) -> Result<Vec<VirtualTreeNode>, String> {
-    let mut reader =
-        CadpackReader::new(open_session(root, session_id)?).map_err(|err| err.to_string())?;
+const HLD1_HEADER_BYTES: usize = 56;
+const HLD1_MAGIC: [u8; 4] = *b"HLD1";
+const HLD1_VERSION: u32 = 1;
+
+fn load_cadpack_tree_data(path: &Path) -> Result<SessionTreeIndex, String> {
+    let mut file = File::open(path).map_err(|err| format!("Cannot open session CAD pack: {err}"))?;
+    let mut reader = CadpackReader::new(&mut file)
+        .map_err(|err| format!("cannot read cadpack `{}`: {err}", path.display()))?;
     let chunk_ids: Vec<_> = reader
         .directory()
         .iter()
@@ -306,41 +528,186 @@ fn load_tree(root: &Path, session_id: &str) -> Result<Vec<VirtualTreeNode>, Stri
         .map(|entry| entry.chunk_id)
         .collect();
     if chunk_ids.is_empty() {
-        return Err("Session has no virtual assembly tree".into());
+        return Err("cadpack has no virtual assembly tree".into());
     }
-    let mut pages = Vec::new();
+    let hlod_entries: Vec<_> = reader
+        .directory()
+        .iter()
+        .filter(|entry| {
+            matches!(
+                entry.kind,
+                ChunkKind::Hlod0 | ChunkKind::Hlod1 | ChunkKind::Hlod2
+            ) && entry.length >= HLD1_HEADER_BYTES as u64
+        })
+        .copied()
+        .collect();
+
+    let mut pages = Vec::with_capacity(chunk_ids.len());
+    let mut binary_nodes = Vec::new();
     for chunk_id in chunk_ids {
         let bytes = reader
             .read_chunk_bytes(chunk_id)
-            .map_err(|err| err.to_string())?;
-        let page = decode_tree_page(&bytes)
-            .map_err(|err| format!("Cannot decode virtual tree chunk {chunk_id}: {err}"))?;
-        pages.push(page);
-    }
-    pages.sort_by_key(|page| page.offset);
-    let total_count = pages[0].total;
-    let mut tree = Vec::new();
-    for VirtualTreePage {
-        offset,
-        total,
-        nodes,
-    } in pages
-    {
-        if offset != tree.len()
-            || total != total_count
-            || nodes.len() > total.saturating_sub(offset)
+            .map_err(|err| format!("cannot read virtual tree chunk {chunk_id}: {err}"))?;
+        let json_chunk = serde_json::from_slice::<VirtualTreeChunk>(&bytes);
+        if json_chunk.is_err()
+            && !bytes.starts_with(b"{")
+            && !bytes.starts_with(b"[")
+            && bytes.len().is_multiple_of(BINARY_INSTANCE_RECORD_BYTES)
         {
-            return Err("Virtual assembly tree pages are inconsistent".into());
+            let decoded = decode_binary_instance_records(&bytes)
+                .map_err(|err| format!("cannot decode virtual tree chunk {chunk_id}: {err}"))?;
+            binary_nodes.extend(decoded);
+            continue;
         }
-        tree.extend(nodes);
+        let chunk: VirtualTreeChunk = json_chunk
+            .map_err(|err| format!("cannot decode virtual tree chunk {chunk_id}: {err}"))?;
+        pages.push(match chunk {
+            VirtualTreeChunk::Page(page) => page,
+            VirtualTreeChunk::Nodes(nodes) => VirtualTreePage {
+                offset: 0,
+                total: nodes.len(),
+                prototype_chunks: None,
+                nodes,
+            },
+        });
     }
-    if tree.len() != total_count {
-        return Err("Virtual assembly tree pages are incomplete".into());
+    drop(reader);
+
+    pages.sort_by_key(|page| page.offset);
+    let total = pages.first().map_or(0, |page| page.total);
+    let json_node_count = pages.iter().map(|page| page.nodes.len()).sum::<usize>();
+    let mut nodes = Vec::with_capacity(json_node_count + binary_nodes.len());
+    let mut poses = Vec::with_capacity(json_node_count + binary_nodes.len());
+    let mut prototype_chunks = BTreeMap::new();
+    for page in pages {
+        if page.offset != nodes.len()
+            || page.total != total
+            || page.nodes.len() > total.saturating_sub(page.offset)
+        {
+            return Err("cadpack virtual assembly tree pages are inconsistent".into());
+        }
+        if let Some(chunks) = page.prototype_chunks {
+            prototype_chunks.extend(chunks);
+        }
+        for payload in page.nodes {
+            nodes.push(payload.node);
+            poses.push((payload.origin_mm, payload.rotation_deg));
+        }
     }
-    Ok(tree)
+    if nodes.len() != total {
+        return Err("cadpack virtual assembly tree is incomplete".into());
+    }
+    if !binary_nodes.is_empty() {
+        poses.resize(nodes.len() + binary_nodes.len(), (None, None));
+        nodes.extend(binary_nodes);
+    }
+
+    if prototype_chunks.is_empty() {
+        for entry in hlod_entries {
+            let mut header = [0_u8; HLD1_HEADER_BYTES];
+            if file.seek(SeekFrom::Start(entry.offset)).is_err()
+                || file.read_exact(&mut header).is_err()
+            {
+                continue;
+            }
+            if header[0..4] != HLD1_MAGIC {
+                continue;
+            }
+            let version = u32::from_le_bytes(header[4..8].try_into().unwrap());
+            if version != HLD1_VERSION {
+                continue;
+            }
+            let expected_level = match entry.kind {
+                ChunkKind::Hlod0 => 0_u8,
+                ChunkKind::Hlod1 => 1_u8,
+                ChunkKind::Hlod2 => 2_u8,
+                _ => continue,
+            };
+            if header[12] != expected_level {
+                continue;
+            }
+            let prototype_id = u32::from_le_bytes(header[8..12].try_into().unwrap());
+            let record = prototype_chunks
+                .entry(prototype_id.to_string())
+                .or_default();
+            match entry.kind {
+                ChunkKind::Hlod0 => record.hlod0 = Some(entry.chunk_id),
+                ChunkKind::Hlod1 => record.hlod1 = Some(entry.chunk_id),
+                ChunkKind::Hlod2 => record.hlod2 = Some(entry.chunk_id),
+                _ => {}
+            }
+        }
+    }
+
+    let prototype_chunks = (!prototype_chunks.is_empty()).then_some(prototype_chunks);
+    Ok(SessionTreeIndex::new(
+        VirtualAssemblyIndex::new(nodes),
+        prototype_chunks,
+        poses,
+    ))
 }
 
-fn open_session(root: &Path, session_id: &str) -> Result<File, String> {
+fn load_tree_index(
+    root: &Path,
+    session_id: &str,
+    cache: Option<&CadpackSessionCache>,
+) -> Result<Arc<SessionTreeIndex>, String> {
+    let (canonical_path, stamp) = session_path_and_stamp(root, session_id)?;
+    if let Some(cache) = cache {
+        let mut guard = cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(pos) = guard
+            .iter()
+            .position(|entry| entry.path == canonical_path && entry.stamp == stamp)
+        {
+            let entry = guard.remove(pos).expect("position valid");
+            let index = Arc::clone(&entry.index);
+            guard.push_front(entry);
+            return Ok(index);
+        }
+    }
+
+    let index = Arc::new(load_cadpack_tree_data(&canonical_path)?);
+    let current_stamp = read_stamp(&canonical_path)?;
+    if current_stamp != stamp {
+        return Err("Session CAD pack changed while its virtual tree was loading".into());
+    }
+
+    if let Some(cache) = cache {
+        let mut guard = cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(pos) = guard.iter().position(|entry| entry.path == canonical_path) {
+            guard.remove(pos);
+        }
+        guard.push_front(CachedCadpackSession {
+            path: canonical_path,
+            stamp,
+            index: Arc::clone(&index),
+        });
+        guard.truncate(CADPACK_CACHE_ENTRIES);
+    }
+    Ok(index)
+}
+
+fn read_stamp(path: &Path) -> Result<CadpackFileStamp, String> {
+    let metadata = path
+        .symlink_metadata()
+        .map_err(|err| format!("Cannot access session CAD pack: {err}"))?;
+    if !metadata.is_file() || metadata.file_type().is_symlink() {
+        return Err("Session CAD pack must be a regular file inside the desktop workspace".into());
+    }
+    let modified = metadata
+        .modified()
+        .map_err(|err| format!("Cannot read session CAD pack mtime: {err}"))?;
+    Ok(CadpackFileStamp {
+        modified,
+        len: metadata.len(),
+    })
+}
+
+fn resolve_session_path(root: &Path, session_id: &str) -> Result<PathBuf, String> {
     if session_id.is_empty()
         || session_id == "."
         || session_id.contains("..")
@@ -349,19 +716,33 @@ fn open_session(root: &Path, session_id: &str) -> Result<File, String> {
     {
         return Err("Session ID must be a single filename inside the desktop workspace".into());
     }
-    let path = resolve_project_path(root, &format!("{session_id}.cadpack"))?;
-    let metadata = match path.symlink_metadata() {
-        Err(err) if session_id == "demo" && err.kind() == ErrorKind::NotFound => {
-            seed_demo_session(&path).map_err(|err| format!("Cannot seed demo CAD pack: {err}"))?;
-            path.symlink_metadata()
-        }
-        result => result,
+    let filename = format!("{session_id}.cadpack");
+    let nested = resolve_project_path(root, &format!("sessions/{filename}"))?;
+    if matches!(nested.symlink_metadata(), Err(err) if err.kind() == ErrorKind::NotFound) {
+        return resolve_project_path(root, &filename);
     }
-    .map_err(|err| format!("Cannot access session CAD pack: {err}"))?;
-    if !metadata.is_file() || metadata.file_type().is_symlink() {
-        return Err("Session CAD pack must be a regular file inside the desktop workspace".into());
+    Ok(nested)
+}
+
+fn session_path_and_stamp(
+    root: &Path,
+    session_id: &str,
+) -> Result<(PathBuf, CadpackFileStamp), String> {
+    let path = resolve_session_path(root, session_id)?;
+    if session_id == "demo"
+        && matches!(path.symlink_metadata(), Err(err) if err.kind() == ErrorKind::NotFound)
+    {
+        seed_demo_session(&path).map_err(|err| format!("Cannot seed demo CAD pack: {err}"))?;
     }
-    File::open(path).map_err(|err| format!("Cannot open session CAD pack: {err}"))
+    let stamp = read_stamp(&path)?;
+    let canonical = fs::canonicalize(&path)
+        .map_err(|err| format!("Cannot canonicalize session CAD pack: {err}"))?;
+    Ok((canonical, stamp))
+}
+
+fn open_session(root: &Path, session_id: &str) -> Result<File, String> {
+    let (path, _) = session_path_and_stamp(root, session_id)?;
+    File::open(&path).map_err(|err| format!("Cannot open session CAD pack: {err}"))
 }
 
 fn seed_demo_session(path: &Path) -> io::Result<()> {

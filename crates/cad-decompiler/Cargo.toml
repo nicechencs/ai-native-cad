@@ -9,6 +9,8 @@ default = []
 occt-ffi = ["cad-kernel-occt/occt-ffi"]
 
 [dependencies]
+cad-math.workspace = true
+cad-gcs.workspace = true
 cad-container.workspace = true
 cad-evaluator.workspace = true
 cad-ir.workspace = true

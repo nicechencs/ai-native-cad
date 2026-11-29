@@ -4,7 +4,7 @@
  * and the verification report. Undo and redo walk an oplog of those snapshots.
  * Parameter edits are semantic commands, not source-span splices.
  */
-import { applyLocalGraphPatch } from "../../features/feature-tree/graphPatchBuilder.ts";
+import { applyLocalGraphPatch, type FeatureRollbackState } from "../../features/feature-tree/graphPatchBuilder.ts";
 import { INITIAL_DEMO_KCL } from "../../data/demoWorkbenchState.ts";
 import type { DesignContract } from "../../types/scene.ts";
 import type {
@@ -24,6 +24,7 @@ import {
 } from "../../types/verification.ts";
 import {
   projectParameterIntoKcl as projectParameterIntoKclFallback,
+  projectSuppressionIntoKcl,
   syncGraphParametersFromKcl,
 } from "./kclProjectionFallback.ts";
 
@@ -93,8 +94,12 @@ export interface ChangePreviewInput {
 export interface EngineeringSessionState {
   readonly revision: number;
   readonly activeBranch: string;
-  /** `null` after a foreign KCL file replaces the demo document. */
+  /** `null` for a newly loaded KCL file until its graph is available. */
   readonly graphIr: CanonicalGraph | null;
+  /** True once the in-memory `graphIr` came from an authoritative `.aicad` container or graph edit. */
+  readonly graphAuthoritative?: boolean;
+  /** A CLI projection can be discarded on source edits only while it has no local graph edits. */
+  readonly verificationGraph?: CanonicalGraph | undefined;
   readonly kclSource: string;
   readonly verificationReport: VerificationReport;
   readonly designContract: DesignContract | null;
@@ -102,6 +107,7 @@ export interface EngineeringSessionState {
   readonly selectedNodeIds: readonly string[];
   readonly selectedNodeId: string | null;
   readonly preview: ChangePreview | null;
+  readonly featureRollback?: FeatureRollbackState | null;
 }
 
 /**
@@ -113,13 +119,14 @@ export type WorkbenchSessionCommand =
   | { readonly op: "upsert_parameter"; readonly value: ParameterDef }
   | { readonly op: "remove_parameter"; readonly name: string }
   | { readonly op: "rename_node"; readonly nodeId: string; readonly name: string }
+  | { readonly op: "reorder_feature"; readonly nodeId: string; readonly beforeNodeId?: string | null }
   | { readonly op: "set_node_suppressed"; readonly nodeId: string; readonly suppressed: boolean }
   | { readonly op: "set_design_contract"; readonly contract: DesignContract | null }
-  | { readonly op: "set_verification_report"; readonly report: VerificationReport }
+  | { readonly op: "set_verification_report"; readonly report: VerificationReport; readonly graph?: CanonicalGraph }
   | { readonly op: "select"; readonly nodeId: string | null; readonly topoRefs?: readonly string[]; readonly nodeIds?: readonly string[] }
   | { readonly op: "sync_kcl_view"; readonly source: string; readonly recordHistory?: boolean }
-  | { readonly op: "load_kcl_document"; readonly source: string }
-  | { readonly op: "apply_graph_patch"; readonly patch: GraphPatch }
+  | { readonly op: "load_kcl_document"; readonly source: string; readonly graph?: CanonicalGraph; readonly recordHistory?: boolean; readonly authoritative?: boolean }
+  | { readonly op: "apply_graph_patch"; readonly patch: GraphPatch; readonly featureRollback?: FeatureRollbackState | null }
   | { readonly op: "set_active_branch"; readonly branch: string }
   | { readonly op: "open_preview"; readonly preview: ChangePreviewInput }
   | { readonly op: "commit_preview" }
@@ -296,16 +303,23 @@ export function applySessionCommands(
   const recorded: WorkbenchSessionCommand[] = [];
   let recordHistory = true;
   for (const command of commands) {
-    if (command.op === "select" || command.op === "open_preview" || command.op === "discard_preview") {
+    if (command.op === "select" || command.op === "open_preview" || command.op === "discard_preview"
+      || (command.op === "set_verification_report" && command.graph)) {
       next = reduceDocument(next, command);
       continue;
     }
-    if (command.op === "sync_kcl_view" && command.recordHistory === false) recordHistory = false;
+    if ((command.op === "sync_kcl_view" || command.op === "load_kcl_document") && command.recordHistory === false) {
+      recordHistory = false;
+    }
+    const previous = next;
     next = reduceDocument(next, command);
+    if ((command.op === "reorder_feature" || (command.op === "apply_graph_patch" && command.patch.ops.length === 0))
+      && next === previous) continue;
     recorded.push(command);
   }
   if (recorded.length === 0) {
-    return sameSession(store.state, next) ? store : { ...store, state: next };
+    return sameSession(store.state, next) && store.state.verificationReport === next.verificationReport
+      ? store : { ...store, state: next };
   }
   return commitDocument(store, next, recorded, summary, recordHistory);
 }
@@ -357,6 +371,7 @@ function createInitialState(): EngineeringSessionState {
     revision: 0,
     activeBranch: MAIN_BRANCH,
     graphIr: createMechanicalSessionGraph(),
+    graphAuthoritative: false,
     kclSource: INITIAL_DEMO_KCL,
     verificationReport: emptyVerificationReport(),
     designContract: null,
@@ -378,6 +393,8 @@ function reduceDocument(state: EngineeringSessionState, command: WorkbenchSessio
       };
     case "rename_node":
       return renameNode(state, command.nodeId, command.name);
+    case "reorder_feature":
+      return reorderFeature(state, command.nodeId, command.beforeNodeId ?? null);
     case "set_node_suppressed":
       return setNodeSuppressed(state, command.nodeId, command.suppressed);
     case "open_preview":
@@ -400,38 +417,62 @@ function reduceDocument(state: EngineeringSessionState, command: WorkbenchSessio
           : emptyVerificationReport(),
       };
     case "set_verification_report":
+      if (command.graph) {
+        // Verification must not overwrite local graph edits with a KCL projection.
+        return {
+          ...state,
+          graphIr: state.graphIr ?? command.graph,
+          verificationGraph: state.graphIr ? state.verificationGraph : command.graph,
+          verificationReport: command.report,
+        };
+      }
       if (!state.designContract) return { ...state, verificationReport: emptyVerificationReport() };
       return { ...state, verificationReport: command.report };
     case "reset_document":
       return { ...createInitialState(), revision: state.revision };
     case "load_kcl_document":
-      if (command.source === INITIAL_DEMO_KCL) {
+      if (!command.graph && command.source === INITIAL_DEMO_KCL) {
         return { ...createInitialState(), revision: state.revision };
       }
       return {
         ...state,
         kclSource: command.source,
-        graphIr: null,
+        graphIr: command.graph ?? null,
+        graphAuthoritative: command.authoritative ?? Boolean(command.graph),
+        verificationGraph: command.graph,
+        featureRollback: null,
         selectedNodeId: null,
         selectedNodeIds: [],
         selectedTopoRefs: [],
         preview: null,
       };
-    case "sync_kcl_view":
+    case "sync_kcl_view": {
+      const uneditedProjection = state.graphIr === state.verificationGraph && state.kclSource !== command.source;
       return {
         ...state,
         activeBranch: state.preview ? state.preview.returnBranch : state.activeBranch,
         preview: null,
         kclSource: command.source,
-        graphIr: state.graphIr
+        graphAuthoritative: command.recordHistory === false ? Boolean(state.graphAuthoritative) : false,
+        graphIr: state.graphIr && !uneditedProjection
           ? syncGraphParametersFromKcl(state.graphIr, command.source)
           : null,
+        ...(uneditedProjection ? {
+          verificationGraph: undefined,
+          featureRollback: null,
+          selectedNodeId: null,
+          selectedNodeIds: [],
+          selectedTopoRefs: [],
+        } : {}),
       };
+    }
     case "upsert_parameter": {
       const graph = sessionGraph(state);
       const existing = graph.parameters[command.value.name];
       const kclSource = projectParameterIntoKclFallback(state.kclSource, command.value);
-      if (sameParameter(existing, command.value) && kclSource === state.kclSource) return state;
+      if (sameParameter(existing, command.value) && kclSource === state.kclSource) {
+        return state.graphAuthoritative ? state : { ...state, graphAuthoritative: true };
+      }
       return {
         ...state,
         graphIr: applyLocalGraphPatch(graph, {
@@ -439,6 +480,7 @@ function reduceDocument(state: EngineeringSessionState, command: WorkbenchSessio
           description: `Update parameter ${command.value.name}`,
           ops: [{ op: "upsert_parameter", value: command.value }],
         }),
+        graphAuthoritative: true,
         kclSource,
       };
     }
@@ -450,18 +492,34 @@ function reduceDocument(state: EngineeringSessionState, command: WorkbenchSessio
           description: `Remove parameter ${command.name}`,
           ops: [{ op: "remove_parameter", value: { name: command.name } }],
         }),
+        graphAuthoritative: true,
       };
     case "apply_graph_patch": {
-      let graphIr = applyLocalGraphPatch(sessionGraph(state), command.patch);
+      const featureRollback = command.featureRollback === undefined
+        ? state.featureRollback : command.featureRollback;
+      if (command.patch.ops.length === 0) {
+        return sameFeatureRollback(state.featureRollback, featureRollback)
+          ? state : { ...state, featureRollback: featureRollback ?? null };
+      }
+      const previousGraph = sessionGraph(state);
+      const graphIr = applyLocalGraphPatch(previousGraph, command.patch);
       let kclSource = state.kclSource;
       for (const op of command.patch.ops) {
         if (op.op === "upsert_parameter") kclSource = projectParameterIntoKclFallback(kclSource, op.value);
+        if (op.op === "set_node_state") {
+          const wasSuppressed = previousGraph.nodes[op.value.id]?.state.status === "suppressed";
+          const suppressed = graphIr.nodes[op.value.id]?.state.status === "suppressed";
+          if (wasSuppressed !== suppressed) kclSource = projectSuppressionIntoKcl(kclSource, op.value.id, suppressed);
+        }
       }
-      const selected = reconcileSelection(graphIr, state.selectedNodeId, state.selectedTopoRefs);
-      if (graphIr === state.graphIr && kclSource === state.kclSource && selected.selectedNodeId === state.selectedNodeId) {
-        graphIr = state.graphIr;
-      }
-      return { ...state, graphIr, kclSource, ...selected };
+      return {
+        ...state,
+        graphIr,
+        graphAuthoritative: true,
+        kclSource,
+        ...(command.featureRollback !== undefined ? { featureRollback: command.featureRollback } : {}),
+        ...reconcileSelection(graphIr, state.selectedNodeId, state.selectedTopoRefs),
+      };
     }
     default: {
       const unreachable: never = command;
@@ -514,10 +572,11 @@ function commandChangesDocument(command: WorkbenchSessionCommand): boolean {
   return command.op === "upsert_parameter"
     || command.op === "remove_parameter"
     || command.op === "rename_node"
+    || command.op === "reorder_feature"
     || command.op === "set_node_suppressed"
     || command.op === "sync_kcl_view"
     || command.op === "load_kcl_document"
-    || command.op === "apply_graph_patch"
+    || (command.op === "apply_graph_patch" && command.patch.ops.length > 0)
     || command.op === "reset_document";
 }
 
@@ -546,12 +605,20 @@ function sameSession(left: EngineeringSessionState, right: EngineeringSessionSta
   return left.activeBranch === right.activeBranch
     && left.kclSource === right.kclSource
     && left.graphIr === right.graphIr
+    && Boolean(left.graphAuthoritative) === Boolean(right.graphAuthoritative)
+    && left.verificationGraph === right.verificationGraph
     && left.designContract === right.designContract
     && sameReport(left.verificationReport, right.verificationReport)
     && left.selectedNodeId === right.selectedNodeId
     && sameRefs(left.selectedNodeIds, right.selectedNodeIds)
     && sameRefs(left.selectedTopoRefs, right.selectedTopoRefs)
-    && samePreview(left.preview, right.preview);
+    && samePreview(left.preview, right.preview)
+    && sameFeatureRollback(left.featureRollback, right.featureRollback);
+}
+
+function sameFeatureRollback(left: FeatureRollbackState | null | undefined, right: FeatureRollbackState | null | undefined): boolean {
+  if (!left || !right) return !left && !right;
+  return left.beforeNodeId === right.beforeNodeId && sameRefs(left.suppressedNodeIds, right.suppressedNodeIds);
 }
 
 function sameReport(left: VerificationReport, right: VerificationReport): boolean {
@@ -609,13 +676,143 @@ function renameNode(state: EngineeringSessionState, nodeId: string, rawName: str
   const graph = sessionGraph(state);
   const node = graph.nodes[nodeId];
   if (!node) throw new SessionCommandError("NODE_NOT_FOUND", `找不到特征 ${nodeId}。`);
-  if (node.name === name) return state;
+  if (node.name === name) {
+    return state.graphAuthoritative ? state : { ...state, graphAuthoritative: true };
+  }
   const graphIr = applyLocalGraphPatch(graph, {
     patch_id: `rename-node:${nodeId}:${state.revision + 1}`,
     description: `Rename ${nodeId}`,
     ops: [{ op: "update_node", value: { id: nodeId, name, inputs: null, kind: null } }],
   });
-  return { ...state, graphIr, ...reconcileSelection(graphIr, state.selectedNodeId, state.selectedTopoRefs) };
+  return { ...state, graphIr, graphAuthoritative: true, ...reconcileSelection(graphIr, state.selectedNodeId, state.selectedTopoRefs) };
+}
+
+// Legacy nodes of these kinds can have a backend FeatureSpec without a feature_spec port.
+const LEGACY_OUTLINE_KINDS: ReadonlySet<IrNode["kind"]["kind"]> = new Set([
+  "primitive_box", "primitive_cylinder", "extrude", "revolve", "fillet", "chamfer", "shell",
+  "hole", "pattern_linear", "pattern_polar", "boolean_union", "boolean_subtract", "boolean_intersect",
+  "assembly_component", "tag_faces",
+]);
+
+export function isOutlineFeature(node: IrNode): boolean {
+  return node.id !== "__design_contract"
+    && (node.inputs.feature_spec?.type === "string" || LEGACY_OUTLINE_KINDS.has(node.kind.kind));
+}
+
+/** The feature tree and its drop validation share a dependency-first order. */
+export function orderedFeatureNodes(graph: CanonicalGraph): IrNode[] {
+  const { ordered, remaining } = featureOrder(graph);
+  return [...ordered, ...remaining];
+}
+
+/** Node references can also be nested in IR lists and maps. */
+export function referencedNodeIds(node: IrNode): string[] {
+  const ids = new Set<string>();
+  function collect(value: IrValue): void {
+    switch (value.type) {
+      case "node_ref":
+        ids.add(value.value.node_id);
+        break;
+      case "list":
+        for (const item of value.value) collect(item);
+        break;
+      case "map":
+        for (const item of Object.values(value.value)) collect(item);
+        break;
+    }
+  }
+  for (const input of Object.values(node.inputs)) collect(input);
+  return [...ids];
+}
+
+function featureOrder(graph: CanonicalGraph): {
+  ordered: IrNode[];
+  remaining: IrNode[];
+  dependencies: ReadonlyMap<string, readonly string[]>;
+} {
+  const nodes = Object.values(graph.nodes);
+  const outputRank = new Map<string, number>();
+  graph.outputs.forEach((id, rank) => {
+    if (!outputRank.has(id)) outputRank.set(id, rank);
+  });
+  const compareNodes = (left: IrNode, right: IrNode) => {
+    const rank = (outputRank.get(left.id) ?? graph.outputs.length) - (outputRank.get(right.id) ?? graph.outputs.length);
+    return rank || (left.id < right.id ? -1 : left.id > right.id ? 1 : 0);
+  };
+  const dependencies = new Map<string, string[]>();
+  const pending = new Map<string, number>();
+  const users = new Map<string, IrNode[]>();
+  for (const node of nodes) {
+    const deps = referencedNodeIds(node).filter((id) => Object.hasOwn(graph.nodes, id));
+    dependencies.set(node.id, deps);
+    pending.set(node.id, deps.length);
+    for (const dep of deps) {
+      const children = users.get(dep) ?? [];
+      children.push(node);
+      users.set(dep, children);
+    }
+  }
+  // Pull dependencies forward with their earliest output. This lets a sparse
+  // outline preserve the intent of its explicit order without putting users first.
+  graph.outputs.forEach((id, rank) => {
+    const stack = [...(dependencies.get(id) ?? [])];
+    while (stack.length > 0) {
+      const dep = stack.pop()!;
+      if ((outputRank.get(dep) ?? Infinity) <= rank) continue;
+      outputRank.set(dep, rank);
+      for (const parent of dependencies.get(dep) ?? []) stack.push(parent);
+    }
+  });
+  const ready = nodes.filter((node) => pending.get(node.id) === 0).sort(compareNodes);
+  const ordered: IrNode[] = [];
+  while (ready.length) {
+    const node = ready.shift()!;
+    ordered.push(node);
+    for (const child of users.get(node.id) ?? []) {
+      const count = pending.get(child.id)! - 1;
+      pending.set(child.id, count);
+      if (count === 0) ready.push(child);
+    }
+    if (users.has(node.id)) ready.sort(compareNodes);
+  }
+  return { ordered, remaining: nodes.filter((node) => (pending.get(node.id) ?? 0) > 0).sort(compareNodes), dependencies };
+}
+
+function reorderFeature(state: EngineeringSessionState, nodeId: string, beforeNodeId: string | null): EngineeringSessionState {
+  const graph = sessionGraph(state);
+  const { ordered, remaining, dependencies } = featureOrder(graph);
+  const outline = ordered.filter(isOutlineFeature).map((node) => node.id);
+  for (const id of beforeNodeId === null ? [nodeId] : [nodeId, beforeNodeId]) {
+    if (!Object.hasOwn(graph.nodes, id)) throw new SessionCommandError("NODE_NOT_FOUND", `找不到特征 ${id}。`);
+    if (!isOutlineFeature(graph.nodes[id]!)) throw new SessionCommandError("INVALID_REORDER_FEATURE", `节点 ${id} 不支持重排。`);
+  }
+  if (nodeId === beforeNodeId) {
+    throw new SessionCommandError("INVALID_REORDER_TARGET", "不能将特征移到自身之前。");
+  }
+  if (remaining.length > 0) {
+    throw new SessionCommandError("INVALID_FEATURE_ORDER", "特征依赖中存在循环，无法重排。");
+  }
+  const next = outline.filter((id) => id !== nodeId);
+  next.splice(beforeNodeId === null ? next.length : next.indexOf(beforeNodeId), 0, nodeId);
+  if (sameRefs(outline, next)) return state;
+
+  const positions = new Map(next.map((id, index) => [id, index]));
+  const latestDependency = new Map<string, number>();
+  // Walk the original topological order to validate all ancestors, including
+  // feature-to-feature dependencies routed through non-feature helper nodes.
+  for (const node of ordered) {
+    let latest = -1;
+    for (const dep of dependencies.get(node.id) ?? []) latest = Math.max(latest, latestDependency.get(dep) ?? -1);
+    const position = positions.get(node.id);
+    if (position !== undefined && position <= latest) {
+      throw new SessionCommandError("INVALID_FEATURE_ORDER", "不能将特征移到其依赖之前或其使用者之后。");
+    }
+    latestDependency.set(node.id, position ?? latest);
+  }
+  const otherOutputs = graph.outputs.filter((id) => id !== "__design_contract"
+    && Object.hasOwn(graph.nodes, id) && !isOutlineFeature(graph.nodes[id]!));
+  const graphIr = { ...graph, outputs: [...new Set([...next, ...otherOutputs])] };
+  return { ...state, graphIr, graphAuthoritative: true };
 }
 
 function setNodeSuppressed(state: EngineeringSessionState, nodeId: string, suppressed: boolean): EngineeringSessionState {
@@ -623,14 +820,22 @@ function setNodeSuppressed(state: EngineeringSessionState, nodeId: string, suppr
   const node = graph.nodes[nodeId];
   if (!node) throw new SessionCommandError("NODE_NOT_FOUND", `找不到特征 ${nodeId}。`);
   const alreadySuppressed = node.state.status === "suppressed";
-  if (suppressed === alreadySuppressed) return state;
+  if (suppressed === alreadySuppressed) {
+    return state.graphAuthoritative ? state : { ...state, graphAuthoritative: true };
+  }
   const nextState: NodeState = suppressed ? { status: "suppressed" } : { status: "stale" };
   const graphIr = applyLocalGraphPatch(graph, {
     patch_id: `set-suppressed:${nodeId}:${state.revision + 1}`,
     description: `${suppressed ? "Suppress" : "Unsuppress"} ${nodeId}`,
     ops: [{ op: "set_node_state", value: { id: nodeId, state: nextState } }],
   });
-  return { ...state, graphIr, ...reconcileSelection(graphIr, state.selectedNodeId, state.selectedTopoRefs) };
+  return {
+    ...state,
+    graphIr,
+    graphAuthoritative: true,
+    kclSource: projectSuppressionIntoKcl(state.kclSource, nodeId, suppressed),
+    ...reconcileSelection(graphIr, state.selectedNodeId, state.selectedTopoRefs),
+  };
 }
 
 function openPreview(state: EngineeringSessionState, input: ChangePreviewInput): EngineeringSessionState {
@@ -704,6 +909,8 @@ function commandSummary(command: WorkbenchSessionCommand): string {
       return `移除参数 ${command.name}`;
     case "rename_node":
       return `重命名 ${command.nodeId}`;
+    case "reorder_feature":
+      return `重排特征 ${command.nodeId}`;
     case "set_node_suppressed":
       return command.suppressed ? `抑制 ${command.nodeId}` : `取消抑制 ${command.nodeId}`;
     case "open_preview":

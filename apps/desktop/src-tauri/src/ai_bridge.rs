@@ -37,6 +37,18 @@ pub fn register_resource_dir(dir: PathBuf) {
     let _ = BUNDLED_RESOURCE_DIR.set(strip_verbatim_prefix(&dir));
 }
 
+pub(crate) fn bundled_resource_dir() -> Option<PathBuf> {
+    BUNDLED_RESOURCE_DIR.get().cloned()
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PythonRuntimeStatus {
+    pub available: bool,
+    pub bundled: bool,
+    pub source: &'static str,
+    pub executable: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct AiConfigStatus {
     pub default_provider: String,
@@ -158,6 +170,16 @@ pub struct LlmConfig {
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
+pub struct ReferenceImageInput {
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default, alias = "mimeType")]
+    pub mime_type: String,
+    #[serde(default, alias = "dataBase64")]
+    pub data_base64: String,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
 pub struct AgentGenerateRequest {
     #[serde(default, alias = "traceId")]
     pub trace_id: String,
@@ -175,10 +197,18 @@ pub struct AgentGenerateRequest {
     pub workspace_root: Option<String>,
     #[serde(default, alias = "projectPath")]
     pub project_path: Option<String>,
+    #[serde(default, alias = "previewBranch")]
+    pub preview_branch: Option<String>,
+    #[serde(default, alias = "contextAsset")]
+    pub context_asset: Option<String>,
+    #[serde(default, alias = "sessionId")]
+    pub session_id: Option<String>,
     #[serde(default, alias = "selectedTopoRefs")]
     pub selected_topo_refs: Vec<String>,
     #[serde(default, alias = "selectedNodeIds")]
     pub selected_node_ids: Vec<String>,
+    #[serde(default, alias = "referenceImages")]
+    pub reference_images: Vec<ReferenceImageInput>,
     #[serde(default)]
     pub llm: Option<LlmConfig>,
 }
@@ -423,32 +453,39 @@ pub fn apply_saved_profile(
     request: &mut AgentGenerateRequest,
     store_path: &Path,
 ) -> Result<(), String> {
-    let Some(llm) = request.llm.as_mut() else {
-        return Ok(());
-    };
+    let default_llm = LlmConfig::default();
+    let llm = request.llm.as_ref().unwrap_or(&default_llm);
     let profile_id = llm
         .profile_id
         .as_deref()
         .map(str::trim)
-        .filter(|id| !id.is_empty())
-        .map(str::to_string);
-    let Some(profile_id) = profile_id else {
+        .filter(|id| !id.is_empty());
+    let has_explicit_provider = llm
+        .provider
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|provider| !provider.is_empty() && provider != "auto");
+    let has_explicit_key = llm
+        .api_key
+        .as_deref()
+        .is_some_and(|key| !key.trim().is_empty());
+    if profile_id.is_none() && (has_explicit_provider || has_explicit_key) {
+        return Ok(());
+    }
+    let is_explicit_profile = profile_id.is_some();
+    let store = read_store(store_path)?;
+    let Some(profile_id) = profile_id.or(store.active_profile_id.as_deref()) else {
         return Ok(());
     };
-    let Some(profile) = read_store(store_path)?
+    let Some(profile) = store
         .profiles
         .into_iter()
         .find(|profile| profile.id == profile_id)
     else {
         return Ok(());
     };
-    if llm
-        .provider
-        .as_deref()
-        .map(str::trim)
-        .filter(|value| !value.is_empty() && *value != "auto")
-        .is_none()
-    {
+    let llm = request.llm.get_or_insert(default_llm);
+    if !has_explicit_provider {
         llm.provider = Some(profile.provider);
     }
     if llm
@@ -461,17 +498,17 @@ pub fn apply_saved_profile(
     {
         llm.model = Some(profile.model);
     }
-    if llm
+    let override_endpoint = llm
         .base_url
         .as_deref()
         .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .is_none()
-        && !profile.base_url.trim().is_empty()
-    {
+        .filter(|value| !value.is_empty());
+    // An implicit profile must not send its saved key to an override endpoint.
+    let endpoint_matches = override_endpoint.is_none_or(|value| value == profile.base_url.trim());
+    if override_endpoint.is_none() && !profile.base_url.trim().is_empty() {
         llm.base_url = Some(profile.base_url);
     }
-    if usable_secret(llm.api_key.as_deref()).is_none() {
+    if (is_explicit_profile || endpoint_matches) && usable_secret(llm.api_key.as_deref()).is_none() {
         if let Some(saved) = usable_secret(Some(profile.api_key.as_str())) {
             llm.api_key = Some(saved);
         }
@@ -497,10 +534,14 @@ pub struct AgentCliArgsInput<'a> {
     pub existing_kcl_path: Option<&'a Path>,
     pub project_path: Option<&'a str>,
     pub target: Option<&'a str>,
+    pub preview_branch: Option<&'a str>,
+    pub context_asset: Option<&'a str>,
+    pub session_id: Option<&'a str>,
     pub llm: &'a LlmConfig,
     pub cli_help: &'a str,
     pub topo_refs: &'a [String],
     pub node_ids: &'a [String],
+    pub image_paths: &'a [PathBuf],
 }
 
 pub fn build_agent_cli_args(input: &AgentCliArgsInput<'_>) -> Result<Vec<String>, String> {
@@ -528,6 +569,20 @@ pub fn build_agent_cli_args(input: &AgentCliArgsInput<'_>) -> Result<Vec<String>
     if let Some(target) = input.target {
         args.push("--target".to_string());
         args.push(target.to_string());
+    }
+    for (flag, value) in [
+        ("--preview-branch", input.preview_branch),
+        ("--context-asset", input.context_asset),
+        ("--session-id", input.session_id),
+    ] {
+        if let Some(value) = value {
+            // A leading dash belongs to the session ID, not to argparse's option list.
+            if value.starts_with('-') {
+                args.push(format!("{flag}={value}"));
+            } else {
+                args.extend([flag.to_string(), value.to_string()]);
+            }
+        }
     }
     if let Some(model) = input
         .llm
@@ -579,7 +634,114 @@ pub fn build_agent_cli_args(input: &AgentCliArgsInput<'_>) -> Result<Vec<String>
         "--selected-node-id",
         input.node_ids,
     );
+    for img_path in input.image_paths {
+        args.push("--image".to_string());
+        args.push(path_string(&strip_verbatim_prefix(img_path)));
+    }
     Ok(args)
+}
+
+const MAX_REFERENCE_IMAGES: usize = 4;
+const MAX_REFERENCE_IMAGE_BYTES: usize = 10 * 1024 * 1024;
+
+fn decode_base64_bytes(raw: &str) -> Result<Vec<u8>, String> {
+    let trimmed = raw.trim();
+    let payload = if let Some(pos) = trimmed.find(";base64,") {
+        &trimmed[pos + 8..]
+    } else {
+        trimmed
+    };
+    let clean: Vec<u8> = payload
+        .bytes()
+        .filter(|b| !b.is_ascii_whitespace())
+        .collect();
+    if clean.is_empty() || !clean.len().is_multiple_of(4) {
+        return Err("Invalid base64 image payload length".to_string());
+    }
+    let val = |b: u8| -> Option<u8> {
+        match b {
+            b'A'..=b'Z' => Some(b - b'A'),
+            b'a'..=b'z' => Some(b - b'a' + 26),
+            b'0'..=b'9' => Some(b - b'0' + 52),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            _ => None,
+        }
+    };
+    let mut out = Vec::with_capacity((clean.len() / 4) * 3);
+    for (idx, chunk) in clean.chunks_exact(4).enumerate() {
+        let is_last = (idx + 1) * 4 == clean.len();
+        let a = val(chunk[0]).ok_or_else(|| "Invalid base64 character".to_string())?;
+        let b = val(chunk[1]).ok_or_else(|| "Invalid base64 character".to_string())?;
+        out.push((a << 2) | (b >> 4));
+        if chunk[2] == b'=' {
+            if !is_last || chunk[3] != b'=' {
+                return Err("Invalid base64 padding".to_string());
+            }
+            break;
+        }
+        let c = val(chunk[2]).ok_or_else(|| "Invalid base64 character".to_string())?;
+        out.push((b << 4) | (c >> 2));
+        if chunk[3] == b'=' {
+            if !is_last {
+                return Err("Invalid base64 padding".to_string());
+            }
+            break;
+        }
+        let d = val(chunk[3]).ok_or_else(|| "Invalid base64 character".to_string())?;
+        out.push((c << 6) | d);
+    }
+    Ok(out)
+}
+
+fn detect_reference_image_ext(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        Some("png")
+    } else if bytes.starts_with(b"\xff\xd8\xff") {
+        Some("jpg")
+    } else if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        Some("webp")
+    } else if bytes
+        .iter()
+        .take(1024)
+        .copied()
+        .collect::<Vec<u8>>()
+        .windows(5)
+        .any(|w| w == b"%PDF-")
+    {
+        Some("pdf")
+    } else {
+        None
+    }
+}
+
+fn stage_reference_images(
+    work_dir: &Path,
+    images: &[ReferenceImageInput],
+) -> Result<Vec<PathBuf>, String> {
+    if images.is_empty() {
+        return Ok(Vec::new());
+    }
+    if images.len() > MAX_REFERENCE_IMAGES {
+        return Err(format!(
+            "At most {MAX_REFERENCE_IMAGES} reference images are allowed"
+        ));
+    }
+    let mut staged = Vec::with_capacity(images.len());
+    for (idx, item) in images.iter().enumerate() {
+        let _ = (&item.name, &item.mime_type);
+        let decoded = decode_base64_bytes(&item.data_base64)?;
+        if decoded.is_empty() || decoded.len() > MAX_REFERENCE_IMAGE_BYTES {
+            return Err("Reference image must be between 1 byte and 10 MiB".to_string());
+        }
+        let ext = detect_reference_image_ext(&decoded).ok_or_else(|| {
+            "Unsupported reference image format (expected PNG, JPEG, WebP, or PDF)".to_string()
+        })?;
+        let path = work_dir.join(format!("ref_{idx}.{ext}"));
+        write_private_file(&path, &decoded, "reference image")?;
+        staged.push(path);
+    }
+    Ok(staged)
 }
 
 pub fn prepare_agent_invocation(
@@ -588,6 +750,26 @@ pub fn prepare_agent_invocation(
     cli_help: &str,
     base_env: &BTreeMap<String, String>,
 ) -> Result<PreparedAgent, String> {
+    let exe_dir = current_exe_dir();
+    let resource_dir = bundled_resource_dir();
+    prepare_agent_invocation_with_bundle_dirs(
+        request,
+        paths,
+        cli_help,
+        base_env,
+        exe_dir.as_deref(),
+        resource_dir.as_deref(),
+    )
+}
+
+pub fn prepare_agent_invocation_with_bundle_dirs(
+    request: &AgentGenerateRequest,
+    paths: &AgentPaths,
+    cli_help: &str,
+    base_env: &BTreeMap<String, String>,
+    exe_dir: Option<&Path>,
+    resource_dir: Option<&Path>,
+) -> Result<PreparedAgent, String> {
     let trace_id = request.trace_id.trim();
     if !is_valid_id(trace_id) {
         return Err(
@@ -595,7 +777,7 @@ pub fn prepare_agent_invocation(
         );
     }
     let prompt = request.prompt.trim();
-    if prompt.is_empty() {
+    if prompt.is_empty() && request.reference_images.is_empty() {
         return Err("Missing non-empty 'prompt' field".to_string());
     }
     if prompt.chars().count() > 32_000 {
@@ -618,6 +800,41 @@ pub fn prepare_agent_invocation(
         Some(raw) => Some(resolve_project_in_workspace(&paths.workspace_root, &raw)?),
         None => None,
     };
+    let preview_branch = request.preview_branch.as_deref();
+    if preview_branch.is_some_and(|name| {
+        name.len() > 128
+            || !name
+                .bytes()
+                .next()
+                .is_some_and(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+            || !name
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || b"._/-".contains(&byte))
+            || name.contains("..")
+            || name.contains("//")
+            || name.ends_with(['/', '.'])
+    }) {
+        return Err("Invalid 'preview_branch': expected a valid branch name".to_string());
+    }
+    let context_asset = request.context_asset.as_deref();
+    if context_asset.is_some_and(|path| {
+        path.strip_prefix("assets/")
+            .and_then(|name| crate::validate_safe_asset_name(name, false))
+            .is_none()
+    }) {
+        return Err("Invalid 'context_asset': expected normalized assets/<name> path".to_string());
+    }
+    let session_id = request.session_id.as_deref();
+    if session_id.is_some_and(|id| {
+        id.is_empty()
+            || id.encode_utf16().count() > 256
+            || id.contains("..")
+            || id.contains(['/', '\\', '<', '>', ':', '"', '|', '?', '*'])
+            || id.ends_with(['.', ' '])
+            || id.chars().any(char::is_control)
+    }) {
+        return Err("Invalid 'session_id'".to_string());
+    }
     let material = bounded_text(request.material.as_deref(), "Al-6061-T6", 80);
     let method = bounded_text(
         request.manufacturing_method.as_deref(),
@@ -626,6 +843,7 @@ pub fn prepare_agent_invocation(
     );
     fs::create_dir_all(&paths.work_dir)
         .map_err(|err| format!("Failed to create agent work dir: {err}"))?;
+    let image_paths = stage_reference_images(&paths.work_dir, &request.reference_images)?;
 
     let mut existing_kcl_path: Option<PathBuf> = None;
     let mut target: Option<&str> = None;
@@ -661,10 +879,14 @@ pub fn prepare_agent_invocation(
         existing_kcl_path: existing_kcl_path.as_deref(),
         project_path: project_path.as_deref(),
         target,
+        preview_branch,
+        context_asset,
+        session_id,
         llm: &llm,
         cli_help,
         topo_refs: &topo_refs,
         node_ids: &node_ids,
+        image_paths: &image_paths,
     })?;
     if let Some(key) = api_key.as_deref()
         && key.len() >= 12
@@ -676,9 +898,22 @@ pub fn prepare_agent_invocation(
     let mut env = base_env.clone();
     env.insert(
         "PYTHONPATH".to_string(),
-        path_string(&strip_verbatim_prefix(&paths.agent_src)),
+        build_agent_pythonpath_with(paths, exe_dir, resource_dir),
     );
+    if let Some(materials_path) =
+        resolve_materials_catalog_path_with(&env, &paths.repo_root, exe_dir, resource_dir)
+    {
+        env.insert(
+            "AICAD_MATERIALS_PATH".to_string(),
+            path_string(&materials_path),
+        );
+    }
     env.insert("PYTHONUTF8".to_string(), "1".to_string());
+    env.insert("PYTHONNOUSERSITE".to_string(), "1".to_string());
+    env.remove("AICAD_SESSION_ID");
+    if let Some(session_id) = session_id {
+        env.insert("AICAD_SESSION_ID".to_string(), session_id.to_string());
+    }
     env.insert(
         "AICAD_PROJECT_PATH".to_string(),
         project_path.clone().unwrap_or_default(),
@@ -1428,25 +1663,91 @@ fn hydrate_ephemeral_v2_result(result: &mut AgentRunResult, session_file: &Path)
     }
 }
 
-fn resolve_python_bin() -> Result<String, String> {
+pub(crate) fn bundled_python_candidates(
+    exe_dir: Option<&Path>,
+    resource_dir: Option<&Path>,
+) -> Vec<PathBuf> {
     let mut candidates = Vec::new();
-    if let Some(override_bin) = std::env::var("CAD_AGENT_PYTHON")
-        .ok()
-        .map(|value| value.trim().to_string())
-        .filter(|value| !value.is_empty())
-    {
-        candidates.push(override_bin);
+    for dir in [exe_dir, resource_dir].into_iter().flatten() {
+        let dir = strip_verbatim_prefix(dir);
+        #[cfg(windows)]
+        let entries = [
+            dir.join("python").join("python.exe"),
+            dir.join("resources").join("python").join("python.exe"),
+        ];
+        #[cfg(not(windows))]
+        let entries = [
+            dir.join("python").join("bin").join("python3"),
+            dir.join("python").join("bin").join("python"),
+            dir.join("resources").join("python").join("bin").join("python3"),
+            dir.join("resources").join("python").join("bin").join("python"),
+        ];
+        for candidate in entries {
+            if !candidates.contains(&candidate) {
+                candidates.push(candidate);
+            }
+        }
     }
-    candidates.extend(["python".to_string(), "python3".to_string(), "py".to_string()]);
-    for candidate in candidates {
-        let status = Command::new(&candidate)
-            .arg("--version")
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
-        if status.is_ok_and(|code| code.success()) {
-            return Ok(candidate);
+    candidates
+}
+
+fn probe_python_executable(candidate: &str) -> bool {
+    let mut cmd = Command::new(candidate);
+    cmd.arg("--version")
+        .env("PYTHONNOUSERSITE", "1")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+    cmd.status().is_ok_and(|code| code.success())
+}
+
+pub(crate) fn resolve_python_bin_with<F>(
+    env_override: Option<&str>,
+    exe_dir: Option<&Path>,
+    resource_dir: Option<&Path>,
+    mut probe: F,
+) -> Result<PythonRuntimeStatus, String>
+where
+    F: FnMut(&str) -> bool,
+{
+    if let Some(override_bin) = env_override
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        && probe(override_bin)
+    {
+        return Ok(PythonRuntimeStatus {
+            available: true,
+            bundled: false,
+            source: "env",
+            executable: Some(override_bin.to_string()),
+        });
+    }
+    for candidate in bundled_python_candidates(exe_dir, resource_dir) {
+        if candidate.is_file() {
+            let executable = path_string(&strip_verbatim_prefix(&candidate));
+            if probe(&executable) {
+                return Ok(PythonRuntimeStatus {
+                    available: true,
+                    bundled: true,
+                    source: "bundled",
+                    executable: Some(executable),
+                });
+            }
+        }
+    }
+    for candidate in ["python", "python3", "py"] {
+        if probe(candidate) {
+            return Ok(PythonRuntimeStatus {
+                available: true,
+                bundled: false,
+                source: "system",
+                executable: Some(candidate.to_string()),
+            });
         }
     }
     Err(structured_err(
@@ -1455,14 +1756,180 @@ fn resolve_python_bin() -> Result<String, String> {
     ))
 }
 
+fn resolve_python_status_current() -> Result<PythonRuntimeStatus, String> {
+    let env_override = std::env::var("CAD_AGENT_PYTHON").ok();
+    let exe = std::env::current_exe().ok();
+    let exe_dir = exe.as_deref().and_then(Path::parent);
+    let resource_dir = bundled_resource_dir();
+    resolve_python_bin_with(
+        env_override.as_deref(),
+        exe_dir,
+        resource_dir.as_deref(),
+        probe_python_executable,
+    )
+}
+
+pub(crate) fn detect_python_runtime_status() -> PythonRuntimeStatus {
+    resolve_python_status_current().unwrap_or(PythonRuntimeStatus {
+        available: false,
+        bundled: false,
+        source: "missing",
+        executable: None,
+    })
+}
+
+fn resolve_python_bin() -> Result<String, String> {
+    let status = resolve_python_status_current()?;
+    status.executable.ok_or_else(|| {
+        structured_err(
+            "runtime_missing",
+            "未找到 Python 解释器，无法启动 AI 助手。请安装 Python 3.12+ 或设置环境变量 CAD_AGENT_PYTHON。",
+        )
+    })
+}
+
+fn current_exe_dir() -> Option<PathBuf> {
+    std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(strip_verbatim_prefix))
+}
+
+fn probe_search_roots(
+    repo_root: &Path,
+    exe_dir: Option<&Path>,
+    resource_dir: Option<&Path>,
+) -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    let mut push_unique = |candidate: PathBuf| {
+        let clean = strip_verbatim_prefix(&candidate);
+        if !roots.contains(&clean) {
+            roots.push(clean);
+        }
+    };
+    push_unique(repo_root.to_path_buf());
+    if let Some(dir) = resource_dir {
+        push_unique(dir.to_path_buf());
+        push_unique(dir.join("resources"));
+    }
+    if let Some(dir) = exe_dir {
+        push_unique(dir.to_path_buf());
+        push_unique(dir.join("resources"));
+    }
+    roots
+}
+
+pub(crate) fn resolve_python_sdk_src(
+    repo_root: &Path,
+    exe_dir: Option<&Path>,
+    resource_dir: Option<&Path>,
+) -> Option<PathBuf> {
+    for root in probe_search_roots(repo_root, exe_dir, resource_dir) {
+        for candidate in [
+            root.join("packages").join("python-sdk").join("src"),
+            root.join("python-sdk").join("src"),
+        ] {
+            if candidate.join("aicad").join("__init__.py").is_file() {
+                return Some(strip_verbatim_prefix(&candidate));
+            }
+        }
+    }
+    None
+}
+
+pub(crate) fn resolve_bundled_site_packages(
+    repo_root: &Path,
+    exe_dir: Option<&Path>,
+    resource_dir: Option<&Path>,
+) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    for root in probe_search_roots(repo_root, exe_dir, resource_dir) {
+        for candidate in [
+            root.join("site-packages"),
+            root.join("python-deps"),
+            root.join("services").join("cad-agent").join("site-packages"),
+            root.join("python").join("Lib").join("site-packages"),
+        ] {
+            let clean = strip_verbatim_prefix(&candidate);
+            if clean.is_dir() && !found.contains(&clean) {
+                found.push(clean);
+            }
+        }
+    }
+    found
+}
+
+pub(crate) fn build_agent_pythonpath_with(
+    paths: &AgentPaths,
+    exe_dir: Option<&Path>,
+    resource_dir: Option<&Path>,
+) -> String {
+    let mut entries = vec![strip_verbatim_prefix(&paths.agent_src)];
+    if let Some(sdk_src) = resolve_python_sdk_src(&paths.repo_root, exe_dir, resource_dir)
+        && !entries.contains(&sdk_src)
+    {
+        entries.push(sdk_src);
+    }
+    for site_dir in resolve_bundled_site_packages(&paths.repo_root, exe_dir, resource_dir) {
+        if !entries.contains(&site_dir) {
+            entries.push(site_dir);
+        }
+    }
+    std::env::join_paths(&entries)
+        .map(|joined| joined.to_string_lossy().into_owned())
+        .unwrap_or_else(|_| {
+            let sep = if cfg!(windows) { ";" } else { ":" };
+            entries
+                .iter()
+                .map(|path| path_string(path))
+                .collect::<Vec<_>>()
+                .join(sep)
+        })
+}
+
+pub(crate) fn resolve_materials_catalog_path_with(
+    base_env: &BTreeMap<String, String>,
+    repo_root: &Path,
+    exe_dir: Option<&Path>,
+    resource_dir: Option<&Path>,
+) -> Option<PathBuf> {
+    if let Some(explicit) = base_env
+        .get("AICAD_MATERIALS_PATH")
+        .map(String::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        return Some(strip_verbatim_prefix(Path::new(explicit)));
+    }
+    for root in probe_search_roots(repo_root, exe_dir, resource_dir) {
+        let candidate = root.join("schemas").join("materials.json");
+        if candidate.is_file() {
+            return Some(strip_verbatim_prefix(&candidate));
+        }
+    }
+    None
+}
+
 fn probe_agent_help(paths: &AgentPaths) -> String {
-    let output = Command::new(&paths.python)
-        .args(["-m", "cad_agent.cli", "--help"])
+    let exe_dir = current_exe_dir();
+    let resource_dir = bundled_resource_dir();
+    let pythonpath =
+        build_agent_pythonpath_with(paths, exe_dir.as_deref(), resource_dir.as_deref());
+    let mut cmd = Command::new(&paths.python);
+    cmd.args(["-m", "cad_agent.cli", "--help"])
         .current_dir(strip_verbatim_prefix(&paths.repo_root))
-        .env("PYTHONPATH", strip_verbatim_prefix(&paths.agent_src))
+        .env("PYTHONPATH", pythonpath)
         .env("PYTHONUTF8", "1")
-        .output();
-    match output {
+        .env("PYTHONNOUSERSITE", "1");
+    let env_snapshot = current_env();
+    if let Some(materials) = resolve_materials_catalog_path_with(
+        &env_snapshot,
+        &paths.repo_root,
+        exe_dir.as_deref(),
+        resource_dir.as_deref(),
+    ) {
+        cmd.env("AICAD_MATERIALS_PATH", materials);
+    }
+    match cmd.output() {
         Ok(output) => format!(
             "{}\n{}",
             String::from_utf8_lossy(&output.stdout),
@@ -2373,6 +2840,7 @@ except Exception as exc:
     let output = Command::new(&python)
         .args(["-c", script])
         .env("PYTHONUTF8", "1")
+        .env("PYTHONNOUSERSITE", "1")
         .env("AICAD_PROBE_URL", url)
         .env("AICAD_PROBE_HEADER", header_name)
         .env("AICAD_PROBE_KEY", header_value)

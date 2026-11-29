@@ -333,15 +333,23 @@ pub(super) fn make_cyl_wall_face(
         0.5 * (origin[1] + top_center[1]),
         0.5 * (origin[2] + top_center[2]),
     ];
+    let axis_vec = sub(top_center, origin);
+    let axis_len = norm(axis_vec);
+    let axis_dir = if axis_len > 1e-12 {
+        [
+            axis_vec[0] / axis_len,
+            axis_vec[1] / axis_len,
+            axis_vec[2] / axis_len,
+        ]
+    } else {
+        [0.0, 0.0, 1.0]
+    };
+    let _ = u_dir;
 
     BRepFace {
         face_id: id.to_string(),
         surface_type: SurfaceType::Cylinder,
-        normal_hint: if inward {
-            [-u_dir[0], -u_dir[1], -u_dir[2]]
-        } else {
-            u_dir
-        },
+        normal_hint: axis_dir,
         center_hint: mid_center,
         radius_hint: Some(radius),
         area_mm2: 2.0 * std::f64::consts::PI * radius * height.abs(),

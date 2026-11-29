@@ -5,6 +5,10 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+cad-ir.workspace = true
 cad-kernel-occt.workspace = true
 cad-syntax.workspace = true
 serde.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true

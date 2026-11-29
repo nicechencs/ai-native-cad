@@ -1,5 +1,7 @@
 //! Morton-ordered hierarchy for triangle overlap and ray queries.
 
+use cad_math::aabb::rebased_aabb_f32_conservative;
+
 use crate::morton::morton_3d;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -60,7 +62,7 @@ impl Aabb3 {
         true
     }
 
-    fn union(self, other: Self) -> Self {
+    pub(crate) fn union(self, other: Self) -> Self {
         Self {
             min: std::array::from_fn(|axis| self.min[axis].min(other.min[axis])),
             max: std::array::from_fn(|axis| self.max[axis].max(other.max[axis])),
@@ -125,26 +127,102 @@ pub struct LbvhTree {
 
 type LeafKey = (u32, usize);
 
+const PARALLEL_GRAIN: usize = 512;
+
+pub(crate) fn parallel_worker_count(item_count: usize) -> usize {
+    if item_count < PARALLEL_GRAIN {
+        return 1;
+    }
+    let cpus = std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
+    cpus.min(item_count.div_ceil(256)).max(1)
+}
+
 impl LbvhTree {
     /// Builds a radix hierarchy over triangle AABB centers. Input coordinates
     /// are finite millimeter coordinates in a common frame.
     pub fn build(triangles: &[TriRef]) -> Self {
-        let bounds: Vec<_> = triangles.iter().map(TriRef::aabb).collect();
-        let Some(scene_bounds) = bounds.iter().copied().reduce(Aabb3::union) else {
+        if triangles.is_empty() {
             return Self::default();
+        }
+        let workers = parallel_worker_count(triangles.len());
+        let (bounds, scene_bounds, mut leaves) = if workers <= 1 {
+            let bounds: Vec<_> = triangles.iter().map(TriRef::aabb).collect();
+            let Some(scene_bounds) = bounds.iter().copied().reduce(Aabb3::union) else {
+                return Self::default();
+            };
+            let leaves: Vec<LeafKey> = bounds
+                .iter()
+                .enumerate()
+                .map(|(index, bounds)| {
+                    let [x, y, z] =
+                        std::array::from_fn(|axis| bounds.min[axis].midpoint(bounds.max[axis]));
+                    (
+                        morton_3d(x, y, z, scene_bounds.min, scene_bounds.max),
+                        index,
+                    )
+                })
+                .collect();
+            (bounds, scene_bounds, leaves)
+        } else {
+            let chunk_size = triangles.len().div_ceil(workers);
+            let mut bounds = vec![
+                Aabb3 {
+                    min: [0.0; 3],
+                    max: [0.0; 3],
+                };
+                triangles.len()
+            ];
+            let scene_bounds = std::thread::scope(|scope| {
+                let mut handles = Vec::with_capacity(workers);
+                for (tri_chunk, bound_chunk) in triangles
+                    .chunks(chunk_size)
+                    .zip(bounds.chunks_mut(chunk_size))
+                {
+                    handles.push(scope.spawn(move || {
+                        let mut local_union: Option<Aabb3> = None;
+                        for (tri, dst) in tri_chunk.iter().zip(bound_chunk.iter_mut()) {
+                            let b = tri.aabb();
+                            *dst = b;
+                            local_union =
+                                Some(local_union.map_or(b, |acc| acc.union(b)));
+                        }
+                        local_union
+                    }));
+                }
+                handles
+                    .into_iter()
+                    .filter_map(|handle| handle.join().expect("lbvh aabb worker panicked"))
+                    .reduce(Aabb3::union)
+            });
+            let Some(scene_bounds) = scene_bounds else {
+                return Self::default();
+            };
+            let mut leaves = vec![(0u32, 0usize); triangles.len()];
+            std::thread::scope(|scope| {
+                for (chunk_idx, (bound_chunk, leaf_chunk)) in bounds
+                    .chunks(chunk_size)
+                    .zip(leaves.chunks_mut(chunk_size))
+                    .enumerate()
+                {
+                    let base = chunk_idx * chunk_size;
+                    scope.spawn(move || {
+                        for (offset, (b, dst)) in
+                            bound_chunk.iter().zip(leaf_chunk.iter_mut()).enumerate()
+                        {
+                            let [x, y, z] =
+                                std::array::from_fn(|axis| b.min[axis].midpoint(b.max[axis]));
+                            *dst = (
+                                morton_3d(x, y, z, scene_bounds.min, scene_bounds.max),
+                                base + offset,
+                            );
+                        }
+                    });
+                }
+            });
+            (bounds, scene_bounds, leaves)
         };
-        let mut leaves: Vec<LeafKey> = bounds
-            .iter()
-            .enumerate()
-            .map(|(index, bounds)| {
-                let [x, y, z] =
-                    std::array::from_fn(|axis| bounds.min[axis].midpoint(bounds.max[axis]));
-                (
-                    morton_3d(x, y, z, scene_bounds.min, scene_bounds.max),
-                    index,
-                )
-            })
-            .collect();
+
+        let _ = scene_bounds;
         // The original index breaks ties between quantized centers. This
         // bounds radix depth even when all Morton codes are identical.
         leaves.sort_unstable();
@@ -198,17 +276,14 @@ impl LbvhTree {
             return None;
         }
 
-        let rebase = |point: [f64; 3]| {
-            let [x, y, z] = std::array::from_fn(|axis| (point[axis] - roi_origin_mm[axis]) as f32);
-            let bounds = [x, y, z, 0.0];
-            bounds.into_iter().all(f32::is_finite).then_some(bounds)
-        };
         self.nodes
             .iter()
             .map(|node| {
+                let ([lx, ly, lz], [hx, hy, hz]) =
+                    rebased_aabb_f32_conservative(node.bounds.min, node.bounds.max, roi_origin_mm)?;
                 Some(GpuLbvhNode {
-                    lo: rebase(node.bounds.min)?,
-                    hi: rebase(node.bounds.max)?,
+                    lo: [lx, ly, lz, 0.0],
+                    hi: [hx, hy, hz, 0.0],
                     // The page size check bounds both indices below u32::MAX.
                     links: [
                         node.escape as u32,

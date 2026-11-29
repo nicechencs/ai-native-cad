@@ -1,3 +1,4 @@
+import type { DecodedCompactScene } from "../../sync/cms2Decoder.ts";
 import type { FaceMesh, SceneMeshPayload, TopoEdge } from "../../types/scene.ts";
 
 /** L0: Global rendering style for 3D CAD geometry. */
@@ -36,30 +37,30 @@ export interface SelectionFilterMeta {
 export const SELECTION_FILTER_OPTIONS: readonly SelectionFilterMeta[] = [
   {
     id: "all",
-    label: "全部几何",
+    label: "全部可选",
     shortLabel: "全部",
-    description: "智能拾取拓扑边与实体面（边优先）",
+    description: "可点击选择面或边（靠近边线时优先选边）",
     shortcut: "Alt+1",
   },
   {
     id: "face",
-    label: "仅选面",
+    label: "只选面",
     shortLabel: "面",
-    description: "仅拾取平面与曲面，忽略边线干扰",
+    description: "只选中平面或曲面，避免误点到边线",
     shortcut: "Alt+2",
   },
   {
     id: "edge",
-    label: "仅选边",
+    label: "只选边",
     shortLabel: "边",
-    description: "增大拾取容差，仅拾取拓扑棱边与圆弧边",
+    description: "更容易点中棱边和圆弧边，适合倒圆角/倒角",
     shortcut: "Alt+3",
   },
   {
     id: "body",
-    label: "仅选实体",
+    label: "只选整个零件",
     shortLabel: "体",
-    description: "点击任意面时选中整个零件或装配组件",
+    description: "点到任意位置都会选中整个零件或部件",
     shortcut: "Alt+4",
   },
 ];
@@ -92,6 +93,7 @@ export interface DisplayCategoryVisibility {
   readonly editHandles: boolean;
   readonly sectionPlane: boolean;
   readonly semanticHighlights: boolean;
+  readonly datums: boolean;
 }
 
 export type DisplayCategoryKey = keyof DisplayCategoryVisibility;
@@ -177,33 +179,33 @@ export const VISUAL_STYLE_OPTIONS: readonly {
 }[] = [
   {
     id: "shaded-edges",
-    label: "带边线上色",
+    label: "带边着色",
     shortLabel: "带边着色",
-    description: "实体着色并叠加清晰拓扑边线（默认工程视图）",
+    description: "实体着色并显示轮廓边线（推荐默认视图）",
   },
   {
     id: "shaded",
-    label: "无边线上色",
+    label: "纯着色（无边线）",
     shortLabel: "纯着色",
-    description: "仅显示曲面光照着色，隐藏内部边线以审视外观",
+    description: "隐藏边线，方便观察曲面光影和外观效果",
   },
   {
     id: "translucent",
     label: "半透明透视",
     shortLabel: "半透明",
-    description: "实体半透明显示，便于检查内部孔道与装配干涉",
+    description: "模型呈半透明状态，便于查看内部孔洞和装配关系",
   },
   {
     id: "wireframe",
     label: "纯线框",
     shortLabel: "线框",
-    description: "隐藏实体面，仅绘制全部拓扑边线",
+    description: "只显示边线轮廓，隐藏实体表面",
   },
   {
     id: "hlr",
-    label: "隐藏线消除 (HLR)",
-    shortLabel: "技术线稿",
-    description: "以背景色遮挡背面，呈现干净的工程白模/线稿效果",
+    label: "工程线稿",
+    shortLabel: "工程线稿",
+    description: "隐藏背面被遮挡的线条，呈现干净的技术线稿效果",
   },
 ];
 
@@ -212,20 +214,21 @@ export const DISPLAY_CATEGORY_META: readonly {
   readonly label: string;
   readonly description: string;
 }[] = [
-  { key: "faces", label: "实体面", description: "显示或隐藏所有三维实体曲面" },
-  { key: "edges", label: "拓扑边线", description: "显示或隐藏 B-Rep 拓扑边界线" },
-  { key: "grid", label: "参考网格", description: "显示或隐藏 Z=0 基准参考网格" },
-  { key: "axisTriad", label: "坐标轴指示", description: "显示或隐藏左下角 XYZ 坐标轴" },
-  { key: "keepInBox", label: "Keep-In 包络盒", description: "显示或隐藏设计契约允许空间包络" },
-  { key: "editHandles", label: "3D 参数手柄", description: "显示或隐藏 Tier 1/2/3 交互拖拽圆点" },
-  { key: "sectionPlane", label: "剖切面框", description: "剖切开启时显示剖切平面线框" },
-  { key: "semanticHighlights", label: "语义界面着色", description: "高亮精密配合面（如轴承座孔壁）" },
+  { key: "faces", label: "实体表面", description: "显示或隐藏所有三维表面" },
+  { key: "edges", label: "轮廓边线", description: "显示或隐藏模型的棱边与轮廓线" },
+  { key: "grid", label: "参考网格", description: "显示或隐藏底部参考网格" },
+  { key: "axisTriad", label: "坐标轴指示", description: "显示或隐藏左下角 XYZ 方向标" },
+  { key: "keepInBox", label: "空间范围盒", description: "显示或隐藏允许尺寸的外框线" },
+  { key: "editHandles", label: "尺寸拖拽点", description: "显示或隐藏画面上的蓝/橙色尺寸调节手柄" },
+  { key: "sectionPlane", label: "剖切面框", description: "开启剖切时显示剖切平面边框" },
+  { key: "semanticHighlights", label: "关键面高亮", description: "高亮标记出来的配合面或重要孔壁" },
+  { key: "datums", label: "基准与曲线", description: "显示或隐藏基准点、坐标系、参考面及 3D 曲线" },
 ];
 
 export const BUILTIN_DISPLAY_PRESETS: readonly DisplayStatePreset[] = [
   {
     id: "engineering",
-    name: "标准工程视图",
+    name: "标准建模视图",
     visualStyle: "shaded-edges",
     projection: "orthographic",
     categories: {
@@ -235,11 +238,12 @@ export const BUILTIN_DISPLAY_PRESETS: readonly DisplayStatePreset[] = [
       axisTriad: true,
       editHandles: true,
       semanticHighlights: true,
+      datums: true,
     },
   },
   {
     id: "presentation",
-    name: "纯净外观审视",
+    name: "纯净外观展示",
     visualStyle: "shaded",
     projection: "perspective",
     categories: {
@@ -250,6 +254,7 @@ export const BUILTIN_DISPLAY_PRESETS: readonly DisplayStatePreset[] = [
       keepInBox: false,
       editHandles: false,
       semanticHighlights: false,
+      datums: false,
     },
   },
   {
@@ -263,11 +268,12 @@ export const BUILTIN_DISPLAY_PRESETS: readonly DisplayStatePreset[] = [
       grid: true,
       editHandles: false,
       semanticHighlights: true,
+      datums: true,
     },
   },
   {
     id: "technical",
-    name: "技术线稿 (HLR)",
+    name: "工程线稿视图",
     visualStyle: "hlr",
     projection: "orthographic",
     categories: {
@@ -277,6 +283,7 @@ export const BUILTIN_DISPLAY_PRESETS: readonly DisplayStatePreset[] = [
       keepInBox: false,
       editHandles: false,
       semanticHighlights: false,
+      datums: false,
     },
   },
 ];
@@ -290,6 +297,7 @@ export const DEFAULT_DISPLAY_CATEGORIES: DisplayCategoryVisibility = {
   editHandles: true,
   sectionPlane: true,
   semanticHighlights: true,
+  datums: true,
 };
 
 export const TRANSLUCENT_OPACITY = 0.28;
@@ -694,11 +702,39 @@ export function isFastAssemblyGpuEligible(state: ViewportDisplayState): boolean 
   );
 }
 
-/** Collect unique semantic provenance tags across all faces and edges in a scene. */
+/** Collect unique semantic provenance tags without expanding lazy `CMS2` `SceneMeshPayload` arrays. */
 export function collectSemanticTags(
   scene: Pick<SceneMeshPayload, "faces" | "edges">,
+  compactScene?: DecodedCompactScene | null,
 ): readonly string[] {
   const tags = new Set<string>();
+  if (compactScene) {
+    const seenProto = new Set<number>();
+    for (const instance of compactScene.instances) {
+      if (seenProto.has(instance.prototype_index)) continue;
+      seenProto.add(instance.prototype_index);
+      const proto = compactScene.prototypes[instance.prototype_index];
+      if (!proto) continue;
+      for (const face of proto.face_table) {
+        for (const tag of face.provenance_tags) {
+          const trimmed = tag.trim();
+          if (trimmed) tags.add(trimmed);
+        }
+      }
+      for (const edge of proto.edge_table) {
+        for (const tag of edge.provenance_tags) {
+          const trimmed = tag.trim();
+          if (trimmed) tags.add(trimmed);
+        }
+      }
+    }
+    return Array.from(tags).sort((a, b) => a.localeCompare(b));
+  }
+  const hasLazyFaces = typeof Object.getOwnPropertyDescriptor(scene, "faces")?.get === "function";
+  const hasLazyEdges = typeof Object.getOwnPropertyDescriptor(scene, "edges")?.get === "function";
+  if (hasLazyFaces || hasLazyEdges) {
+    return [];
+  }
   for (const face of scene.faces) {
     for (const tag of face.provenance_tags) {
       const trimmed = tag.trim();
@@ -772,6 +808,7 @@ function sanitizeCategories(raw: unknown, fallbackKeepInBox: boolean): DisplayCa
       typeof obj.semanticHighlights === "boolean"
         ? obj.semanticHighlights
         : base.semanticHighlights,
+    datums: typeof obj.datums === "boolean" ? obj.datums : base.datums,
   };
 }
 

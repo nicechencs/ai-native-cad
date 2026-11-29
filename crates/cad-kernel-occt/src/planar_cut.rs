@@ -39,33 +39,187 @@ struct Patch<'a> {
     ring: Vec<Point>,
 }
 
+pub(super) fn cut_preserving_disjoint(
+    stock: &[BRepFace],
+    stock_edges: &[BRepEdge],
+    tool: &[BRepFace],
+    result: &CsgNode,
+) -> Option<(Vec<BRepFace>, Vec<BRepEdge>)> {
+    if tool.is_empty() || stock.is_empty() {
+        return cut(stock, tool, result);
+    }
+    let tool_bb = faces_bbox(tool)?;
+    let n = stock.len();
+    let face_bbs: Vec<([f64; 3], [f64; 3])> = stock.iter().map(face_bbox).collect();
+
+    let mut parent: Vec<usize> = (0..n).collect();
+    fn find(parent: &mut [usize], mut x: usize) -> usize {
+        while parent[x] != x {
+            parent[x] = parent[parent[x]];
+            x = parent[x];
+        }
+        x
+    }
+    let mut key_owner: BTreeMap<Key, usize> = BTreeMap::new();
+    for (fi, face) in stock.iter().enumerate() {
+        for ring in std::iter::once(&face.outer_loop)
+            .chain(face.top_loop.iter())
+            .chain(&face.inner_loops)
+        {
+            for &p in ring {
+                let k = point_key(p);
+                if let Some(&other) = key_owner.get(&k) {
+                    let ra = find(&mut parent, fi);
+                    let rb = find(&mut parent, other);
+                    if ra != rb {
+                        parent[rb] = ra;
+                    }
+                } else {
+                    key_owner.insert(k, fi);
+                }
+            }
+        }
+    }
+    for i in 0..n {
+        for j in (i + 1)..n {
+            if bboxes_overlap(face_bbs[i].0, face_bbs[i].1, face_bbs[j].0, face_bbs[j].1, 1e-4) {
+                let ra = find(&mut parent, i);
+                let rb = find(&mut parent, j);
+                if ra != rb {
+                    parent[rb] = ra;
+                }
+            }
+        }
+    }
+
+    let mut active_roots = BTreeSet::new();
+    for (i, &(fmin, fmax)) in face_bbs.iter().enumerate() {
+        if bboxes_overlap(fmin, fmax, tool_bb.0, tool_bb.1, 1e-3) {
+            active_roots.insert(find(&mut parent, i));
+        }
+    }
+
+    let mut active_faces = Vec::new();
+    let mut untouched_faces = Vec::new();
+    for (i, face) in stock.iter().enumerate() {
+        if active_roots.contains(&find(&mut parent, i)) {
+            active_faces.push(face.clone());
+        } else {
+            untouched_faces.push(face.clone());
+        }
+    }
+
+    if untouched_faces.is_empty() {
+        return cut(stock, tool, result);
+    }
+    if active_faces.is_empty() {
+        let mut comp_bbs: BTreeMap<usize, ([f64; 3], [f64; 3])> = BTreeMap::new();
+        for (i, &(fmin, fmax)) in face_bbs.iter().enumerate() {
+            let root = find(&mut parent, i);
+            comp_bbs
+                .entry(root)
+                .and_modify(|(cmin, cmax)| {
+                    for k in 0..3 {
+                        cmin[k] = cmin[k].min(fmin[k]);
+                        cmax[k] = cmax[k].max(fmax[k]);
+                    }
+                })
+                .or_insert((fmin, fmax));
+        }
+        if comp_bbs
+            .values()
+            .any(|&(cmin, cmax)| bboxes_overlap(cmin, cmax, tool_bb.0, tool_bb.1, 1e-3))
+        {
+            return None;
+        }
+        return Some((stock.to_vec(), stock_edges.to_vec()));
+    }
+
+    let (mut cut_faces, mut cut_edges) = cut(&active_faces, tool, result)?;
+    let mut untouched_keys: BTreeSet<Key> = BTreeSet::new();
+    for face in &untouched_faces {
+        for ring in std::iter::once(&face.outer_loop)
+            .chain(face.top_loop.iter())
+            .chain(&face.inner_loops)
+        {
+            for &p in ring {
+                untouched_keys.insert(point_key(p));
+            }
+        }
+        for &p in face.vertices.as_chunks::<3>().0 {
+            untouched_keys.insert(point_key(p));
+        }
+    }
+    for edge in stock_edges {
+        if edge
+            .polyline
+            .as_chunks::<3>()
+            .0
+            .iter()
+            .any(|&p| untouched_keys.contains(&point_key(p)))
+        {
+            cut_edges.push(edge.clone());
+        }
+    }
+    cut_faces.extend(untouched_faces);
+    Some((cut_faces, cut_edges))
+}
+
+fn face_bbox(face: &BRepFace) -> ([f64; 3], [f64; 3]) {
+    let mut min = [f64::INFINITY; 3];
+    let mut max = [f64::NEG_INFINITY; 3];
+    for p in face
+        .outer_loop
+        .iter()
+        .chain(face.top_loop.iter().flatten())
+        .chain(face.inner_loops.iter().flatten())
+        .chain(face.vertices.as_chunks::<3>().0)
+    {
+        for k in 0..3 {
+            min[k] = min[k].min(p[k]);
+            max[k] = max[k].max(p[k]);
+        }
+    }
+    (min, max)
+}
+
 pub(super) fn cut(
     stock: &[BRepFace],
     tool: &[BRepFace],
     result: &CsgNode,
 ) -> Option<(Vec<BRepFace>, Vec<BRepEdge>)> {
-    let patches: Vec<_> = stock
-        .iter()
-        .chain(tool)
-        .map(convex_patch)
-        .collect::<Option<_>>()?;
-    let mut planes: Vec<Plane> = Vec::new();
-    for patch in &patches {
-        if !planes
-            .iter()
-            .any(|p| p.coincides(patch.plane) || p.coincides(patch.plane.reversed()))
+    let mut patches = Vec::with_capacity(stock.len() + tool.len());
+    for face in stock.iter().chain(tool) {
+        patches.extend(face_to_patches(face)?);
+    }
+    let patch_bbs: Vec<([f64; 3], [f64; 3])> =
+        patches.iter().map(|p| ring_bbox(&p.ring)).collect();
+
+    let mut planes: Vec<(Plane, [f64; 3], [f64; 3])> = Vec::new();
+    for (patch, &(pmin, pmax)) in patches.iter().zip(&patch_bbs) {
+        if let Some((_, p_min, p_max)) = planes
+            .iter_mut()
+            .find(|(p, _, _)| p.coincides(patch.plane) || p.coincides(patch.plane.reversed()))
         {
-            planes.push(patch.plane);
+            for k in 0..3 {
+                p_min[k] = p_min[k].min(pmin[k]);
+                p_max[k] = p_max[k].max(pmax[k]);
+            }
+        } else {
+            planes.push((patch.plane, pmin, pmax));
         }
     }
 
     // Splitting at every supporting plane makes occupancy constant on each side
     // of a fragment. Discard both buried stock faces and cutter faces outside stock.
     let mut groups: Vec<(Plane, Vec<Patch<'_>>)> = Vec::new();
-    for patch in patches {
+    for (patch, (pmin, pmax)) in patches.into_iter().zip(patch_bbs) {
         let mut pieces = vec![patch.ring];
-        for &plane in &planes {
-            if plane.coincides(patch.plane) || plane.coincides(patch.plane.reversed()) {
+        for &(plane, pl_min, pl_max) in &planes {
+            if !bboxes_overlap(pmin, pmax, pl_min, pl_max, 1e-3)
+                || plane.coincides(patch.plane)
+                || plane.coincides(patch.plane.reversed())
+            {
                 continue;
             }
             pieces = pieces
@@ -142,6 +296,96 @@ fn area_vector(ring: &[Point]) -> Point {
     ring_edges(ring)
         .map(|(a, b)| cross(sub(a, origin), sub(b, origin)))
         .fold([0.; 3], |a, b| std::array::from_fn(|i| a[i] + b[i]))
+}
+
+fn ring_bbox(ring: &[Point]) -> ([f64; 3], [f64; 3]) {
+    let mut min = [f64::INFINITY; 3];
+    let mut max = [f64::NEG_INFINITY; 3];
+    for p in ring {
+        for k in 0..3 {
+            min[k] = min[k].min(p[k]);
+            max[k] = max[k].max(p[k]);
+        }
+    }
+    (min, max)
+}
+
+fn faces_bbox(faces: &[BRepFace]) -> Option<([f64; 3], [f64; 3])> {
+    let mut min = [f64::INFINITY; 3];
+    let mut max = [f64::NEG_INFINITY; 3];
+    let mut any = false;
+    for face in faces {
+        for p in &face.outer_loop {
+            any = true;
+            for k in 0..3 {
+                min[k] = min[k].min(p[k]);
+                max[k] = max[k].max(p[k]);
+            }
+        }
+    }
+    any.then_some((min, max))
+}
+
+fn bboxes_overlap(
+    a_min: [f64; 3],
+    a_max: [f64; 3],
+    b_min: [f64; 3],
+    b_max: [f64; 3],
+    margin: f64,
+) -> bool {
+    (0..3).all(|k| a_min[k] <= b_max[k] + margin && a_max[k] >= b_min[k] - margin)
+}
+
+fn face_to_patches(face: &BRepFace) -> Option<Vec<Patch<'_>>> {
+    if let Some(patch) = convex_patch(face) {
+        return Some(vec![patch]);
+    }
+    if face.surface_type != SurfaceType::Plane
+        || face.top_loop.is_some()
+        || face.outer_loop.len() < 3
+        || face.indices.is_empty()
+        || face.vertices.len() < 9
+    {
+        return None;
+    }
+    let hint_len = norm(face.normal_hint);
+    if hint_len < EPS {
+        return None;
+    }
+    let normal = scale3(face.normal_hint, 1.0 / hint_len);
+    let plane = Plane {
+        normal,
+        offset: dot3(normal, face.outer_loop[0]),
+    };
+    let verts = face.vertices.as_chunks::<3>().0;
+    if verts.iter().any(|&p| plane.distance(p).abs() > 1e-5) {
+        return None;
+    }
+    let mut tris = Vec::new();
+    for &tri in face.indices.as_chunks::<3>().0 {
+        let (Some(&a), Some(&b), Some(&c)) = (
+            verts.get(tri[0] as usize),
+            verts.get(tri[1] as usize),
+            verts.get(tri[2] as usize),
+        ) else {
+            return None;
+        };
+        let area = cross(sub(b, a), sub(c, a));
+        if norm(area) <= EPS * EPS {
+            continue;
+        }
+        let ring = if dot3(area, normal) >= 0.0 {
+            vec![a, b, c]
+        } else {
+            vec![a, c, b]
+        };
+        tris.push(Patch {
+            plane,
+            source: face,
+            ring,
+        });
+    }
+    (!tris.is_empty()).then_some(tris)
 }
 
 fn convex_patch(face: &BRepFace) -> Option<Patch<'_>> {

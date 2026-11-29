@@ -1,5 +1,7 @@
 //! Shared scene mesh DTOs and builder decoupled from rendering backends.
 
+use std::collections::BTreeMap;
+
 use cad_kernel_occt::{ComponentMeta, CurveType, SolidShape, SurfaceType};
 use cad_syntax::Span;
 use serde::{Deserialize, Serialize};
@@ -53,21 +55,102 @@ pub struct HoleOffsetHandle {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DatumFrameOverlay {
+    pub node_id: String,
+    pub name: String,
+    pub origin_mm: [f64; 3],
+    pub x_axis: [f64; 3],
+    pub y_axis: [f64; 3],
+    pub z_axis: [f64; 3],
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DatumPlaneOverlay {
+    pub node_id: String,
+    pub name: String,
+    pub origin_mm: [f64; 3],
+    pub x_axis: [f64; 3],
+    pub y_axis: [f64; 3],
+    pub normal: [f64; 3],
+    pub half_extent_mm: f64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DatumPointOverlay {
+    pub node_id: String,
+    pub name: String,
+    pub position_mm: [f64; 3],
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Curve3DOverlay {
+    pub node_id: String,
+    pub name: String,
+    pub closed: bool,
+    pub points_mm: Vec<[f64; 3]>,
+    pub start_tangent: [f64; 3],
+    pub arc_length_mm: f64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct DatumOverlay3D {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub frames: Vec<DatumFrameOverlay>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub planes: Vec<DatumPlaneOverlay>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub points: Vec<DatumPointOverlay>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub curves: Vec<Curve3DOverlay>,
+}
+
+impl DatumOverlay3D {
+    pub fn is_empty(&self) -> bool {
+        self.frames.is_empty()
+            && self.planes.is_empty()
+            && self.points.is_empty()
+            && self.curves.is_empty()
+    }
+}
+
+fn default_kind() -> String {
+    "part".to_string()
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SceneMeshPayload {
     pub format_version: String,
     pub part_name: String,
+    /// Omitted on the wire means a single part, matching `scene-mesh.schema.json`.
+    #[serde(default = "default_kind")]
     pub kind: String,
     pub units: String,
     pub faces: Vec<FaceMesh>,
     pub edges: Vec<TopoEdge>,
+    /// Unambiguous source feature owners keyed by the original viewport face/edge IDs.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub topo_node_ids: BTreeMap<String, String>,
     pub edit_handles: Vec<EditHandle>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub hole_offsets: Vec<HoleOffsetHandle>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
+    /// Omitted for a single part. Present only when `kind` is `assembly`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub components: Vec<ComponentMeta>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pmi_annotations: Vec<cad_ir::PmiAnnotation3D>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub datum_overlay: Option<DatumOverlay3D>,
 }
 
 pub fn build_scene_mesh(shape: &SolidShape, edit_handles: Vec<EditHandle>) -> SceneMeshPayload {
+    build_scene_mesh_with_pmi(shape, edit_handles, Vec::new())
+}
+
+pub fn build_scene_mesh_with_pmi(
+    shape: &SolidShape,
+    edit_handles: Vec<EditHandle>,
+    pmi_annotations: Vec<cad_ir::PmiAnnotation3D>,
+) -> SceneMeshPayload {
     let faces = shape
         .faces
         .iter()
@@ -110,8 +193,11 @@ pub fn build_scene_mesh(shape: &SolidShape, edit_handles: Vec<EditHandle>) -> Sc
         units: "mm".to_string(),
         faces,
         edges,
+        topo_node_ids: BTreeMap::new(),
         edit_handles,
         hole_offsets: Vec::new(),
         components: shape.components.clone(),
+        pmi_annotations,
+        datum_overlay: None,
     }
 }

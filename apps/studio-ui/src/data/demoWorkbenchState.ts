@@ -19,6 +19,54 @@ export const MATERIAL_PRESETS: readonly MaterialPreset[] = materialsCatalog.mate
     machinability_index: entry.machinability_index,
   }));
 
+export const NEW_PART_KCL = `@unit(length = "mm", angle = "deg", force = "N")
+@material("Al-6061-T6")
+@manufacturing(method = "CNC_3AXIS_MILLING", min_tool_radius = 1.5mm)
+
+part NewPart(
+    bore_diameter: Length = 24.0mm,
+    wall_thickness: Length = 8.0mm,
+    flange_od: Length = 80.0mm,
+    base_thickness: Length = 12.0mm,
+    hub_height: Length = 28.0mm
+) -> Solid {
+    let hub_od = bore_diameter + 16.0mm
+    let base = cylinder(d = flange_od, h = base_thickness, origin = [0mm, 0mm, 0mm])
+        |> tag::faces("part_base")
+    let boss = cylinder(d = hub_od, h = hub_height, origin = [0mm, 0mm, 0mm])
+        |> tag::cylindrical_faces("boss_outer")
+    let bore = cylinder(d = bore_diameter, h = hub_height + 2.0mm, origin = [0mm, 0mm, -1.0mm])
+        |> tag::cylindrical_faces("center_bore")
+    return boolean::union(items = [base, boss])
+        |> boolean::subtract(tools = [bore])
+}
+`;
+
+export const NEW_ASSEMBLY_KCL = `@unit(length = "mm", angle = "deg", force = "N")
+@material("Al-6061-T6")
+@manufacturing(method = "CNC_3AXIS_MILLING", min_tool_radius = 1.5mm)
+
+assembly NewAssembly(
+    bore_diameter: Length = 32.0mm,
+    wall_thickness: Length = 8.0mm,
+    flange_od: Length = 100.0mm,
+    base_thickness: Length = 12.0mm,
+    hub_height: Length = 42.0mm
+) -> Solid {
+    // 组件 1：底座法兰 (base_flange)
+    let hub_od = bore_diameter + 16.0mm
+    let base_flange = cylinder(d = flange_od, h = base_thickness, origin = [0mm, 0mm, 0mm])
+        |> tag::faces("flange_datum_base")
+    // 组件 2：中心轴承套筒 (hub_sleeve)
+    let hub_sleeve = cylinder(d = hub_od, h = hub_height, origin = [0mm, 0mm, 0mm])
+        |> tag::cylindrical_faces("hub_outer_wall")
+    let center_bore = cylinder(d = bore_diameter, h = hub_height + 2.0mm, origin = [0mm, 0mm, -1.0mm])
+        |> tag::cylindrical_faces("bearing_seat_wall")
+    return boolean::union(items = [base_flange, hub_sleeve])
+        |> boolean::subtract(tools = [center_bore])
+}
+`;
+
 export const INITIAL_DEMO_KCL = `@unit(length = "mm", angle = "deg", force = "N")
 @material("Al-6061-T6")
 @manufacturing(method = "CNC_3AXIS_MILLING", min_tool_radius = 1.5mm)
@@ -532,19 +580,52 @@ export function evaluateDemoKclModel(source: string): EvaluatedDemoModel {
   });
 
   const hasError = diagnostics.some((d) => d.severity === "error");
+  const declMatch = /\b(assembly|part)\s+([A-Za-z_][A-Za-z0-9_]*)/.exec(source);
+  const isAssemblyDecl = declMatch?.[1] === "assembly";
+  const resolvedPartName = declMatch?.[2] || "LightweightBearingMount";
+  const demoComponents = isAssemblyDecl
+    ? [
+        {
+          component_id: "comp_base_flange",
+          instance_name: "底座法兰 (base_flange)",
+          part_name: "base_flange",
+          material: "Al-6061-T6",
+          volume_mm3: Number((flangeArea * baseH).toFixed(2)),
+          bbox_mm: { min: [-rFlange, -rFlange, 0] as const, max: [rFlange, rFlange, baseH] as const },
+        },
+        {
+          component_id: "comp_hub_sleeve",
+          instance_name: "中心套筒 (hub_sleeve)",
+          part_name: "hub_sleeve",
+          material: "Al-6061-T6",
+          volume_mm3: Number((hubArea * (hubH - baseH)).toFixed(2)),
+          bbox_mm: { min: [-rHub, -rHub, baseH] as const, max: [rHub, rHub, hubH] as const },
+        },
+      ]
+    : undefined;
+  const taggedFaces = isAssemblyDecl
+    ? faces.map((face, idx) => ({
+        ...face,
+        component_id: idx < 3 ? "comp_base_flange" : "comp_hub_sleeve",
+      }))
+    : faces;
 
   return {
     sceneMesh: {
       format_version: "0.1",
-      part_name: "LightweightBearingMount",
+      kind: isAssemblyDecl ? "assembly" : "part",
+      part_name: resolvedPartName,
       units: "mm",
-      faces,
+      faces: taggedFaces,
       edges,
+      ...(demoComponents ? { components: demoComponents } : {}),
       edit_handles,
     },
     diagnostics: {
       status: hasError ? "error" : "ok",
-      file: "examples/lightweight_bearing_mount.kcl",
+      kind: isAssemblyDecl ? "assembly" : "part",
+      file: isAssemblyDecl ? "new_assembly.aicad" : "examples/lightweight_bearing_mount.kcl",
+      ...(demoComponents ? { components: demoComponents } : {}),
       diagnostics,
       metrics: {
         watertight: !hasError,

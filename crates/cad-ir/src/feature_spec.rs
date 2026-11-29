@@ -3,12 +3,14 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use cad_math::{CoordFrame3D, Mat3, Mat4, SpatialError};
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    AngleUnit, BlobHandle, ExternalRefId, IrError, IrNode, IrType, IrValue, LengthUnit, NodeId,
-    NodeKind, NodeState, OUTPUT_PORT, ParamId, Quantity, SketchPlaneSpec, StructuredSketch2D,
-    TopoRefExpr, wire,
+    AngleUnit, BlobHandle, DatumPlane, ExternalRefId, FlangeHoleSpec, IrError, IrNode, IrType,
+    IrValue, LengthUnit, NodeId, NodeKind, NodeState, OUTPUT_PORT, ParamId, Quantity,
+    SheetMetalBendPosition, SheetMetalBendSide, SheetMetalReliefSpec, SketchDimValue,
+    SketchPlaneSpec, StructuredSketch2D, TopoRefExpr, wire,
 };
 
 /// Canonical input key carrying the deterministic serialized [`FeatureSpec`] payload
@@ -195,12 +197,54 @@ pub enum FeatureBodyOp {
     Intersect,
 }
 
+/// A 3D point input bound either to literal millimeter coordinates or to an
+/// upstream `DatumPoint` node output.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "source", rename_all = "snake_case", deny_unknown_fields)]
+pub enum Point3Input {
+    Literal {
+        #[serde(serialize_with = "wire::vec3")]
+        position_mm: [f64; 3],
+    },
+    DatumPoint {
+        node_id: NodeId,
+    },
+}
+
+impl Point3Input {
+    pub const fn literal(position_mm: [f64; 3]) -> Self {
+        Self::Literal { position_mm }
+    }
+
+    pub fn datum_point(node_id: impl Into<NodeId>) -> Self {
+        Self::DatumPoint {
+            node_id: node_id.into(),
+        }
+    }
+
+    pub fn validate(&self) -> Result<(), IrError> {
+        match self {
+            Self::Literal { position_mm } => check_finite_vec3(position_mm),
+            Self::DatumPoint { node_id } => check_node_id(node_id, "datum_point"),
+        }
+    }
+
+    pub fn referenced_node(&self) -> Option<&NodeId> {
+        match self {
+            Self::Literal { .. } => None,
+            Self::DatumPoint { node_id } => Some(node_id),
+        }
+    }
+}
+
 /// Path source for a `Sweep` feature.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum SweepPathSpec {
     Sketch { node_id: NodeId },
     Polyline { points_mm: Vec<[f64; 3]> },
+    #[serde(rename = "curve_3d")]
+    Curve3D { node_id: NodeId },
 }
 
 /// Depth specification for `Hole` and `StdFastenerHole`.
@@ -320,10 +364,461 @@ pub enum DesignAssertionKind {
     },
 }
 
+/// Geometry defining a datum coordinate frame in its parent coordinate system.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "mode", rename_all = "snake_case", deny_unknown_fields)]
+pub enum DatumFrameDef {
+    OriginNormalX {
+        #[serde(serialize_with = "wire::vec3")]
+        origin_mm: [f64; 3],
+        #[serde(serialize_with = "wire::vec3")]
+        normal: [f64; 3],
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            serialize_with = "serialize_opt_vec3"
+        )]
+        x_axis: Option<[f64; 3]>,
+    },
+    OriginXY {
+        #[serde(serialize_with = "wire::vec3")]
+        origin_mm: [f64; 3],
+        #[serde(serialize_with = "wire::vec3")]
+        x_axis: [f64; 3],
+        #[serde(serialize_with = "wire::vec3")]
+        y_hint: [f64; 3],
+    },
+    ThreePoints {
+        #[serde(serialize_with = "wire::vec3")]
+        origin_mm: [f64; 3],
+        #[serde(serialize_with = "wire::vec3")]
+        x_point_mm: [f64; 3],
+        #[serde(serialize_with = "wire::vec3")]
+        xy_point_mm: [f64; 3],
+    },
+    ThreePointRefs {
+        origin: Point3Input,
+        x_point: Point3Input,
+        xy_point: Point3Input,
+    },
+    OnCurve {
+        curve: NodeId,
+        #[serde(default, serialize_with = "wire::number")]
+        parameter: f64,
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            serialize_with = "serialize_opt_vec3"
+        )]
+        up_hint: Option<[f64; 3]>,
+    },
+    Pose {
+        #[serde(default, serialize_with = "wire::vec3")]
+        translation_mm: [f64; 3],
+        #[serde(default, serialize_with = "wire::vec3")]
+        rotation_deg: [f64; 3],
+    },
+    FromMatrix {
+        #[serde(serialize_with = "serialize_mat4")]
+        matrix: [[f64; 4]; 4],
+    },
+}
+
+impl DatumFrameDef {
+    fn validate(&self, node_id: &NodeId) -> Result<(), IrError> {
+        match self {
+            Self::ThreePointRefs {
+                origin,
+                x_point,
+                xy_point,
+            } => {
+                origin.validate()?;
+                x_point.validate()?;
+                xy_point.validate()?;
+                Ok(())
+            }
+            Self::OnCurve {
+                curve,
+                parameter,
+                up_hint,
+            } => validate_curve_ref_and_param(
+                node_id,
+                curve,
+                *parameter,
+                up_hint,
+                "datum frame on_curve",
+            ),
+            _ => {
+                let frame = match self {
+                    Self::OriginNormalX {
+                        origin_mm,
+                        normal,
+                        x_axis,
+                    } => CoordFrame3D::from_origin_z_x(*origin_mm, *normal, *x_axis),
+                    Self::OriginXY {
+                        origin_mm,
+                        x_axis,
+                        y_hint,
+                    } => CoordFrame3D::from_origin_x_y(*origin_mm, *x_axis, *y_hint),
+                    Self::ThreePoints {
+                        origin_mm,
+                        x_point_mm,
+                        xy_point_mm,
+                    } => CoordFrame3D::from_three_points(*origin_mm, *x_point_mm, *xy_point_mm),
+                    Self::Pose {
+                        translation_mm,
+                        rotation_deg,
+                    } => {
+                        check_finite_vec3(translation_mm)?;
+                        check_finite_vec3(rotation_deg)?;
+                        Ok(CoordFrame3D::from_pose(*translation_mm, *rotation_deg))
+                    }
+                    Self::FromMatrix { matrix } => {
+                        CoordFrame3D::from_mat4(Mat4::from_rows(*matrix))
+                    }
+                    Self::ThreePointRefs { .. } | Self::OnCurve { .. } => unreachable!(),
+                };
+                frame
+                    .map(|_| ())
+                    .map_err(|err| spatial_error(node_id, "datum frame", err))
+            }
+        }
+    }
+}
+
+/// Geometry defining a datum plane in 3D space.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "mode", rename_all = "snake_case", deny_unknown_fields)]
+pub enum DatumPlaneDef {
+    FromFrame {
+        frame: NodeId,
+        #[serde(default)]
+        plane: DatumPlane,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        offset: Option<SketchDimValue>,
+    },
+    OffsetDatum {
+        plane: DatumPlane,
+        offset: SketchDimValue,
+    },
+    ThroughThreePoints {
+        origin: Point3Input,
+        x_point: Point3Input,
+        xy_point: Point3Input,
+    },
+    NormalToCurve {
+        curve: NodeId,
+        #[serde(default, serialize_with = "wire::number")]
+        parameter: f64,
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            serialize_with = "serialize_opt_vec3"
+        )]
+        up_hint: Option<[f64; 3]>,
+    },
+}
+
+impl DatumPlaneDef {
+    fn validate(&self, node_id: &NodeId) -> Result<(), IrError> {
+        match self {
+            Self::FromFrame { frame, offset, .. } => {
+                check_node_id(frame, "frame")?;
+                if let Some(dim) = offset {
+                    dim.validate_expected_type(node_id, IrType::Length, "datum plane offset")?;
+                }
+                Ok(())
+            }
+            Self::OffsetDatum { offset, .. } => {
+                offset.validate_expected_type(node_id, IrType::Length, "datum plane offset")
+            }
+            Self::ThroughThreePoints {
+                origin,
+                x_point,
+                xy_point,
+            } => {
+                origin.validate()?;
+                x_point.validate()?;
+                xy_point.validate()?;
+                Ok(())
+            }
+            Self::NormalToCurve {
+                curve,
+                parameter,
+                up_hint,
+            } => validate_curve_ref_and_param(
+                node_id,
+                curve,
+                *parameter,
+                up_hint,
+                "datum plane normal_to_curve",
+            ),
+        }
+    }
+
+    fn collect_params(&self, out: &mut BTreeSet<ParamId>) {
+        match self {
+            Self::FromFrame {
+                offset: Some(dim), ..
+            }
+            | Self::OffsetDatum { offset: dim, .. } => {
+                if let Some(param_id) = dim.referenced_param() {
+                    out.insert(param_id.clone());
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Parametric 3D curve specification.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum Curve3DDef {
+    SplineInterpolate {
+        points: Vec<Point3Input>,
+        #[serde(default)]
+        closed: bool,
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            serialize_with = "serialize_opt_vec3"
+        )]
+        start_tangent: Option<[f64; 3]>,
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            serialize_with = "serialize_opt_vec3"
+        )]
+        end_tangent: Option<[f64; 3]>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        samples_per_span: Option<u32>,
+    },
+    Polyline {
+        points: Vec<Point3Input>,
+        #[serde(default)]
+        closed: bool,
+    },
+    Helix {
+        radius: DimInput,
+        pitch: DimInput,
+        #[serde(serialize_with = "wire::number")]
+        turns: f64,
+        #[serde(default, serialize_with = "wire::vec3")]
+        origin_mm: [f64; 3],
+        #[serde(default)]
+        left_handed: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        samples_per_turn: Option<u32>,
+    },
+}
+
+impl Curve3DDef {
+    fn validate(&self, node_id: &NodeId) -> Result<(), IrError> {
+        match self {
+            Self::SplineInterpolate {
+                points,
+                closed,
+                start_tangent,
+                end_tangent,
+                samples_per_span,
+            } => {
+                let min_pts = if *closed { 3 } else { 2 };
+                if points.len() < min_pts {
+                    return Err(IrError::InvalidFeatureSpec {
+                        node_id: node_id.clone(),
+                        message: format!(
+                            "curve_3d spline_interpolate requires at least {min_pts} points"
+                        ),
+                    });
+                }
+                for pt in points {
+                    pt.validate()?;
+                }
+                if let Some(t) = start_tangent {
+                    check_nonzero_dir(node_id, t, "start_tangent")?;
+                }
+                if let Some(t) = end_tangent {
+                    check_nonzero_dir(node_id, t, "end_tangent")?;
+                }
+                if let Some(0) = samples_per_span {
+                    return Err(IrError::InvalidFeatureSpec {
+                        node_id: node_id.clone(),
+                        message: "curve_3d samples_per_span must be >= 1".to_owned(),
+                    });
+                }
+                Ok(())
+            }
+            Self::Polyline { points, closed } => {
+                let min_pts = if *closed { 3 } else { 2 };
+                if points.len() < min_pts {
+                    return Err(IrError::InvalidFeatureSpec {
+                        node_id: node_id.clone(),
+                        message: format!("curve_3d polyline requires at least {min_pts} points"),
+                    });
+                }
+                for pt in points {
+                    pt.validate()?;
+                }
+                Ok(())
+            }
+            Self::Helix {
+                radius,
+                pitch,
+                turns,
+                origin_mm,
+                samples_per_turn,
+                ..
+            } => {
+                radius.validate_expected(node_id, IrType::Length, "radius")?;
+                if let DimInput::Literal(q) = radius
+                    && q.canonical_value() <= 0.0
+                {
+                    return Err(IrError::InvalidFeatureSpec {
+                        node_id: node_id.clone(),
+                        message: "curve_3d helix radius must be positive".to_owned(),
+                    });
+                }
+                pitch.validate_expected(node_id, IrType::Length, "pitch")?;
+                if let DimInput::Literal(q) = pitch
+                    && q.canonical_value() <= 0.0
+                {
+                    return Err(IrError::InvalidFeatureSpec {
+                        node_id: node_id.clone(),
+                        message: "curve_3d helix pitch must be positive".to_owned(),
+                    });
+                }
+                if !turns.is_finite() {
+                    return Err(IrError::NonFiniteNumber);
+                }
+                if *turns <= 0.0 {
+                    return Err(IrError::InvalidFeatureSpec {
+                        node_id: node_id.clone(),
+                        message: "curve_3d helix turns must be positive".to_owned(),
+                    });
+                }
+                check_finite_vec3(origin_mm)?;
+                if let Some(0) = samples_per_turn {
+                    return Err(IrError::InvalidFeatureSpec {
+                        node_id: node_id.clone(),
+                        message: "curve_3d helix samples_per_turn must be >= 1".to_owned(),
+                    });
+                }
+                Ok(())
+            }
+        }
+    }
+
+    fn collect_params(&self, out: &mut BTreeSet<ParamId>) {
+        if let Self::Helix { radius, pitch, .. } = self {
+            radius.collect_param(out);
+            pitch.collect_param(out);
+        }
+    }
+}
+
+/// A rigid motion for a solid. An omitted source frame uses world coordinates.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "mode", rename_all = "snake_case", deny_unknown_fields)]
+pub enum TransformSpec {
+    TranslateRotate {
+        #[serde(default, serialize_with = "wire::vec3")]
+        translation_mm: [f64; 3],
+        #[serde(default, serialize_with = "wire::vec3")]
+        rotation_deg: [f64; 3],
+    },
+    RotateAxis {
+        #[serde(default, serialize_with = "wire::vec3")]
+        axis_origin_mm: [f64; 3],
+        #[serde(serialize_with = "wire::vec3")]
+        axis_direction: [f64; 3],
+        angle: DimInput,
+    },
+    Matrix {
+        #[serde(serialize_with = "serialize_mat4")]
+        matrix: [[f64; 4]; 4],
+    },
+    FrameToFrame {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        from_frame: Option<NodeId>,
+        to_frame: NodeId,
+    },
+}
+
+impl TransformSpec {
+    fn validate(&self, node_id: &NodeId) -> Result<(), IrError> {
+        match self {
+            Self::TranslateRotate {
+                translation_mm,
+                rotation_deg,
+            } => {
+                check_finite_vec3(translation_mm)?;
+                check_finite_vec3(rotation_deg)
+            }
+            Self::RotateAxis {
+                axis_origin_mm,
+                axis_direction,
+                angle,
+            } => {
+                check_finite_vec3(axis_origin_mm)?;
+                Mat3::from_axis_angle(*axis_direction, 0.0)
+                    .map_err(|err| spatial_error(node_id, "rotation axis", err))?;
+                angle.validate_expected(node_id, IrType::Angle, "angle")
+            }
+            Self::Matrix { matrix } => {
+                check_finite_mat4(matrix)?;
+                if !Mat4::from_rows(*matrix).is_rigid(1e-4) {
+                    return Err(spatial_error(
+                        node_id,
+                        "transform matrix",
+                        SpatialError::NotRigidTransform,
+                    ));
+                }
+                Ok(())
+            }
+            Self::FrameToFrame {
+                from_frame,
+                to_frame,
+            } => {
+                if let Some(frame) = from_frame {
+                    check_node_id(frame, "from_frame")?;
+                }
+                check_node_id(to_frame, "to_frame")
+            }
+        }
+    }
+}
+
 /// Complete V2.0 strongly-typed mechanical feature & assembly specification.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "feature", rename_all = "snake_case", deny_unknown_fields)]
 pub enum FeatureSpec {
+    DatumPoint {
+        #[serde(serialize_with = "wire::vec3")]
+        position_mm: [f64; 3],
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        parent_frame: Option<NodeId>,
+    },
+    DatumFrame {
+        definition: DatumFrameDef,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        parent_frame: Option<NodeId>,
+    },
+    DatumPlane {
+        definition: DatumPlaneDef,
+    },
+    #[serde(rename = "curve_3d")]
+    Curve3D {
+        definition: Curve3DDef,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        parent_frame: Option<NodeId>,
+    },
+    Transform {
+        solid: NodeId,
+        transform: TransformSpec,
+        #[serde(default)]
+        copy: bool,
+    },
     PrimitiveBox {
         width: DimInput,
         depth: DimInput,
@@ -368,12 +863,24 @@ pub enum FeatureSpec {
         operation: FeatureBodyOp,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         target: Option<NodeId>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        axis_frame: Option<NodeId>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        axis_point: Option<NodeId>,
     },
     Sweep {
         profile: NodeId,
         path: SweepPathSpec,
         #[serde(default)]
         keep_normal: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        twist_angle: Option<DimInput>,
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            serialize_with = "serialize_opt_number"
+        )]
+        end_scale: Option<f64>,
     },
     Loft {
         sections: Vec<NodeId>,
@@ -449,6 +956,8 @@ pub enum FeatureSpec {
         spacing: DimInput,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         second_direction: Option<LinearPatternAxisSpec>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        frame: Option<NodeId>,
     },
     PolarPattern {
         solid: NodeId,
@@ -462,6 +971,10 @@ pub enum FeatureSpec {
         radius: Option<DimInput>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         start_angle: Option<DimInput>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        frame: Option<NodeId>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        axis_point: Option<NodeId>,
     },
     Mirror {
         solid: NodeId,
@@ -497,6 +1010,10 @@ pub enum FeatureSpec {
         rotation_deg: [f64; 3],
         #[serde(default)]
         grounded: bool,
+        #[serde(default, skip_serializing_if = "is_false")]
+        placeholder_envelope: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        placeholder_note: Option<String>,
     },
     MateConstraint {
         left: NodeId,
@@ -518,6 +1035,83 @@ pub enum FeatureSpec {
         assertion_id: String,
         kind: DesignAssertionKind,
     },
+    SheetMetalBaseFlange {
+        sketch: NodeId,
+        thickness: DimInput,
+        default_bend_radius: DimInput,
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            serialize_with = "serialize_opt_number"
+        )]
+        k_factor: Option<f64>,
+        #[serde(default)]
+        relief: SheetMetalReliefSpec,
+    },
+    SheetMetalEdgeFlange {
+        solid: NodeId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        edge_ref: Option<TopoRefExpr>,
+        #[serde(serialize_with = "wire::vec3")]
+        bend_line_start_mm: [f64; 3],
+        #[serde(serialize_with = "wire::vec3")]
+        bend_line_end_mm: [f64; 3],
+        #[serde(serialize_with = "wire::vec3")]
+        sheet_normal: [f64; 3],
+        #[serde(serialize_with = "wire::vec3")]
+        outward_dir: [f64; 3],
+        #[serde(default)]
+        bend_side: SheetMetalBendSide,
+        #[serde(default)]
+        bend_position: SheetMetalBendPosition,
+        angle: DimInput,
+        flange_length: DimInput,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        inner_radius: Option<DimInput>,
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            serialize_with = "serialize_opt_number"
+        )]
+        k_factor: Option<f64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        start_offset: Option<DimInput>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        end_offset: Option<DimInput>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        relief: Option<SheetMetalReliefSpec>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        holes: Vec<FlangeHoleSpec>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        profile_2d: Option<Vec<[f64; 2]>>,
+    },
+    SheetMetalCurl {
+        solid: NodeId,
+        #[serde(serialize_with = "wire::vec3")]
+        edge_start_mm: [f64; 3],
+        #[serde(serialize_with = "wire::vec3")]
+        edge_end_mm: [f64; 3],
+        #[serde(serialize_with = "wire::vec3")]
+        sheet_normal: [f64; 3],
+        #[serde(serialize_with = "wire::vec3")]
+        outward_dir: [f64; 3],
+        #[serde(default)]
+        bend_side: SheetMetalBendSide,
+        inner_radius: DimInput,
+        sweep_angle: DimInput,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        lead_in: Option<DimInput>,
+        #[serde(default)]
+        symmetric_u_crimp: bool,
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            serialize_with = "serialize_opt_number"
+        )]
+        k_factor: Option<f64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        relief: Option<SheetMetalReliefSpec>,
+    },
 }
 
 const fn default_z_axis() -> [f64; 3] {
@@ -532,8 +1126,47 @@ const fn default_true() -> bool {
     true
 }
 
+const fn is_false(v: &bool) -> bool {
+    !*v
+}
+
 const fn default_one() -> f64 {
     1.0
+}
+
+fn serialize_mat4<S: serde::Serializer>(
+    matrix: &[[f64; 4]; 4],
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    check_finite_mat4(matrix).map_err(serde::ser::Error::custom)?;
+    matrix
+        .map(|row| row.map(wire::canonical_zero))
+        .serialize(serializer)
+}
+
+fn check_finite_mat4(matrix: &[[f64; 4]; 4]) -> Result<(), IrError> {
+    if matrix.iter().flatten().all(|value| value.is_finite()) {
+        Ok(())
+    } else {
+        Err(IrError::NonFiniteNumber)
+    }
+}
+
+fn spatial_error(node_id: &NodeId, field: &str, error: SpatialError) -> IrError {
+    match error {
+        SpatialError::NonFiniteNumber => IrError::NonFiniteNumber,
+        _ => IrError::InvalidFeatureSpec {
+            node_id: node_id.clone(),
+            message: format!("{field}: {error}"),
+        },
+    }
+}
+
+fn check_node_id(id: &NodeId, entity: &'static str) -> Result<(), IrError> {
+    if id.0.trim().is_empty() {
+        return Err(IrError::EmptyId { entity });
+    }
+    Ok(())
 }
 
 fn serialize_opt_vec3<S: serde::Serializer>(
@@ -542,6 +1175,16 @@ fn serialize_opt_vec3<S: serde::Serializer>(
 ) -> Result<S::Ok, S::Error> {
     match v {
         Some(arr) => wire::vec3(arr, serializer),
+        None => serializer.serialize_none(),
+    }
+}
+
+fn serialize_opt_number<S: serde::Serializer>(
+    v: &Option<f64>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    match v {
+        Some(n) => wire::number(n, serializer),
         None => serializer.serialize_none(),
     }
 }
@@ -572,6 +1215,56 @@ fn check_nonzero_dir(node_id: &NodeId, dir: &[f64; 3], field: &str) -> Result<()
     Ok(())
 }
 
+fn check_norm_dir(node_id: &NodeId, dir: &[f64; 3], field: &str) -> Result<(), IrError> {
+    check_finite_vec3(dir)?;
+    let norm = (dir[0] * dir[0] + dir[1] * dir[1] + dir[2] * dir[2]).sqrt();
+    if norm <= 1e-9 {
+        return Err(IrError::InvalidFeatureSpec {
+            node_id: node_id.clone(),
+            message: format!("vector `{field}` must have norm > 1e-9"),
+        });
+    }
+    Ok(())
+}
+
+fn validate_curve_ref_and_param(
+    node_id: &NodeId,
+    curve: &NodeId,
+    parameter: f64,
+    up_hint: &Option<[f64; 3]>,
+    context: &str,
+) -> Result<(), IrError> {
+    check_node_id(curve, "curve")?;
+    if !parameter.is_finite() {
+        return Err(IrError::NonFiniteNumber);
+    }
+    if !(0.0..=1.0).contains(&parameter) {
+        return Err(IrError::InvalidFeatureSpec {
+            node_id: node_id.clone(),
+            message: format!("{context} parameter must be in 0.0..=1.0"),
+        });
+    }
+    if let Some(up) = up_hint {
+        check_nonzero_dir(node_id, up, "up_hint")?;
+    }
+    Ok(())
+}
+
+fn check_k_factor(node_id: &NodeId, k_factor: Option<f64>) -> Result<(), IrError> {
+    if let Some(k) = k_factor {
+        if !k.is_finite() {
+            return Err(IrError::NonFiniteNumber);
+        }
+        if k <= 0.0 || k >= 1.0 {
+            return Err(IrError::InvalidFeatureSpec {
+                node_id: node_id.clone(),
+                message: "k_factor must be strictly between 0.0 and 1.0".to_owned(),
+            });
+        }
+    }
+    Ok(())
+}
+
 impl FeatureSpec {
     /// Return the corresponding legacy-compatible [`NodeKind`] for this feature.
     pub const fn node_kind(&self) -> NodeKind {
@@ -579,6 +1272,11 @@ impl FeatureSpec {
             Self::PrimitiveBox { .. } => NodeKind::PrimitiveBox,
             Self::PrimitiveCylinder { .. } => NodeKind::PrimitiveCylinder,
             Self::Sketch2D(_) => NodeKind::Sketch2D,
+            Self::DatumPoint { .. } => NodeKind::DatumPoint,
+            Self::DatumFrame { .. } => NodeKind::DatumFrame,
+            Self::DatumPlane { .. } => NodeKind::DatumPlane,
+            Self::Curve3D { .. } => NodeKind::Curve3D,
+            Self::Transform { .. } => NodeKind::Transform,
             Self::Extrude { .. } => NodeKind::Extrude,
             Self::Revolve { .. } => NodeKind::Revolve,
             Self::Sweep { .. } => NodeKind::Sweep,
@@ -603,6 +1301,9 @@ impl FeatureSpec {
             Self::MateConstraint { .. } => NodeKind::AssemblyMate,
             Self::TagTopology { .. } => NodeKind::TagFaces,
             Self::DesignAssertion { .. } => NodeKind::AssertGate,
+            Self::SheetMetalBaseFlange { .. } => NodeKind::SheetMetalBaseFlange,
+            Self::SheetMetalEdgeFlange { .. } => NodeKind::SheetMetalEdgeFlange,
+            Self::SheetMetalCurl { .. } => NodeKind::SheetMetalCurl,
         }
     }
 
@@ -610,11 +1311,28 @@ impl FeatureSpec {
     pub const fn output_type(&self) -> IrType {
         match self {
             Self::Sketch2D(_) => IrType::Sketch,
+            Self::DatumPoint { .. } => IrType::Point3,
+            Self::DatumFrame { .. } => IrType::Frame,
+            Self::DatumPlane { .. } => IrType::Plane,
+            Self::Curve3D { .. } => IrType::Curve3D,
             Self::Loft { as_surface: true, .. } => IrType::Surface,
             Self::ComponentInstance { .. } => IrType::Component,
             Self::MateConstraint { .. } => IrType::Assembly,
             Self::DesignAssertion { .. } => IrType::Bool,
             _ => IrType::Solid,
+        }
+    }
+
+    /// Return `true` when `output_type` is a valid runtime output for this feature.
+    ///
+    /// Pattern features inherit `Point3` or `Frame` when their upstream target is a
+    /// datum point/frame instead of a solid body.
+    pub fn accepts_output_type(&self, output_type: IrType) -> bool {
+        match self {
+            Self::LinearPattern { .. } | Self::PolarPattern { .. } => {
+                matches!(output_type, IrType::Solid | IrType::Point3 | IrType::Frame)
+            }
+            _ => self.output_type() == output_type,
         }
     }
 
@@ -639,8 +1357,20 @@ impl FeatureSpec {
             Self::Sketch2D(sketch) => {
                 params.extend(sketch.referenced_params());
             }
+            Self::DatumPlane { definition } => definition.collect_params(&mut params),
+            Self::Curve3D { definition, .. } => definition.collect_params(&mut params),
+            Self::Transform {
+                transform: TransformSpec::RotateAxis { angle, .. },
+                ..
+            } => {
+                angle.collect_param(&mut params);
+            }
             Self::Extrude { distance, .. } => distance.collect_param(&mut params),
             Self::Revolve { angle, .. } => angle.collect_param(&mut params),
+            Self::Sweep {
+                twist_angle: Some(tw),
+                ..
+            } => tw.collect_param(&mut params),
             Self::Hole {
                 diameter,
                 depth,
@@ -702,7 +1432,7 @@ impl FeatureSpec {
                 angle,
                 ..
             } => {
-                collect_plane_params(neutral_plane, &mut params);
+                params.extend(neutral_plane.referenced_param().cloned());
                 angle.collect_param(&mut params);
             }
             Self::LinearPattern {
@@ -734,7 +1464,7 @@ impl FeatureSpec {
                     a.collect_param(&mut params);
                 }
             }
-            Self::Mirror { plane, .. } => collect_plane_params(plane, &mut params),
+            Self::Mirror { plane, .. } => params.extend(plane.referenced_param().cloned()),
             Self::DirectFaceEdit {
                 edit: DirectFaceEditOp::Offset { distance },
                 ..
@@ -747,6 +1477,46 @@ impl FeatureSpec {
                 kind: DesignAssertionKind::MinWallThickness { min },
                 ..
             } => min.collect_param(&mut params),
+            Self::SheetMetalBaseFlange {
+                thickness,
+                default_bend_radius,
+                ..
+            } => {
+                thickness.collect_param(&mut params);
+                default_bend_radius.collect_param(&mut params);
+            }
+            Self::SheetMetalEdgeFlange {
+                angle,
+                flange_length,
+                inner_radius,
+                start_offset,
+                end_offset,
+                ..
+            } => {
+                angle.collect_param(&mut params);
+                flange_length.collect_param(&mut params);
+                if let Some(r) = inner_radius {
+                    r.collect_param(&mut params);
+                }
+                if let Some(s) = start_offset {
+                    s.collect_param(&mut params);
+                }
+                if let Some(e) = end_offset {
+                    e.collect_param(&mut params);
+                }
+            }
+            Self::SheetMetalCurl {
+                inner_radius,
+                sweep_angle,
+                lead_in,
+                ..
+            } => {
+                inner_radius.collect_param(&mut params);
+                sweep_angle.collect_param(&mut params);
+                if let Some(l) = lead_in {
+                    l.collect_param(&mut params);
+                }
+            }
             _ => {}
         }
         params
@@ -779,6 +1549,40 @@ impl FeatureSpec {
                 check_nonzero_dir(node_id, axis, "axis")?;
             }
             Self::Sketch2D(sketch) => sketch.validate(node_id)?,
+            Self::DatumPoint {
+                position_mm,
+                parent_frame,
+            } => {
+                check_finite_vec3(position_mm)?;
+                if let Some(parent) = parent_frame {
+                    check_node_id(parent, "parent_frame")?;
+                }
+            }
+            Self::DatumFrame {
+                definition,
+                parent_frame,
+            } => {
+                definition.validate(node_id)?;
+                if let Some(parent) = parent_frame {
+                    check_node_id(parent, "parent_frame")?;
+                }
+            }
+            Self::DatumPlane { definition } => definition.validate(node_id)?,
+            Self::Curve3D {
+                definition,
+                parent_frame,
+            } => {
+                definition.validate(node_id)?;
+                if let Some(parent) = parent_frame {
+                    check_node_id(parent, "parent_frame")?;
+                }
+            }
+            Self::Transform {
+                solid, transform, ..
+            } => {
+                check_node_id(solid, "solid")?;
+                transform.validate(node_id)?;
+            }
             Self::Extrude {
                 distance,
                 direction,
@@ -793,22 +1597,57 @@ impl FeatureSpec {
                 axis_origin_mm,
                 axis_direction,
                 angle,
+                axis_frame,
+                axis_point,
                 ..
             } => {
                 check_finite_vec3(axis_origin_mm)?;
                 check_nonzero_dir(node_id, axis_direction, "axis_direction")?;
                 angle.validate_expected(node_id, IrType::Angle, "angle")?;
+                if let Some(frame) = axis_frame {
+                    check_node_id(frame, "axis_frame")?;
+                }
+                if let Some(point) = axis_point {
+                    check_node_id(point, "axis_point")?;
+                }
             }
-            Self::Sweep { path, .. } => {
-                if let SweepPathSpec::Polyline { points_mm } = path {
-                    if points_mm.len() < 2 {
+            Self::Sweep {
+                path,
+                twist_angle,
+                end_scale,
+                ..
+            } => {
+                match path {
+                    SweepPathSpec::Sketch { node_id: sketch_id } => {
+                        check_node_id(sketch_id, "sketch")?;
+                    }
+                    SweepPathSpec::Curve3D { node_id: curve_id } => {
+                        check_node_id(curve_id, "curve")?;
+                    }
+                    SweepPathSpec::Polyline { points_mm } => {
+                        if points_mm.len() < 2 {
+                            return Err(IrError::InvalidFeatureSpec {
+                                node_id: node_id.clone(),
+                                message: "sweep polyline path requires at least 2 points".to_owned(),
+                            });
+                        }
+                        for pt in points_mm {
+                            check_finite_vec3(pt)?;
+                        }
+                    }
+                }
+                if let Some(tw) = twist_angle {
+                    tw.validate_expected(node_id, IrType::Angle, "twist_angle")?;
+                }
+                if let Some(scale) = end_scale {
+                    if !scale.is_finite() {
+                        return Err(IrError::NonFiniteNumber);
+                    }
+                    if *scale <= 0.0 {
                         return Err(IrError::InvalidFeatureSpec {
                             node_id: node_id.clone(),
-                            message: "sweep polyline path requires at least 2 points".to_owned(),
+                            message: "sweep end_scale must be positive".to_owned(),
                         });
-                    }
-                    for pt in points_mm {
-                        check_finite_vec3(pt)?;
                     }
                 }
             }
@@ -898,8 +1737,10 @@ impl FeatureSpec {
             Self::Draft {
                 pull_direction,
                 angle,
+                neutral_plane,
                 ..
             } => {
+                neutral_plane.validate_frame_ref(node_id)?;
                 check_nonzero_dir(node_id, pull_direction, "pull_direction")?;
                 angle.validate_expected(node_id, IrType::Angle, "angle")?;
             }
@@ -907,6 +1748,7 @@ impl FeatureSpec {
                 direction,
                 spacing,
                 second_direction,
+                frame,
                 ..
             } => {
                 check_nonzero_dir(node_id, direction, "direction")?;
@@ -917,6 +1759,9 @@ impl FeatureSpec {
                         .spacing
                         .validate_expected(node_id, IrType::Length, "second_direction.spacing")?;
                 }
+                if let Some(f) = frame {
+                    check_node_id(f, "frame")?;
+                }
             }
             Self::PolarPattern {
                 axis_origin_mm,
@@ -924,6 +1769,8 @@ impl FeatureSpec {
                 total_angle,
                 radius,
                 start_angle,
+                frame,
+                axis_point,
                 ..
             } => {
                 check_finite_vec3(axis_origin_mm)?;
@@ -935,8 +1782,14 @@ impl FeatureSpec {
                 if let Some(a) = start_angle {
                     a.validate_expected(node_id, IrType::Angle, "start_angle")?;
                 }
+                if let Some(f) = frame {
+                    check_node_id(f, "frame")?;
+                }
+                if let Some(p) = axis_point {
+                    check_node_id(p, "axis_point")?;
+                }
             }
-            Self::Mirror { .. } => {}
+            Self::Mirror { plane, .. } => plane.validate_frame_ref(node_id)?,
             Self::Boolean { tools, .. } => {
                 if tools.is_empty() {
                     return Err(IrError::InvalidFeatureSpec {
@@ -1044,6 +1897,136 @@ impl FeatureSpec {
                     | DesignAssertionKind::Custom { .. } => {}
                 }
             }
+            Self::SheetMetalBaseFlange {
+                thickness,
+                default_bend_radius,
+                k_factor,
+                relief,
+                ..
+            } => {
+                thickness.validate_expected(node_id, IrType::Length, "thickness")?;
+                default_bend_radius.validate_expected(
+                    node_id,
+                    IrType::Length,
+                    "default_bend_radius",
+                )?;
+                check_k_factor(node_id, *k_factor)?;
+                relief.validate(node_id)?;
+            }
+            Self::SheetMetalEdgeFlange {
+                edge_ref,
+                bend_line_start_mm,
+                bend_line_end_mm,
+                sheet_normal,
+                outward_dir,
+                angle,
+                flange_length,
+                inner_radius,
+                k_factor,
+                start_offset,
+                end_offset,
+                relief,
+                holes,
+                profile_2d,
+                ..
+            } => {
+                if let Some(edge) = edge_ref
+                    && edge.trim().is_empty()
+                {
+                    return Err(IrError::InvalidFeatureSpec {
+                        node_id: node_id.clone(),
+                        message: "sheet_metal_edge_flange edge_ref cannot be empty".to_owned(),
+                    });
+                }
+                check_finite_vec3(bend_line_start_mm)?;
+                check_finite_vec3(bend_line_end_mm)?;
+                check_norm_dir(
+                    node_id,
+                    &[
+                        bend_line_end_mm[0] - bend_line_start_mm[0],
+                        bend_line_end_mm[1] - bend_line_start_mm[1],
+                        bend_line_end_mm[2] - bend_line_start_mm[2],
+                    ],
+                    "bend_line",
+                )?;
+                check_norm_dir(node_id, sheet_normal, "sheet_normal")?;
+                check_norm_dir(node_id, outward_dir, "outward_dir")?;
+                angle.validate_expected(node_id, IrType::Angle, "angle")?;
+                flange_length.validate_expected(node_id, IrType::Length, "flange_length")?;
+                if let Some(r) = inner_radius {
+                    r.validate_expected(node_id, IrType::Length, "inner_radius")?;
+                }
+                check_k_factor(node_id, *k_factor)?;
+                if let Some(s) = start_offset {
+                    s.validate_expected(node_id, IrType::Length, "start_offset")?;
+                }
+                if let Some(e) = end_offset {
+                    e.validate_expected(node_id, IrType::Length, "end_offset")?;
+                }
+                if let Some(r) = relief {
+                    r.validate(node_id)?;
+                }
+                for (index, hole) in holes.iter().enumerate() {
+                    hole.validate(node_id, index)?;
+                }
+                if let Some(pts) = profile_2d {
+                    if pts.len() < 3 {
+                        return Err(IrError::InvalidFeatureSpec {
+                            node_id: node_id.clone(),
+                            message: "sheet_metal_edge_flange profile_2d requires at least 3 vertices".to_owned(),
+                        });
+                    }
+                    for p in pts {
+                        if !p[0].is_finite() || !p[1].is_finite() {
+                            return Err(IrError::NonFiniteNumber);
+                        }
+                        if p[1] < -1e-6 {
+                            return Err(IrError::InvalidFeatureSpec {
+                                node_id: node_id.clone(),
+                                message: format!(
+                                    "sheet_metal_edge_flange profile_2d v coordinate ({:.3}) must be >= 0",
+                                    p[1]
+                                ),
+                            });
+                        }
+                    }
+                }
+            }
+            Self::SheetMetalCurl {
+                edge_start_mm,
+                edge_end_mm,
+                sheet_normal,
+                outward_dir,
+                inner_radius,
+                sweep_angle,
+                lead_in,
+                k_factor,
+                relief,
+                ..
+            } => {
+                check_finite_vec3(edge_start_mm)?;
+                check_finite_vec3(edge_end_mm)?;
+                check_norm_dir(
+                    node_id,
+                    &[
+                        edge_end_mm[0] - edge_start_mm[0],
+                        edge_end_mm[1] - edge_start_mm[1],
+                        edge_end_mm[2] - edge_start_mm[2],
+                    ],
+                    "edge",
+                )?;
+                check_norm_dir(node_id, sheet_normal, "sheet_normal")?;
+                check_norm_dir(node_id, outward_dir, "outward_dir")?;
+                inner_radius.validate_expected(node_id, IrType::Length, "inner_radius")?;
+                sweep_angle.validate_expected(node_id, IrType::Angle, "sweep_angle")?;
+                if let Some(l) = lead_in {
+                    l.validate_expected(node_id, IrType::Length, "lead_in")?;
+                }
+                check_k_factor(node_id, *k_factor)?;
+                if let Some(r) = relief {
+                    r.validate(node_id)?;
+                }
+            }
         }
         Ok(())
     }
@@ -1072,7 +2055,82 @@ impl FeatureSpec {
                 inputs.insert("origin".to_owned(), IrValue::Vec3(*origin_mm));
                 inputs.insert("axis".to_owned(), IrValue::Vec3(*axis));
             }
+            Self::DatumPoint { parent_frame, .. } => {
+                if let Some(parent) = parent_frame {
+                    inputs.insert("parent_frame".to_owned(), node_ref(parent));
+                }
+            }
+            Self::DatumFrame {
+                definition,
+                parent_frame,
+            } => {
+                if let Some(parent) = parent_frame {
+                    inputs.insert("parent_frame".to_owned(), node_ref(parent));
+                }
+                match definition {
+                    DatumFrameDef::ThreePointRefs {
+                        origin,
+                        x_point,
+                        xy_point,
+                    } => insert_point_refs(inputs, [origin, x_point, xy_point]),
+                    DatumFrameDef::OnCurve { curve, .. } => {
+                        inputs.insert("curve".to_owned(), node_ref(curve));
+                    }
+                    _ => {}
+                }
+            }
+            Self::DatumPlane { definition } => match definition {
+                DatumPlaneDef::FromFrame { frame, .. } => {
+                    inputs.insert("frame".to_owned(), node_ref(frame));
+                }
+                DatumPlaneDef::OffsetDatum { .. } => {}
+                DatumPlaneDef::ThroughThreePoints {
+                    origin,
+                    x_point,
+                    xy_point,
+                } => insert_point_refs(inputs, [origin, x_point, xy_point]),
+                DatumPlaneDef::NormalToCurve { curve, .. } => {
+                    inputs.insert("curve".to_owned(), node_ref(curve));
+                }
+            },
+            Self::Curve3D {
+                definition,
+                parent_frame,
+            } => {
+                if let Some(parent) = parent_frame {
+                    inputs.insert("parent_frame".to_owned(), node_ref(parent));
+                }
+                match definition {
+                    Curve3DDef::SplineInterpolate { points, .. }
+                    | Curve3DDef::Polyline { points, .. } => {
+                        insert_point_refs(inputs, points.iter());
+                    }
+                    Curve3DDef::Helix { radius, pitch, .. } => {
+                        insert_dim(inputs, "radius", radius);
+                        insert_dim(inputs, "pitch", pitch);
+                    }
+                }
+            }
+            Self::Transform {
+                solid, transform, ..
+            } => {
+                inputs.insert("solid".to_owned(), node_ref(solid));
+                match transform {
+                    TransformSpec::FrameToFrame {
+                        from_frame,
+                        to_frame,
+                    } => {
+                        if let Some(frame) = from_frame {
+                            inputs.insert("from_frame".to_owned(), node_ref(frame));
+                        }
+                        inputs.insert("to_frame".to_owned(), node_ref(to_frame));
+                    }
+                    TransformSpec::RotateAxis { angle, .. } => insert_dim(inputs, "angle", angle),
+                    _ => {}
+                }
+            }
             Self::Sketch2D(sketch) => {
+                insert_plane_frame(inputs, &sketch.plane);
                 let blobs: Vec<IrValue> = sketch
                     .referenced_blobs()
                     .into_iter()
@@ -1104,6 +2162,8 @@ impl FeatureSpec {
                 axis_direction,
                 angle,
                 target,
+                axis_frame,
+                axis_point,
                 ..
             } => {
                 inputs.insert("sketch".to_owned(), node_ref(sketch));
@@ -1113,11 +2173,22 @@ impl FeatureSpec {
                 if let Some(t) = target {
                     inputs.insert("target".to_owned(), node_ref(t));
                 }
+                if let Some(f) = axis_frame {
+                    inputs.insert("axis_frame".to_owned(), node_ref(f));
+                }
+                if let Some(p) = axis_point {
+                    inputs.insert("axis_point".to_owned(), node_ref(p));
+                }
             }
-            Self::Sweep { profile, path, .. } => {
+            Self::Sweep {
+                profile,
+                path,
+                twist_angle,
+                ..
+            } => {
                 inputs.insert("profile".to_owned(), node_ref(profile));
                 match path {
-                    SweepPathSpec::Sketch { node_id } => {
+                    SweepPathSpec::Sketch { node_id } | SweepPathSpec::Curve3D { node_id } => {
                         inputs.insert("path".to_owned(), node_ref(node_id));
                     }
                     SweepPathSpec::Polyline { points_mm } => {
@@ -1126,6 +2197,9 @@ impl FeatureSpec {
                             IrValue::List(points_mm.iter().copied().map(IrValue::Vec3).collect()),
                         );
                     }
+                }
+                if let Some(tw) = twist_angle {
+                    insert_dim(inputs, "twist_angle", tw);
                 }
             }
             Self::Loft {
@@ -1250,9 +2324,10 @@ impl FeatureSpec {
                 faces,
                 pull_direction,
                 angle,
-                ..
+                neutral_plane,
             } => {
                 inputs.insert("solid".to_owned(), node_ref(solid));
+                insert_plane_frame(inputs, neutral_plane);
                 inputs.insert(
                     "faces".to_owned(),
                     IrValue::List(faces.iter().cloned().map(IrValue::TopoRefExpr).collect()),
@@ -1266,6 +2341,7 @@ impl FeatureSpec {
                 count,
                 spacing,
                 second_direction,
+                frame,
             } => {
                 inputs.insert("solid".to_owned(), node_ref(solid));
                 inputs.insert("direction".to_owned(), IrValue::Vec3(*direction));
@@ -1276,6 +2352,9 @@ impl FeatureSpec {
                     insert_int(inputs, "second_count", &axis2.count);
                     insert_dim(inputs, "second_spacing", &axis2.spacing);
                 }
+                if let Some(f) = frame {
+                    inputs.insert("frame".to_owned(), node_ref(f));
+                }
             }
             Self::PolarPattern {
                 solid,
@@ -1285,6 +2364,8 @@ impl FeatureSpec {
                 total_angle,
                 radius,
                 start_angle,
+                frame,
+                axis_point,
             } => {
                 inputs.insert("solid".to_owned(), node_ref(solid));
                 inputs.insert("axis_origin".to_owned(), IrValue::Vec3(*axis_origin_mm));
@@ -1297,9 +2378,16 @@ impl FeatureSpec {
                 if let Some(a) = start_angle {
                     insert_dim(inputs, "start_angle", a);
                 }
+                if let Some(f) = frame {
+                    inputs.insert("frame".to_owned(), node_ref(f));
+                }
+                if let Some(p) = axis_point {
+                    inputs.insert("axis_point".to_owned(), node_ref(p));
+                }
             }
-            Self::Mirror { solid, .. } => {
+            Self::Mirror { solid, plane, .. } => {
                 inputs.insert("solid".to_owned(), node_ref(solid));
+                insert_plane_frame(inputs, plane);
             }
             Self::Boolean { target, tools, .. } => {
                 inputs.insert("target".to_owned(), node_ref(target));
@@ -1363,6 +2451,75 @@ impl FeatureSpec {
                     _ => {}
                 }
             }
+            Self::SheetMetalBaseFlange {
+                sketch,
+                thickness,
+                default_bend_radius,
+                ..
+            } => {
+                inputs.insert("sketch".to_owned(), node_ref(sketch));
+                insert_dim(inputs, "thickness", thickness);
+                insert_dim(inputs, "default_bend_radius", default_bend_radius);
+            }
+            Self::SheetMetalEdgeFlange {
+                solid,
+                edge_ref,
+                bend_line_start_mm,
+                bend_line_end_mm,
+                sheet_normal,
+                outward_dir,
+                angle,
+                flange_length,
+                inner_radius,
+                start_offset,
+                end_offset,
+                ..
+            } => {
+                inputs.insert("solid".to_owned(), node_ref(solid));
+                if let Some(edge) = edge_ref {
+                    inputs.insert("edge_ref".to_owned(), IrValue::TopoRefExpr(edge.clone()));
+                }
+                inputs.insert(
+                    "bend_line_start".to_owned(),
+                    IrValue::Vec3(*bend_line_start_mm),
+                );
+                inputs.insert("bend_line_end".to_owned(), IrValue::Vec3(*bend_line_end_mm));
+                inputs.insert("sheet_normal".to_owned(), IrValue::Vec3(*sheet_normal));
+                inputs.insert("outward_dir".to_owned(), IrValue::Vec3(*outward_dir));
+                insert_dim(inputs, "angle", angle);
+                insert_dim(inputs, "flange_length", flange_length);
+                if let Some(r) = inner_radius {
+                    insert_dim(inputs, "inner_radius", r);
+                }
+                if let Some(s) = start_offset {
+                    insert_dim(inputs, "start_offset", s);
+                }
+                if let Some(e) = end_offset {
+                    insert_dim(inputs, "end_offset", e);
+                }
+            }
+            Self::SheetMetalCurl {
+                solid,
+                edge_start_mm,
+                edge_end_mm,
+                sheet_normal,
+                outward_dir,
+                inner_radius,
+                sweep_angle,
+                lead_in,
+                ..
+            } => {
+                inputs.insert("solid".to_owned(), node_ref(solid));
+                inputs.insert("edge_start".to_owned(), IrValue::Vec3(*edge_start_mm));
+                inputs.insert("edge_end".to_owned(), IrValue::Vec3(*edge_end_mm));
+                inputs.insert("sheet_normal".to_owned(), IrValue::Vec3(*sheet_normal));
+                inputs.insert("outward_dir".to_owned(), IrValue::Vec3(*outward_dir));
+                insert_dim(inputs, "inner_radius", inner_radius);
+                insert_dim(inputs, "sweep_angle", sweep_angle);
+                if let Some(l) = lead_in {
+                    insert_dim(inputs, "lead_in", l);
+                }
+            }
         }
     }
 }
@@ -1379,19 +2536,29 @@ fn insert_int(inputs: &mut BTreeMap<String, IrValue>, key: &str, count: &IntInpu
     }
 }
 
-fn collect_plane_params(plane: &SketchPlaneSpec, out: &mut BTreeSet<ParamId>) {
+fn insert_plane_frame(inputs: &mut BTreeMap<String, IrValue>, plane: &SketchPlaneSpec) {
     match plane {
-        SketchPlaneSpec::Datum {
-            offset: Some(dim), ..
+        SketchPlaneSpec::FrameRef { frame, .. } => {
+            inputs.insert("plane_frame".to_owned(), node_ref(frame));
         }
-        | SketchPlaneSpec::FaceRef {
-            offset: Some(dim), ..
-        } => {
-            if let Some(id) = dim.referenced_param() {
-                out.insert(id.clone());
-            }
+        SketchPlaneSpec::PlaneRef { plane, .. } => {
+            inputs.insert("plane_ref".to_owned(), node_ref(plane));
         }
         _ => {}
+    }
+}
+
+fn insert_point_refs<'a>(
+    inputs: &mut BTreeMap<String, IrValue>,
+    points: impl IntoIterator<Item = &'a Point3Input>,
+) {
+    let refs: Vec<IrValue> = points
+        .into_iter()
+        .filter_map(Point3Input::referenced_node)
+        .map(node_ref)
+        .collect();
+    if !refs.is_empty() {
+        inputs.insert("points".to_owned(), IrValue::List(refs));
     }
 }
 
@@ -1453,11 +2620,11 @@ impl IrNode {
                     ),
                 });
             }
-            if spec.output_type() != self.output_type {
+            if !spec.accepts_output_type(self.output_type) {
                 return Err(IrError::InvalidFeatureSpec {
                     node_id: self.id.clone(),
                     message: format!(
-                        "node output_type {:?} does not match feature_spec output_type {:?}",
+                        "node output_type {:?} is incompatible with feature_spec output_type {:?}",
                         self.output_type,
                         spec.output_type()
                     ),
@@ -1500,6 +2667,8 @@ fn decode_legacy_ports(node: &IrNode) -> Result<FeatureSpec, IrError> {
             angle: required_dim(node, &["angle"])?,
             operation: FeatureBodyOp::NewBody,
             target: optional_node_ref(node, &["target", "solid", "base"]),
+            axis_frame: optional_node_ref(node, &["axis_frame"]),
+            axis_point: optional_node_ref(node, &["axis_point"]),
         },
         NodeKind::Fillet => FeatureSpec::Fillet {
             solid: required_node_ref(node, &["solid", "base", "target", "body"])?,
@@ -1537,6 +2706,7 @@ fn decode_legacy_ports(node: &IrNode) -> Result<FeatureSpec, IrError> {
             count: required_int(node, &["count"])?,
             spacing: required_dim(node, &["spacing", "step"])?,
             second_direction: None,
+            frame: optional_node_ref(node, &["frame"]),
         },
         NodeKind::PatternPolar => FeatureSpec::PolarPattern {
             solid: required_node_ref(node, &["solid", "base", "target", "body"])?,
@@ -1546,6 +2716,8 @@ fn decode_legacy_ports(node: &IrNode) -> Result<FeatureSpec, IrError> {
             total_angle: required_dim(node, &["angle"])?,
             radius: optional_dim(node, &["radius"]),
             start_angle: optional_dim(node, &["start_angle"]),
+            frame: optional_node_ref(node, &["frame"]),
+            axis_point: optional_node_ref(node, &["axis_point"]),
         },
         NodeKind::BooleanUnion | NodeKind::BooleanSubtract | NodeKind::BooleanIntersect => {
             let op = match node.kind {
@@ -1585,6 +2757,8 @@ fn decode_legacy_ports(node: &IrNode) -> Result<FeatureSpec, IrError> {
                 translation_mm: optional_vec3(node, "translation")?.unwrap_or([0.0, 0.0, 0.0]),
                 rotation_deg: optional_vec3(node, "rotation")?.unwrap_or([0.0, 0.0, 0.0]),
                 grounded: optional_bool(node, "grounded").unwrap_or(false),
+                placeholder_envelope: optional_bool(node, "placeholder_envelope").unwrap_or(false),
+                placeholder_note: None,
             }
         }
         NodeKind::TagFaces => FeatureSpec::TagTopology {

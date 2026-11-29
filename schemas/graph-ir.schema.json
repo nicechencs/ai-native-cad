@@ -20,12 +20,23 @@
     "nonempty_string": { "type": "string", "pattern": "\\S" },
     "node_id": { "$ref": "#/$defs/nonempty_string" },
     "external_ref_id": { "$ref": "#/$defs/nonempty_string" },
+    "length_unit": {
+      "type": "string",
+      "enum": [
+        "mm",
+        "m",
+        "in",
+        "um",
+        "cm",
+        "ft"
+      ]
+    },
     "unit_system": {
       "type": "object",
       "additionalProperties": false,
       "required": ["length", "angle", "force", "pressure", "mass"],
       "properties": {
-        "length": { "enum": ["mm", "m", "in", "um", "cm"] },
+        "length": { "$ref": "#/$defs/length_unit" },
         "angle": { "enum": ["deg", "rad"] },
         "force": { "enum": ["N", "kN"] },
         "pressure": { "enum": ["MPa", "Pa"] },
@@ -40,7 +51,7 @@
           "properties": {
             "dimension": { "const": "length" },
             "value": { "type": "number" },
-            "unit": { "enum": ["mm", "m", "in", "um", "cm"] }
+            "unit": { "$ref": "#/$defs/length_unit" }
           }
         },
         {
@@ -92,9 +103,34 @@
     "ir_type": {
       "type": "string",
       "enum": [
-        "scalar", "int", "bool", "string", "length", "angle", "force", "pressure", "mass", "density",
-        "vec2_length", "vec3_length", "vec3_dir", "solid", "surface", "subd", "scalar_field", "vector_field",
-        "sketch", "assembly", "component", "topo_ref", "blob_ref", "external_ref"
+        "scalar",
+        "int",
+        "bool",
+        "string",
+        "length",
+        "angle",
+        "force",
+        "pressure",
+        "mass",
+        "density",
+        "vec2_length",
+        "vec3_length",
+        "vec3_dir",
+        "solid",
+        "surface",
+        "subd",
+        "scalar_field",
+        "vector_field",
+        "sketch",
+        "assembly",
+        "component",
+        "topo_ref",
+        "blob_ref",
+        "external_ref",
+        "point3",
+        "frame",
+        "plane",
+        "curve_3d"
       ]
     },
     "vec3": {
@@ -189,7 +225,49 @@
     "unit_node_kind": {
       "type": "object", "additionalProperties": false, "required": ["kind"],
       "properties": { "kind": { "enum": [
-        "sketch_2d", "primitive_box", "primitive_cylinder", "extrude", "revolve", "sweep", "loft_guided", "shell", "fillet", "chamfer", "draft", "mirror", "pattern_linear", "pattern_polar", "boolean_union", "boolean_subtract", "boolean_intersect", "hole", "direct_face_edit", "surface_boundary", "surface_trim", "surface_knit_to_solid", "subd_from_blob", "subd_to_nurbs", "field_sdf", "field_ramp", "field_from_fea_blob", "implicit_smooth_blend", "implicit_lattice_infill", "std_lib_call", "import_asset", "assembly_component", "assembly_mate", "tag_faces", "assert_gate"
+        "sketch_2d",
+        "datum_point",
+        "datum_frame",
+        "datum_plane",
+        "curve_3d",
+        "transform",
+        "primitive_box",
+        "primitive_cylinder",
+        "extrude",
+        "revolve",
+        "sweep",
+        "loft_guided",
+        "shell",
+        "fillet",
+        "chamfer",
+        "draft",
+        "mirror",
+        "pattern_linear",
+        "pattern_polar",
+        "boolean_union",
+        "boolean_subtract",
+        "boolean_intersect",
+        "hole",
+        "sheet_metal_base_flange",
+        "sheet_metal_edge_flange",
+        "sheet_metal_curl",
+        "direct_face_edit",
+        "surface_boundary",
+        "surface_trim",
+        "surface_knit_to_solid",
+        "subd_from_blob",
+        "subd_to_nurbs",
+        "field_sdf",
+        "field_ramp",
+        "field_from_fea_blob",
+        "implicit_smooth_blend",
+        "implicit_lattice_infill",
+        "std_lib_call",
+        "import_asset",
+        "assembly_component",
+        "assembly_mate",
+        "tag_faces",
+        "assert_gate"
       ] } }
     },
     "node_state": {

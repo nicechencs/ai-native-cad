@@ -1,0 +1,24 @@
+[package]
+name = "cad-telemetry"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Privacy-gated CAD telemetry: run modes, session rollup, bounded spool, circuit breaker, OTLP/HTTP JSON, and decoupled diagnostic/usage exporters"
+
+[features]
+default = ["telemetry"]
+telemetry = ["dep:reqwest", "dep:rustls", "dep:tokio", "dep:url"]
+
+[dependencies]
+cad-observe.workspace = true # Layer 0 only; NEVER enable "sink" here
+getrandom = "0.4"
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+zip = { version = "4.6", default-features = false, features = ["deflate-flate2-zlib-rs"] }
+
+reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "json"], optional = true }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"], optional = true }
+tokio = { version = "1", default-features = false, features = ["rt", "time"], optional = true }
+url = { version = "2.5", optional = true }

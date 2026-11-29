@@ -23,6 +23,10 @@ pub(crate) fn type_name(ty: IrType) -> &'static str {
         IrType::Vec2Length => "Vec2Length",
         IrType::Vec3Length => "Vec3Length",
         IrType::Vec3Dir => "Vec3Dir",
+        IrType::Point3 => "Point3",
+        IrType::Frame => "Frame",
+        IrType::Plane => "Plane",
+        IrType::Curve3D => "Curve3D",
         IrType::Solid => "Solid",
         IrType::Surface => "Surface",
         IrType::SubD => "SubD",
@@ -52,6 +56,10 @@ pub(crate) fn type_from_name(name: &str) -> Option<IrType> {
         "Vec2Length" => IrType::Vec2Length,
         "Vec3Length" => IrType::Vec3Length,
         "Vec3Dir" => IrType::Vec3Dir,
+        "Point3" => IrType::Point3,
+        "Frame" => IrType::Frame,
+        "Plane" => IrType::Plane,
+        "Curve3D" => IrType::Curve3D,
         "Solid" => IrType::Solid,
         "Surface" => IrType::Surface,
         "SubD" => IrType::SubD,
@@ -72,6 +80,11 @@ pub(crate) fn operator_name(kind: &NodeKind) -> &'static str {
     match kind {
         NodeKind::ParameterRef { .. } => "parameter_ref",
         NodeKind::Sketch2D => "sketch_2d",
+        NodeKind::DatumPoint => "datum_point",
+        NodeKind::DatumFrame => "datum_frame",
+        NodeKind::DatumPlane => "datum_plane",
+        NodeKind::Curve3D => "curve_3d",
+        NodeKind::Transform => "transform",
         NodeKind::PrimitiveBox => "box",
         NodeKind::PrimitiveCylinder => "cylinder",
         NodeKind::Extrude => "extrude",
@@ -89,6 +102,9 @@ pub(crate) fn operator_name(kind: &NodeKind) -> &'static str {
         NodeKind::BooleanSubtract => "boolean_subtract",
         NodeKind::BooleanIntersect => "boolean_intersect",
         NodeKind::Hole => "hole",
+        NodeKind::SheetMetalBaseFlange => "sheet_metal_base_flange",
+        NodeKind::SheetMetalEdgeFlange => "sheet_metal_edge_flange",
+        NodeKind::SheetMetalCurl => "sheet_metal_curl",
         NodeKind::DirectFaceEdit => "direct_face_edit",
         NodeKind::SurfaceBoundary => "surface_boundary",
         NodeKind::SurfaceTrim => "surface_trim",
@@ -126,6 +142,11 @@ pub(crate) fn decode_operator(name: &str) -> Option<DecodedOp> {
     Some(match name {
         "parameter_ref" => ParameterRef,
         "sketch_2d" => Fixed(NodeKind::Sketch2D),
+        "datum_point" => Fixed(NodeKind::DatumPoint),
+        "datum_frame" => Fixed(NodeKind::DatumFrame),
+        "datum_plane" => Fixed(NodeKind::DatumPlane),
+        "curve_3d" => Fixed(NodeKind::Curve3D),
+        "transform" => Fixed(NodeKind::Transform),
         "box" => Fixed(NodeKind::PrimitiveBox),
         "cylinder" => Fixed(NodeKind::PrimitiveCylinder),
         "extrude" => Fixed(NodeKind::Extrude),
@@ -143,6 +164,9 @@ pub(crate) fn decode_operator(name: &str) -> Option<DecodedOp> {
         "boolean_subtract" => Fixed(NodeKind::BooleanSubtract),
         "boolean_intersect" => Fixed(NodeKind::BooleanIntersect),
         "hole" => Fixed(NodeKind::Hole),
+        "sheet_metal_base_flange" => Fixed(NodeKind::SheetMetalBaseFlange),
+        "sheet_metal_edge_flange" => Fixed(NodeKind::SheetMetalEdgeFlange),
+        "sheet_metal_curl" => Fixed(NodeKind::SheetMetalCurl),
         "direct_face_edit" => Fixed(NodeKind::DirectFaceEdit),
         "surface_boundary" => Fixed(NodeKind::SurfaceBoundary),
         "surface_trim" => Fixed(NodeKind::SurfaceTrim),
@@ -286,9 +310,6 @@ pub(crate) enum SuffixParse {
 
 pub(crate) fn quantity_from_suffix(value: f64, suffix: &str) -> SuffixParse {
     let built = match suffix {
-        "mm" | "m" | "in" | "um" | "cm" => {
-            Quantity::length(value, length_unit_from_name(suffix).expect("length suffix"))
-        }
         "deg" | "rad" => {
             Quantity::angle(value, angle_unit_from_name(suffix).expect("angle suffix"))
         }
@@ -299,7 +320,10 @@ pub(crate) fn quantity_from_suffix(value: f64, suffix: &str) -> SuffixParse {
         ),
         "g" | "kg" => Quantity::mass(value, mass_unit_from_name(suffix).expect("mass suffix")),
         "kg_m3" => Quantity::density(value),
-        _ => return SuffixParse::Unknown,
+        _ => match length_unit_from_name(suffix) {
+            Some(unit) => Quantity::length(value, unit),
+            None => return SuffixParse::Unknown,
+        },
     };
     match built {
         Ok(quantity) => SuffixParse::Quantity(quantity),

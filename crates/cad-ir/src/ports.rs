@@ -16,11 +16,11 @@ pub(crate) fn required_inputs(kind: &NodeKind) -> &'static [&'static [&'static s
     use NodeKind::*;
 
     match kind {
-        Extrude | Revolve => &[&["profile", "sketch"]],
+        Extrude | Revolve | SheetMetalBaseFlange => &[&["profile", "sketch"]],
         Sweep => &[&["profile", "sketch"], &["path"]],
         SubDFromBlob | FieldFromFeaBlob => &[&["blob"]],
         SubDToNurbs => &[&["subd"]],
-        FieldSdf => &[SOLID_INPUT],
+        FieldSdf | SheetMetalEdgeFlange | SheetMetalCurl | Transform => &[SOLID_INPUT],
         ImplicitLatticeInfill => &[SOLID_INPUT, &["field", "lattice"]],
         _ => &[],
     }
@@ -36,6 +36,10 @@ pub(crate) fn output_types(kind: &NodeKind) -> Option<&'static [IrType]> {
             return None;
         }
         NodeKind::Sketch2D => &[Sketch],
+        NodeKind::DatumPoint => &[Point3],
+        NodeKind::DatumFrame => &[Frame],
+        NodeKind::DatumPlane => &[Plane],
+        NodeKind::Curve3D => &[Curve3D],
         NodeKind::LoftGuided | NodeKind::SubDToNurbs => &[Surface, Solid],
         NodeKind::SurfaceBoundary | NodeKind::SurfaceTrim => &[Surface],
         NodeKind::SubDFromBlob => &[SubD],
@@ -46,6 +50,7 @@ pub(crate) fn output_types(kind: &NodeKind) -> Option<&'static [IrType]> {
         NodeKind::AssertGate => &[Bool],
         NodeKind::TagFaces => &[Solid, Surface],
         NodeKind::ImplicitSmoothBlend => &[Solid, ScalarField],
+        NodeKind::PatternLinear | NodeKind::PatternPolar => &[Solid, Point3, Frame],
         NodeKind::PrimitiveBox
         | NodeKind::PrimitiveCylinder
         | NodeKind::Extrude
@@ -56,12 +61,14 @@ pub(crate) fn output_types(kind: &NodeKind) -> Option<&'static [IrType]> {
         | NodeKind::Chamfer
         | NodeKind::Draft
         | NodeKind::Mirror
-        | NodeKind::PatternLinear
-        | NodeKind::PatternPolar
+        | NodeKind::Transform
         | NodeKind::BooleanUnion
         | NodeKind::BooleanSubtract
         | NodeKind::BooleanIntersect
         | NodeKind::Hole
+        | NodeKind::SheetMetalBaseFlange
+        | NodeKind::SheetMetalEdgeFlange
+        | NodeKind::SheetMetalCurl
         | NodeKind::DirectFaceEdit
         | NodeKind::SurfaceKnitToSolid
         | NodeKind::ImplicitLatticeInfill => &[Solid],
@@ -88,33 +95,54 @@ pub(crate) fn input_type(kind: &NodeKind, port: &str) -> Option<InputType> {
         | (AssertGate, "min_wall_thickness" | "min_clearance")
         | (FieldTpms { .. }, "cell_size" | "period")
         | (ImplicitSmoothBlend, "radius")
-        | (ImplicitLatticeInfill, "wall_thickness") => Value(&[Length]),
-        (Revolve | Draft | PatternPolar | Chamfer | AssemblyMate, "angle")
+        | (ImplicitLatticeInfill, "wall_thickness")
+        | (SheetMetalBaseFlange, "thickness" | "default_bend_radius")
+        | (
+            SheetMetalEdgeFlange,
+            "flange_length" | "inner_radius" | "start_offset" | "end_offset"
+        )
+        | (SheetMetalCurl, "inner_radius" | "lead_in")
+        | (NodeKind::Curve3D, "radius" | "pitch") => Value(&[Length]),
+        (
+            Revolve | Draft | PatternPolar | Chamfer | AssemblyMate | SheetMetalEdgeFlange
+            | Transform,
+            "angle",
+        )
+        | (SheetMetalCurl, "sweep_angle")
+        | (Sweep, "twist_angle")
         | (PatternPolar, "start_angle")
         | (Hole, "sink_angle") => Value(&[Angle]),
         (PatternLinear, "count" | "second_count") | (PatternPolar, "count") => Value(&[Int]),
-        (Extrude | Revolve | Sweep, "profile" | "sketch") => Value(&[Sketch]),
+        (Extrude | Revolve | Sweep | SheetMetalBaseFlange, "profile" | "sketch") => Value(&[Sketch]),
         (Extrude | Revolve, "target") => Value(&[Solid]),
         (Sweep, "path") => ValueOrList {
-            value: &[Sketch],
+            value: &[Sketch, IrType::Curve3D],
             item: &[Vec3Length],
         },
-        (LoftGuided, "sections" | "guides") => List(&[Sketch]),
+        (LoftGuided, "sections") => List(&[Sketch]),
+        (LoftGuided, "guides") => List(&[Sketch, IrType::Curve3D]),
         (Extrude | PatternLinear | FieldRamp, "direction")
         | (PatternLinear, "second_direction")
         | (Draft, "pull_direction")
-        | (Revolve | Hole | PatternPolar | PrimitiveCylinder, "axis") => Value(&[Vec3Dir]),
+        | (Revolve | Hole | PatternPolar | PrimitiveCylinder, "axis")
+        | (SheetMetalEdgeFlange | SheetMetalCurl, "sheet_normal" | "outward_dir") => Value(&[Vec3Dir]),
         (PrimitiveBox | PrimitiveCylinder | Revolve | Hole | FieldRamp, "origin")
-        | (PatternPolar, "axis_origin") => Value(&[Vec3Length]),
+        | (PatternPolar, "axis_origin")
+        | (SheetMetalEdgeFlange, "bend_line_start" | "bend_line_end")
+        | (SheetMetalCurl, "edge_start" | "edge_end") => Value(&[Vec3Length]),
+        (PatternLinear | PatternPolar, port) if SOLID_INPUT.contains(&port) => {
+            Value(&[Solid, Point3, Frame])
+        }
         (
             Shell
             | Fillet
             | Chamfer
             | Draft
             | Mirror
-            | PatternLinear
-            | PatternPolar
+            | Transform
             | Hole
+            | SheetMetalEdgeFlange
+            | SheetMetalCurl
             | DirectFaceEdit
             | FieldSdf
             | ImplicitLatticeInfill,
@@ -127,12 +155,22 @@ pub(crate) fn input_type(kind: &NodeKind, port: &str) -> Option<InputType> {
         (ImplicitSmoothBlend, "left" | "right" | "a" | "b") => Value(&[Solid, ScalarField]),
         (ImplicitSmoothBlend, "solids") => List(&[Solid, ScalarField]),
         (BooleanUnion | BooleanSubtract | BooleanIntersect, "solids" | "tools") => List(&[Solid]),
+        (DatumPoint | DatumFrame | NodeKind::Curve3D, "parent_frame")
+        | (DatumPlane, "frame")
+        | (Sketch2D | Mirror | Draft, "plane_frame")
+        | (Revolve, "axis_frame")
+        | (PatternLinear | PatternPolar, "frame")
+        | (Transform, "from_frame" | "to_frame") => Value(&[Frame]),
+        (Revolve | PatternPolar, "axis_point") => Value(&[Point3]),
+        (Sketch2D | Mirror | Draft, "plane_ref") => Value(&[Plane]),
+        (DatumFrame | DatumPlane | NodeKind::Curve3D, "points") => List(&[Point3]),
+        (DatumFrame | DatumPlane, "curve") => Value(&[IrType::Curve3D]),
         (Sketch2D, "anchors") => List(&[TopoRef, Solid, Surface]),
         (Sketch2D, "blobs") => List(&[BlobRef]),
         (Fillet | Chamfer, "edges")
         | (Shell, "open_faces")
         | (TagFaces | Draft, "faces") => List(&[TopoRef]),
-        (DirectFaceEdit, "face") => Value(&[TopoRef]),
+        (DirectFaceEdit, "face") | (SheetMetalEdgeFlange, "edge_ref") => Value(&[TopoRef]),
         (SurfaceTrim | SurfaceKnitToSolid, "surface") => Value(&[Surface]),
         (SurfaceKnitToSolid, "surfaces") => List(&[Surface]),
         (SubDFromBlob | FieldFromFeaBlob | ImportAsset, "blob") => Value(&[BlobRef]),

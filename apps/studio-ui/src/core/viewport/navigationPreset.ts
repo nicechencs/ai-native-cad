@@ -21,39 +21,39 @@ export interface NavigationPresetMeta {
 export const NAVIGATION_PRESETS: readonly NavigationPresetMeta[] = [
   {
     id: "nx-creo",
-    label: "NX / Creo 工业标准",
+    label: "NX / Creo 标准",
     shortLabel: "NX/Creo",
-    description: "中键旋转 · Shift/右键+中键平移 · 左键点选与框选 · 中键单击确认 · 中键双击适配",
-    orbitHint: "中键拖拽",
-    panHint: "Shift+中键 / 右+中键",
-    zoomHint: "滚轮 / Ctrl+中键",
-    selectHint: "左键点选 / 拖拽框选 / Ctrl多选",
+    description: "鼠标中键旋转模型，Shift+中键平移，左键点选或框选，滚轮缩放",
+    orbitHint: "按住中键拖动",
+    panHint: "Shift + 中键拖动",
+    zoomHint: "滚动滚轮",
+    selectHint: "左键点击 / 拖动框选",
     confirmHint: "空白处单击中键",
-    idleHint: "中键旋转 · Shift+中键平移 · 左键点选/框选 · 滚轮缩放 · 右键划动手势",
+    idleHint: "就绪 · 点击模型选中面或边，拖动旋转视角",
   },
   {
     id: "solidworks",
     label: "SolidWorks 习惯",
     shortLabel: "SW",
-    description: "中键旋转 · Ctrl+中键平移 · Shift+中键缩放 · 左键点选与框选",
-    orbitHint: "中键拖拽",
-    panHint: "Ctrl+中键",
-    zoomHint: "滚轮 / Shift+中键",
-    selectHint: "左键点选 / 拖拽框选 / Ctrl多选",
-    confirmHint: "Enter / 确认按钮",
-    idleHint: "中键旋转 · Ctrl+中键平移 · 左键点选/框选 · 滚轮缩放 · 右键划动手势",
+    description: "鼠标中键旋转模型，Ctrl+中键平移，左键点选或框选，滚轮缩放",
+    orbitHint: "按住中键拖动",
+    panHint: "Ctrl + 中键拖动",
+    zoomHint: "滚动滚轮",
+    selectHint: "左键点击 / 拖动框选",
+    confirmHint: "Enter / 确定按钮",
+    idleHint: "就绪 · 点击模型选中面或边，拖动旋转视角",
   },
   {
     id: "web-trackpad",
-    label: "Web / 触控板兼容",
-    shortLabel: "Web/触控板",
-    description: "左键旋转 · Shift+左键或中键平移 · Alt+左键框选 · 适合无三键鼠标环境",
-    orbitHint: "左键拖拽",
-    panHint: "Shift+左键 / 中键",
-    zoomHint: "滚轮 / 双指缩放",
-    selectHint: "左键点选 / Alt+左键框选 / Ctrl多选",
-    confirmHint: "Enter / 确认按钮",
-    idleHint: "左键旋转 · 中键/Shift 平移 · Alt+左键框选 · 滚轮缩放 · 双击适配",
+    label: "触控板 / 简易鼠标",
+    shortLabel: "触控板/简易",
+    description: "左键拖动即可旋转模型，Shift+左键或中键平移，适合笔记本触控板与普通鼠标",
+    orbitHint: "按住左键拖动",
+    panHint: "Shift + 左键 / 中键",
+    zoomHint: "滚轮 / 双指捏合",
+    selectHint: "左键点击 / Alt+左键框选",
+    confirmHint: "Enter / 确定按钮",
+    idleHint: "就绪 · 点击模型选中面或边，左键拖动旋转视角",
   },
 ] as const;
 
@@ -146,27 +146,27 @@ export interface SelectionIntentMeta {
 export const SELECTION_INTENT_OPTIONS: readonly SelectionIntentMeta[] = [
   {
     id: "single",
-    label: "单一对象",
+    label: "单个选中",
     shortLabel: "单选",
-    description: "仅选择光标命中的单个面或边",
+    description: "只选中鼠标点到的那一个面或边",
   },
   {
     id: "tangent",
-    label: "切线相连 (Tangent)",
+    label: "连续相切边/面",
     shortLabel: "切线链",
-    description: "自动扩展至相切连续的邻接边或曲面（适合圆角/倒角）",
+    description: "自动连选光滑相接的一串边或面（适合做圆角或倒角）",
   },
   {
     id: "feature",
-    label: "同特征拓扑 (Feature)",
+    label: "同一操作生成的面/边",
     shortLabel: "特征组",
-    description: "按 AST/语义血缘选中属于同一建模特征的全部面或边",
+    description: "自动选中同一个建模步骤生成的所有面或边",
   },
   {
     id: "loop",
-    label: "边界环 (Boundary Loop)",
+    label: "整圈边界边",
     shortLabel: "边界环",
-    description: "选中所选平面边界或同高度轮廓闭环的拓扑边",
+    description: "自动选中同一平面边缘围成一圈的所有边",
   },
 ] as const;
 
@@ -192,6 +192,51 @@ export const RADIAL_MENU_SLOTS: readonly RadialMenuSlot[] = [
   { direction: "W", angleDeg: 180, commandId: "view.normalTo", label: "正视选中面", icon: "normalTo" },
   { direction: "NW", angleDeg: -135, commandId: "display.hideSelected", label: "隐藏选中", icon: "eyeOff" },
 ] as const;
+
+export type RadialMenuOverrides = Readonly<Partial<Record<RadialDirection, string>>>;
+
+export interface RadialMenuCommand {
+  readonly id: string;
+  readonly title: string;
+  readonly icon?: string;
+  readonly category?: string;
+}
+
+export function normalizeRadialMenuOverrides(raw: unknown): RadialMenuOverrides {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return {};
+  const values = raw as Record<string, unknown>;
+  const overrides: Partial<Record<RadialDirection, string>> = {};
+  for (const { direction, commandId } of RADIAL_MENU_SLOTS) {
+    const value = values[direction];
+    if (typeof value !== "string") continue;
+    const id = value.trim();
+    if (id !== commandId && /^[a-z][\w.-]{0,127}$/i.test(id)) overrides[direction] = id;
+  }
+  return overrides;
+}
+
+export function resolveRadialMenuSlots(
+  overrides: RadialMenuOverrides,
+  commands: readonly RadialMenuCommand[],
+): readonly RadialMenuSlot[] {
+  const normalized = normalizeRadialMenuOverrides(overrides);
+  if (!Object.keys(normalized).length) return RADIAL_MENU_SLOTS;
+  const commandsById = new Map(commands.map((command) => [command.id, command]));
+  return RADIAL_MENU_SLOTS.map((slot) => {
+    const id = normalized[slot.direction];
+    if (!id || id === slot.commandId) return slot;
+    const command = commandsById.get(id);
+    if (!command) return slot;
+    return {
+      direction: slot.direction,
+      angleDeg: slot.angleDeg,
+      commandId: command.id,
+      label: command.title,
+      icon: command.icon ?? "command",
+      ...(command.category === "AI" ? { accent: "ai" as const } : {}),
+    };
+  });
+}
 
 /**
  * Resolve the active 8-way radial menu sector from pointer displacement (dx, dy),

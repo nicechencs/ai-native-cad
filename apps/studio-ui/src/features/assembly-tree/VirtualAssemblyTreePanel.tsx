@@ -7,16 +7,21 @@ import {
   HLOD_LEVELS,
   type CadSessionTransport,
   type HlodLevel,
+  type PrototypeChunkMap,
   type RoiInterfaceDigest,
   type VirtualTreeNode,
 } from "../../sync/cadSessionTransport.ts";
 import {
+  assemblyInstanceIdFromComponentId,
   computePageBounds,
+  createBrowseWindowHierarchy,
   createInitialVirtualTreeState,
   formatAssemblyBreadcrumb,
   inspectSelectionRoiDigest,
   loadVirtualTreePage,
+  revealVirtualTreeInstance,
   searchVirtualTree,
+  selectVirtualTreeInstance,
   type VirtualTreeState,
 } from "./virtualTreeModel.ts";
 
@@ -26,16 +31,27 @@ export interface VirtualAssemblyTreePanelProps {
   readonly transport: CadSessionTransport;
   readonly sessionId: string;
   readonly pageSize?: number;
+  /** Undefined leaves selection local; null clears an externally controlled selection. */
+  readonly selectedInstanceId?: string | null;
+  readonly selectionRevealVersion?: number;
   readonly onSelectInstance?: (node: VirtualTreeNode) => void;
   readonly onDigestReady?: (digest: RoiInterfaceDigest) => void;
+  readonly onPrototypeChunksChange?: (prototypeChunks: PrototypeChunkMap) => void;
+  readonly hlodLevel?: HlodLevel;
+  readonly onSelectHlodLevel?: (level: HlodLevel) => void;
 }
 
 export function VirtualAssemblyTreePanel({
   transport,
   sessionId,
   pageSize,
+  selectedInstanceId: selectedComponentId,
+  selectionRevealVersion,
   onSelectInstance,
   onDigestReady,
+  onPrototypeChunksChange,
+  hlodLevel,
+  onSelectHlodLevel,
 }: VirtualAssemblyTreePanelProps) {
   const searchId = useId();
   const [state, setState] = useState(() => createInitialVirtualTreeState(sessionId, pageSize));
@@ -45,6 +61,9 @@ export function VirtualAssemblyTreePanel({
   const requestGen = useRef(0);
   const draftGen = useRef(0);
   const searchTimer = useRef<number | null>(null);
+  const selectedRowRef = useRef<HTMLLIElement | null>(null);
+  const scrollRequest = useRef<number | null>(null);
+  const lastRevealVersion = useRef(selectionRevealVersion);
   stateRef.current = state;
   transportRef.current = transport;
 
@@ -52,7 +71,19 @@ export function VirtualAssemblyTreePanel({
     () => computePageBounds(state.offset, state.limit, state.totalCount),
     [state.offset, state.limit, state.totalCount],
   );
-  const selected = state.nodes.find((node) => node.instance_id === state.selectedInstanceId) ?? null;
+  const hierarchy = useMemo(
+    () => createBrowseWindowHierarchy(state.nodes, state.searchQuery),
+    [state.nodes, state.searchQuery],
+  );
+  const [hierarchyVersion, setHierarchyVersion] = useState(0);
+  const visibleIndices = useMemo(
+    () => hierarchy
+      ? hierarchy.visibleRange(0, hierarchy.visibleCount()).sort((a, b) => a - b)
+      : state.nodes.map((_, index) => index),
+    [hierarchy, hierarchyVersion, state.nodes],
+  );
+  const selectedIndex = state.nodes.findIndex((node) => node.instance_id === state.selectedInstanceId);
+  const selected = state.nodes[selectedIndex] ?? null;
 
   const commit = (next: VirtualTreeState) => {
     stateRef.current = next;
@@ -68,6 +99,9 @@ export function VirtualAssemblyTreePanel({
       selectedInstanceId: latest.selectedInstanceId,
       latestDigest: latest.latestDigest,
     });
+    if (Object.keys(next.prototypeChunks).length > 0) {
+      onPrototypeChunksChange?.(next.prototypeChunks);
+    }
   };
 
   useEffect(() => {
@@ -116,6 +150,69 @@ export function VirtualAssemblyTreePanel({
     };
   }, [draft]);
 
+  useEffect(() => {
+    const explicitlyRevealed = selectionRevealVersion !== undefined && selectionRevealVersion !== lastRevealVersion.current;
+    lastRevealVersion.current = selectionRevealVersion;
+    if (selectedComponentId === undefined) return;
+    const current = stateRef.current;
+    const selectedInstanceId = assemblyInstanceIdFromComponentId(selectedComponentId);
+    const selected = selectVirtualTreeInstance(current, selectedInstanceId);
+    scrollRequest.current = selectedInstanceId;
+    if (selectedInstanceId === null) {
+      if (current !== selected) commit(selected);
+      return;
+    }
+
+    // An explicit viewport reveal takes priority over any page or search still in flight.
+    const onPage = current.nodes.some((node) => node.instance_id === selectedInstanceId);
+    if (onPage && !explicitlyRevealed) {
+      commit({ ...selected });
+      return;
+    }
+    draftGen.current += 1;
+    if (searchTimer.current !== null) {
+      window.clearTimeout(searchTimer.current);
+      searchTimer.current = null;
+    }
+    const gen = ++requestGen.current;
+    if (onPage) {
+      setDraft(current.searchQuery);
+      commit({ ...selected, loading: false, error: null });
+      return;
+    }
+    commit({ ...selected, loading: true, error: null });
+    const isCurrent = () => requestGen.current === gen && stateRef.current.selectedInstanceId === selectedInstanceId;
+    void revealVirtualTreeInstance(transport, selected, selectedInstanceId, isCurrent).then((next) => {
+      if (requestGen.current !== gen) return;
+      if (!isCurrent()) {
+        const latest = stateRef.current;
+        if (current.loading && latest.nodes.length === 0 && latest.totalCount === 0 && !latest.searchQuery) {
+          // Clearing the selection while the first reveal is pending must still show the initial page.
+          void loadVirtualTreePage(transport, latest, 0).then((page) => {
+            if (requestGen.current === gen) commitTree(page);
+          });
+        } else {
+          commit({ ...latest, loading: false });
+        }
+        return;
+      }
+      setDraft(next.searchQuery);
+      commitTree(next);
+    });
+  }, [transport, sessionId, pageSize, selectedComponentId, selectionRevealVersion]);
+
+  useEffect(() => {
+    if (scrollRequest.current === null || scrollRequest.current !== state.selectedInstanceId) return;
+    if (!selectedRowRef.current) {
+      if (selectedIndex >= 0 && hierarchy?.revealNode(selectedIndex)) {
+        setHierarchyVersion((version) => version + 1);
+      }
+      return;
+    }
+    selectedRowRef.current.scrollIntoView?.({ block: "nearest", inline: "nearest" });
+    scrollRequest.current = null;
+  }, [state, hierarchy, hierarchyVersion, selectedIndex]);
+
   const showOffset = (offset: number) => {
     const current = stateRef.current;
     const gen = requestGen.current + 1;
@@ -128,12 +225,10 @@ export function VirtualAssemblyTreePanel({
   };
 
   const selectInstance = (node: VirtualTreeNode) => {
-    const current = stateRef.current;
-    commit({
-      ...current,
-      selectedInstanceId: node.instance_id,
-      latestDigest: current.selectedInstanceId === node.instance_id ? current.latestDigest : null,
-    });
+    if (selectedComponentId === undefined) {
+      const current = stateRef.current;
+      commit(selectVirtualTreeInstance(current, node.instance_id));
+    }
     onSelectInstance?.(node);
   };
 
@@ -145,7 +240,12 @@ export function VirtualAssemblyTreePanel({
     commit({ ...current, loading: true, error: null });
     void inspectSelectionRoiDigest(transportRef.current, current, current.selectedInstanceId).then((next) => {
       if (requestGen.current !== gen) return;
-      commit({ ...next, hlodLevel: stateRef.current.hlodLevel });
+      const latest = stateRef.current;
+      if (latest.selectedInstanceId !== next.selectedInstanceId) {
+        commit({ ...latest, loading: false });
+        return;
+      }
+      commit({ ...next, hlodLevel: latest.hlodLevel });
       if (next.error === null && next.latestDigest) onDigestReady?.(next.latestDigest);
     });
   };
@@ -160,16 +260,19 @@ export function VirtualAssemblyTreePanel({
   return (
     <section className="panel-stack virtual-assembly-tree" aria-label="虚拟装配树" aria-busy={state.loading}>
       <div className="panel-card">
-        <header className="panel-card-header">
-          <h2 className="panel-card-title">装配层级 (HLOD)</h2>
+        <header className="panel-card-header" style={{ flexWrap: "wrap", gap: 6 }}>
+          <h2 className="panel-card-title" style={{ whiteSpace: "nowrap" }}>装配结构</h2>
           <div role="group" aria-label="HLOD 精度层级" style={tierStyle}>
             {HLOD_LEVELS.map((level) => (
               <button
                 key={level}
                 type="button"
-                className={`mini-badge${state.hlodLevel === level ? " is-ok" : ""}`}
-                aria-pressed={state.hlodLevel === level}
-                onClick={() => commit({ ...stateRef.current, hlodLevel: level })}
+                className={`mini-badge${(hlodLevel ?? state.hlodLevel) === level ? " is-ok" : ""}`}
+                aria-pressed={(hlodLevel ?? state.hlodLevel) === level}
+                onClick={() => {
+                  if (hlodLevel === undefined) commit({ ...stateRef.current, hlodLevel: level });
+                  onSelectHlodLevel?.(level);
+                }}
                 style={tierButtonStyle}
               >
                 {formatHlodTier(level)}
@@ -216,11 +319,27 @@ export function VirtualAssemblyTreePanel({
         {state.nodes.length === 0 && !state.loading ? (
           <p style={emptyStyle}>{state.searchQuery ? "没有匹配的装配实例。" : "暂无装配实例。"}</p>
         ) : (
-          <ol aria-label="装配实例列表" style={listStyle}>
-            {state.nodes.map((node, index) => {
+          <ol role="list" aria-label="装配实例列表" style={listStyle}>
+            {visibleIndices.map((index) => {
+              const node = state.nodes[index];
               const isSelected = node.instance_id === state.selectedInstanceId;
+              const expanded = hierarchy?.isExpanded(index) ?? false;
+              const label = node.name.trim() || formatAssemblyBreadcrumb(node);
               return (
-                <li key={`${node.instance_id}-${index}`} data-instance-id={node.instance_id}>
+                <li key={`${node.instance_id}-${index}`} data-instance-id={node.instance_id} ref={isSelected ? selectedRowRef : undefined} style={listItemStyle}>
+                  {hierarchy?.hasChildren(index) ? (
+                    <button
+                      type="button"
+                      className="tool-btn is-compact"
+                      aria-label={`${expanded ? "折叠" : "展开"} ${label}`}
+                      aria-expanded={expanded}
+                      onClick={() => {
+                        if (hierarchy.toggleNodeExpanded(index)) setHierarchyVersion((version) => version + 1);
+                      }}
+                    >
+                      <span aria-hidden="true">{expanded ? "▾" : "▸"}</span>
+                    </button>
+                  ) : null}
                   <button
                     type="button"
                     aria-current={isSelected ? "true" : undefined}
@@ -232,9 +351,17 @@ export function VirtualAssemblyTreePanel({
                       borderColor: isSelected ? "var(--accent-primary)" : "var(--border-subtle)",
                     }}
                   >
-                    <span style={nameStyle}>{node.name.trim() || formatAssemblyBreadcrumb(node)}</span>
+                    <span style={nameStyle}>{label}</span>
                     <span style={opStyle}>{node.part_number || "—"}</span>
                     {node.frozen_lightweight ? <span className="mini-badge is-ok">轻量化</span> : null}
+                    {node.placeholder_envelope ? (
+                      <span
+                        className="status-pill is-warn"
+                        title={node.placeholder_note || "包络占位（未注尺寸按照三维数据执行）"}
+                      >
+                        包络占位
+                      </span>
+                    ) : null}
                     <span style={opStyle}>{formatBboxSize(node)}</span>
                     {node.parent_id !== null ? <span style={crumbStyle}>{formatAssemblyBreadcrumb(node)}</span> : null}
                   </button>
@@ -335,8 +462,10 @@ const listStyle = {
   maxHeight: 360,
   overflow: "auto",
 } as const;
+const listItemStyle = { display: "flex", alignItems: "flex-start", gap: 4 } as const;
 const rowStyle = {
-  width: "100%",
+  flex: 1,
+  minWidth: 0,
   display: "flex",
   flexWrap: "wrap",
   alignItems: "center",

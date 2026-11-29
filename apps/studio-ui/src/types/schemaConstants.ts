@@ -4,6 +4,7 @@
 export const IR_SCHEMA_VERSION = 1 as const;
 export const CONTAINER_FORMAT_VERSION = 1 as const;
 export const VERIFICATION_REPORT_SCHEMA_VERSION = 1 as const;
+export const TELEMETRY_ENVELOPE_SCHEMA_VERSION = 1 as const;
 
 export const CLI_EXIT_CODES = {
   OK: 0,
@@ -152,3 +153,130 @@ export const ALL_RUNTIME_CODES: readonly RuntimeCode[] = [
   RUNTIME_CODES.R015_DAEMON_RECONNECT,
   RUNTIME_CODES.R016_IO_ERROR,
 ] as const;
+
+export const IR_TYPES = [
+  "scalar",
+  "int",
+  "bool",
+  "string",
+  "length",
+  "angle",
+  "force",
+  "pressure",
+  "mass",
+  "density",
+  "vec2_length",
+  "vec3_length",
+  "vec3_dir",
+  "solid",
+  "surface",
+  "subd",
+  "scalar_field",
+  "vector_field",
+  "sketch",
+  "assembly",
+  "component",
+  "topo_ref",
+  "blob_ref",
+  "external_ref",
+  "point3",
+  "frame",
+  "plane",
+  "curve_3d",
+] as const;
+
+export const UNIT_NODE_KINDS = [
+  "sketch_2d",
+  "datum_point",
+  "datum_frame",
+  "datum_plane",
+  "curve_3d",
+  "transform",
+  "primitive_box",
+  "primitive_cylinder",
+  "extrude",
+  "revolve",
+  "sweep",
+  "loft_guided",
+  "shell",
+  "fillet",
+  "chamfer",
+  "draft",
+  "mirror",
+  "pattern_linear",
+  "pattern_polar",
+  "boolean_union",
+  "boolean_subtract",
+  "boolean_intersect",
+  "hole",
+  "sheet_metal_base_flange",
+  "sheet_metal_edge_flange",
+  "sheet_metal_curl",
+  "direct_face_edit",
+  "surface_boundary",
+  "surface_trim",
+  "surface_knit_to_solid",
+  "subd_from_blob",
+  "subd_to_nurbs",
+  "field_sdf",
+  "field_ramp",
+  "field_from_fea_blob",
+  "implicit_smooth_blend",
+  "implicit_lattice_infill",
+  "std_lib_call",
+  "import_asset",
+  "assembly_component",
+  "assembly_mate",
+  "tag_faces",
+  "assert_gate",
+] as const;
+
+export const LENGTH_UNITS = [
+  "mm",
+  "m",
+  "in",
+  "um",
+  "cm",
+  "ft",
+] as const;
+
+export const TELEMETRY_RUN_MODES = [
+  "online",
+  "intranet-relay",
+  "airgapped",
+] as const;
+
+export type TelemetryRunMode = (typeof TELEMETRY_RUN_MODES)[number];
+
+export const DEFAULT_TELEMETRY_RUN_MODE: TelemetryRunMode = "online";
+
+export const TELEMETRY_ENV_VARS = {
+  AICAD_TELEMETRY: "AICAD_TELEMETRY",
+  DO_NOT_TRACK: "DO_NOT_TRACK",
+  AICAD_OFFLINE: "AICAD_OFFLINE",
+  AICAD_TELEMETRY_ENDPOINT: "AICAD_TELEMETRY_ENDPOINT",
+  AICAD_LOG: "AICAD_LOG",
+  AICAD_LOG_DIR: "AICAD_LOG_DIR",
+  AICAD_TRACE_ID: "AICAD_TRACE_ID",
+  AICAD_PARENT_SPAN_ID: "AICAD_PARENT_SPAN_ID",
+} as const;
+
+export const OBSERVE_LIMITS = {
+  MAX_LOG_MESSAGE_CHARS: 512,
+  MAX_DIAGNOSTIC_CODE_CHARS: 128,
+  DEFAULT_LOG_MAX_BYTES: 10485760,
+  DEFAULT_LOG_KEEP_FILES: 5,
+  DEFAULT_LOG_DIR_QUOTA_BYTES: 62914560,
+  DEFAULT_LOG_CHANNEL_CAPACITY: 4096,
+  SPOOL_MAX_BYTES_DEFAULT: 4194304,
+  SPOOL_TTL_SECONDS_DEFAULT: 172800,
+  CIRCUIT_BREAKER_FAILURE_THRESHOLD: 3,
+  CIRCUIT_BREAKER_COOLDOWN_SECONDS: 900,
+} as const;
+
+export const REDACTION_TOKENS = {
+  GENERIC: "<redacted>",
+  BEARER: "Bearer <redacted>",
+  URL: "<redacted-url>",
+  PATH: "<redacted-path>",
+} as const;

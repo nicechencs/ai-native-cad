@@ -8,13 +8,17 @@ version = "0.1.0"
 description = "L4 Multi-Agent Orchestration and Self-Refinement Loop for AI-Native CAD"
 readme = "README.md"
 requires-python = ">=3.12"
-license = { text = "Apache-2.0" }
+license = { text = "LGPL-2.1-or-later" }
 authors = [
     { name = "AI-Native CAD Team" }
 ]
-dependencies = []
+dependencies = ["aicad>=0.1.0"]
 
 [project.optional-dependencies]
+pdf = [
+    "pymupdf>=1.24.0",
+    "pillow>=10.0.0",
+]
 llm = [
     "openai>=1.0.0",
     "google-genai>=1.0.0",
@@ -23,6 +27,7 @@ dev = [
     "pytest>=8.0",
     "pytest-xdist>=3.5",
     "jsonschema>=4.18",
+    "pillow>=10.0.0",
 ]
 
 [project.scripts]
@@ -34,6 +39,13 @@ where = ["src"]
 [tool.setuptools.package-data]
 cad_agent = ["unsupported_features.json"]
 
+# Build the CLI from the repository root with `cargo build --locked -p cad-cli`.
+# Install the local SDK and Agent extras from this directory for the full suite:
+# `python -m pip install -e ../../packages/python-sdk -e ".[dev,pdf]"`
+# The native STEP/HLR check also needs a linked OCCT CLI: build with
+# `--features occt-ffi --target-dir target/occt-ffi` and load its runtime libraries.
+# Set CAD_OCCT_CLI_BIN when the native executable is in a different directory.
+# The repository-level CLI functional suite also needs the SDK's [dev].
 [tool.pytest.ini_options]
 pythonpath = ["src"]
 testpaths = ["tests"]
