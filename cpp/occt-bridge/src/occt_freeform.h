@@ -15,6 +15,7 @@ template <typename Build>
 uint64_t run(const BridgeError& error, Build build) {
     try {
         ActiveOcctOpGuard op_guard;
+        check_bridge_cancelled();
         const auto result = build();
         if (g_last_error.status_code != OCCT_OK) return result;
         return error.handle_result(result, "OCCT did not produce a valid shape");

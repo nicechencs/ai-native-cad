@@ -43,6 +43,7 @@ def _load_shared_daemon() -> ModuleType | None:
 
 
 _shared = _load_shared_daemon()
+_DEFAULT_DAEMON_TIMEOUT = getattr(_shared, "DEFAULT_DAEMON_TIMEOUT", 120.0)
 if _shared is not None:
     _SharedDaemonClient = _shared.CadDaemonClient
     _SharedDaemonPool = _shared.PersistentDaemonPool
@@ -55,10 +56,18 @@ else:
     # The portable Agent can be shipped without the SDK. Retain the legacy
     # one-shot CLI path rather than importing a second daemon implementation.
     class CadDaemonError(RuntimeError):
-        def __init__(self, message: str, *, code: int | None = None, data: Any = None) -> None:
+        def __init__(
+            self,
+            message: str,
+            *,
+            code: int | None = None,
+            data: Any = None,
+            uncertain_outcome: bool = False,
+        ) -> None:
             super().__init__(message)
             self.code = code
             self.data = data
+            self.uncertain_outcome = uncertain_outcome
 
     class DaemonMethodUnsupported(CadDaemonError):
         def __init__(
@@ -154,7 +163,7 @@ class CadDaemonClient(_SharedDaemonClient):
         workspace_root: Path | None = None,
         cad_cli_bin: Path | None = None,
         auto_restart: bool = True,
-        timeout: float | None = None,
+        timeout: float | None = _DEFAULT_DAEMON_TIMEOUT,
     ) -> None:
         super().__init__(
             cad_cli_bin,
@@ -170,6 +179,16 @@ class CadDaemonClient(_SharedDaemonClient):
     def _resolve_cli(self) -> Path | None:
         return find_cad_cli(self._cad_cli_bin)
 
+    def call(
+        self,
+        method: str,
+        params: dict[str, Any] | None = None,
+        *,
+        timeout: float | None = None,
+    ) -> dict[str, Any]:
+        if timeout is None:
+            return super().call(method, params)
+        return super().call(method, params, timeout=timeout)
 
     def ping(self) -> dict[str, Any]:
         return self.call("ping")
@@ -237,6 +256,7 @@ class CadDaemonClient(_SharedDaemonClient):
         *,
         expected_revision: int | None = None,
         branch: str | None = None,
+        timeout: float | None = None,
     ) -> dict[str, Any]:
         """Apply a ``SemanticCommand`` batch atomically via the persistent daemon."""
         params: dict[str, Any] = {
@@ -247,7 +267,7 @@ class CadDaemonClient(_SharedDaemonClient):
             params["expected_revision"] = int(expected_revision)
         if branch is not None and branch.strip():
             params["branch"] = branch.strip()
-        return self.call("api_apply", params)
+        return self.call("api_apply", params, timeout=timeout)
 
     def query_summary(self, project_path: str | Path) -> dict[str, Any]:
         """Return ``query summary`` for ``project_path`` via the persistent daemon."""
@@ -303,6 +323,7 @@ class CadDaemonClient(_SharedDaemonClient):
         from_branch: str | None = None,
         purpose: str | None = None,
         to_seq: int | None = None,
+        timeout: float | None = None,
     ) -> dict[str, Any]:
         """Execute a lightweight SQLite container branch op via the persistent daemon."""
         params: dict[str, Any] = {
@@ -317,7 +338,7 @@ class CadDaemonClient(_SharedDaemonClient):
             params["purpose"] = str(purpose)
         if to_seq is not None:
             params["to_seq"] = int(to_seq)
-        return self.call("branch_op", params)
+        return self.call("branch_op", params, timeout=timeout)
 
     def batch_verify_branches(
         self,
@@ -325,6 +346,7 @@ class CadDaemonClient(_SharedDaemonClient):
         branches: Sequence[str],
         *,
         profile: str | None = None,
+        timeout: float | None = None,
     ) -> dict[str, Any]:
         """Verify multiple candidate branches in parallel inside the persistent daemon."""
         params: dict[str, Any] = {
@@ -333,4 +355,4 @@ class CadDaemonClient(_SharedDaemonClient):
         }
         if profile is not None and profile.strip():
             params["profile"] = profile.strip()
-        return self.call("batch_verify_branches", params)
+        return self.call("batch_verify_branches", params, timeout=timeout)

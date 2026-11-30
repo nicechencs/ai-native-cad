@@ -277,3 +277,51 @@ fn default_true() -> bool {
 fn default_schema_version() -> u32 {
     1
 }
+
+/// PMI standard-library operations shared across KCL lowering and graph evaluation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PmiOperation {
+    Legacy,
+    Gdt(GdtCharacteristic),
+    Runout,
+    Profile,
+    Roughness,
+    Weld,
+    Note,
+}
+
+impl PmiOperation {
+    pub fn parse(name: &str) -> Option<Self> {
+        use GdtCharacteristic::*;
+        Some(match name {
+            "pmi::datum"
+            | "pmi::flatness"
+            | "pmi::perpendicularity"
+            | "pmi::tolerance"
+            | "pmi::thread" => Self::Legacy,
+            "pmi::concentricity" => Self::Gdt(Concentricity),
+            "pmi::parallelism" => Self::Gdt(Parallelism),
+            "pmi::symmetry" => Self::Gdt(Symmetry),
+            "pmi::position" => Self::Gdt(Position),
+            "pmi::cylindricity" => Self::Gdt(Cylindricity),
+            "pmi::circularity" => Self::Gdt(Circularity),
+            "pmi::runout" => Self::Runout,
+            "pmi::profile" => Self::Profile,
+            "pmi::roughness" => Self::Roughness,
+            "pmi::weld" => Self::Weld,
+            "pmi::note" => Self::Note,
+            _ => return None,
+        })
+    }
+
+    pub fn positional_ports(self) -> Option<&'static [&'static str]> {
+        Some(match self {
+            Self::Legacy => return None,
+            Self::Gdt(GdtCharacteristic::Cylindricity | GdtCharacteristic::Circularity) => &["tol"],
+            Self::Gdt(_) | Self::Runout | Self::Profile => &["tol", "datum"],
+            Self::Roughness => &["value", "parameter"],
+            Self::Weld => &["weld_type", "leg_size"],
+            Self::Note => &["text"],
+        })
+    }
+}

@@ -2,16 +2,18 @@
 //! lightweight multi-branch exploration, streaming Zstd blobs, and node-level Merkle B-Rep caching.
 
 use std::{
+    collections::HashMap,
     fs, io,
     path::{Path, PathBuf},
+    sync::{LazyLock, Mutex, MutexGuard},
     time::{Instant, SystemTime, UNIX_EPOCH},
 };
 
 use cad_ir::validate_graph;
-use rusqlite::{Connection, OptionalExtension};
+use rusqlite::{Connection, OptionalExtension, Transaction};
 
 use crate::{
-    AicadProject, ContainerError, KclProjectionPolicy,
+    AicadProject, ContainerError, FileIdentity, KclProjectionPolicy,
     detect::{JournalPolicy, SQLITE_APPLICATION_ID, is_reparse_or_symlink},
     directory_store::{DEFAULT_ENTRY_GRAPH, validate_manifest_paths},
     manifest::{self, DEFAULT_KCL_VIEW_PATH, SHARDED_ENTRY_GRAPH_PATH},
@@ -28,12 +30,14 @@ mod types;
 
 pub use patch::{apply_patch_in_place, apply_patch_in_place_with_expected_seq};
 pub use types::{
-    BranchInfo, BranchPurpose, BranchStatus, BundledRefEntry, NodeBrepCacheEntry, OplogActor,
-    OplogEntry, RedoEntry,
+    BranchInfo, BranchPurpose, BranchStatus, BranchUndoHistory, BundledRefEntry,
+    NodeBrepCacheEntry, OplogActor, OplogEntry, ProjectSnapshot, PromotionOptions, RedoEntry,
 };
 
 pub(crate) use blobs::{read_raw_blob_by_sha256, stream_blob_by_sha256};
-pub(crate) use cache::{load_whole_graph_cache_from_conn, load_whole_graph_cache_metadata_from_conn};
+pub(crate) use cache::{
+    load_whole_graph_cache_from_conn, load_whole_graph_cache_metadata_from_conn,
+};
 pub(crate) use project_io::{
     load_branch_graph_from_conn, load_drawings_from_conn, load_engineering_from_conn,
     load_verification_report_from_conn, read_meta_row, redo_stack_table_exists,
@@ -48,6 +52,8 @@ use schema::{
 pub struct SqliteContainer {
     path: PathBuf,
     conn: Connection,
+    // Release the registration after SQLite closes and cleans up its journals.
+    _file_guard: OpenDatabase,
 }
 
 impl SqliteContainer {
@@ -95,17 +101,35 @@ impl SqliteContainer {
         policy: JournalPolicy,
         now_ms: i64,
     ) -> Result<Self, ContainerError> {
-        if let Some(meta) = optional_symlink_meta(path)?
-            && (is_reparse_or_symlink(&meta) || meta.is_dir())
-        {
-            return Err(ContainerError::UnsafePath(path.display().to_string()));
-        }
-        if let Some(parent) = path.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            fs::create_dir_all(parent)?;
-        }
+        let staging = Self::stage_project(path, project, policy, now_ms)?;
+        let (target, file_guard) = {
+            let mut open_databases = OpenDatabase::lock_registry()?;
+            let (target, identity) = staging.publish(path, &open_databases)?;
+            (target, OpenDatabase::register(&mut open_databases, identity))
+        };
+        let mut container = Self::open_registered(&target, policy, file_guard)?;
+        container.path = path.to_owned();
+        Ok(container)
+    }
 
+    /// Write and verify a complete SQLite container before publishing it at `path`.
+    pub fn save_sqlite_checked(
+        path: &Path,
+        project: &AicadProject,
+        policy: JournalPolicy,
+    ) -> Result<(), ContainerError> {
+        let staging = Self::stage_project(path, project, policy, unix_now_ms())?;
+        let open_databases = OpenDatabase::lock_registry()?;
+        staging.publish(path, &open_databases)?;
+        Ok(())
+    }
+
+    fn stage_project(
+        path: &Path,
+        project: &AicadProject,
+        policy: JournalPolicy,
+        now_ms: i64,
+    ) -> Result<StagedSqlite, ContainerError> {
         manifest::validate_versions(&project.manifest, project.graph.ir_schema_version)?;
         validate_graph(&project.graph)?;
         project.verify_all_blobs()?;
@@ -133,28 +157,34 @@ impl SqliteContainer {
         }
         validate_manifest_paths(&manifest, false)?;
 
-        // Remove existing file and any lingering WAL/SHM sidecars before initializing fresh.
-        if path.exists() {
-            fs::remove_file(path)?;
-        }
-        remove_wal_sidecars(path);
-
-        let mut conn = Connection::open(path)?;
+        let parent = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        fs::create_dir_all(parent)?;
+        let staging = StagedSqlite::new(parent)?;
+        let mut conn = Connection::open(&staging.0)?;
         conn.execute_batch(&format!(
             "PRAGMA page_size = 4096;
              PRAGMA application_id = {SQLITE_APPLICATION_ID};
              PRAGMA user_version = {SQLITE_USER_VERSION};
              PRAGMA foreign_keys = ON;"
         ))?;
-        configure_journal_pragmas(&conn, path, policy)?;
+        conn.execute_batch("PRAGMA synchronous = FULL;")?;
         conn.execute_batch(SCHEMA_DDL)?;
-
         populate_initial_project(&mut conn, &manifest, project, now_ms)?;
+        configure_journal_pragmas(&conn, path, policy)?;
+        let integrity: String = conn.query_row("PRAGMA quick_check", [], |row| row.get(0))?;
+        if integrity != "ok" {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, integrity).into());
+        }
+        conn.close().map_err(|(_, err)| err)?;
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&staging.0)?
+            .sync_all()?;
 
-        Ok(Self {
-            path: path.to_path_buf(),
-            conn,
-        })
+        Ok(staging)
     }
 
     /// Open an existing SQLite `.aicad` container with adaptive local `WAL` / network `DELETE` journal policy.
@@ -183,11 +213,22 @@ impl SqliteContainer {
     }
 
     fn open_with_policy_inner(path: &Path, policy: JournalPolicy) -> Result<Self, ContainerError> {
-        let meta = fs::symlink_metadata(path)?;
-        if is_reparse_or_symlink(&meta) || !meta.is_file() {
-            return Err(ContainerError::UnsafePath(path.display().to_string()));
-        }
+        let file_guard = {
+            let mut open_databases = OpenDatabase::lock_registry()?;
+            let meta = fs::symlink_metadata(path)?;
+            if is_reparse_or_symlink(&meta) || !meta.is_file() {
+                return Err(ContainerError::UnsafePath(path.display().to_string()));
+            }
+            OpenDatabase::register(&mut open_databases, FileIdentity::from_path(path)?)
+        };
+        Self::open_registered(path, policy, file_guard)
+    }
 
+    fn open_registered(
+        path: &Path,
+        policy: JournalPolicy,
+        file_guard: OpenDatabase,
+    ) -> Result<Self, ContainerError> {
         let conn = open_connection_with_journal_policy(path, policy)?;
 
         let app_id: i32 = conn.query_row("PRAGMA application_id;", [], |row| row.get(0))?;
@@ -220,6 +261,7 @@ impl SqliteContainer {
         Ok(Self {
             path: path.to_path_buf(),
             conn,
+            _file_guard: file_guard,
         })
     }
 
@@ -250,6 +292,118 @@ pub(crate) fn unix_now_ms() -> i64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as i64)
         .unwrap_or(0)
+}
+
+fn commit_with_cancel(
+    tx: Transaction<'_>,
+    cancel_check: Option<&dyn Fn() -> bool>,
+) -> Result<(), ContainerError> {
+    if cancel_check.is_some_and(|check| check()) {
+        tx.rollback()?;
+        return Err(ContainerError::Cancelled);
+    }
+    tx.commit()?;
+    Ok(())
+}
+
+struct StagedSqlite(PathBuf);
+
+impl StagedSqlite {
+    fn new(parent: &Path) -> io::Result<Self> {
+        let mut nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        loop {
+            let path = parent.join(format!(".tmp-{}-{nanos}", std::process::id()));
+            match fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&path)
+            {
+                Ok(_) => return Ok(Self(path)),
+                Err(err) if err.kind() == io::ErrorKind::AlreadyExists => nanos += 1,
+                Err(err) => return Err(err),
+            }
+        }
+    }
+
+    fn publish(
+        self,
+        path: &Path,
+        open_databases: &HashMap<FileIdentity, usize>,
+    ) -> Result<(PathBuf, FileIdentity), ContainerError> {
+        let existing = optional_symlink_meta(path)?;
+        let target = match existing {
+            Some(ref meta) if is_reparse_or_symlink(meta) || !meta.is_file() => {
+                return Err(ContainerError::UnsafePath(path.display().to_string()));
+            }
+            // Resolve spelling aliases before checking SQLite's path-keyed sidecars.
+            Some(_) => fs::canonicalize(path)?,
+            None => path.to_owned(),
+        };
+        // A rename can succeed through an alternate hardlink while SQLite has the
+        // original name open. Compare identities under the same lock used by open.
+        if existing.is_some() && open_databases.contains_key(&FileIdentity::from_path(&target)?) {
+            return Err(io::Error::new(io::ErrorKind::WouldBlock, "cannot replace an open SQLite container").into());
+        }
+        for suffix in ["-wal", "-shm", "-journal"] {
+            if optional_symlink_meta(&sidecar_path(&target, suffix))?.is_some() {
+                return Err(io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    "cannot replace a SQLite container with journal sidecars",
+                )
+                .into());
+            }
+        }
+        let identity = FileIdentity::from_path(&self.0)?;
+        fs::rename(&self.0, &target)?;
+        Ok((target, identity))
+    }
+}
+
+impl Drop for StagedSqlite {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+        for suffix in ["-wal", "-shm", "-journal"] {
+            let _ = fs::remove_file(sidecar_path(&self.0, suffix));
+        }
+    }
+}
+
+static OPEN_DATABASES: LazyLock<Mutex<HashMap<FileIdentity, usize>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+struct OpenDatabase(FileIdentity);
+
+impl OpenDatabase {
+    fn lock_registry() -> io::Result<MutexGuard<'static, HashMap<FileIdentity, usize>>> {
+        OPEN_DATABASES.lock().map_err(|_| io::Error::other("open database registry is poisoned"))
+    }
+
+    fn register(open_databases: &mut HashMap<FileIdentity, usize>, identity: FileIdentity) -> Self {
+        *open_databases.entry(identity).or_default() += 1;
+        Self(identity)
+    }
+}
+
+impl Drop for OpenDatabase {
+    fn drop(&mut self) {
+        if let Ok(mut open_databases) = OPEN_DATABASES.lock()
+            && let std::collections::hash_map::Entry::Occupied(mut entry) = open_databases.entry(self.0)
+        {
+            *entry.get_mut() -= 1;
+            if *entry.get() == 0 {
+                entry.remove();
+            }
+        }
+    }
+}
+
+fn sidecar_path(path: &Path, suffix: &str) -> PathBuf {
+    let mut name = path.as_os_str().to_os_string();
+    name.push(suffix);
+    name.into()
 }
 
 fn optional_symlink_meta(path: &Path) -> Result<Option<fs::Metadata>, ContainerError> {

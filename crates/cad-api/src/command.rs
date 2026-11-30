@@ -17,6 +17,7 @@ use cad_ir::{
     SketchProfileLoop, SweepPathSpec, TransformSpec,
 };
 
+use crate::dto::{InterfacesCheck, MatingSpec};
 use crate::error::SemanticApiError;
 
 fn default_z_axis() -> [f64; 3] {
@@ -42,6 +43,8 @@ pub struct DesignContractMaterial {
     pub elastic_modulus_gpa: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub density_g_cm3: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub poissons_ratio: Option<f64>,
 }
 
 fn validate_positive_material_prop(value: Option<f64>, field: &str) -> Result<(), String> {
@@ -53,7 +56,16 @@ fn validate_positive_material_prop(value: Option<f64>, field: &str) -> Result<()
     Ok(())
 }
 
-fn normalize_material_name(raw: &str) -> Result<String, String> {
+fn validate_poissons_ratio_prop(value: Option<f64>) -> Result<(), String> {
+    if let Some(num) = value
+        && (!num.is_finite() || num <= 0.0 || num >= 0.5)
+    {
+        return Err("material.poissons_ratio must be a finite number strictly between 0 and 0.5".to_owned());
+    }
+    Ok(())
+}
+
+pub(crate) fn normalize_material_name(raw: &str) -> Result<String, String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Err("design contract material name cannot be empty".to_owned());
@@ -61,14 +73,38 @@ fn normalize_material_name(raw: &str) -> Result<String, String> {
     Ok(trimmed.to_owned())
 }
 
-fn deserialize_contract_material<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+pub(crate) fn validate_material_spec(
+    spec: &DesignContractMaterial,
+) -> Result<DesignContractMaterial, String> {
+    let name = normalize_material_name(&spec.name)?;
+    validate_positive_material_prop(spec.yield_strength_mpa, "yield_strength_mpa")?;
+    validate_positive_material_prop(spec.elastic_modulus_gpa, "elastic_modulus_gpa")?;
+    validate_positive_material_prop(spec.density_g_cm3, "density_g_cm3")?;
+    validate_poissons_ratio_prop(spec.poissons_ratio)?;
+    Ok(DesignContractMaterial {
+        name,
+        yield_strength_mpa: spec.yield_strength_mpa,
+        elastic_modulus_gpa: spec.elastic_modulus_gpa,
+        density_g_cm3: spec.density_g_cm3,
+        poissons_ratio: spec.poissons_ratio,
+    })
+}
+
+enum RawContractMaterial {
+    Name(String),
+    Spec(DesignContractMaterial),
+}
+
+fn deserialize_raw_contract_material<'de, D>(
+    deserializer: D,
+) -> Result<Option<RawContractMaterial>, D::Error>
 where
     D: Deserializer<'de>,
 {
     struct MaterialVisitor;
 
     impl<'de> de::Visitor<'de> for MaterialVisitor {
-        type Value = Option<String>;
+        type Value = Option<RawContractMaterial>;
 
         fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
             formatter.write_str("null, a non-empty material string, or a material object with `name`")
@@ -100,7 +136,7 @@ where
             E: de::Error,
         {
             normalize_material_name(value)
-                .map(Some)
+                .map(|name| Some(RawContractMaterial::Name(name)))
                 .map_err(de::Error::custom)
         }
 
@@ -117,40 +153,109 @@ where
         {
             let spec =
                 DesignContractMaterial::deserialize(de::value::MapAccessDeserializer::new(map))?;
-            let name = normalize_material_name(&spec.name).map_err(de::Error::custom)?;
-            validate_positive_material_prop(spec.yield_strength_mpa, "yield_strength_mpa")
-                .map_err(de::Error::custom)?;
-            validate_positive_material_prop(spec.elastic_modulus_gpa, "elastic_modulus_gpa")
-                .map_err(de::Error::custom)?;
-            validate_positive_material_prop(spec.density_g_cm3, "density_g_cm3")
-                .map_err(de::Error::custom)?;
-            Ok(Some(name))
+            validate_material_spec(&spec)
+                .map(|validated| Some(RawContractMaterial::Spec(validated)))
+                .map_err(de::Error::custom)
         }
     }
 
     deserializer.deserialize_any(MaterialVisitor)
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawDesignContract {
+    part_name: String,
+    #[serde(default)]
+    summary: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_raw_contract_material")]
+    material: Option<RawContractMaterial>,
+    #[serde(default)]
+    material_spec: Option<DesignContractMaterial>,
+    #[serde(default)]
+    manufacturing_method: Option<String>,
+    #[serde(default)]
+    attributes: BTreeMap<String, String>,
+    #[serde(default)]
+    interfaces: Option<Vec<InterfacesCheck>>,
+    #[serde(default)]
+    mate_specs: Option<Vec<MatingSpec>>,
+}
+
 /// Engineering contract stored on the document.
 ///
 /// `CanonicalGraph` has no document-level metadata map, so the compiler keeps
 /// this value on a reserved design-assertion node. See `walk::CONTRACT_NODE_ID`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct DesignContract {
     pub part_name: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub summary: Option<String>,
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "deserialize_contract_material"
-    )]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub material: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub material_spec: Option<DesignContractMaterial>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub manufacturing_method: Option<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub attributes: BTreeMap<String, String>,
+}
+
+impl<'de> Deserialize<'de> for DesignContract {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let raw = RawDesignContract::deserialize(deserializer)?;
+        let validated_explicit_spec = raw
+            .material_spec
+            .as_ref()
+            .map(validate_material_spec)
+            .transpose()
+            .map_err(de::Error::custom)?;
+
+        let (material, material_spec) = match (raw.material, validated_explicit_spec) {
+            (Some(RawContractMaterial::Spec(spec)), Some(explicit)) => {
+                if spec != explicit {
+                    return Err(de::Error::custom(
+                        "conflicting `material` object and `material_spec` payload",
+                    ));
+                }
+                (Some(spec.name.clone()), Some(spec))
+            }
+            (Some(RawContractMaterial::Spec(spec)), None) => (Some(spec.name.clone()), Some(spec)),
+            (Some(RawContractMaterial::Name(name)), Some(explicit)) => {
+                if name != explicit.name {
+                    return Err(de::Error::custom(format!(
+                        "conflicting `material` (`{name}`) and `material_spec.name` (`{}`)",
+                        explicit.name
+                    )));
+                }
+                (Some(name), Some(explicit))
+            }
+            (Some(RawContractMaterial::Name(name)), None) => (Some(name), None),
+            (None, Some(explicit)) => (Some(explicit.name.clone()), Some(explicit)),
+            (None, None) => (None, None),
+        };
+
+        let mut attributes = raw.attributes;
+        if let Some(interfaces) = raw.interfaces {
+            insert_contract_specs(&mut attributes, "interfaces", &interfaces)
+                .map_err(de::Error::custom)?;
+        }
+        if let Some(mate_specs) = raw.mate_specs {
+            insert_contract_specs(&mut attributes, "mate_specs", &mate_specs)
+                .map_err(de::Error::custom)?;
+        }
+        Ok(Self {
+            part_name: raw.part_name,
+            summary: raw.summary,
+            material,
+            material_spec,
+            manufacturing_method: raw.manufacturing_method,
+            attributes,
+        })
+    }
 }
 
 impl DesignContract {
@@ -161,6 +266,53 @@ impl DesignContract {
             .map(str::trim)
             .filter(|name| !name.is_empty())
     }
+
+    /// Read typed checks from the same field used by existing documents and clients.
+    pub fn interfaces(&self) -> serde_json::Result<Vec<InterfacesCheck>> {
+        self.contract_specs("interfaces")
+    }
+
+    /// Read the geometric mate pairs attached to the contract.
+    pub fn mate_specs(&self) -> serde_json::Result<Vec<MatingSpec>> {
+        self.contract_specs("mate_specs")
+    }
+
+    pub fn with_interfaces(mut self, specs: &[InterfacesCheck]) -> serde_json::Result<Self> {
+        self.attributes
+            .insert("interfaces".into(), serde_json::to_string(specs)?);
+        Ok(self)
+    }
+
+    pub fn with_mate_specs(mut self, specs: &[MatingSpec]) -> serde_json::Result<Self> {
+        self.attributes
+            .insert("mate_specs".into(), serde_json::to_string(specs)?);
+        Ok(self)
+    }
+
+    fn contract_specs<T: de::DeserializeOwned>(&self, key: &str) -> serde_json::Result<Vec<T>> {
+        match self.attributes.get(key).map(|raw| raw.trim()) {
+            Some(raw) if !raw.is_empty() => serde_json::from_str(raw),
+            _ => Ok(Vec::new()),
+        }
+    }
+}
+
+// Keep one persisted representation so attributes survive round trips through older clients.
+fn insert_contract_specs<T: Serialize + de::DeserializeOwned + PartialEq>(
+    attributes: &mut BTreeMap<String, String>,
+    key: &str,
+    specs: &[T],
+) -> Result<(), String> {
+    if let Some(existing) = attributes.get(key)
+        && !serde_json::from_str::<Vec<T>>(existing).is_ok_and(|existing| existing == specs)
+    {
+        return Err(format!("conflicting `{key}` and `attributes.{key}`"));
+    }
+    attributes.insert(
+        key.to_owned(),
+        serde_json::to_string(specs).map_err(|err| err.to_string())?,
+    );
+    Ok(())
 }
 
 /// Clearance fit passed to `cad-stdlib` for standard fastener holes.
@@ -325,7 +477,7 @@ pub struct RemoveParameter {
     pub name: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SetDesignContract {
     pub contract: DesignContract,

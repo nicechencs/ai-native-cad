@@ -4,8 +4,11 @@ use std::fs;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use cad_api::SemanticCommand;
-use cad_runtime::{Actor, BranchTarget, DocumentSession, ExecOutcome};
+use cad_api::{ChangeSummary, NodeRecoveryHint, SemanticCommand, apply_commands};
+use cad_container::{BranchPurpose, OplogActor, SqliteContainer};
+use cad_evaluator::{GraphEvaluator, PreloadedExternalRefs, ProjectEvalInput};
+use cad_ir::NodeState;
+use cad_runtime::{Actor, BranchTarget, DocumentSession, ExecOutcome, RuntimeError, SolidDigest};
 use clap::{Args, Subcommand};
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -197,47 +200,168 @@ pub(crate) fn apply_batch(
         client: "cad-cli".to_owned(),
         session_id: "api-apply".to_owned(),
     });
-    let mut created_branch: Option<String> = None;
     let target = match branch.map(str::trim).filter(|name| !name.is_empty()) {
         None => BranchTarget::Active,
         Some("main") => BranchTarget::Main,
         Some(name) if name == session.active_branch() => BranchTarget::Active,
         Some(name) => {
-            let branches = session.list_branches()?;
-            let exists = branches.iter().any(|info| info.branch_name == name);
-            if !exists {
-                let main_rev = branches
-                    .iter()
-                    .find(|info| info.branch_name == "main")
-                    .map(|info| u64::try_from(info.head_seq).unwrap_or(0))
-                    .unwrap_or(session.revision());
-                if let Some(expected) = expected_revision
-                    && expected != main_rev
-                {
-                    // Validate against `main` before creating a branch so a stale revision
-                    // never leaves an empty orphaned branch behind.
-                    return session.exec_semantic_cmds(
-                        Some(expected),
-                        actor,
-                        BranchTarget::Main,
-                        Vec::new(),
-                    );
-                }
-                session.branch_preview(name)?;
-                created_branch = Some(name.to_owned());
+            if !session
+                .list_branches()?
+                .iter()
+                .any(|info| info.branch_name == name)
+            {
+                return fork_and_apply(session, name, expected_revision, actor, commands);
             }
             BranchTarget::Named(name.to_owned())
         }
     };
-    match session.exec_semantic_cmds(expected_revision, actor, target, commands) {
-        Ok(outcome) => Ok(outcome),
-        Err(err) => {
-            if let Some(name) = created_branch {
-                let _ = session.discard_preview(&name);
-            }
-            Err(err)
+    session.exec_semantic_cmds(expected_revision, actor, target, commands)
+}
+
+fn fork_and_apply(
+    session: &DocumentSession,
+    branch: &str,
+    expected_revision: Option<u64>,
+    actor: Actor,
+    commands: Vec<SemanticCommand>,
+) -> Result<ExecOutcome, RuntimeError> {
+    let cancel = session.cancel_token();
+    if cancel.is_cancelled() {
+        return Err(RuntimeError::Cancelled);
+    }
+    let mut container = SqliteContainer::open(session.path())?;
+    let (base, seq) = container.load_branch_graph_with_seq("main")?;
+    let seen = u64::try_from(seq).unwrap_or_default();
+    if let Some(expected) = expected_revision.filter(|expected| *expected != seen) {
+        return Err(RuntimeError::RevisionConflict {
+            expected,
+            actual: seen,
+            latest_summary: format!("main revision {seen}"),
+        });
+    }
+
+    let applied = apply_commands(&base, &commands)?;
+    let graph = &applied.graph;
+    let blobs = container.load_graph_blobs(graph)?;
+    let external_refs = PreloadedExternalRefs::preload_from_sqlite(&container, graph)?;
+    let mut evaluator = GraphEvaluator::with_shared_merkle_cache(
+        session.kernel().as_ref(),
+        session.shared_merkle_cache(),
+    );
+    evaluator.set_kernel_fingerprint(session.kernel_fingerprint());
+    let report = evaluator
+        .evaluate_project_input(&ProjectEvalInput {
+            graph,
+            blobs: &blobs,
+            parent_container: Some(session.path()),
+            workspace_root: Some(session.workspace_root()),
+            external_refs: Some(&external_refs),
+        })
+        .map_err(|err| RuntimeError::Eval(err.to_string()))?;
+    let (solid_ids, pattern_ids) = report.terminal_solid_and_pattern_ids(graph);
+    let (mut output_count, mut volume, mut bbox) = report.implicit_output_summary();
+    let use_terminal = output_count > 0 || !solid_ids.is_empty() || !pattern_ids.is_empty();
+    for (id, solid) in &report.output_solids {
+        if !use_terminal || solid_ids.contains(id) {
+            let check = report
+                .output_checks
+                .get(id)
+                .cloned()
+                .unwrap_or_else(|| session.kernel().check_solid(solid));
+            output_count += 1;
+            volume += check.volume_mm3;
+            bbox = bbox.union(check.bbox_mm);
         }
     }
+    for (id, pattern) in &report.output_instanced_patterns {
+        if !use_terminal || pattern_ids.contains(id) {
+            output_count += 1;
+            volume += pattern.total_volume_mm3.unwrap_or_else(|| {
+                pattern.prototype_check.volume_mm3 * pattern.total_instances as f64
+            });
+            bbox = bbox.union(pattern.total_bbox_mm);
+        }
+    }
+    let (bbox_min, bbox_max) = if bbox.is_valid() {
+        (bbox.min, bbox.max)
+    } else {
+        ([0.0; 3], [0.0; 3])
+    };
+    let recovery_hints = report
+        .node_reports
+        .iter()
+        .filter_map(|(id, item)| {
+            serde_json::to_value(item.recovery_hint.as_ref()?)
+                .ok()
+                .map(|hint| NodeRecoveryHint {
+                    node_id: id.clone(),
+                    hint,
+                })
+        })
+        .collect();
+    let solids = SolidDigest {
+        output_count,
+        valid_nodes: report
+            .node_reports
+            .values()
+            .filter(|item| item.status == NodeState::Valid)
+            .count(),
+        total_volume_mm3: volume,
+        bbox_min,
+        bbox_max,
+        cache_hits: report.cache_hits,
+        cache_misses: report.cache_misses,
+        recomputed_nodes: report.recomputed_nodes,
+    };
+    if cancel.is_cancelled() {
+        return Err(RuntimeError::Cancelled);
+    }
+    let (revision, summary) = if applied.patch.ops.is_empty() {
+        container.create_branch_with_purpose_and_expected_seq(
+            branch,
+            Some("main"),
+            BranchPurpose::AiCandidate,
+            Some(seen),
+        )?;
+        (
+            seen,
+            ChangeSummary {
+                title: "No semantic changes".to_owned(),
+                lines: Vec::new(),
+                changes: Vec::new(),
+            },
+        )
+    } else {
+        let actor = match actor {
+            Actor::HumanUi => OplogActor::HumanGui,
+            Actor::BuiltinAgent | Actor::ExternalAgent { .. } => OplogActor::AiAgent,
+            Actor::PythonSdk => OplogActor::PythonSdk,
+            Actor::KclView => OplogActor::KclSync,
+        };
+        let entry = container.fork_branch_and_apply_patch(
+            branch,
+            Some("main"),
+            BranchPurpose::AiCandidate,
+            Some(seen),
+            &applied.patch,
+            actor,
+            Some(&|| cancel.is_cancelled()),
+        )?;
+        (
+            u64::try_from(entry.seq).unwrap_or_default(),
+            applied.summary,
+        )
+    };
+    Ok(ExecOutcome {
+        revision,
+        branch: branch.to_owned(),
+        summary,
+        created_nodes: applied.created_nodes,
+        modified_nodes: applied.modified_nodes,
+        deleted_nodes: applied.deleted_nodes,
+        solids,
+        recovery_hints,
+    })
 }
 
 fn load_commands(spec: &str) -> Result<Vec<SemanticCommand>, HostError> {

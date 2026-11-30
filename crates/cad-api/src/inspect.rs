@@ -358,13 +358,26 @@ fn parameter_chain(
 
 /// Read the stored design contract without building a document summary.
 pub fn read_design_contract(graph: &CanonicalGraph) -> Option<DesignContract> {
-    let node = graph.nodes.get(CONTRACT_NODE_ID)?;
+    try_read_design_contract(graph).ok().flatten()
+}
+
+/// Report malformed stored contracts separately from documents without a contract.
+pub fn try_read_design_contract(
+    graph: &CanonicalGraph,
+) -> Result<Option<DesignContract>, SemanticApiError> {
+    let Some(node) = graph.nodes.get(CONTRACT_NODE_ID) else {
+        return Ok(None);
+    };
     let FeatureSpec::DesignAssertion {
         kind: DesignAssertionKind::Custom { expression, .. },
         ..
-    } = node.try_feature_spec().ok()?
+    } = node.try_feature_spec().map_err(SemanticApiError::from_ir)?
     else {
-        return None;
+        return Err(SemanticApiError::validation(
+            "design contract node has no contract payload",
+        ));
     };
-    serde_json::from_str(&expression).ok()
+    serde_json::from_str(&expression).map(Some).map_err(|err| {
+        SemanticApiError::validation(format!("stored design contract is malformed: {err}"))
+    })
 }

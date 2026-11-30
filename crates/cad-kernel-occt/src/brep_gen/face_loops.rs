@@ -20,24 +20,45 @@ pub(super) fn circle_strictly_inside_face(
     if !point_in_polygon_2d(c2[0], c2[1], &outer_2d) {
         return false;
     }
-    // Check circle center is not inside an already-punched inner hole (e.g. annular step face)
+    let mut inner_2ds: Vec<Vec<[f64; 2]>> = Vec::with_capacity(face.inner_loops.len());
     for inner in &face.inner_loops {
         let inner_2d: Vec<[f64; 2]> = inner
             .iter()
             .map(|p| project_to_2d(*p, origin, u_ax, v_ax))
             .collect();
+        // Circle center must not sit inside an already-punched inner hole.
         if point_in_polygon_2d(c2[0], c2[1], &inner_2d) {
             return false;
         }
+        // No vertex of an existing inner hole may fall inside or on the new circle.
+        let r_clear = radius + cad_math::tolerance::LINEAR_TOLERANCE_MM;
+        if inner_2d
+            .iter()
+            .any(|p| (p[0] - c2[0]).hypot(p[1] - c2[1]) <= r_clear)
+        {
+            return false;
+        }
+        inner_2ds.push(inner_2d);
     }
-    // Check 32 samples on the circle boundary lie inside outer_2d
+    // Check 32 samples on the circle boundary lie inside outer_2d and outside every existing inner hole.
     let r_sample = (radius - cad_math::tolerance::LINEAR_TOLERANCE_MM).max(0.5 * radius);
+    let r_hole_check = radius + cad_math::tolerance::LINEAR_TOLERANCE_MM;
     const ANGLES: usize = 32;
     for k in 0..ANGLES {
         let th = 2.0 * std::f64::consts::PI * (k as f64) / (ANGLES as f64);
-        let sx = c2[0] + r_sample * th.cos();
-        let sy = c2[1] + r_sample * th.sin();
+        let cos_t = th.cos();
+        let sin_t = th.sin();
+        let sx = c2[0] + r_sample * cos_t;
+        let sy = c2[1] + r_sample * sin_t;
         if !point_in_polygon_2d(sx, sy, &outer_2d) {
+            return false;
+        }
+        let hx = c2[0] + r_hole_check * cos_t;
+        let hy = c2[1] + r_hole_check * sin_t;
+        if inner_2ds
+            .iter()
+            .any(|inner_2d| point_in_polygon_2d(sx, sy, inner_2d) || point_in_polygon_2d(hx, hy, inner_2d))
+        {
             return false;
         }
     }
@@ -224,7 +245,7 @@ pub(super) fn retriangulate_face_in_place(face: &mut BRepFace) {
         outer_2d = new_2d;
     }
 
-    let tris = triangulate_polygon_2d(&outer_2d);
+    let tris = triangulate_bridged_polygon_2d(&outer_2d);
     let mut verts = Vec::with_capacity(outer_3d.len() * 3);
     let mut norms = Vec::with_capacity(outer_3d.len() * 3);
     for p in &outer_3d {
@@ -239,6 +260,74 @@ pub(super) fn retriangulate_face_in_place(face: &mut BRepFace) {
     face.normals = norms;
     face.indices = indices;
     face.area_mm2 = signed_area_2d(&outer_2d).abs();
+}
+
+/// Minimum-diagonal ear-clipping for bridged multi-loop faces so annular/holed regions
+/// zip locally instead of spanning long chords across an inner hole.
+fn triangulate_bridged_polygon_2d(poly: &[[f64; 2]]) -> Vec<[usize; 3]> {
+    let n = poly.len();
+    if n < 3 {
+        return Vec::new();
+    }
+    if n == 3 {
+        return vec![[0, 1, 2]];
+    }
+    let mut rem: Vec<usize> = (0..n).collect();
+    let mut tris = Vec::with_capacity(n - 2);
+    let mut guard = 0usize;
+    let mut allow_collinear = false;
+    while rem.len() > 3 && guard < n * n + 32 {
+        guard += 1;
+        let m = rem.len();
+        let mut best: Option<(usize, usize, usize, usize, f64)> = None;
+        for i in 0..m {
+            let prev = rem[(i + m - 1) % m];
+            let curr = rem[i];
+            let next = rem[(i + 1) % m];
+            let a = poly[prev];
+            let b = poly[curr];
+            let c = poly[next];
+            let area2 = cross_2d(a, b, c);
+            if (!allow_collinear && area2 <= 1e-9) || (allow_collinear && area2 < -1e-7) {
+                continue;
+            }
+            let any_inside = rem
+                .iter()
+                .copied()
+                .filter(|&k| k != prev && k != curr && k != next)
+                .any(|k| {
+                    let p = poly[k];
+                    if (p[0] - a[0]).hypot(p[1] - a[1]) < WELD_EPS
+                        || (p[0] - b[0]).hypot(p[1] - b[1]) < WELD_EPS
+                        || (p[0] - c[0]).hypot(p[1] - c[1]) < WELD_EPS
+                    {
+                        return false;
+                    }
+                    point_in_tri_2d(p, a, b, c)
+                });
+            if !any_inside {
+                let diag2 = (c[0] - a[0]).powi(2) + (c[1] - a[1]).powi(2);
+                if best.is_none_or(|(_, _, _, _, bd2)| diag2 < bd2) {
+                    best = Some((i, prev, curr, next, diag2));
+                }
+            }
+        }
+        if let Some((i, prev, curr, next, _)) = best {
+            tris.push([prev, curr, next]);
+            rem.remove(i);
+            allow_collinear = false;
+        } else if !allow_collinear {
+            allow_collinear = true;
+        } else {
+            break;
+        }
+    }
+    if rem.len() == 3 {
+        tris.push([rem[0], rem[1], rem[2]]);
+    } else if tris.is_empty() {
+        return triangulate_polygon_2d(poly);
+    }
+    tris
 }
 
 fn point_in_tri_2d_any_winding(p: [f64; 2], a: [f64; 2], b: [f64; 2], c: [f64; 2]) -> bool {

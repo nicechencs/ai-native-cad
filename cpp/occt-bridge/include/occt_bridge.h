@@ -633,8 +633,12 @@ OCCT_BRIDGE_API uint64_t occt_bridge_sweep_profile(
     const OcctProfileFrame3D* frame, const OcctProfileSegment2D* segments,
     int32_t segment_count, const double* path_xyz, int32_t path_count);
 
-// curve_kind: 0 = Polyline, 1 = BSplineInterpolate
-// keep_normal: 0 = CorrectedFrenet, 1 = Fixed orientation
+// curve_kind: 0 = Polyline, 1 = BSplineInterpolate, 2 = Helix.
+// Helix uses path_count = 4 and four triples in path_xyz:
+//   {radius_mm, pitch_mm, signed_turns}, origin_mm, axis, x_dir.
+// Negative signed_turns select a left-handed helix. The helix always advances
+// along axis; closed and the two has_*_tangent flags must be zero.
+// keep_normal: 0 = curve-following orientation, 1 = fixed orientation.
 OCCT_BRIDGE_API uint64_t occt_bridge_sweep_curve_profile(
     const OcctProfileFrame3D* frame,
     const OcctProfileSegment2D* segments,
@@ -797,6 +801,12 @@ typedef void (*OcctProgressCallback)(
 OCCT_BRIDGE_API void occt_bridge_set_progress_callback(
     OcctProgressCallback callback,
     void* user_data);
+
+// Registers or clears the calling thread's cancellation callback. Return nonzero to stop.
+// OCCT may poll from worker threads during a synchronous operation. The callback and its
+// data must be thread-safe and remain valid until that operation has returned.
+typedef int32_t (*OcctCancelCallback)(void* user_data);
+OCCT_BRIDGE_API void occt_bridge_set_cancel_callback(OcctCancelCallback callback, void* user_data);
 
 // Extracts a single standalone handle for the body at `solid_index` from a shape previously
 // inspected via `occt_bridge_inspect_solids` (populating the handle's solid cache on demand).

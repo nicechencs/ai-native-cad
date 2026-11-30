@@ -864,14 +864,12 @@ pub(crate) fn export_usage_summary_impl(
         let effective = client.evaluate_gate(&settings);
         if effective.local_usage_summary_enabled {
             let drained = st.drain_pending_mcp_tools();
-            if !drained.is_empty() {
-                let mut acc = SessionRollupAccumulator::new(env_info.clone());
-                for (tool, count) in &drained {
-                    acc.record_mcp_tool_count(tool, *count);
-                }
-                if client.submit_rollup(&acc, DEFAULT_APP_VERSION).is_err() {
-                    st.restore_pending_mcp_tools(drained);
-                }
+            if !drained.is_empty()
+                && client
+                    .record_local_mcp_counts(DEFAULT_APP_VERSION, env_info.clone(), &drained)
+                    .is_err()
+            {
+                st.restore_pending_mcp_tools(drained);
             }
         }
     }

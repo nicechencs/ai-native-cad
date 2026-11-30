@@ -50,6 +50,7 @@ pub use step_writer::{
     try_export_step_ap242, try_export_step_ap242_with_authority,
 };
 pub use symmetric_difference::{SymmetricDifference, measure_symmetric_difference};
+pub use types::curve_sweep::SweepSpine3D;
 pub use types::*;
 pub use xcaf::{
     XcafAssemblyNode, XcafPmiItem, XcafStats, XcafStepMetadata, import_step_xcaf_metadata,
@@ -61,6 +62,27 @@ use std::collections::HashMap;
 use std::ffi::c_void;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Mutex;
+
+/// Sweep a polygon using the analytic fallback.
+pub fn sweep_profile_along_curve(
+    profile_2d: &[[f64; 2]],
+    spine: &SweepSpine3D,
+    keep_normal: bool,
+    span: Span,
+) -> Result<SolidShape, String> {
+    brep_gen::sweep_profile_along_curve(profile_2d, &spine.sampled()?, keep_normal, span)
+}
+
+/// Sweep a framed multi-loop profile using the analytic fallback.
+pub fn sweep_curve_profile_loops_analytic(
+    frame: ProfileFrame3D,
+    loops: &[ProfileLoop2D],
+    spine: &SweepSpine3D,
+    keep_normal: bool,
+    span: Span,
+) -> Result<SolidShape, String> {
+    brep_gen::sweep_curve_profile_loops_analytic(frame, loops, &spine.sampled()?, keep_normal, span)
+}
 
 /// Progress snapshot emitted by long-running OCCT native and B-Rep pipeline stages.
 #[derive(Debug, Clone, Copy)]
@@ -225,6 +247,31 @@ where
             }
         }
         let _guard = RustGuard(prev_rust);
+        f()
+    }
+}
+
+/// Runs a synchronous operation with a thread-scoped native OCCT cancellation flag.
+/// Passing `None` temporarily clears the hook. Nested scopes restore it even during unwinding.
+pub fn with_occt_cancel_flag<R>(
+    flag: Option<&std::sync::atomic::AtomicBool>,
+    f: impl FnOnce() -> R,
+) -> R {
+    with_occt_cancel_flags(flag.as_slice(), f)
+}
+
+/// Runs a synchronous OCCT operation that can be cancelled by any of the supplied flags.
+pub fn with_occt_cancel_flags<R>(
+    flags: &[&std::sync::atomic::AtomicBool],
+    f: impl FnOnce() -> R,
+) -> R {
+    #[cfg(feature = "occt-ffi")]
+    {
+        occt_ffi::with_cancel_flags(flags, f)
+    }
+    #[cfg(not(feature = "occt-ffi"))]
+    {
+        let _ = flags;
         f()
     }
 }
@@ -1051,7 +1098,7 @@ pub trait GeometryKernel {
         span: Span,
     ) -> Result<SolidShape, String>;
 
-    /// Sweep a closed 2D polygon along a 3D spine curve (`Polyline` or `BSplineInterpolate`).
+    /// Sweep a closed 2D polygon along a 3D spine curve.
     fn sweep_curve_polygon(
         &self,
         profile_2d: &[[f64; 2]],
@@ -1080,6 +1127,10 @@ pub trait GeometryKernel {
                 .map_err(|err| KernelError::OperationFailed(err.to_string()))?;
                 bspline.sample(*samples_per_span)
             }
+            SweepSpine3D::Helix { .. } => spine
+                .helix_geometry()
+                .map_err(KernelError::OperationFailed)?
+                .sample_points(),
             SweepSpine3D::Polyline { closed: true, .. }
             | SweepSpine3D::BSplineInterpolate { closed: true, .. } => {
                 return Err(KernelError::OperationFailed(format!(
@@ -1457,7 +1508,7 @@ pub trait GeometryKernel {
         )))
     }
 
-    /// Sweep an exact closed profile along a 3D spine curve (`Polyline` or `BSplineInterpolate`).
+    /// Sweep an exact closed profile along a 3D spine curve.
     fn try_sweep_curve_profile(
         &self,
         _frame: ProfileFrame3D,
@@ -2331,9 +2382,9 @@ impl GeometryKernel for AnalyticKernel {
             }
             let base_had_faces = !base.faces.is_empty();
             let result = self.boolean_subtract(base, tools);
-            if base_had_faces && result.faces.is_empty() && result.csg.compute_volume() > 1e-6 {
+            if base_had_faces && result.faces.is_empty() && !matches!(result.csg, CsgNode::Empty) {
                 return Err(KernelError::OperationFailed(
-                    "analytic boolean::subtract does not support boundary-crossing or edge-grazing cuts; use the OCCT kernel (--features occt-ffi)".into(),
+                    "analytic boolean::subtract could not stitch a closed boundary for this boundary-crossing or edge-grazing cut; use the OCCT kernel (--features occt-ffi)".into(),
                 ));
             }
             return Ok(result);
@@ -2637,9 +2688,8 @@ impl GeometryKernel for AnalyticKernel {
         keep_normal: bool,
         span: Span,
     ) -> Result<SolidShape, KernelOperationError> {
-        let solid =
-            brep_gen::sweep_curve_profile_loops_analytic(frame, loops, spine, keep_normal, span)
-                .map_err(KernelError::OperationFailed)?;
+        let solid = sweep_curve_profile_loops_analytic(frame, loops, spine, keep_normal, span)
+            .map_err(KernelError::OperationFailed)?;
         let report = self.check_solid(&solid);
         if !report.watertight {
             return Err(KernelError::OperationFailed(format!(

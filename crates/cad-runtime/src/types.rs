@@ -128,6 +128,15 @@ impl CancelToken {
         }
     }
 
+    /// Shares the atomic flag with a native operation that can poll for cancellation.
+    pub fn atomic_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.flag)
+    }
+
+    pub(crate) fn atomic_flag_ref(&self) -> &AtomicBool {
+        &self.flag
+    }
+
     pub fn cancel(&self) {
         self.flag.store(true, Ordering::SeqCst);
     }
@@ -138,6 +147,10 @@ impl CancelToken {
 
     pub fn is_cancelled(&self) -> bool {
         self.flag.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn is_cancelled_with(&self, extra: Option<&Self>) -> bool {
+        self.is_cancelled() || extra.is_some_and(Self::is_cancelled)
     }
 }
 
@@ -260,7 +273,7 @@ impl VerificationProfile {
 }
 
 /// One geometry file written inside the workspace.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ExportArtifactReport {
     pub format: String,
     pub requested_path: String,
@@ -276,6 +289,9 @@ pub struct ExportArtifactReport {
     pub kernel_authoritative: bool,
     /// `EXACT` for authoritative STEP or exact-HLR SVG, `APPROXIMATE` for DXF, non-exact SVG, or preview STEP, `MESH` for 3MF.
     pub geometry_bytes: String,
+    /// DXF chord deviation upper bound in millimetres, as reported by the renderer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deflection_mm: Option<f64>,
     pub preserved: Vec<String>,
     pub not_preserved: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -296,7 +312,7 @@ pub(crate) fn ensure_running(
     session_token: &CancelToken,
     extra: Option<&CancelToken>,
 ) -> Result<(), RuntimeError> {
-    if session_token.is_cancelled() || extra.is_some_and(CancelToken::is_cancelled) {
+    if session_token.is_cancelled_with(extra) {
         Err(RuntimeError::Cancelled)
     } else {
         Ok(())

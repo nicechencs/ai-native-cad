@@ -36,6 +36,8 @@ cad-cli doctor-agent --json
 | **无头独立（Headless）** | `cad-cli mcp --headless --workspace . --project part.aicad` | 终端、Git Worktree 或 CI 自动化；即使桌面端开着，也不会连过去 |
 | **本机 HTTP（Loopback）** | `cad-cli mcp --transport http --bind 127.0.0.1:0 --project part.aicad --token "<secret>" --allowed-origin http://127.0.0.1` | 远程/HTTP 客户端（如 Grok）；强制校验 Bearer Token、`Origin` 白名单与宿主绑定身份；可用 `--export-tool-schema openai` 导出工具定义 |
 
+Loopback HTTP 在自己的进程中打开 `--project` 指定的工程，不会连接桌面端当前文档，也不会共享实时选择。连接同一个 HTTP 服务的客户端仍共享该服务的工程会话；不同外部 Agent 应使用不同的 `client` 和 `session_id` 组合来隔离预览分支。
+
 开箱配置模板位于 `skills/aicad-engineering/`：
 - 操作规范：[skills/aicad-engineering/SKILL.md](../../skills/aicad-engineering/SKILL.md)
 - Claude Code / Cursor 模板：`skills/aicad-engineering/templates/claude-code.mcp.json`（联动）与 `claude-code.headless.mcp.json`（无头）

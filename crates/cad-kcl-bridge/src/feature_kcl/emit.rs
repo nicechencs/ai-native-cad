@@ -1285,19 +1285,28 @@ fn emit_constraint(constraint: &SketchConstraint2D) -> String {
         SketchConstraint2D::Parallel { name, a, b }
         | SketchConstraint2D::Collinear { name, a, b }
         | SketchConstraint2D::Perpendicular { name, a, b }
-        | SketchConstraint2D::Tangent { name, a, b }
         | SketchConstraint2D::Concentric { name, a, b }
         | SketchConstraint2D::Equal { name, a, b } => {
             let kind = match constraint {
                 SketchConstraint2D::Parallel { .. } => "parallel",
                 SketchConstraint2D::Collinear { .. } => "collinear",
                 SketchConstraint2D::Perpendicular { .. } => "perpendicular",
-                SketchConstraint2D::Tangent { .. } => "tangent",
                 SketchConstraint2D::Concentric { .. } => "concentric",
                 _ => "equal",
             };
             format!(
                 "{kind}({}a = {}, b = {})",
+                name_prefix(name),
+                emit_id(a),
+                emit_id(b)
+            )
+        }
+        SketchConstraint2D::Tangent { name, a, b, at } => {
+            let at = at.as_ref().map_or_else(String::new, |point| {
+                format!(", at = {}", emit_point_ref(point))
+            });
+            format!(
+                "tangent({}a = {}, b = {}{at})",
                 name_prefix(name),
                 emit_id(a),
                 emit_id(b)

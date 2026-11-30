@@ -1,4 +1,6 @@
-use cad_ir::GraphPatch;
+use std::collections::BTreeMap;
+
+use cad_ir::{CanonicalGraph, GraphPatch};
 use serde::{Deserialize, Serialize};
 
 use crate::KernelFingerprint;
@@ -74,6 +76,33 @@ pub struct BranchInfo {
     pub gate_score: Option<f64>,
     pub is_active: bool,
     pub created_at_ms: i64,
+}
+
+/// Branch revision, graph and verified payloads read from one SQLite snapshot.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ProjectSnapshot {
+    pub active_branch: String,
+    pub branch: String,
+    pub head_seq: i64,
+    pub graph: CanonicalGraph,
+    pub blobs: BTreeMap<String, Vec<u8>>,
+}
+
+/// Undo availability at a branch's current head.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BranchUndoHistory {
+    pub head_seq: i64,
+    pub can_undo: bool,
+    pub target_seq: Option<i64>,
+}
+
+/// Additional controls for atomic branch promotion.
+#[derive(Default)]
+pub struct PromotionOptions<'a> {
+    /// Check out `main` even if a third branch is currently active.
+    pub checkout_main: bool,
+    /// Checked immediately before commit while holding the SQLite write lock.
+    pub cancel_check: Option<&'a dyn Fn() -> bool>,
 }
 
 /// Provenance actor recorded in `oplog`.

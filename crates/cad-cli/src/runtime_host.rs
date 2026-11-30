@@ -74,32 +74,6 @@ pub(crate) fn strip_windows_verbatim(path: &Path) -> PathBuf {
     }
 }
 
-fn normalize_for_project_compare(path: &Path) -> PathBuf {
-    let stripped = strip_windows_verbatim(path);
-    #[cfg(windows)]
-    {
-        PathBuf::from(
-            stripped
-                .to_string_lossy()
-                .replace('/', "\\")
-                .to_ascii_lowercase(),
-        )
-    }
-    #[cfg(not(windows))]
-    {
-        stripped
-    }
-}
-
-fn normalize_project_identity(workspace: &Path, candidate: &Path) -> Option<PathBuf> {
-    if candidate.as_os_str().is_empty() {
-        return None;
-    }
-    let stripped = strip_windows_verbatim(candidate);
-    let resolved = resolve_in_workspace(workspace, &stripped).ok()?;
-    Some(normalize_for_project_compare(&resolved))
-}
-
 pub(crate) fn discovery_matches_explicit_project(
     workspace: &Path,
     project: Option<&Path>,
@@ -112,13 +86,16 @@ pub(crate) fn discovery_matches_explicit_project(
     if active.is_empty() {
         return false;
     }
-    let Some(norm_explicit) = normalize_project_identity(workspace, explicit) else {
+    let Ok(explicit) = resolve_in_workspace(workspace, &strip_windows_verbatim(explicit)) else {
         return false;
     };
-    let Some(norm_active) = normalize_project_identity(workspace, Path::new(active)) else {
+    let Ok(active) = resolve_in_workspace(workspace, &strip_windows_verbatim(Path::new(active)))
+    else {
         return false;
     };
-    norm_explicit == norm_active
+    explicit.is_file()
+        && active.is_file()
+        && cad_container::same_target_path(&explicit, &active).unwrap_or(false)
 }
 
 impl LiveClient {

@@ -12,6 +12,9 @@ pub(crate) enum InputType {
     },
 }
 
+const SOLID_INPUT: &[&str] = &["solid", "base", "target", "body"];
+const LATTICE_DOMAIN_INPUT: &[&str] = &["solid", "domain", "base", "target", "body"];
+
 pub(crate) fn required_inputs(kind: &NodeKind) -> &'static [&'static [&'static str]] {
     use NodeKind::*;
 
@@ -21,12 +24,10 @@ pub(crate) fn required_inputs(kind: &NodeKind) -> &'static [&'static [&'static s
         SubDFromBlob | FieldFromFeaBlob => &[&["blob"]],
         SubDToNurbs => &[&["subd"]],
         FieldSdf | SheetMetalEdgeFlange | SheetMetalCurl | Transform => &[SOLID_INPUT],
-        ImplicitLatticeInfill => &[SOLID_INPUT, &["field", "lattice"]],
+        ImplicitLatticeInfill => &[LATTICE_DOMAIN_INPUT, &["field", "lattice"]],
         _ => &[],
     }
 }
-
-const SOLID_INPUT: &[&str] = &["solid", "base", "target", "body"];
 
 pub(crate) fn output_types(kind: &NodeKind) -> Option<&'static [IrType]> {
     use IrType::*;
@@ -104,6 +105,26 @@ pub(crate) fn input_type(kind: &NodeKind, port: &str) -> Option<InputType> {
         | (SheetMetalCurl, "inner_radius" | "lead_in")
         | (NodeKind::Curve3D, "radius" | "pitch") => Value(&[Length]),
         (
+            FieldRamp,
+            "start_mm" | "start" | "end_mm" | "end" | "min_val" | "min_value" | "min" | "max_val"
+            | "max_value" | "max",
+        )
+        | (FieldFromFeaBlob, "min_thickness_mm" | "max_thickness_mm")
+        | (SubDToNurbs, "thickness_mm" | "thickness")
+        | (ImplicitLatticeInfill, "skin_thickness_mm") => Value(&[Length, Scalar, Int]),
+        (FieldTpms { .. }, "period_mm") => Value(&[Length, Scalar, Int, Vec3Length, Vec3Dir]),
+        (FieldTpms { .. }, "thickness_mm" | "thickness") => Value(&[Length, Scalar, Int, ScalarField]),
+        (FieldTpms { .. }, "thickness_field") => Value(&[ScalarField]),
+        (FieldFromFeaBlob, "min_stress_mpa" | "max_stress_mpa")
+        | (AssertGate, "min_safety_factor")
+        | (AssemblyMate, "weight") => Value(&[Scalar, Int]),
+        (ImplicitLatticeInfill, "resolution") => ValueOrList {
+            value: &[Int, Scalar],
+            item: &[Int, Scalar],
+        },
+        (SubDFromBlob, "levels") => Value(&[Int, Scalar]),
+        (AssemblyMate, "offset" | "target") => Value(&[Angle, Length, Scalar, Int]),
+        (
             Revolve | Draft | PatternPolar | Chamfer | AssemblyMate | SheetMetalEdgeFlange
             | Transform,
             "angle",
@@ -126,6 +147,9 @@ pub(crate) fn input_type(kind: &NodeKind, port: &str) -> Option<InputType> {
         | (Draft, "pull_direction")
         | (Revolve | Hole | PatternPolar | PrimitiveCylinder, "axis")
         | (SheetMetalEdgeFlange | SheetMetalCurl, "sheet_normal" | "outward_dir") => Value(&[Vec3Dir]),
+        (AssemblyComponent, "origin" | "rotation")
+        | (AssemblyMate, "origin_a" | "origin_b") => Value(&[Vec3Length, Vec3Dir]),
+        (AssemblyMate, "axis_a" | "axis_b") => Value(&[Vec3Dir, Vec3Length]),
         (PrimitiveBox | PrimitiveCylinder | Revolve | Hole | FieldRamp, "origin")
         | (PatternPolar, "axis_origin")
         | (SheetMetalEdgeFlange, "bend_line_start" | "bend_line_end")
@@ -148,6 +172,10 @@ pub(crate) fn input_type(kind: &NodeKind, port: &str) -> Option<InputType> {
             | ImplicitLatticeInfill,
             port,
         ) if SOLID_INPUT.contains(&port) => Value(&[Solid]),
+        (ImplicitLatticeInfill, "domain") | (AssertGate, "solid") => Value(&[Solid]),
+        (AssemblyComponent, "grounded") | (AssemblyMate, "anti_aligned") => Value(&[Bool]),
+        (AssertGate, "material") | (AssemblyMate, "mate_kind") => Value(&[String]),
+        (AssemblyMate, "a" | "b") => Value(&[Component]),
         (
             BooleanUnion | BooleanSubtract | BooleanIntersect,
             "left" | "right" | "base" | "target" | "tool" | "a" | "b",

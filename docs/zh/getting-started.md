@@ -25,7 +25,7 @@ pnpm cad check                                 # 运行代码检查（cargo chec
 pnpm cad build [--target all|rust|cli|ui|desktop] [--release]
 pnpm cad dev [--target web|web-hot|desktop]    # 启动本地网页或桌面工作台
 pnpm cad package [--cli-only] [--without-occt] [--dry-run]
-pnpm cad clean [--all] [--dry-run]             # 清理可重建缓存与临时输出目录
+pnpm cad clean [--all] [--test-bins] [--cargo-cache] [--dry-run]  # 清理可重建缓存、临时输出与过期 Cargo 产物
 ```
 
 未安装 pnpm 或希望直接用 Python 调用时，可替换为 `python -X utf8 scripts/dev.py <subcommand>`。

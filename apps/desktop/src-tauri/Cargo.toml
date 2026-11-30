@@ -10,10 +10,11 @@ license = "LGPL-2.1-or-later"
 [workspace]
 
 [features]
-default = ["wgpu-compute", "telemetry"]
+default = ["wgpu-compute", "wgpu-renderer", "telemetry"]
 custom-protocol = ["tauri/custom-protocol"]
 occt-ffi = ["cad-kernel-occt/occt-ffi", "cad-evaluator/occt-ffi", "cad-runtime/occt-ffi"]
 wgpu-compute = ["cad-runtime/wgpu-compute", "cad-gpu-compute/wgpu-compute"]
+wgpu-renderer = ["cad-render/wgpu-renderer", "cad-runtime/wgpu-renderer"]
 telemetry = ["cad-telemetry/telemetry"]
 
 [build-dependencies]
@@ -50,7 +51,8 @@ zip = { version = "4.6", default-features = false, features = ["deflate-flate2-z
 # Same dev-profile cap as the workspace root. This package is a separate
 # workspace, so it does not inherit the root Cargo.toml profiles.
 [profile.dev]
-debug = "line-tables-only"
+debug = false
+incremental = false
 
 [profile.dev.package."*"]
 debug = false

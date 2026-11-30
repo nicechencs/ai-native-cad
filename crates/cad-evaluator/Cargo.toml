@@ -5,8 +5,9 @@ edition.workspace = true
 license.workspace = true
 
 [features]
-default = ["container"]
+default = ["container", "kcl-source"]
 container = ["dep:cad-container"]
+kcl-source = ["dep:cad-kcl-bridge"]
 implicit = ["dep:cad-implicit"]
 subd = ["dep:cad-subd"]
 experimental = ["implicit", "subd"]
@@ -17,7 +18,7 @@ cad-math.workspace = true
 cad-assembly-solver.workspace = true
 cad-container = { workspace = true, optional = true }
 cad-ir.workspace = true
-cad-kcl-bridge.workspace = true
+cad-kcl-bridge = { workspace = true, optional = true }
 cad-topo.workspace = true
 cad-stdlib.workspace = true
 cad-implicit = { workspace = true, optional = true }

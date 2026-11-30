@@ -36,6 +36,8 @@ Check two fields first:
 | **Headless In-Process** | `cad-cli mcp --headless --workspace . --project part.aicad` | Terminal workflows, Git worktrees, and CI (never attaches to Desktop even if running) |
 | **Loopback HTTP** | `cad-cli mcp --transport http --bind 127.0.0.1:0 --project part.aicad --token "<secret>" --allowed-origin http://127.0.0.1` | HTTP clients (such as Grok); enforces Bearer token, `Origin` allow-list, and host-bound caller identity; supports `--export-tool-schema openai` |
 
+Loopback HTTP opens the explicit `--project` in its own process; it does not attach to the Desktop Studio document or share its live selection. Clients connected to one HTTP server still share its project session. Give each external agent a distinct `client` and `session_id` combination for isolated preview branches.
+
 Ready-to-use setups live in `skills/aicad-engineering/`:
 - Playbook: [skills/aicad-engineering/SKILL.md](../../skills/aicad-engineering/SKILL.md)
 - Claude Code / Cursor templates: `skills/aicad-engineering/templates/claude-code.mcp.json` (Live-Attach) & `claude-code.headless.mcp.json` (Headless)

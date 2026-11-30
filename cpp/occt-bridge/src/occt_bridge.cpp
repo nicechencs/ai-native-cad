@@ -222,6 +222,8 @@ private:
 thread_local OcctBridgeLastError g_last_error{};
 thread_local OcctProgressCallback g_progress_cb = nullptr;
 thread_local void* g_progress_user = nullptr;
+thread_local OcctCancelCallback g_cancel_cb = nullptr;
+thread_local void* g_cancel_user = nullptr;
 
 void emit_progress_with(
     OcctProgressCallback cb,
@@ -376,6 +378,12 @@ using BRepOffsetAPI_MakeThickSolidByJoin = BRepOffsetAPI_MakeThickSolid;
 using BridgeClock = std::chrono::steady_clock;
 using BridgeDeadline = BridgeClock::time_point;
 
+void check_bridge_cancelled() {
+    if (g_cancel_cb && g_cancel_cb(g_cancel_user) != 0) {
+        throw std::runtime_error("operation cancelled");
+    }
+}
+
 class BridgeProgressIndicator final : public Message_ProgressIndicator {
 public:
     BridgeProgressIndicator(
@@ -387,10 +395,16 @@ public:
           deadline_(deadline),
           cb_(g_progress_cb),
           user_data_(g_progress_user),
+          cancel_cb_(g_cancel_cb),
+          cancel_user_(g_cancel_user),
           last_emit_(BridgeClock::now() - std::chrono::milliseconds(200)) {}
 
     bool UserBreak() override {
-        return deadline_ != BridgeDeadline::max() && BridgeClock::now() >= deadline_;
+        if (deadline_ != BridgeDeadline::max() && BridgeClock::now() >= deadline_) return true;
+        if (cancelled_.load(std::memory_order_relaxed)) return true;
+        if (!cancel_cb_ || cancel_cb_(cancel_user_) == 0) return false;
+        cancelled_.store(true, std::memory_order_relaxed);
+        return true;
     }
 
     void Show(const Message_ProgressScope&, const bool is_force) override {
@@ -414,6 +428,9 @@ private:
     BridgeDeadline deadline_;
     OcctProgressCallback cb_;
     void* user_data_;
+    OcctCancelCallback cancel_cb_;
+    void* cancel_user_;
+    std::atomic<bool> cancelled_{false};
     std::mutex emit_mutex_;
     double last_pos_ = -1.0;
     BridgeClock::time_point last_emit_;
@@ -422,13 +439,13 @@ private:
 // Keep the indicator handle alive for the entire synchronous OCCT operation
 // because Message_ProgressRange holds non-owning pointers back to the indicator.
 struct BridgeProgressGuard {
-    Handle(Message_ProgressIndicator) indicator;
+    Handle(BridgeProgressIndicator) indicator;
 
     BridgeProgressGuard(
         std::string stage,
         std::string detail,
         BridgeDeadline deadline = BridgeDeadline::max()) {
-        if (g_progress_cb || deadline != BridgeDeadline::max()) {
+        if (g_progress_cb || g_cancel_cb || deadline != BridgeDeadline::max()) {
             indicator = new BridgeProgressIndicator(std::move(stage), std::move(detail), deadline);
         }
     }
@@ -439,7 +456,39 @@ struct BridgeProgressGuard {
     Message_ProgressRange start() const {
         return Message_ProgressIndicator::Start(indicator);
     }
+
+    void check_cancelled() const {
+        if (!indicator.IsNull() && indicator->UserBreak()) {
+            throw std::runtime_error("operation cancelled");
+        }
+    }
+
+    template <typename Operation>
+    auto run(Operation operation) const {
+        check_cancelled();
+        try {
+            if constexpr (std::is_void_v<std::invoke_result_t<Operation, Message_ProgressRange>>) {
+                operation(start());
+                check_cancelled();
+            } else {
+                auto result = operation(start());
+                check_cancelled();
+                return result;
+            }
+        } catch (...) {
+            check_cancelled();
+            throw;
+        }
+    }
 };
+
+// Shared by the modelling entry points in the CMake unity group.
+template <typename Builder>
+void build_with_bridge_progress(Builder& builder, const char* stage) {
+    BridgeProgressGuard(stage, "").run([&](const Message_ProgressRange& range) {
+        builder.Build(range);
+    });
+}
 
 class ProgressIStreamBuf final : public std::streambuf {
 public:
@@ -952,7 +1001,7 @@ std::optional<double> common_solid_volume(const TopoDS_Shape& a, const TopoDS_Sh
     common.SetUseOBB(Standard_True);
     common.SetNonDestructive(Standard_True);
     common.SetRunParallel(Standard_False);
-    common.Build();
+    build_with_bridge_progress(common, "boolean_common");
     if (!common.IsDone() || common.HasErrors() || common.Shape().IsNull()) return std::nullopt;
     double volume;
     // With OnlyClosed enabled, touching faces and edges have no volume.
@@ -995,7 +1044,7 @@ bool measure_cut_volume(const TopoDS_Shape& base, const TopoDS_Shape& tool, doub
     cut.SetTools(tools);
     cut.SetNonDestructive(Standard_True);
     cut.SetRunParallel(should_run_occt_parallel() ? Standard_True : Standard_False);
-    cut.Build();
+    build_with_bridge_progress(cut, "boolean_cut");
     if (!cut.IsDone() || cut.HasErrors() || cut.Shape().IsNull()) return false;
 
     const auto& result = cut.Shape();
@@ -1455,47 +1504,6 @@ TopoDS_Shape xde_root(const Handle(TDocStd_Document)& doc, const OcctImportOptio
     return compound;
 }
 
-void describe_face(const TopoDS_Face& face, const BRepAdaptor_Surface& surface,
-                   OcctFaceDescriptor& out) {
-    GProp_GProps props;
-    BRepGProp::SurfaceProperties(face, props);
-    const double mass = props.Mass();
-    out.area_mm2 = (std::isfinite(mass) && mass > 0.0) ? mass : 0.0;
-    const gp_XYZ com = props.CentreOfMass().XYZ();
-    if (std::isfinite(com.X()) && std::isfinite(com.Y()) && std::isfinite(com.Z())) {
-        copy_xyz(com, out.origin_or_center);
-    } else {
-        Bnd_Box bb;
-        BRepBndLib::Add(face, bb);
-        if (!bb.IsVoid()) {
-            double x0 = 0.0, y0 = 0.0, z0 = 0.0, x1 = 0.0, y1 = 0.0, z1 = 0.0;
-            bb.Get(x0, y0, z0, x1, y1, z1);
-            out.origin_or_center[0] = 0.5 * (x0 + x1);
-            out.origin_or_center[1] = 0.5 * (y0 + y1);
-            out.origin_or_center[2] = 0.5 * (z0 + z1);
-        }
-    }
-    const auto canon = occt_canonical::classify_face(face, surface);
-    out.surface_kind = canon.surface_kind;
-    if (canon.has_axis &&
-        std::isfinite(canon.normal_or_axis[0]) &&
-        std::isfinite(canon.normal_or_axis[1]) &&
-        std::isfinite(canon.normal_or_axis[2])) {
-        out.normal_or_axis[0] = canon.normal_or_axis[0];
-        out.normal_or_axis[1] = canon.normal_or_axis[1];
-        out.normal_or_axis[2] = canon.normal_or_axis[2];
-    }
-    if (canon.has_origin &&
-        std::isfinite(canon.origin_or_center[0]) &&
-        std::isfinite(canon.origin_or_center[1]) &&
-        std::isfinite(canon.origin_or_center[2])) {
-        out.origin_or_center[0] = canon.origin_or_center[0];
-        out.origin_or_center[1] = canon.origin_or_center[1];
-        out.origin_or_center[2] = canon.origin_or_center[2];
-    }
-    out.radius_mm = (std::isfinite(canon.radius_mm) && canon.radius_mm > 0.0) ? canon.radius_mm : 0.0;
-}
-
 void append_triangulation(const TopoDS_Face& face, const BRepAdaptor_Surface& surface,
                           OcctFaceDescriptor& descriptor, MeshSnapshot& out) {
     TopLoc_Location location;
@@ -1607,7 +1615,7 @@ MeshSnapshot make_mesh(uint64_t handle, const TopoDS_Shape& shape, MeshOptions o
         descriptor.face_index = out.counts.face_count++;
         descriptor.tri_vertex_offset = out.counts.total_vertices;
         descriptor.tri_index_offset = out.counts.total_indices;
-        describe_face(face, surface, descriptor);
+        occt_topology::describe_face(face, surface, descriptor);
         append_triangulation(face, surface, descriptor, out);
         out.faces.push_back(descriptor);
     }
@@ -1728,16 +1736,21 @@ bool read_through_hole(const TopTools_IndexedMapOfShape& faces, int wall_index, 
 }
 
 template <typename Operation>
-void run_shape_operation(Operation& op, const TopoDS_Shape& base,
-                      const TopoDS_Shape& tool) {
+void set_binary_shape_arguments(Operation& op, const TopoDS_Shape& base, const TopoDS_Shape& tool) {
     TopTools_ListOfShape arguments, tools;
     arguments.Append(base);
     tools.Append(tool);
     op.SetArguments(arguments);
     op.SetTools(tools);
+}
+
+template <typename Operation>
+void run_shape_operation(Operation& op, const TopoDS_Shape& base, const TopoDS_Shape& tool,
+                         const char* stage) {
+    set_binary_shape_arguments(op, base, tool);
     op.SetNonDestructive(Standard_True);
     op.SetRunParallel(should_run_occt_parallel() ? Standard_True : Standard_False);
-    op.Build();
+    build_with_bridge_progress(op, stage);
 }
 
 bool finite_xyz(const double* xyz) {
@@ -1900,7 +1913,7 @@ int32_t relocate_through_hole(const BridgeError& error, uint64_t handle, int32_t
         // the planar disks into their opening faces, then check the untouched perimeter.
         const auto old_cylinder = BRepPrimAPI_MakeCylinder(hole.axis, hole.radius, hole.height).Shape();
         BRepAlgoAPI_Fuse fuse;
-        run_shape_operation(fuse, base, old_cylinder);
+        run_shape_operation(fuse, base, old_cylinder, "boolean_fuse");
         if (!fuse.IsDone() || fuse.HasErrors()) {
             return boolean_failure(error, fuse, "OCCT could not fill the through hole");
         }
@@ -1930,7 +1943,7 @@ int32_t relocate_through_hole(const BridgeError& error, uint64_t handle, int32_t
             const auto cutter = BRepPrimAPI_MakeCylinder(target.axis, target.radius, target.height).Shape();
             if (!cutter_clears_other_boundaries(cutter, filled_faces, filled_caps)) return error.fail(-3, "New hole intersects another face boundary");
             BRepAlgoAPI_Cut cut;
-            run_shape_operation(cut, filled, cutter);
+            run_shape_operation(cut, filled, cutter, "boolean_cut");
             if (!cut.IsDone() || cut.HasErrors()) {
                 return boolean_failure(error, cut, "OCCT could not cut the moved hole");
             }
@@ -2138,7 +2151,7 @@ BooleanResult build_boolean(const TopoDS_Shape& base, const TopTools_ListOfShape
             boolean.SetRunParallel(should_run_occt_parallel() ? Standard_True : Standard_False);
             boolean.SetUseOBB(Standard_True);
             boolean.SetFuzzyValue(fuzzy);
-            boolean.Build();
+            build_with_bridge_progress(boolean, "boolean_build");
             if (!boolean.IsDone() || boolean.Shape().IsNull()) {
                 if (!recovering && best.quality == BooleanQuality::missing && boolean.HasErrors()) {
                     std::ostringstream report;
@@ -2434,7 +2447,7 @@ uint64_t dress_up_edges_with(uint64_t handle, const int32_t* edge_indices, int32
             }
         }
         if (added == 0) return error.no_handle(-3, "No eligible sharp edges found for dress-up");
-        maker.Build();
+        build_with_bridge_progress(maker, op_name);
         if (!maker.IsDone()) {
             if constexpr (std::is_same_v<Maker, BRepFilletAPI_MakeFillet>) {
                 return error.no_handle(-3, fillet_failure(maker));
@@ -2719,7 +2732,7 @@ uint64_t occt_bridge_split_solid(uint64_t target_id, uint64_t tool_id) {
         if (!target || !get_shape(tool_id, tool)) return error.no_handle(-1, "Invalid target or tool handle");
         if (!is_watertight(target->shape)) return error.no_handle(-2, "Split target must be a watertight solid");
         BRepAlgoAPI_Splitter splitter;
-        run_shape_operation(splitter, target->shape, tool);
+        run_shape_operation(splitter, target->shape, tool, "split_solid");
         if (!splitter.IsDone() || splitter.HasErrors() || splitter.Shape().IsNull()) {
             boolean_failure(error, splitter, "OCCT splitter produced no shape");
             return 0;
@@ -2744,7 +2757,7 @@ uint64_t occt_bridge_section_plane(uint64_t target_id, double ox, double oy, dou
         }
         BRepBuilderAPI_MakeFace plane(gp_Pln(gp_Pnt(ox, oy, oz), *direction));
         BRepAlgoAPI_Section section;
-        run_shape_operation(section, target->shape, plane.Face());
+        run_shape_operation(section, target->shape, plane.Face(), "section_plane");
         if (!section.IsDone() || section.HasErrors() || section.Shape().IsNull()) {
             boolean_failure(error, section, "OCCT section produced no shape");
             return 0;
@@ -2941,15 +2954,15 @@ int32_t occt_bridge_offset_through_hole(uint64_t handle, int32_t face_index, dou
         if (delta_mm != 0.0) {
             const auto cylinder = BRepPrimAPI_MakeCylinder(hole.axis, radius, hole.height).Shape();
             if (delta_mm > 0.0) {
-                run_shape_operation(cut, base, cylinder);
+                run_shape_operation(cut, base, cylinder, "boolean_cut");
                 history = &cut;
             } else {
                 const auto old_cylinder = BRepPrimAPI_MakeCylinder(hole.axis, hole.radius, hole.height).Shape();
-                run_shape_operation(ring, old_cylinder, cylinder);
+                run_shape_operation(ring, old_cylinder, cylinder, "boolean_cut");
                 if (!ring.IsDone() || ring.HasErrors()) {
                     return boolean_failure(error, ring, "OCCT could not construct the offset ring");
                 }
-                run_shape_operation(fuse, base, ring.Shape());
+                run_shape_operation(fuse, base, ring.Shape(), "boolean_fuse");
                 if (!fuse.IsDone() || fuse.HasErrors()) {
                     return boolean_failure(error, fuse, "OCCT could not fuse the offset ring");
                 }
@@ -3050,7 +3063,7 @@ int32_t occt_bridge_distance_extrema(uint64_t shape_a, uint64_t shape_b, OcctDis
         // Measure the common solid independently of the reported distance.
         if (TopExp_Explorer(a, TopAbs_SOLID).More() && TopExp_Explorer(b, TopAbs_SOLID).More()) {
             BRepAlgoAPI_Common common;
-            run_shape_operation(common, a, b);
+            run_shape_operation(common, a, b, "boolean_common");
             if (!common.IsDone() || common.HasErrors() || common.Shape().IsNull()) {
                 return boolean_failure(error, common, "OCCT could not compute penetration volume");
             }
@@ -3126,7 +3139,7 @@ int32_t occt_bridge_check_interference(uint64_t a_handle, uint64_t b_handle,
         common.SetTools(tools);
         common.SetNonDestructive(Standard_True);
         common.SetRunParallel(should_run_occt_parallel() ? Standard_True : Standard_False);
-        common.Build();
+        build_with_bridge_progress(common, "boolean_common");
         if (!common.IsDone() || common.HasErrors() || common.Shape().IsNull()) {
             return boolean_failure(error, common, "OCCT could not compute the intersection for interference");
         }
@@ -3359,7 +3372,7 @@ uint64_t build_shell(const BridgeError& error, const ShapeRecord& record,
             failure = "OCCT offset boundaries have inconsistent volumes";
             if (!hollowed_by_shell(outer, inner)) continue;
             BRepAlgoAPI_Cut cavity;
-            run_shape_operation(cavity, outer, inner);
+            run_shape_operation(cavity, outer, inner, "boolean_cut");
             failure = "OCCT could not form a valid solid between the offset boundaries";
             if (!cavity.IsDone() || cavity.HasErrors() || !is_valid_solid(cavity.Shape()) ||
                 !hollowed_by_shell(outer, cavity.Shape())) continue;
@@ -3516,7 +3529,7 @@ uint64_t occt_bridge_variable_fillet_edges(uint64_t target_id, const uint32_t* e
                 break;
             }
         }
-        maker.Build();
+        build_with_bridge_progress(maker, "variable_fillet_edges");
         if (!maker.IsDone()) return error.no_handle(-3, fillet_failure(maker));
         if (!changed_by_dressup(shape, maker.Shape()) || !is_valid_solid(maker.Shape())) {
             return error.no_handle(-3, "OCCT variable fillet did not produce a valid modified solid");
@@ -4161,14 +4174,15 @@ static int32_t export_step_impl(const BridgeError& error, uint64_t handle,
         }
         const std::string detail = path_filename_utf8(utf8_path(path_utf8));
         emit_bridge_progress("export_step_transfer", detail.c_str(), 0.0);
-        {
-            const BridgeProgressGuard export_progress("export_step_transfer", detail);
-            if (!writer.Transfer(doc, STEPControl_AsIs, nullptr, export_progress.start())) {
-                return error.fail(-3, quiet.format_failure("OCCT could not transfer the shape for STEP export"));
-            }
+        const BridgeProgressGuard export_progress("export_step_transfer", detail);
+        if (!export_progress.run([&](const Message_ProgressRange& range) {
+                return writer.Transfer(doc, STEPControl_AsIs, nullptr, range);
+            })) {
+            return error.fail(-3, quiet.format_failure("OCCT could not transfer the shape for STEP export"));
         }
         emit_bridge_progress("export_step_transfer", detail.c_str(), 1.0);
         emit_bridge_progress("export_step_write", detail.c_str(), -1.0);
+        export_progress.check_cancelled();
         const IFSelect_ReturnStatus status = writer.Write(path_utf8);
         if (status == IFSelect_RetDone) {
             emit_bridge_progress("export_step_write", detail.c_str(), 1.0);
@@ -4262,14 +4276,15 @@ static int32_t export_step_assembly_impl(const BridgeError& error, int32_t count
         }
         const std::string detail = path_filename_utf8(utf8_path(path_utf8));
         emit_bridge_progress("export_step_transfer", detail.c_str(), 0.0);
-        {
-            const BridgeProgressGuard export_progress("export_step_transfer", detail);
-            if (!writer.Transfer(doc, STEPControl_AsIs, nullptr, export_progress.start())) {
-                return error.fail(-3, quiet.format_failure("OCCT could not transfer the assembly for STEP export"));
-            }
+        const BridgeProgressGuard export_progress("export_step_transfer", detail);
+        if (!export_progress.run([&](const Message_ProgressRange& range) {
+                return writer.Transfer(doc, STEPControl_AsIs, nullptr, range);
+            })) {
+            return error.fail(-3, quiet.format_failure("OCCT could not transfer the assembly for STEP export"));
         }
         emit_bridge_progress("export_step_transfer", detail.c_str(), 1.0);
         emit_bridge_progress("export_step_write", detail.c_str(), -1.0);
+        export_progress.check_cancelled();
         const IFSelect_ReturnStatus status = writer.Write(path_utf8);
         if (status == IFSelect_RetDone) {
             emit_bridge_progress("export_step_write", detail.c_str(), 1.0);
@@ -5246,6 +5261,11 @@ uint64_t occt_bridge_make_compound(const uint64_t* handles, int32_t count) {
 void occt_bridge_set_progress_callback(OcctProgressCallback callback, void* user_data) {
     g_progress_cb = callback;
     g_progress_user = user_data;
+}
+
+void occt_bridge_set_cancel_callback(OcctCancelCallback callback, void* user_data) {
+    g_cancel_cb = callback;
+    g_cancel_user = user_data;
 }
 
 int32_t occt_bridge_extract_topology(uint64_t handle, OcctTopologyResult* out) {

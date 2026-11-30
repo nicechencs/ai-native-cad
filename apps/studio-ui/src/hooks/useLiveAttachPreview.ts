@@ -15,18 +15,21 @@ function normalizeProjectPath(path: string): string {
 }
 
 export function useLiveAttachPreviewReady(): void {
-  const { dispatchSemanticCommand } = useEngineeringSession();
+  const { cancelActiveExports, dispatchSemanticCommand } = useEngineeringSession();
   useEffect(() => {
     const ipc = createDesktopIpcClient();
     let subscribed = true;
+    let reviewSequence = 0;
     const unsubscribe = subscribeLiveAttachPreviewReady((preview) => {
+      const sequence = ++reviewSequence;
       // A queued preview event can arrive after the user has switched projects.
       void ipc.getLiveAttachActiveProject().then((projectPath) => {
         if (
-          subscribed &&
+          subscribed && sequence === reviewSequence &&
           projectPath &&
           (!preview.projectPath || normalizeProjectPath(preview.projectPath) === normalizeProjectPath(projectPath))
         ) {
+          cancelActiveExports();
           dispatchSemanticCommand({ op: "open_preview", preview });
         }
       }).catch(() => { /* The host may already be shutting down. */ });
@@ -35,5 +38,5 @@ export function useLiveAttachPreviewReady(): void {
       subscribed = false;
       unsubscribe();
     };
-  }, [dispatchSemanticCommand]);
+  }, [cancelActiveExports, dispatchSemanticCommand]);
 }

@@ -9,10 +9,11 @@ import sqlite3
 import stat
 import unicodedata
 import zipfile
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from pathlib import Path
 from types import MappingProxyType
 from typing import Any
+from uuid import uuid4
 
 from aicad._schema_constants import CONTAINER_FORMAT_VERSION, IR_SCHEMA_VERSION
 from aicad.curves import sha256_hex
@@ -154,6 +155,8 @@ def save_aicad_sharded_directory(
 
     engineering = {"appearances": [], "bom": [], "pmi": []}
 
+    if dest.is_dir():
+        _rename_case_alias(dest, dest.parent.iterdir())
     dest.mkdir(parents=True, exist_ok=True)
     single_graph_file = dest / "graph.ir.json"
     if single_graph_file.is_file():
@@ -164,20 +167,22 @@ def save_aicad_sharded_directory(
             kcl_file.unlink()
 
     graphs_dir = dest / "graphs"
+    _reject_symlink_or_reparse(graphs_dir)
     graphs_dir.mkdir(parents=True, exist_ok=True)
+    existing_shards: dict[str, list[Path]] = {}
+    for child in graphs_dir.iterdir():
+        existing_shards.setdefault(child.name.casefold(), []).append(child)
 
-    written_shard_names = {"00_header.ir.json"}
-    _write_text(graphs_dir / "00_header.ir.json", _pretty(header))
+    shards = {"00_header.ir.json": header}
     for shard_name in sorted(buckets):
-        filename = f"{shard_name}.ir.json"
-        written_shard_names.add(filename)
-        shard_doc = {
-            "shard": shard_name,
-            "nodes": buckets[shard_name],
-        }
-        _write_text(graphs_dir / filename, _pretty(shard_doc))
+        shards[f"{shard_name}.ir.json"] = {"shard": shard_name, "nodes": buckets[shard_name]}
+    for filename, doc in shards.items():
+        target = graphs_dir / filename
+        _reject_symlink_or_reparse(target)
+        _rename_case_alias(target, existing_shards.get(filename.casefold(), ()))
+        _write_text(target, _pretty(doc))
 
-    _remove_stale_shards(dest, keep_files=written_shard_names)
+    _remove_stale_shards(dest, keep_files=set(shards))
     _write_text(dest / "manifest.json", _pretty(manifest))
     _write_text(dest / "engineering.json", _pretty(engineering))
 
@@ -567,11 +572,35 @@ def _remove_stale_shards(dest: Path, *, keep_files: set[str]) -> None:
     graphs_dir = dest / "graphs"
     if not graphs_dir.is_dir():
         return
-    keep_lower = {item.lower() for item in keep_files}
-    for child in graphs_dir.iterdir():
-        if child.is_file() and child.name.endswith(".ir.json"):
-            if child.name.lower() not in keep_lower:
-                child.unlink()
+    for child in sorted(graphs_dir.iterdir(), key=lambda path: path.name):
+        if child.name not in keep_files and child.name.lower().endswith(".ir.json") and child.is_file():
+            child.unlink()
+
+
+def _rename_case_alias(target: Path, siblings: Iterable[Path]) -> None:
+    """Set the stored spelling of an existing directory entry on a case-insensitive filesystem."""
+    if not target.exists():
+        return
+    aliases: list[Path] = []
+    for source in siblings:
+        if source.name == target.name:
+            return
+        if source.name.casefold() == target.name.casefold():
+            aliases.append(source)
+    for source in sorted(aliases, key=lambda path: path.name):
+        if not os.path.samefile(source, target):
+            continue
+        staged = target.with_name(f".aicad-rename-{uuid4().hex}")
+        source.rename(staged)
+        try:
+            staged.rename(target)
+        except BaseException as exc:
+            try:
+                staged.rename(source)
+            except OSError as restore_error:
+                exc.add_note(f"Could not restore the original entry: {restore_error}")
+            raise
+        return
 
 
 def _checked_shard_name(raw: str) -> str:

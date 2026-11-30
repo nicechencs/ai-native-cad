@@ -1,5 +1,8 @@
-use super::{BRepEdge, BRepFace, CsgNode, CurveType, KernelPayload, Mat4, SketchPlane, SolidShape, Span, SurfaceType};
-use super::{cross, cross_norm, norm, signed_area_2d, sub, triangle_area, triangulate_polygon_2d};
+use super::{
+    BRepEdge, BRepFace, CsgNode, CurveType, KernelPayload, Mat4, SketchPlane, SolidShape, Span,
+    SurfaceType, cross, cross_norm, dot3, norm, ortho_basis, project_to_2d, signed_area_2d, sub,
+    triangle_area, triangulate_polygon_2d,
+};
 
 pub fn extrude_polygon_shape(
     plane: SketchPlane,
@@ -198,13 +201,32 @@ pub fn revolve_polygon_shape(
     angle_deg: f64,
     span: Span,
 ) -> SolidShape {
+    let axis_len = norm(axis);
+    let axis_dir = if axis_len > 1e-12 {
+        [axis[0] / axis_len, axis[1] / axis_len, axis[2] / axis_len]
+    } else {
+        [0.0, 0.0, 1.0]
+    };
+
     let mut poly = polygon_2d.to_vec();
-    if signed_area_2d(&poly) < 0.0 {
-        poly.reverse();
-    }
     let n = poly.len();
     if n < 3 {
         return SolidShape::empty("empty_revolve");
+    }
+    // Orient the profile CCW in the (r, z) half-plane so e_theta × tangent points outward.
+    let area_rz: f64 = (0..n)
+        .map(|i| {
+            let p0 = plane.to_3d(poly[i][0], poly[i][1], 0.0);
+            let p1 = plane.to_3d(poly[(i + 1) % n][0], poly[(i + 1) % n][1], 0.0);
+            let r0 = radial_dist_from_axis(p0, axis_dir);
+            let z0 = dot3(p0, axis_dir);
+            let r1 = radial_dist_from_axis(p1, axis_dir);
+            let z1 = dot3(p1, axis_dir);
+            r0 * z1 - r1 * z0
+        })
+        .sum();
+    if area_rz < 0.0 {
+        poly.reverse();
     }
     let segs = ((angle_deg.abs() / 360.0) * 32.0).ceil().max(8.0) as usize;
     let is_full_rev = (angle_deg.abs() - 360.0).abs() < 1e-3;
@@ -222,8 +244,8 @@ pub fn revolve_polygon_shape(
             continue;
         }
         // Skip segments lying directly on the axis of revolution (zero swept area)
-        let ra = radial_dist_from_axis(a3, axis);
-        let rb = radial_dist_from_axis(b3, axis);
+        let ra = radial_dist_from_axis(a3, axis_dir);
+        let rb = radial_dist_from_axis(b3, axis_dir);
         if ra < 1e-5 && rb < 1e-5 {
             continue;
         }
@@ -238,16 +260,19 @@ pub fn revolve_polygon_shape(
         for s in 0..=segs {
             let eff_s = if is_full_rev && s == segs { 0 } else { s };
             let t = total_rad * (eff_s as f64) / (segs as f64);
-            let rot = Mat4::rotate_axis(axis, t);
+            let rot = Mat4::rotate_axis(axis_dir, t);
             let pa = rot.transform_point(a3);
             let pb = rot.transform_point(b3);
             let tangent = sub(pb, pa);
-            let radial = cross(axis, pa);
-            let radial2 = cross(axis, pb);
+            let radial = cross(axis_dir, pa);
+            let radial2 = cross(axis_dir, pb);
             let r_use = if norm(radial) > 1e-6 { radial } else { radial2 };
-            let mut nrm = cross_norm(tangent, r_use);
+            let mut nrm = cross_norm(r_use, tangent);
+            if total_rad < 0.0 {
+                nrm = [-nrm[0], -nrm[1], -nrm[2]];
+            }
             if nrm == [0.0, 0.0, 0.0] {
-                nrm = [0.0, 0.0, 1.0];
+                nrm = axis_dir;
             }
             verts.extend_from_slice(&pa);
             norms.extend_from_slice(&nrm);
@@ -266,16 +291,26 @@ pub fn revolve_polygon_shape(
             let v1 = 2 * s + 1;
             let v2 = 2 * (s + 1);
             let v3 = 2 * (s + 1) + 1;
-            if ra < 1e-5 {
-                indices.extend_from_slice(&[v0, v3, v1]);
+            if total_rad >= 0.0 {
+                if ra < 1e-5 {
+                    indices.extend_from_slice(&[v0, v3, v1]);
+                } else if rb < 1e-5 {
+                    indices.extend_from_slice(&[v0, v2, v3]);
+                } else {
+                    indices.extend_from_slice(&[v0, v2, v3, v0, v3, v1]);
+                }
+            } else if ra < 1e-5 {
+                indices.extend_from_slice(&[v0, v1, v3]);
             } else if rb < 1e-5 {
-                indices.extend_from_slice(&[v0, v2, v3]);
+                indices.extend_from_slice(&[v0, v3, v2]);
             } else {
-                indices.extend_from_slice(&[v0, v2, v3, v0, v3, v1]);
+                indices.extend_from_slice(&[v0, v3, v2, v0, v1, v3]);
             }
         }
 
-        let is_planar_cap = (a3[2] - b3[2]).abs() < 1e-5;
+        let axial_a = dot3(a3, axis_dir);
+        let axial_b = dot3(b3, axis_dir);
+        let is_planar_cap = (axial_a - axial_b).abs() < 1e-5;
         let surf_ty = if is_planar_cap {
             SurfaceType::Plane
         } else if (ra - rb).abs() < 1e-5 {
@@ -298,34 +333,27 @@ pub fn revolve_polygon_shape(
             (loop_a.clone(), Some(loop_b.clone()), Vec::new())
         };
 
-        let axis_len = norm(axis);
-        let axis_dir = if axis_len > 1e-12 {
-            [axis[0] / axis_len, axis[1] / axis_len, axis[2] / axis_len]
-        } else {
-            [0.0, 0.0, 1.0]
-        };
         let mid_pt = [
             0.5 * (a3[0] + b3[0]),
             0.5 * (a3[1] + b3[1]),
             0.5 * (a3[2] + b3[2]),
         ];
-        let axial_proj = mid_pt[0] * axis_dir[0] + mid_pt[1] * axis_dir[1] + mid_pt[2] * axis_dir[2];
+        let axial_proj = dot3(mid_pt, axis_dir);
+        let cap_normal = if is_planar_cap {
+            let candidate = [norms[0], norms[1], norms[2]];
+            if dot3(candidate, axis_dir) >= 0.0 {
+                axis_dir
+            } else {
+                [-axis_dir[0], -axis_dir[1], -axis_dir[2]]
+            }
+        } else {
+            axis_dir
+        };
 
         faces.push(BRepFace {
             face_id: format!("revolve_face_{i}"),
             surface_type: surf_ty,
-            normal_hint: if is_planar_cap {
-                let nz = if (a3[0] * a3[0] + a3[1] * a3[1]) < (b3[0] * b3[0] + b3[1] * b3[1]) {
-                    -1.0
-                } else {
-                    1.0
-                };
-                // Determine sign from 2D CCW winding: if going radially outward (rb > ra), normal is -Z; inward (rb < ra), normal is +Z
-                let _ = nz;
-                [0.0, 0.0, if rb > ra { -1.0 } else { 1.0 }]
-            } else {
-                axis_dir
-            },
+            normal_hint: cap_normal,
             center_hint: if is_planar_cap {
                 mid_pt
             } else {
@@ -336,7 +364,7 @@ pub fn revolve_polygon_shape(
                 ]
             },
             radius_hint: Some(ra.max(rb)),
-            area_mm2: seg_len * 2.0 * std::f64::consts::PI * 0.5 * (ra + rb),
+            area_mm2: seg_len * total_rad.abs() * 0.5 * (ra + rb),
             vertices: verts,
             normals: norms,
             indices,
@@ -359,6 +387,61 @@ pub fn revolve_polygon_shape(
         });
     }
 
+    if !is_full_rev && angle_deg.abs() > 1e-6 {
+        let base_pts: Vec<[f64; 3]> = poly
+            .iter()
+            .map(|&[u, v]| plane.to_3d(u, v, 0.0))
+            .collect();
+        let mut c0 = [0.0; 3];
+        for p in &base_pts {
+            c0[0] += p[0] / n as f64;
+            c0[1] += p[1] / n as f64;
+            c0[2] += p[2] / n as f64;
+        }
+        let sweep_sign = total_rad.signum();
+        let n_start_raw = cross(c0, axis_dir);
+        let n_start = if norm(n_start_raw) > 1e-9 {
+            let len = norm(n_start_raw);
+            [
+                sweep_sign * n_start_raw[0] / len,
+                sweep_sign * n_start_raw[1] / len,
+                sweep_sign * n_start_raw[2] / len,
+            ]
+        } else {
+            plane.normal()
+        };
+        faces.push(make_revolve_cap_face(
+            "revolve_cap_start",
+            &base_pts,
+            n_start,
+            span,
+        ));
+
+        let rot_end = Mat4::rotate_axis(axis_dir, total_rad);
+        let end_pts: Vec<[f64; 3]> = base_pts
+            .iter()
+            .map(|p| rot_end.transform_point(*p))
+            .collect();
+        let c_end = rot_end.transform_point(c0);
+        let n_end_raw = cross(axis_dir, c_end);
+        let n_end = if norm(n_end_raw) > 1e-9 {
+            let len = norm(n_end_raw);
+            [
+                sweep_sign * n_end_raw[0] / len,
+                sweep_sign * n_end_raw[1] / len,
+                sweep_sign * n_end_raw[2] / len,
+            ]
+        } else {
+            [-plane.normal()[0], -plane.normal()[1], -plane.normal()[2]]
+        };
+        faces.push(make_revolve_cap_face(
+            "revolve_cap_end",
+            &end_pts,
+            n_end,
+            span,
+        ));
+    }
+
     SolidShape {
         payload: KernelPayload::Analytic,
         part_name: "revolve".to_string(),
@@ -374,6 +457,61 @@ pub fn revolve_polygon_shape(
         exact_brep: true,
         components: Vec::new(),
         mates: Vec::new(),
+    }
+}
+
+fn make_revolve_cap_face(
+    id: &str,
+    pts_3d: &[[f64; 3]],
+    outward_normal: [f64; 3],
+    span: Span,
+) -> BRepFace {
+    let mut center = [0.0; 3];
+    for p in pts_3d {
+        center[0] += p[0];
+        center[1] += p[1];
+        center[2] += p[2];
+    }
+    let count = pts_3d.len().max(1) as f64;
+    center = [center[0] / count, center[1] / count, center[2] / count];
+    let (u_ax, v_ax) = ortho_basis(outward_normal);
+    let mut outer_3d = pts_3d.to_vec();
+    let mut pts_2d: Vec<[f64; 2]> = outer_3d
+        .iter()
+        .map(|p| project_to_2d(*p, center, u_ax, v_ax))
+        .collect();
+    if signed_area_2d(&pts_2d) < 0.0 {
+        pts_2d.reverse();
+        outer_3d.reverse();
+    }
+    let tris = triangulate_polygon_2d(&pts_2d);
+    let mut verts = Vec::with_capacity(outer_3d.len() * 3);
+    let mut norms = Vec::with_capacity(outer_3d.len() * 3);
+    for p in &outer_3d {
+        verts.extend_from_slice(p);
+        norms.extend_from_slice(&outward_normal);
+    }
+    let mut indices = Vec::with_capacity(tris.len() * 3);
+    for [a, b, c] in tris {
+        indices.extend_from_slice(&[a as u32, b as u32, c as u32]);
+    }
+    BRepFace {
+        face_id: id.to_owned(),
+        surface_type: SurfaceType::Plane,
+        normal_hint: outward_normal,
+        center_hint: center,
+        radius_hint: None,
+        area_mm2: signed_area_2d(&pts_2d).abs(),
+        vertices: verts,
+        normals: norms,
+        indices,
+        outer_loop: outer_3d,
+        top_loop: None,
+        inner_loops: Vec::new(),
+        provenance_tags: Vec::new(),
+        exact_interface: true,
+        component_id: None,
+        ast_span: span,
     }
 }
 

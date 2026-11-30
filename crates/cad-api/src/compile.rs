@@ -660,6 +660,20 @@ fn contract_node(contract: &DesignContract) -> Result<IrNode, SemanticApiError> 
             "design contract material name cannot be empty",
         ));
     }
+    if let Some(spec) = &contract.material_spec {
+        let validated = crate::command::validate_material_spec(spec)
+            .map_err(SemanticApiError::invalid)?;
+        if let Some(material) = &contract.material {
+            let normalized = crate::command::normalize_material_name(material)
+                .map_err(SemanticApiError::invalid)?;
+            if normalized != validated.name {
+                return Err(SemanticApiError::invalid(format!(
+                    "conflicting design contract material `{normalized}` and material_spec.name `{}`",
+                    validated.name
+                )));
+            }
+        }
+    }
     let expression = serde_json::to_string(contract).map_err(|err| {
         SemanticApiError::invalid(format!("could not store the design contract: {err}"))
     })?;

@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
-use std::io::{BufWriter, ErrorKind, Write as _};
+use std::io::{BufWriter, ErrorKind, Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -14,9 +14,10 @@ use cad_api::{
     parse_dxf_to_sketch, parse_svg_to_sketch,
 };
 use cad_container::{
-    AicadProject, BranchPurpose, CacheStatus, ContainerManifest, DocumentKind, KclProjectionPolicy,
-    KernelFingerprint, LazyProjectReader, SqliteContainer, StorageKind, apply_patch_in_place,
-    compute_sha256_hex, detect_storage_kind, pack_and_go, vacuum_container,
+    AicadProject, BranchPurpose, CacheStatus, ContainerError, ContainerManifest, DocumentKind,
+    JournalPolicy, KclProjectionPolicy, KernelFingerprint, LazyProjectReader, OplogActor,
+    SqliteContainer, StorageKind, apply_patch_in_place_with_expected_seq, compute_sha256_hex,
+    detect_storage_kind, pack_and_go, same_target_path, vacuum_container,
 };
 use cad_evaluator::{
     BRepUnfoldOptions, FsAssetResolver, GraphEvaluator, ImportFormat, ImportOptions,
@@ -24,7 +25,8 @@ use cad_evaluator::{
     recognize_and_unfold_brep, unfold_sheet_metal_body,
 };
 use cad_implicit::{
-    BoxSdf, ConstantField, CylinderSdf, LatticeInfillSdf, ScalarField, TpmsField, TpmsSheetField,
+    BoxSdf, ConstantField, CylinderSdf, LatticeInfillSdf, OrientedCylinderSdf, ScalarField,
+    TpmsField, TpmsSheetField,
 };
 use cad_ir::{
     CanonicalGraph, ContextSliceOptions, GraphPatch, IrNode, IrType, IrValue, LengthUnit, NodeId,
@@ -101,8 +103,10 @@ enum ProjectCommand {
         graph: Option<PathBuf>,
         #[arg(long = "document-kind", value_enum)]
         document_kind: Option<CliDocumentKind>,
+        #[arg(long = "expected-seq")]
+        expected_seq: Option<i64>,
     },
-    /// Pack a project container into a single-file SQLite container.
+    /// Pack a project into SQLite. A SQLite source contributes its active branch snapshot.
     Pack {
         src_dir: PathBuf,
         #[arg(long)]
@@ -110,7 +114,7 @@ enum ProjectCommand {
         #[arg(long, value_enum, default_value_t = PackFormat::Sqlite)]
         format: PackFormat,
     },
-    /// Unpack a SQLite container into a standard or sharded project directory.
+    /// Export the active branch snapshot into a standard or sharded project directory.
     Unpack {
         archive: PathBuf,
         #[arg(long)]
@@ -138,6 +142,8 @@ enum ProjectCommand {
         patch: PathBuf,
         #[arg(long)]
         branch: Option<String>,
+        #[arg(long = "expected-seq")]
+        expected_seq: Option<i64>,
     },
     /// Manage lightweight branches inside a SQLite `.aicad` container.
     Branch {
@@ -375,6 +381,8 @@ pub(crate) enum BranchAction {
         to_seq: i64,
         #[arg(long)]
         branch: Option<String>,
+        #[arg(long = "expected-seq")]
+        expected_seq: Option<i64>,
     },
 }
 
@@ -514,12 +522,14 @@ fn dispatch(
             kcl,
             graph,
             document_kind,
+            expected_seq,
         } => save_document_project(
             &path,
             &name,
             kcl.as_deref(),
             graph.as_deref(),
             document_kind.map(DocumentKind::from),
+            expected_seq,
             kernel,
         ),
         ProjectCommand::Pack {
@@ -541,7 +551,8 @@ fn dispatch(
             path,
             patch,
             branch,
-        } => apply_project_patch(&path, &patch, branch.as_deref()),
+            expected_seq,
+        } => apply_project_patch(&path, &patch, branch.as_deref(), expected_seq),
         ProjectCommand::Branch { path, action } => branch_project(&path, action),
         ProjectCommand::Checkout { path, branch_name } => {
             branch_project(&path, BranchAction::Checkout { branch_name })
@@ -712,24 +723,14 @@ fn sqlite_history_json(path: &Path) -> Result<Value> {
     }
     let container = SqliteContainer::open(path)
         .with_context(|| format!("cannot open SQLite history for `{}`", path.display()))?;
-    let branch = container
-        .active_branch()
-        .unwrap_or_else(|_| "main".to_owned());
-    let entries = container
-        .oplog_entries(Some(&branch))
-        .with_context(|| format!("cannot read oplog entries for `{}`", path.display()))?;
-    let oplog_len = u32::try_from(entries.len()).unwrap_or(u32::MAX);
-    let head_seq = entries.last().map(|entry| entry.seq);
-    let previous_seq = entries
-        .len()
-        .checked_sub(2)
-        .and_then(|idx| entries.get(idx))
-        .map(|entry| entry.seq);
+    let branch = container.active_branch()?;
+    let history = container.branch_undo_history(&branch)?;
+    let oplog_len = container.oplog_entries(Some(&branch))?.len();
     Ok(json!({
-        "can_rollback": previous_seq.is_some(),
+        "can_rollback": history.can_undo,
         "oplog_len": oplog_len,
-        "head_seq": head_seq,
-        "previous_seq": previous_seq
+        "head_seq": history.head_seq,
+        "previous_seq": history.target_seq,
     }))
 }
 
@@ -820,18 +821,45 @@ fn preserve_document_blobs(existing: &CanonicalGraph, next: &mut CanonicalGraph)
     }
 }
 
+fn format_container_cas_error(context: &str, err: ContainerError) -> anyhow::Error {
+    match err {
+        ContainerError::RevisionConflict { expected, actual }
+        | ContainerError::BranchRevisionConflict {
+            expected, actual, ..
+        } => anyhow::anyhow!(
+            "E409_REVISION_CONFLICT: {context}: expected seq {expected}, actual seq {actual}"
+        ),
+        ContainerError::ActiveBranchConflict { expected, actual } => anyhow::anyhow!(
+            "E409_REVISION_CONFLICT: {context}: expected active branch `{expected}`, actual `{actual}`"
+        ),
+        other => anyhow::anyhow!("{context}: {other}"),
+    }
+}
+
+fn parse_expected_cas_seq(expected_seq: Option<i64>) -> Result<Option<u64>> {
+    match expected_seq {
+        Some(exp) if exp < 0 => {
+            bail!("E409_REVISION_CONFLICT: expected seq {exp} cannot be negative")
+        }
+        Some(exp) => Ok(Some(u64::try_from(exp).unwrap_or(0))),
+        None => Ok(None),
+    }
+}
+
 fn save_document_project(
     path: &Path,
     name: &str,
     kcl_path: Option<&Path>,
     graph_path: Option<&Path>,
     explicit_kind: Option<DocumentKind>,
+    expected_seq: Option<i64>,
     kernel: &dyn GeometryKernel,
 ) -> Result<CommandOutput> {
     let trimmed_name = name.trim();
     if trimmed_name.is_empty() {
         bail!("project name must not be empty");
     }
+    let cas_override = parse_expected_cas_seq(expected_seq)?;
     let source = match kcl_path {
         Some(p) => fs::read_to_string(p)
             .with_context(|| format!("cannot read KCL source `{}`", p.display()))?,
@@ -863,13 +891,27 @@ fn save_document_project(
     }
 
     let (project_name, document_kind, saved_graph, final_source) = if path.exists() {
-        let (format, mut existing) = load_project_auto(path)?;
-        let next_kind = explicit_kind.unwrap_or(existing.manifest.document_kind);
-        if graph_path.is_none() {
-            preserve_document_blobs(&existing.graph, &mut graph);
-        }
+        let format = ProjectFormat::detect(path)?;
         match format {
             ProjectFormat::Sqlite => {
+                let container = SqliteContainer::open(path)?;
+                let active = container.active_branch()?;
+                let (existing_graph, head_seq) = container.load_branch_graph_with_seq(&active)?;
+                let existing_project = container.load_project()?;
+                drop(container);
+                let head_u64 = u64::try_from(head_seq).unwrap_or(0);
+                if let Some(exp) = cas_override
+                    && exp != head_u64
+                {
+                    bail!(
+                        "E409_REVISION_CONFLICT: cannot save `{}`: expected seq {exp}, actual seq {head_u64}",
+                        path.display()
+                    );
+                }
+                let next_kind = explicit_kind.unwrap_or(existing_project.manifest.document_kind);
+                if graph_path.is_none() {
+                    preserve_document_blobs(&existing_graph, &mut graph);
+                }
                 let patch_id = format!(
                     "save-kcl-{}",
                     std::time::SystemTime::now()
@@ -877,25 +919,36 @@ fn save_document_project(
                         .map(|d| d.as_millis())
                         .unwrap_or(0)
                 );
-                let mut patch = diff_graphs(&existing.graph, &graph, &patch_id);
+                let mut patch = diff_graphs(&existing_graph, &graph, &patch_id);
                 patch.description = if graph_path.is_some() {
                     "save .aicad from canonical graph".to_owned()
                 } else {
                     "save .aicad from current KCL".to_owned()
                 };
                 if !patch.ops.is_empty() {
-                    apply_patch_in_place(path, &patch, None)
-                        .with_context(|| format!("cannot patch `{}` in place", path.display()))?;
+                    apply_patch_in_place_with_expected_seq(
+                        path,
+                        &patch,
+                        Some(&active),
+                        OplogActor::HumanGui,
+                        Some(cas_override.unwrap_or(head_u64)),
+                    )
+                    .map_err(|err| {
+                        format_container_cas_error(
+                            &format!("cannot patch `{}` in place", path.display()),
+                            err,
+                        )
+                    })?;
                 }
-                if next_kind != existing.manifest.document_kind {
+                if next_kind != existing_project.manifest.document_kind {
                     let mut container = SqliteContainer::open(path)?;
                     container.set_document_kind(next_kind)?;
                 }
                 let saved_graph = if patch.ops.is_empty() {
-                    existing.graph
+                    existing_graph
                 } else {
                     SqliteContainer::open(path)
-                        .and_then(|container| container.load_active_graph())
+                        .and_then(|container| container.load_branch_graph(&active))
                         .with_context(|| format!("cannot reload saved graph for `{}`", path.display()))?
                 };
                 let final_source = if saved_graph.nodes.is_empty() {
@@ -903,9 +956,19 @@ fn save_document_project(
                 } else {
                     emit_kcl(&saved_graph).unwrap_or(emitted_source)
                 };
-                (existing.manifest.project_name, next_kind, saved_graph, final_source)
+                (
+                    existing_project.manifest.project_name,
+                    next_kind,
+                    saved_graph,
+                    final_source,
+                )
             }
             ProjectFormat::Directory | ProjectFormat::ShardedDirectory => {
+                let (_, mut existing) = load_project_auto(path)?;
+                let next_kind = explicit_kind.unwrap_or(existing.manifest.document_kind);
+                if graph_path.is_none() {
+                    preserve_document_blobs(&existing.graph, &mut graph);
+                }
                 let emitted_source = if graph.nodes.is_empty() {
                     source.clone()
                 } else {
@@ -924,6 +987,14 @@ fn save_document_project(
             }
         }
     } else {
+        if let Some(exp) = cas_override
+            && exp != 0
+        {
+            bail!(
+                "E409_REVISION_CONFLICT: cannot save new project `{}` with expected seq {exp}",
+                path.display()
+            );
+        }
         let resolved_kind = explicit_kind.unwrap_or_else(|| DocumentKind::infer_from_graph(&graph));
         let mut manifest = ContainerManifest::new(trimmed_name, current_kernel(kernel));
         manifest.document_kind = resolved_kind;
@@ -1078,8 +1149,70 @@ fn starter_graph() -> Result<CanonicalGraph> {
     Ok(graph)
 }
 
+fn ensure_distinct_snapshot_output(src: &Path, out: &Path) -> Result<()> {
+    if same_target_path(src, out).context("cannot compare source and output file identity")? {
+        bail!("source and output resolve to the same file");
+    }
+    Ok(())
+}
+
+fn load_export_snapshot(
+    src: &Path,
+    operation: &str,
+) -> Result<(AicadProject, Option<String>, Vec<String>)> {
+    let format = ProjectFormat::detect(src)?;
+    if format != ProjectFormat::Sqlite {
+        return Ok((format.load(src)?, None, Vec::new()));
+    }
+
+    // SQLite header bytes 18 and 19 are the write/read format versions. Version 2
+    // uses WAL. Keep the on-disk journal mode when opening a snapshot source.
+    let mut header = [0; 20];
+    fs::File::open(src)?.read_exact(&mut header)?;
+    let policy = if header[18..20] == [2, 2] {
+        JournalPolicy::Wal
+    } else {
+        JournalPolicy::SafeRollback
+    };
+    let container = SqliteContainer::open_with_policy(src, policy)?;
+    let branch = container.active_branch()?;
+    let project = container.load_project()?;
+    if container.active_branch()? != branch {
+        bail!("the active branch changed while reading the SQLite snapshot");
+    }
+    let omitted_branches: Vec<_> = container
+        .list_branches()?
+        .into_iter()
+        .filter(|info| info.branch_name != branch)
+        .map(|info| info.branch_name)
+        .collect();
+    let oplog_count = container.oplog_entries(None)?.len();
+    let redo_count = container.redo_entries(None)?.len();
+    let mut warnings = Vec::new();
+    if !omitted_branches.is_empty() || oplog_count > 0 || redo_count > 0 {
+        let branch_list = if omitted_branches.is_empty() {
+            "none".to_owned()
+        } else {
+            omitted_branches.join(", ")
+        };
+        warnings.push(format!(
+            "`project {operation}` exports only the active branch `{branch}` snapshot; omitted {} non-active branch(es) ({branch_list}), {oplog_count} oplog entries, and {redo_count} redo entries",
+            omitted_branches.len(),
+        ));
+    }
+    let bundled_count = container.list_bundled_refs()?.len();
+    if bundled_count > 0 {
+        warnings.push(format!(
+            "`project {operation}` omitted {bundled_count} bundled external reference(s)"
+        ));
+    }
+    Ok((project, Some(branch), warnings))
+}
+
 fn pack_project(src: &Path, out: &Path, format: PackFormat) -> Result<CommandOutput> {
-    let (_, project) = load_project_auto(src)?;
+    ensure_distinct_snapshot_output(src, out)?;
+    let (project, active_branch, warnings) = load_export_snapshot(src, "pack")?;
+    ensure_distinct_snapshot_output(src, out)?;
 
     let format_name = match format {
         PackFormat::Sqlite => {
@@ -1088,6 +1221,14 @@ fn pack_project(src: &Path, out: &Path, format: PackFormat) -> Result<CommandOut
             })?;
             "sqlite"
         }
+    };
+    for warning in &warnings {
+        eprintln!("warning: {warning}");
+    }
+    let snapshot_scope = if active_branch.is_some() {
+        "active_branch_flattened"
+    } else {
+        "lossless_bundle"
     };
 
     Ok(CommandOutput::report(
@@ -1098,41 +1239,16 @@ fn pack_project(src: &Path, out: &Path, format: PackFormat) -> Result<CommandOut
             "archive": out.to_string_lossy(),
             "out": out.to_string_lossy(),
             "format": format_name,
+            "snapshot_scope": snapshot_scope,
+            "active_branch": active_branch,
+            "warnings": warnings,
         }),
     ))
 }
 
 fn unpack_project(src: &Path, out: &Path, sharded: bool) -> Result<CommandOutput> {
-    let (_, mut project) = load_project_auto(src)?;
-    let mut active_branch: Option<String> = None;
-    let mut warnings: Vec<String> = Vec::new();
-    if detect_storage_kind(src).ok() == Some(StorageKind::SqliteContainer) {
-        let container = SqliteContainer::open(src)
-            .with_context(|| format!("cannot inspect SQLite container `{}`", src.display()))?;
-        let branch = container.active_branch()?;
-        let omitted_branches: Vec<String> = container
-            .list_branches()?
-            .into_iter()
-            .filter(|info| info.branch_name != branch)
-            .map(|info| info.branch_name)
-            .collect();
-        let oplog_count = container.oplog_entries(None)?.len();
-        let redo_count = container.redo_entries(None)?.len();
-        if !omitted_branches.is_empty() || oplog_count > 0 || redo_count > 0 {
-            let branch_list = if omitted_branches.is_empty() {
-                "none".to_owned()
-            } else {
-                omitted_branches.join(", ")
-            };
-            let warning = format!(
-                "`project unpack` exports only the active branch `{branch}` snapshot; omitted {} non-active branch(es) ({branch_list}), {oplog_count} oplog entries, and {redo_count} redo entries",
-                omitted_branches.len(),
-            );
-            eprintln!("warning: {warning}");
-            warnings.push(warning);
-        }
-        active_branch = Some(branch);
-    }
+    ensure_distinct_snapshot_output(src, out)?;
+    let (mut project, active_branch, warnings) = load_export_snapshot(src, "unpack")?;
     let target_format = if sharded {
         ProjectFormat::ShardedDirectory
     } else {
@@ -1144,6 +1260,9 @@ fn unpack_project(src: &Path, out: &Path, sharded: bool) -> Result<CommandOutput
         ProjectFormat::Directory
     };
     target_format.save(&project, out)?;
+    for warning in &warnings {
+        eprintln!("warning: {warning}");
+    }
     let mut payload = json!({
         "status": "ok",
         "archive": src.to_string_lossy(),
@@ -1309,7 +1428,9 @@ fn apply_project_patch(
     path: &Path,
     patch_path: &Path,
     branch: Option<&str>,
+    expected_seq: Option<i64>,
 ) -> Result<CommandOutput> {
+    let cas_expected = parse_expected_cas_seq(expected_seq)?;
     let patch_text = fs::read_to_string(patch_path)
         .with_context(|| format!("cannot read patch `{}`", patch_path.display()))?;
     let patch: GraphPatch = serde_json::from_str(&patch_text)
@@ -1317,8 +1438,16 @@ fn apply_project_patch(
 
     let storage = ProjectFormat::detect(path)?;
     if storage == ProjectFormat::Sqlite {
-        let entry = apply_patch_in_place(path, &patch, branch)
-            .with_context(|| format!("cannot apply patch `{}`", patch.patch_id))?;
+        let entry = apply_patch_in_place_with_expected_seq(
+            path,
+            &patch,
+            branch,
+            OplogActor::HumanGui,
+            cas_expected,
+        )
+        .map_err(|err| {
+            format_container_cas_error(&format!("cannot apply patch `{}`", patch.patch_id), err)
+        })?;
         return Ok(CommandOutput::report(
             format!(
                 "Applied patch {} to {} (branch {}, seq {})",
@@ -1455,24 +1584,36 @@ pub(crate) fn branch_project(path: &Path, action: BranchAction) -> Result<Comman
                 }),
             ))
         }
-        BranchAction::Rollback { to_seq, branch } => {
-            let (target_branch, graph) = match branch {
-                Some(branch_name) => {
-                    let g = container
-                        .rollback_branch_to_seq(&branch_name, to_seq)
-                        .with_context(|| {
-                            format!("cannot roll back branch `{branch_name}` to seq {to_seq}")
-                        })?;
-                    (branch_name, g)
-                }
-                None => {
-                    let active = container.active_branch()?;
-                    let g = container.rollback_to_seq(to_seq).with_context(|| {
-                        format!("cannot roll back active branch `{active}` to seq {to_seq}")
-                    })?;
-                    (active, g)
-                }
-            };
+        BranchAction::Rollback {
+            to_seq,
+            branch,
+            expected_seq,
+        } => {
+            if expected_seq.is_some_and(|exp| exp < 0) {
+                bail!(
+                    "E409_REVISION_CONFLICT: expected seq {} cannot be negative",
+                    expected_seq.unwrap_or_default()
+                );
+            }
+            let active = container.active_branch()?;
+            let target_branch = branch.unwrap_or_else(|| active.clone());
+            let head = container.branch_undo_history(&target_branch)?.head_seq;
+            let expected_head = expected_seq.unwrap_or(head);
+            let graph = if target_branch == active {
+                container.undo_to_seq_checked(&target_branch, expected_head, to_seq)
+            } else {
+                container.rollback_branch_to_seq_with_expected_seq(
+                    &target_branch,
+                    to_seq,
+                    Some(expected_head),
+                )
+            }
+            .map_err(|err| {
+                format_container_cas_error(
+                    &format!("cannot roll back branch `{target_branch}` to seq {to_seq}"),
+                    err,
+                )
+            })?;
             let node_count = graph.nodes.len();
             Ok(CommandOutput::report(
                 format!(
@@ -1787,7 +1928,11 @@ fn validate_output_file_target(target: &Path, flag: &str) -> Result<()> {
     Ok(())
 }
 
-fn create_unique_temp_file(parent: &Path, target: &Path) -> std::io::Result<(fs::File, PathBuf)> {
+fn create_unique_temp_file(
+    parent: &Path,
+    target: &Path,
+    suffix: &str,
+) -> std::io::Result<(fs::File, PathBuf)> {
     static NEXT_SEQ: AtomicU64 = AtomicU64::new(0);
     let stem = target
         .file_name()
@@ -1802,7 +1947,7 @@ fn create_unique_temp_file(parent: &Path, target: &Path) -> std::io::Result<(fs:
 
     for _ in 0..64 {
         let seq = NEXT_SEQ.fetch_add(1, Ordering::Relaxed);
-        let candidate = parent.join(format!(".{stem}.tmp.{pid}.{stamp:x}.{seq}"));
+        let candidate = parent.join(format!(".{stem}.{suffix}.{pid}.{stamp:x}.{seq}"));
         match fs::OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -1822,61 +1967,107 @@ fn create_unique_temp_file(parent: &Path, target: &Path) -> std::io::Result<(fs:
     ))
 }
 
-fn replace_file_atomic(tmp_path: &Path, target: &Path) -> std::io::Result<()> {
-    match fs::rename(tmp_path, target) {
-        Ok(()) => Ok(()),
-        #[cfg(windows)]
-        Err(err) if err.kind() == ErrorKind::AlreadyExists && target.is_file() => {
-            replace_existing_windows_fallback(tmp_path, target)
+struct StagedSliceOutput<'a> {
+    target: &'a Path,
+    stage: TempFileGuard,
+    backup: Option<TempFileGuard>,
+    published: bool,
+}
+
+impl<'a> StagedSliceOutput<'a> {
+    fn create(target: &'a Path) -> Result<(Self, fs::File)> {
+        let parent = target
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        fs::create_dir_all(parent).context("cannot create slice output directory")?;
+        let (file, path) = create_unique_temp_file(parent, target, "tmp")
+            .context("cannot create slice staging file")?;
+        Ok((
+            Self {
+                target,
+                stage: TempFileGuard::new(path),
+                backup: None,
+                published: false,
+            },
+            file,
+        ))
+    }
+
+    fn stage_bytes(target: &'a Path, bytes: &[u8]) -> Result<Self> {
+        let (stage, mut file) = Self::create(target)?;
+        file.write_all(bytes)
+            .context("cannot write slice staging file")?;
+        file.sync_all().context("cannot sync slice staging file")?;
+        Ok(stage)
+    }
+
+    fn back_up(&mut self) -> Result<()> {
+        match fs::symlink_metadata(self.target) {
+            Ok(meta) if meta.is_file() || meta.file_type().is_symlink() => {}
+            Ok(_) => bail!("slice output target is not a regular file"),
+            Err(err) if err.kind() == ErrorKind::NotFound => return Ok(()),
+            Err(err) => return Err(err.into()),
         }
-        Err(err) => Err(err),
+        let parent = self
+            .stage
+            .path
+            .parent()
+            .context("missing staging directory")?;
+        let (reserve, path) = create_unique_temp_file(parent, self.target, "bak")?;
+        let backup = TempFileGuard::new(path);
+        drop(reserve);
+        fs::rename(self.target, &backup.path).context("cannot back up existing slice output")?;
+        self.backup = Some(backup);
+        Ok(())
+    }
+
+    fn publish(&mut self) -> Result<()> {
+        fs::rename(&self.stage.path, self.target).context("cannot publish slice output")?;
+        self.stage.disarm();
+        self.published = true;
+        Ok(())
+    }
+
+    fn roll_back(&mut self) -> Result<()> {
+        if let Some(mut backup) = self.backup.take() {
+            backup.disarm();
+            fs::rename(&backup.path, self.target).with_context(|| {
+                format!(
+                    "could not restore slice output; original retained in `{}`",
+                    backup.path.display()
+                )
+            })?;
+        } else if self.published {
+            fs::remove_file(self.target).context("cannot remove newly published slice output")?;
+        }
+        Ok(())
     }
 }
 
-#[cfg(windows)]
-fn replace_existing_windows_fallback(tmp_path: &Path, target: &Path) -> std::io::Result<()> {
-    static NEXT_BACKUP: AtomicU64 = AtomicU64::new(0);
-    let parent = target
-        .parent()
-        .filter(|dir| !dir.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    let stem = target
-        .file_name()
-        .and_then(|name| name.to_str())
-        .filter(|name| !name.is_empty())
-        .unwrap_or("export");
-    let seq = NEXT_BACKUP.fetch_add(1, Ordering::Relaxed);
-    let backup = parent.join(format!(".{stem}.bak.{}.{seq}", std::process::id()));
-
-    fs::rename(target, &backup)?;
-    match fs::rename(tmp_path, target) {
-        Ok(()) => {
-            let _ = fs::remove_file(&backup);
-            Ok(())
+fn publish_slice_outputs(outputs: &mut [StagedSliceOutput<'_>]) -> Result<()> {
+    let mut publish = || -> Result<()> {
+        for output in outputs.iter_mut() {
+            output.back_up()?;
         }
-        Err(err) => {
-            let _ = fs::rename(&backup, target);
-            Err(err)
+        for output in outputs.iter_mut() {
+            output.publish()?;
         }
+        Ok(())
+    };
+    if let Err(err) = publish() {
+        let rollback_errors: Vec<_> = outputs
+            .iter_mut()
+            .rev()
+            .filter_map(|output| output.roll_back().err())
+            .map(|error| format!("{error:#}"))
+            .collect();
+        if !rollback_errors.is_empty() {
+            bail!("{err:#}; rollback failed: {}", rollback_errors.join("; "));
+        }
+        return Err(err);
     }
-}
-
-fn stage_bytes_atomic(target: &Path, bytes: &[u8]) -> Result<(TempFileGuard, PathBuf)> {
-    let parent = target
-        .parent()
-        .filter(|dir| !dir.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    fs::create_dir_all(parent)
-        .with_context(|| format!("cannot create parent directory `{}`", parent.display()))?;
-    let (mut file, tmp_path) = create_unique_temp_file(parent, target)
-        .with_context(|| format!("cannot create staging file for `{}`", target.display()))?;
-    let guard = TempFileGuard::new(tmp_path.clone());
-    file.write_all(bytes)
-        .with_context(|| format!("cannot write staging file for `{}`", target.display()))?;
-    file.sync_all()
-        .with_context(|| format!("cannot sync staging file for `{}`", target.display()))?;
-    drop(file);
-    Ok((guard, tmp_path))
+    Ok(())
 }
 
 fn slice_project(args: SliceArgs) -> Result<CommandOutput> {
@@ -1892,11 +2083,21 @@ fn slice_project(args: SliceArgs) -> Result<CommandOutput> {
         verify_contours,
     } = args;
     validate_output_file_target(&out_cli, "--out-cli")?;
+    ensure_distinct_snapshot_output(&path, &out_cli)?;
     if let Some(svg_path) = out_svg.as_deref() {
+        if same_target_path(&out_cli, svg_path).context("cannot compare slice output targets")? {
+            bail!("--out-cli and --out-svg must be different files");
+        }
         validate_output_file_target(svg_path, "--out-svg")?;
+        ensure_distinct_snapshot_output(&path, svg_path)?;
     }
-    if out_svg.as_ref() == Some(&out_cli) {
-        bail!("--out-cli and --out-svg must be different files");
+    if offset.is_some_and(|value| !value.is_finite()) {
+        bail!("beam offset must be finite");
+    }
+    if hatch_spacing_mm.is_some_and(|value| !value.is_finite() || value <= 0.0)
+        || hatch_angle_deg.is_some_and(|value| !value.is_finite())
+    {
+        bail!("hatch spacing must be finite and positive, and angle finite");
     }
     let project = ProjectFormat::detect(&path)?.load(&path)?;
     let output_id = project
@@ -1912,6 +2113,9 @@ fn slice_project(args: SliceArgs) -> Result<CommandOutput> {
         })
         .context("project graph has no declared primary solid output for slicing")?;
     let spec = build_implicit_node(&project.graph, output_id)?;
+    if let Some(tpms) = &spec.streamable_tpms {
+        validate_tpms_slice_spec(tpms).context("cannot slice implicit field")?;
+    }
     let bbox_min_mm = spec.bbox_min_mm;
     let bbox_max_mm = spec.bbox_max_mm;
     // Keep the analytic domain boundary inside a sampling cell so a boundary
@@ -1938,19 +2142,9 @@ fn slice_project(args: SliceArgs) -> Result<CommandOutput> {
         && !verify_contours
         && let Some(slice_spec) = spec.streamable_tpms
     {
-        validate_tpms_slice_spec(&slice_spec).context("cannot slice implicit field")?;
         match validate_streaming_slice_config(&config) {
             Ok(()) => {
-                let parent = out_cli
-                    .parent()
-                    .filter(|dir| !dir.as_os_str().is_empty())
-                    .unwrap_or_else(|| Path::new("."));
-                fs::create_dir_all(parent).with_context(|| {
-                    format!("cannot create parent directory `{}`", parent.display())
-                })?;
-                let (file, tmp_path) = create_unique_temp_file(parent, &out_cli)
-                    .with_context(|| format!("cannot create CLI output `{}`", out_cli.display()))?;
-                let mut guard = TempFileGuard::new(tmp_path.clone());
+                let (mut stage, file) = StagedSliceOutput::create(&out_cli)?;
                 let mut buf_writer = BufWriter::new(file);
                 match stream_tpms_slice_to_writer(
                     &slice_spec,
@@ -1974,10 +2168,7 @@ fn slice_project(args: SliceArgs) -> Result<CommandOutput> {
                             format!("cannot sync CLI output `{}`", out_cli.display())
                         })?;
                         drop(file);
-                        replace_file_atomic(&tmp_path, &out_cli).with_context(|| {
-                            format!("cannot write CLI output `{}`", out_cli.display())
-                        })?;
-                        guard.disarm();
+                        stage.publish()?;
                         let backend = match stats.backend {
                             SlicerComputeBackend::Wgpu => "wgpu",
                             SlicerComputeBackend::CpuFallback => "cpu_fallback",
@@ -2002,11 +2193,11 @@ fn slice_project(args: SliceArgs) -> Result<CommandOutput> {
                         "XY scalar grid must be smaller than 64 MiB",
                     )) => {
                         drop(buf_writer);
-                        drop(guard);
+                        drop(stage);
                     }
                     Err(err) => {
                         drop(buf_writer);
-                        drop(guard);
+                        drop(stage);
                         return Err(err).context("cannot slice implicit field");
                     }
                 }
@@ -2106,19 +2297,18 @@ fn slice_project(args: SliceArgs) -> Result<CommandOutput> {
     } else {
         None
     };
-    let mut staged_svg = svg
-        .as_ref()
-        .map(|(svg_path, svg_bytes)| {
-            stage_bytes_atomic(svg_path, svg_bytes.as_bytes())
-                .map(|(guard, tmp)| (*svg_path, guard, tmp))
-        })
-        .transpose()?;
-    cad_runtime::write_file_atomic(&out_cli, cli.as_bytes())
-        .with_context(|| format!("cannot write CLI output `{}`", out_cli.display()))?;
-    if let Some((svg_path, mut svg_guard, svg_tmp)) = staged_svg.take() {
-        replace_file_atomic(&svg_tmp, svg_path)
-            .with_context(|| format!("cannot write SVG output `{}`", svg_path.display()))?;
-        svg_guard.disarm();
+    if let Some((svg_path, svg_bytes)) = svg {
+        let mut outputs = [
+            StagedSliceOutput::stage_bytes(&out_cli, cli.as_bytes())?,
+            StagedSliceOutput::stage_bytes(svg_path, svg_bytes.as_bytes())?,
+        ];
+        if same_target_path(&out_cli, svg_path).context("cannot compare slice output targets")? {
+            bail!("--out-cli and --out-svg must be different files");
+        }
+        publish_slice_outputs(&mut outputs)?;
+    } else {
+        cad_runtime::write_file_atomic(&out_cli, cli.as_bytes())
+            .with_context(|| format!("cannot write CLI output `{}`", out_cli.display()))?;
     }
 
     let total_loops = stack
@@ -3007,23 +3197,57 @@ fn build_implicit_node(graph: &CanonicalGraph, id: &NodeId) -> Result<ImplicitFi
                 "cylinder height",
             )?;
             let origin = input_vec3(graph, node, "origin")?.unwrap_or([0.0; 3]);
+            let raw_axis = input_vec3(graph, node, "axis")?.unwrap_or([0.0, 0.0, 1.0]);
+            let axis_len = (raw_axis[0] * raw_axis[0]
+                + raw_axis[1] * raw_axis[1]
+                + raw_axis[2] * raw_axis[2])
+                .sqrt();
+            let axis = if axis_len > 1e-12 {
+                [
+                    raw_axis[0] / axis_len,
+                    raw_axis[1] / axis_len,
+                    raw_axis[2] / axis_len,
+                ]
+            } else {
+                bail!("cylinder axis must be non-zero");
+            };
             let radius = diameter * 0.5;
+            let end = [
+                origin[0] + axis[0] * height,
+                origin[1] + axis[1] * height,
+                origin[2] + axis[2] * height,
+            ];
+            let center = [
+                origin[0] + axis[0] * (height * 0.5),
+                origin[1] + axis[1] * (height * 0.5),
+                origin[2] + axis[2] * (height * 0.5),
+            ];
+            let rad_extent: [f64; 3] = std::array::from_fn(|k| {
+                radius * (1.0 - axis[k] * axis[k]).max(0.0).sqrt()
+            });
+            let bbox_min_mm: [f64; 3] =
+                std::array::from_fn(|k| origin[k].min(end[k]) - rad_extent[k]);
+            let bbox_max_mm: [f64; 3] =
+                std::array::from_fn(|k| origin[k].max(end[k]) + rad_extent[k]);
+            let z_aligned =
+                axis[0].abs() <= 1e-6 && axis[1].abs() <= 1e-6 && axis[2].abs() > 0.999;
+            let field: Box<dyn ScalarField> = if z_aligned {
+                Box::new(CylinderSdf::new(center, radius, height * 0.5))
+            } else {
+                Box::new(OrientedCylinderSdf::new(center, axis, radius, height * 0.5))
+            };
             Ok(ImplicitFieldSpec {
                 streamable_tpms: None,
-                field: Box::new(CylinderSdf::new(
-                    [origin[0], origin[1], origin[2] + height * 0.5],
-                    radius,
-                    height * 0.5,
-                )),
-                bbox_min_mm: [origin[0] - radius, origin[1] - radius, origin[2]],
-                bbox_max_mm: [origin[0] + radius, origin[1] + radius, origin[2] + height],
+                field,
+                bbox_min_mm,
+                bbox_max_mm,
             })
         }
         NodeKind::FieldTpms { .. } => bail!(
             "FieldTpms is a scalar field and must be consumed by an ImplicitLatticeInfill output"
         ),
         NodeKind::ImplicitLatticeInfill => {
-            let domain_ref = input_node_ref(node, &["solid", "base", "target", "body"])?;
+            let domain_ref = input_node_ref(node, &["solid", "domain", "base", "target", "body"])?;
             let domain = build_implicit_node(graph, &domain_ref)?;
             let field_ref = input_node_ref(node, &["field", "lattice"])?;
             let field_node = graph
@@ -3057,9 +3281,17 @@ fn build_implicit_node(graph: &CanonicalGraph, id: &NodeId) -> Result<ImplicitFi
             let sheet_thickness = positive_implicit(sheet_thickness, "TPMS sheet thickness")?;
             let bbox_min_mm = domain.bbox_min_mm;
             let bbox_max_mm = domain.bbox_max_mm;
-            let domain_kind = match graph.nodes[&domain_ref.0].kind {
+            let domain_kind = match &graph.nodes[&domain_ref.0].kind {
                 NodeKind::PrimitiveBox => Some(TpmsDomainKind::Box),
-                NodeKind::PrimitiveCylinder => Some(TpmsDomainKind::Cylinder),
+                NodeKind::PrimitiveCylinder => {
+                    let axis = input_vec3(graph, &graph.nodes[&domain_ref.0], "axis")?
+                        .unwrap_or([0.0, 0.0, 1.0]);
+                    let len = (axis[0] * axis[0] + axis[1] * axis[1] + axis[2] * axis[2]).sqrt();
+                    (len > 1e-12
+                        && (axis[0] / len).abs() <= 1e-6
+                        && (axis[1] / len).abs() <= 1e-6)
+                        .then_some(TpmsDomainKind::Cylinder)
+                }
                 _ => None,
             };
             let streamable_tpms = domain_kind.map(|domain| {

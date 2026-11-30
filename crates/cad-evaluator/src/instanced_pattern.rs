@@ -50,6 +50,8 @@ pub enum PatternTransformRule {
         step_angle_deg: f64,
         start_angle_deg: f64,
         radial_offset_mm: Option<f64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        radial_dir: Option<[f64; 3]>,
     },
     /// Explicit sequence of rigid affine 4x4 row-major transforms (used when
     /// composing rigid `Transform` steps onto a pattern or datum array).
@@ -132,6 +134,7 @@ impl PatternTransformRule {
                 step_angle_deg,
                 start_angle_deg,
                 radial_offset_mm,
+                radial_dir,
             } => {
                 if *count == 0 {
                     return Mat4::identity();
@@ -144,7 +147,7 @@ impl PatternTransformRule {
                     .unwrap_or_else(|_| Mat4::identity());
                 match radial_offset_mm {
                     Some(r) if *r != 0.0 => {
-                        let r_dir = polar_radial_dir(axis);
+                        let r_dir = polar_radial_dir_with_hint(axis, *radial_dir);
                         rot.mul_mat(Mat4::from_translation(scale3(r_dir, *r)))
                     }
                     _ => rot,
@@ -201,6 +204,7 @@ impl PatternTransformRule {
                 step_angle_deg,
                 start_angle_deg,
                 radial_offset_mm,
+                radial_dir,
             } => is_polar_ring_disjoint(
                 local_bbox,
                 *axis_origin_mm,
@@ -209,6 +213,7 @@ impl PatternTransformRule {
                 *step_angle_deg,
                 *start_angle_deg,
                 *radial_offset_mm,
+                *radial_dir,
             ),
             Self::RigidTransforms { matrices } => {
                 if matrices.len() <= 1 {
@@ -279,6 +284,7 @@ impl PatternTransformRule {
                 axis_direction,
                 count,
                 radial_offset_mm,
+                radial_dir,
                 ..
             } => {
                 if *count == 0 {
@@ -296,7 +302,7 @@ impl PatternTransformRule {
                 };
                 let shifted = match radial_offset_mm {
                     Some(r) if *r != 0.0 => {
-                        let shift = scale3(polar_radial_dir(axis), *r);
+                        let shift = scale3(polar_radial_dir_with_hint(axis, *radial_dir), *r);
                         BBox3 {
                             min: add3(local_bbox.min, shift),
                             max: add3(local_bbox.max, shift),
@@ -788,6 +794,18 @@ fn bbox_projected_extent(bbox: BBox3, unit_dir: [f64; 3]) -> f64 {
     unit_dir[0].abs() * size[0] + unit_dir[1].abs() * size[1] + unit_dir[2].abs() * size[2]
 }
 
+fn polar_radial_dir_with_hint(axis: [f64; 3], hint: Option<[f64; 3]>) -> [f64; 3] {
+    if let Some(cand) = hint {
+        let proj = sub3(cand, scale3(axis, dot3(cand, axis)));
+        if dot3(proj, proj).sqrt() > 1e-6
+            && let Ok(unit) = normalize3(proj)
+        {
+            return unit;
+        }
+    }
+    polar_radial_dir(axis)
+}
+
 fn polar_radial_dir(axis: [f64; 3]) -> [f64; 3] {
     let cand = [1.0, 0.0, 0.0];
     let proj = sub3(cand, scale3(axis, dot3(cand, axis)));
@@ -922,6 +940,7 @@ fn is_polar_ring_disjoint(
     step_angle_deg: f64,
     start_angle_deg: f64,
     radial_offset_mm: Option<f64>,
+    radial_dir: Option<[f64; 3]>,
 ) -> bool {
     if count <= 1 {
         return true;
@@ -948,7 +967,7 @@ fn is_polar_ring_disjoint(
             if r == 0.0 {
                 local_bbox
             } else {
-                let shift = scale3(polar_radial_dir(axis), r);
+                let shift = scale3(polar_radial_dir_with_hint(axis, radial_dir), r);
                 BBox3 {
                     min: add3(local_bbox.min, shift),
                     max: add3(local_bbox.max, shift),

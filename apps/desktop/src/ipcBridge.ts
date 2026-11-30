@@ -384,10 +384,39 @@ export interface OpenAicadDocumentIpcRequest {
   readonly workspace_root?: string;
 }
 
+export const DESKTOP_FILE_DRAG_STATE_EVENT = "aicad://file-drag-state";
+export const DESKTOP_FILE_DROP_EVENT = "aicad://file-drop";
+
+export interface DesktopDroppedFileInfo {
+  readonly name: string;
+  readonly supported: boolean;
+}
+
+export interface DesktopFileDragStateEvent {
+  readonly phase: "enter" | "leave";
+  readonly files: readonly DesktopDroppedFileInfo[];
+  readonly aicad_count: number;
+  readonly total_count: number;
+}
+
+export interface DesktopFileDropEvent {
+  readonly drop_id: string | null;
+  readonly files: readonly DesktopDroppedFileInfo[];
+  readonly aicad_count: number;
+  readonly total_count: number;
+  readonly primary_aicad_name: string | null;
+}
+
 export interface ImportAicadDocumentIpcRequest {
   readonly file_name: string;
   readonly contents_base64: string;
   readonly workspace_root?: string;
+}
+
+export interface ImportDroppedAicadDocumentIpcRequest {
+  readonly drop_id: string;
+  readonly workspace_root?: string;
+  readonly trace_id?: string;
 }
 
 export type DocumentKindIpc = "part" | "assembly";
@@ -403,6 +432,8 @@ export interface SaveAicadDocumentIpcRequest {
   readonly request_id?: string;
   readonly document_id?: string;
   readonly client_revision?: number;
+  readonly expected_seq?: number;
+  readonly branch?: string;
 }
 
 export interface CancelActiveExportsRequest {
@@ -446,6 +477,8 @@ export interface SaveAicadDocumentResult {
 
 export interface UndoAicadContainerIpcRequest {
   readonly project_path: string;
+  readonly expected_seq?: number;
+  readonly branch?: string;
   readonly workspace_root?: string;
 }
 
@@ -521,6 +554,8 @@ export interface BranchAicadProjectIpcRequest {
   readonly from_branch?: string;
   readonly purpose?: "main" | "user" | "ai_candidate";
   readonly to_seq?: number;
+  readonly expected_seq?: number;
+  readonly main_revision?: number;
   readonly workspace_root?: string;
 }
 
@@ -614,8 +649,6 @@ export function isTauriRuntime(): boolean {
 
 const EXPORT_CLIENT_ABORTED = "CLIENT_ABORTED";
 
-type DiscardErrorCtor = new (message: string) => Error;
-
 export class StepExportDiscardError extends Error {
   constructor(message: string) {
     super(message);
@@ -661,55 +694,37 @@ export function isExportDiscardError(error: unknown): error is Error {
 interface ExportPublication {
   readonly command: string;
   readonly cancelCommand: string;
-  readonly discardCommand: string;
-  readonly formatLabel: string;
   readonly format: ExportResult["format"];
-  readonly discardError: DiscardErrorCtor;
 }
 
 const STEP_PUBLICATION: ExportPublication = {
   command: "export_step_ap242",
   cancelCommand: "cancel_export_step_ap242",
-  discardCommand: "discard_export_step_ap242",
-  formatLabel: "STEP",
   format: "STEP_AP242",
-  discardError: StepExportDiscardError,
 };
 
 const DXF_PUBLICATION: ExportPublication = {
   command: "export_dxf_drawing",
   cancelCommand: "cancel_export_dxf_drawing",
-  discardCommand: "discard_export_dxf_drawing",
-  formatLabel: "DXF",
   format: "DXF",
-  discardError: DxfExportDiscardError,
 };
 
 const DRAWING_SVG_PUBLICATION: ExportPublication = {
   command: "export_drawing_svg",
   cancelCommand: "cancel_export_drawing_svg",
-  discardCommand: "discard_export_drawing_svg",
-  formatLabel: "Drawing SVG",
   format: "DRAWING_SVG",
-  discardError: DrawingSvgExportDiscardError,
 };
 
 const DRAWING_PDF_PUBLICATION: ExportPublication = {
   command: "export_drawing_pdf",
   cancelCommand: "cancel_export_drawing_pdf",
-  discardCommand: "discard_export_drawing_pdf",
-  formatLabel: "Drawing PDF",
   format: "DRAWING_PDF",
-  discardError: DrawingPdfExportDiscardError,
 };
 
 const THREEMF_PUBLICATION: ExportPublication = {
   command: "export_3mf",
   cancelCommand: "cancel_export_3mf",
-  discardCommand: "discard_export_3mf",
-  formatLabel: "3MF",
   format: "3MF",
-  discardError: ThreeMfExportDiscardError,
 };
 
 export const AI_AGENT_PROGRESS_EVENT = "cad-agent://progress";
@@ -829,35 +844,8 @@ function isPublicationAbort(error: unknown): boolean {
   return errorText(error).includes(EXPORT_CLIENT_ABORTED);
 }
 
-async function discardPublishedExport(
-  invoker: TauriInternals,
-  publication: ExportPublication,
-  traceId: string,
-  outPath: string,
-): Promise<void> {
-  const published = outPath.trim();
-  if (!published) return;
-  const DiscardError = publication.discardError;
-  if (!traceId) {
-    throw new DiscardError(
-      `${publication.formatLabel} export was aborted, but ${published} was written without a trace id and was left on disk.`,
-    );
-  }
-  try {
-    await invoker.invoke(publication.discardCommand, {
-      request: { trace_id: traceId, out_path: published },
-    });
-  } catch (error) {
-    const detail = errorText(error) || "unknown error";
-    throw new DiscardError(
-      `${publication.formatLabel} export was aborted, but ${published} could not be removed: ${detail}`,
-    );
-  }
-}
-
-// Tauri invoke cannot abort an in-process kernel or drawing render. Honor
-// AbortSignal at publication: cancel skips the write, and a write that already
-// landed is deleted only while this trace id still owns the path.
+// Cancel while native work is in flight. A successful reply means the native
+// publication already committed; a late abort must not delete that file.
 async function invokePublishedExport(
   request: ExportRequest,
   signal: AbortSignal | undefined,
@@ -881,15 +869,6 @@ async function invokePublishedExport(
     const result = await invoker.invoke<ExportResult>(publication.command, { request });
     const outPath = isObject(result) && typeof result.out_path === "string" ? result.out_path : null;
     const requiresPath = publication.format === "DRAWING_PDF" || publication.format === "3MF";
-    if (signal?.aborted) {
-      if (outPath === null || (requiresPath && !outPath.trim())) {
-        throw new publication.discardError(
-          `${publication.formatLabel} export was aborted, but its IPC response did not identify a file to remove.`,
-        );
-      }
-      await discardPublishedExport(invoker, publication, traceId, outPath);
-      signal.throwIfAborted();
-    }
     if (outPath === null || (requiresPath && !outPath.trim()) || result.format !== publication.format || typeof result.message !== "string" ||
         !Number.isSafeInteger(result.bytes_written) || result.bytes_written < 0 ||
         !Number.isSafeInteger(result.pmi_entity_count) || result.pmi_entity_count < 0) {
@@ -897,7 +876,6 @@ async function invokePublishedExport(
     }
     return result;
   } catch (error) {
-    if (error instanceof publication.discardError) throw error;
     if (signal?.aborted || isPublicationAbort(error)) throw abortError();
     throw error;
   } finally {
@@ -1106,6 +1084,7 @@ export interface DesktopIpcClient {
   packAndGoAicadProject(request: PackAndGoAicadProjectIpcRequest): Promise<DesktopPackAndGoResponse>;
   openAicadDocument(request: OpenAicadDocumentIpcRequest): Promise<OpenAicadDocumentResult>;
   importAicadDocument(request: ImportAicadDocumentIpcRequest): Promise<OpenAicadDocumentResult>;
+  importDroppedAicadDocument(request: ImportDroppedAicadDocumentIpcRequest): Promise<OpenAicadDocumentResult>;
   saveAicadDocument(request: SaveAicadDocumentIpcRequest): Promise<SaveAicadDocumentResult>;
   undoAicadContainer(request: UndoAicadContainerIpcRequest): Promise<UndoAicadContainerResult>;
   renderProjectDrawingSheet?(
@@ -1490,6 +1469,12 @@ export function createDesktopIpcClient(): DesktopIpcClient {
       const invoker = getTauriInvoker();
       if (!invoker) throw new Error("import_aicad_document IPC requires the Tauri v2 desktop runtime.");
       return invoker.invoke<OpenAicadDocumentResult>("import_aicad_document", { request });
+    },
+
+    async importDroppedAicadDocument(request: ImportDroppedAicadDocumentIpcRequest): Promise<OpenAicadDocumentResult> {
+      const invoker = getTauriInvoker();
+      if (!invoker) throw new Error("import_dropped_aicad_document IPC requires the Tauri v2 desktop runtime.");
+      return invoker.invoke<OpenAicadDocumentResult>("import_dropped_aicad_document", { request });
     },
 
     async saveAicadDocument(request: SaveAicadDocumentIpcRequest): Promise<SaveAicadDocumentResult> {

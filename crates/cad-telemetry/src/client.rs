@@ -1,6 +1,8 @@
 //! Unified telemetry client coordinating PrivacyGate, local usage-summary,
 //! bounded spool, circuit breaker, and OTLP/HTTP export.
 
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -287,6 +289,33 @@ impl TelemetryClient {
             app_version,
             environment,
         )
+    }
+
+    /// Record MCP tool counts strictly to local `usage-summary.json` when enabled by PrivacyGate,
+    /// without incrementing `sessions_total`, creating spool entries, or performing network I/O.
+    pub fn record_local_mcp_counts(
+        &self,
+        app_version: &str,
+        environment: EnvironmentInfo,
+        mcp_tool_counts: &BTreeMap<String, u64>,
+    ) -> Result<bool, TelemetryError> {
+        if mcp_tool_counts.is_empty() {
+            return Ok(false);
+        }
+        let settings = self.load_settings()?;
+        let effective = self.evaluate_gate(&settings);
+        if !effective.local_usage_summary_enabled {
+            return Ok(false);
+        }
+        UsageSummaryStore::merge_mcp_counts_and_save(
+            &self.paths.usage_summary_path,
+            &settings,
+            effective.mode,
+            app_version,
+            environment,
+            mcp_tool_counts,
+        )?;
+        Ok(true)
     }
 
     /// Submit a session rollup through the unified privacy gate.

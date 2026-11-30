@@ -25,6 +25,7 @@ import {
   type WorkbenchBackend,
   type WorkbenchModel,
 } from "../sync/workbenchBackend.ts";
+import { isAicadFileName } from "../sync/fileDrop.ts";
 import {
   dispatchSessionCommand,
   holeRadiusCommand,
@@ -105,7 +106,10 @@ export function classifySaveCompletion(
   if (current.documentEpoch !== snapshot.documentEpoch) {
     return "ignore_stale";
   }
-  if (snapshot.documentId && current.activeDocumentId !== snapshot.documentId) {
+  if (current.activeDocumentId !== snapshot.documentId) {
+    return "ignore_stale";
+  }
+  if (snapshot.documentId && resultMeta.savedDocumentId !== undefined && resultMeta.savedDocumentId !== snapshot.documentId) {
     return "ignore_stale";
   }
   if (current.revision !== snapshot.startRevision || current.kclSource !== snapshot.startSource) {
@@ -398,13 +402,15 @@ export function useWorkbenchDocument(
   const documentEpochRef = useRef(0);
   const activeDocumentIdRef = useRef<string | null>(null);
   const latestSaveRequestIdRef = useRef<string | null>(null);
+  const saveQueueRef = useRef<Promise<unknown>>(Promise.resolve());
   const [previewDisplayMode, setPreviewDisplayMode] = useState<"candidate" | "base">("candidate");
   useEffect(() => {
     setPreviewDisplayMode("candidate");
   }, [session.preview?.previewBranch, session.preview?.candidateSource]);
   const togglePreviewDisplayMode = useCallback(() => {
+    cancelActiveExports();
     setPreviewDisplayMode((prev) => (prev === "candidate" ? "base" : "candidate"));
-  }, []);
+  }, [cancelActiveExports]);
   const canPreviewCandidate = Boolean(session.preview?.candidateSource?.trim());
   const showingCandidatePreview = canPreviewCandidate && previewDisplayMode === "candidate";
   const compileSource = showingCandidatePreview ? session.preview!.candidateSource! : kclSource;
@@ -424,7 +430,12 @@ export function useWorkbenchDocument(
   const aicadFileInput = useRef<HTMLInputElement>(null);
   const [documentFileName, setDocumentFileName] = useState(WORKBENCH_FILE);
   const [documentProjectPath, setDocumentProjectPath] = useState<string | null>(null);
-  const [containerHistory, setContainerHistory] = useState<ContainerUndoHistory | null>(null);
+  const [containerHistory, setContainerHistoryState] = useState<ContainerUndoHistory | null>(null);
+  const containerHeadRef = useRef<{ path: string; headSeq: number | undefined } | null>(null);
+  const setContainerHistory = useCallback((history: ContainerUndoHistory | null, path?: string, savedRevision?: number) => {
+    containerHeadRef.current = path === undefined ? null : { path, headSeq: history?.headSeq ?? savedRevision };
+    setContainerHistoryState(history);
+  }, []);
   const [baselineHeadSeq, setBaselineHeadSeq] = useState<number | null>(null);
   const [savedSource, setSavedSource] = useState<string | null>(null);
   const savedGraphRef = useRef(getStore().state.graphIr);
@@ -516,10 +527,11 @@ export function useWorkbenchDocument(
         materialId: meta?.materialId,
         runId: meta?.runId,
       };
+      cancelActiveExports();
       dispatchSemanticCommand({ op: "open_preview", preview: nextPreview }, `预览 ${nextPreview.previewBranch}`);
       sourceRevisionRef.current = getStore().state.revision;
     },
-    [dispatchSemanticCommand, getStore],
+    [cancelActiveExports, dispatchSemanticCommand, getStore],
   );
 
   const {
@@ -746,8 +758,10 @@ export function useWorkbenchDocument(
     const abort = new AbortController();
     previewRequest.current = abort;
     const expectedKey = compileKey;
+    const expectedEpoch = documentEpochRef.current;
     const isCurrent = () =>
       !abort.signal.aborted &&
+      documentEpochRef.current === expectedEpoch &&
       getStore().state.revision === revision &&
       compileKeyRef.current === expectedKey;
     const compile = async () => {
@@ -781,25 +795,13 @@ export function useWorkbenchDocument(
         );
         if (!isCurrent()) return;
         setCompiled({ revision, compileKey: expectedKey, backend, model });
-        // A normal KCL document needs its real graph before history or structured tools
-        // can edit it. Verification projects the graph without claiming graph authority.
+        // Verification is a read-only projection. In particular, startup must not
+        // issue a document-load command (which advances the revision during saves).
         if (!showingCandidatePreview && model.origin === "host" && model.diagnostics.status === "ok" && backend.verify) {
           const current = getStore().state;
-          const replaceDemoGraph = compileSource === INITIAL_DEMO_KCL && !current.graphAuthoritative && !current.verificationGraph;
-          if (!current.graphIr || replaceDemoGraph) {
+          if (!current.graphIr || (compileSource === INITIAL_DEMO_KCL && current.revision === 0)) {
             const projected = await backend.verify(compileSource, abort.signal).catch(() => undefined);
             if (!projected || !isCurrent() || getStore().state.preview) return;
-            if (replaceDemoGraph) {
-              // Replace the offline sample tree with the real graph before the
-              // first structured edit, without publishing any undo entry.
-              const loaded = dispatchSemanticCommand({
-                op: "load_kcl_document", source: compileSource, graph: projected.graph, recordHistory: false, authoritative: false,
-              });
-              if (loaded !== undefined) {
-                projectedCompile.current = { revision: loaded, compileKey: `${loaded}:main`, backend, fileName: documentFileName };
-                setCompiled({ revision: loaded, compileKey: `${loaded}:main`, backend, model });
-              }
-            }
             dispatchSemanticCommand({ op: "set_verification_report", ...projected });
           }
         }
@@ -924,6 +926,7 @@ export function useWorkbenchDocument(
         });
         remoteKcl = result.kcl;
       }
+      if (getStore().state.preview !== currentPreview) return;
 
       const meta =
         pendingPreviewMetaRef.current?.previewBranch === currentPreview.previewBranch
@@ -992,6 +995,7 @@ export function useWorkbenchDocument(
     const currentPreview = getStore().state.preview;
     if (!currentPreview || previewActionPending) return;
     setPreviewActionPending(true);
+    cancelActiveExports();
     try {
       const targetProject = currentPreview.projectPath ?? activeProjectPath;
       if (
@@ -1005,6 +1009,8 @@ export function useWorkbenchDocument(
           branchName: currentPreview.previewBranch,
         });
       }
+      if (getStore().state.preview !== currentPreview) return;
+      cancelActiveExports();
       pendingPreviewMetaRef.current = null;
       clearDrawingDiffBundle();
       dispatchSemanticCommand({ op: "discard_preview" }, `放弃预览 ${currentPreview.previewBranch}`);
@@ -1032,6 +1038,7 @@ export function useWorkbenchDocument(
   }, [
     activeProjectPath,
     backend,
+    cancelActiveExports,
     clearDrawingDiffBundle,
     dispatchSemanticCommand,
     getStore,
@@ -1058,7 +1065,12 @@ export function useWorkbenchDocument(
       cancelActiveExports();
       void (async () => {
         try {
-          const undone = await undoContainer({ projectPath: documentProjectPath });
+          const state = getStore().state;
+          const undone = await undoContainer({
+            projectPath: documentProjectPath,
+            branch: state.preview?.returnBranch ?? state.activeBranch,
+            expectedSeq: containerHeadRef.current?.headSeq,
+          });
           const currentRevision = getStore().state.revision;
           const applied = applyContainerUndoResult({
             snapshot: { documentEpoch: startEpoch, documentId: startDocumentId, startRevision },
@@ -1069,7 +1081,7 @@ export function useWorkbenchDocument(
             },
             undone,
             onApply: (result) => {
-              setContainerHistory(result.history);
+              setContainerHistory(result.history, result.projectPath, result.savedRevision);
               if (result.documentId) {
                 activeDocumentIdRef.current = result.documentId;
               }
@@ -1109,7 +1121,7 @@ export function useWorkbenchDocument(
     setPreview(undefined);
     onTelemetry?.onUndo?.();
     notify({ level: "info", title: `已撤销：${entry.summary}`, source: "编辑" });
-  }, [applySourceUpdate, backend, baselineHeadSeq, cancelInFlightDocumentOps, containerHistory, documentProjectPath, getStore, hasUnsavedEdits, markDrawingDiffStale, notify, onTelemetry, undo]);
+  }, [applySourceUpdate, backend, baselineHeadSeq, cancelInFlightDocumentOps, containerHistory, documentProjectPath, getStore, hasUnsavedEdits, markDrawingDiffStale, notify, onTelemetry, setContainerHistory, undo]);
 
   const handleRedo = useCallback(() => {
     const entry = redo();
@@ -1524,7 +1536,7 @@ export function useWorkbenchDocument(
     } finally {
       if (sourceFileRead.current === read) sourceFileRead.current = null;
     }
-  }, [applySourceUpdate, backend, cancelInFlightDocumentOps, clearDrawingDiffBundle, documentProjectPath, notify, onSourceLoaded, onTelemetry, setActiveProjectPath]);
+  }, [applySourceUpdate, backend, cancelInFlightDocumentOps, clearDrawingDiffBundle, documentProjectPath, notify, onSourceLoaded, onTelemetry, setActiveProjectPath, setContainerHistory]);
 
   const handleDownloadSource = useCallback(() => {
     const kclName = documentFileName.toLowerCase().endsWith(".kcl")
@@ -1534,185 +1546,254 @@ export function useWorkbenchDocument(
     onTelemetry?.onInterop?.({ kind: "export", format: "kcl", durationMs: 0, cancelled: false });
   }, [documentFileName, kclSource, onTelemetry]);
 
-  const handleLoadAicadFile = useCallback(async (file: File) => {
+  const applyOpenedAicadDocument = useCallback((
+    opened: Awaited<ReturnType<NonNullable<WorkbenchBackend["importAicadDocument"]>>>,
+    options: {
+      readonly fallbackFileName: string;
+      readonly startedAt: number;
+      readonly extraNoticeDetail?: string;
+    },
+  ) => {
+    const fileName = `${aicadProjectName(opened.projectName || options.fallbackFileName)}.aicad`;
+    documentEpochRef.current += 1;
+    activeDocumentIdRef.current = opened.documentId ?? opened.projectPath;
+    latestSaveRequestIdRef.current = null;
+    cancelInFlightDocumentOps();
+    setDocumentFileName(fileName);
+    setDocumentProjectPath(opened.projectPath);
+    setActiveProjectPath(opened.projectPath);
+    clearDrawingDiffBundle();
+    setContainerHistory(opened.history ?? null, opened.projectPath, opened.savedRevision);
+    setBaselineHeadSeq(opened.history?.headSeq ?? opened.savedRevision ?? null);
+    setSavedSource(opened.source);
+    if (opened.documentKind) {
+      onDocumentKindLoaded?.(opened.documentKind);
+    }
+    applySourceUpdate(opened.source, { summary: `打开 ${fileName}`, replaceDocument: true, graph: opened.graph });
+    savedGraphRef.current = getStore().state.graphIr;
+    if (opened.documentKind !== "assembly") {
+      onSourceLoaded("source");
+    }
+    onTelemetry?.onInterop?.({
+      kind: "import",
+      format: "aicad",
+      durationMs: Date.now() - options.startedAt,
+      cancelled: false,
+    });
+    const detail = options.extraNoticeDetail
+      ? `${opened.projectPath}（${options.extraNoticeDetail}）`
+      : opened.projectPath;
+    notify({ level: "success", title: `已打开 ${fileName}`, detail, source: "文件" });
+  }, [applySourceUpdate, cancelInFlightDocumentOps, clearDrawingDiffBundle, getStore, notify, onDocumentKindLoaded, onSourceLoaded, onTelemetry, setActiveProjectPath, setContainerHistory]);
+
+  const handleLoadAicadFile = useCallback(async (
+    file: File,
+    options?: { readonly extraNoticeDetail?: string },
+  ): Promise<boolean> => {
     sourceFileRead.current?.abort();
     const read = new AbortController();
     sourceFileRead.current = read;
     const startedAt = Date.now();
     try {
-      if (!/\.aicad$/i.test(file.name)) throw new Error("请选择 .aicad 工程文件。");
+      if (!isAicadFileName(file.name)) throw new Error("请选择 .aicad 工程文件。");
       if (typeof backend.importAicadDocument !== "function") {
         throw new Error("打开 .aicad 工程需要桌面应用或本地编译服务。");
       }
       const bytes = await file.arrayBuffer();
-      if (read.signal.aborted) return;
+      if (read.signal.aborted) return false;
       const opened = await backend.importAicadDocument(file.name, bytesToBase64(bytes));
-      if (read.signal.aborted) return;
-      const fileName = `${aicadProjectName(opened.projectName || file.name)}.aicad`;
-      documentEpochRef.current += 1;
-      activeDocumentIdRef.current = opened.documentId ?? opened.projectPath;
-      latestSaveRequestIdRef.current = null;
-      cancelInFlightDocumentOps();
-      setDocumentFileName(fileName);
-      setDocumentProjectPath(opened.projectPath);
-      setActiveProjectPath(opened.projectPath);
-      clearDrawingDiffBundle();
-      setContainerHistory(opened.history ?? null);
-      setBaselineHeadSeq(opened.history?.headSeq ?? null);
-      setSavedSource(opened.source);
-      if (opened.documentKind) {
-        onDocumentKindLoaded?.(opened.documentKind);
-      }
-      applySourceUpdate(opened.source, { summary: `打开 ${fileName}`, replaceDocument: true, graph: opened.graph });
-      savedGraphRef.current = getStore().state.graphIr;
-      if (opened.documentKind !== "assembly") {
-        onSourceLoaded("source");
-      }
-      onTelemetry?.onInterop?.({
-        kind: "import",
-        format: "aicad",
-        durationMs: Date.now() - startedAt,
-        cancelled: false,
+      if (read.signal.aborted) return false;
+      applyOpenedAicadDocument(opened, {
+        fallbackFileName: file.name,
+        startedAt,
+        ...(options?.extraNoticeDetail ? { extraNoticeDetail: options.extraNoticeDetail } : {}),
       });
-      notify({ level: "success", title: `已打开 ${fileName}`, detail: opened.projectPath, source: "文件" });
+      return true;
     } catch (error) {
-      if (read.signal.aborted) return;
+      if (read.signal.aborted) return false;
       const detail = error instanceof Error ? error.message : String(error);
       notify({ level: "error", title: "打开 .aicad 工程失败", detail, source: "文件" });
+      return false;
     } finally {
       if (sourceFileRead.current === read) sourceFileRead.current = null;
     }
-  }, [applySourceUpdate, backend, cancelInFlightDocumentOps, clearDrawingDiffBundle, getStore, notify, onDocumentKindLoaded, onSourceLoaded, onTelemetry, setActiveProjectPath]);
+  }, [applyOpenedAicadDocument, backend, notify]);
 
-  const handleSaveAicadProject = useCallback(async (documentKind?: "part" | "assembly"): Promise<string | null> => {
-    if (typeof backend.saveAicadDocument !== "function") {
+  const handleLoadDroppedAicad = useCallback(async (
+    dropId: string,
+    options?: { readonly fallbackFileName?: string; readonly extraNoticeDetail?: string },
+  ): Promise<boolean> => {
+    sourceFileRead.current?.abort();
+    const read = new AbortController();
+    sourceFileRead.current = read;
+    const startedAt = Date.now();
+    try {
+      if (typeof backend.importDroppedAicadDocument !== "function") {
+        throw new Error("拖入打开 .aicad 工程需要桌面应用。");
+      }
+      const opened = await backend.importDroppedAicadDocument(dropId);
+      if (read.signal.aborted) return false;
+      applyOpenedAicadDocument(opened, {
+        fallbackFileName: options?.fallbackFileName ?? "model.aicad",
+        startedAt,
+        ...(options?.extraNoticeDetail ? { extraNoticeDetail: options.extraNoticeDetail } : {}),
+      });
+      return true;
+    } catch (error) {
+      if (read.signal.aborted) return false;
+      const detail = error instanceof Error ? error.message : String(error);
+      notify({ level: "error", title: "打开 .aicad 工程失败", detail, source: "文件" });
+      return false;
+    } finally {
+      if (sourceFileRead.current === read) sourceFileRead.current = null;
+    }
+  }, [applyOpenedAicadDocument, backend, notify]);
+
+  const handleSaveAicadProject = useCallback((documentKind?: "part" | "assembly"): Promise<string | null> => {
+    const saveAicadDocument = backend.saveAicadDocument;
+    if (typeof saveAicadDocument !== "function") {
       notify({
         level: "error",
         title: "保存 .aicad 工程失败",
         detail: "保存 .aicad 工程需要桌面应用或本地服务；离线预览可在「文件 → 导出文件」中导出 .kcl 脚本。",
         source: "文件",
       });
-      return null;
+      return Promise.resolve(null);
     }
-    const startedAt = Date.now();
-    const currentState = getStore().state;
-    const startRevision = currentState.revision;
-    const startSource = currentState.kclSource;
-    const startGraph = currentState.graphIr;
     const startEpoch = documentEpochRef.current;
-    const startDocumentId = activeDocumentIdRef.current;
     const requestId = createSaveRequestId();
-    latestSaveRequestIdRef.current = requestId;
-    try {
-      const projectName = aicadProjectName(documentFileName);
-      const projectPath = documentProjectPath ?? activeProjectPath ?? defaultAicadPath(documentFileName);
-      const saved = await backend.saveAicadDocument({
-        projectPath,
-        projectName,
-        source: startSource,
-        requestId,
-        clientRevision: startRevision,
-        ...(startDocumentId ? { documentId: startDocumentId } : {}),
-        ...(currentState.graphAuthoritative && startGraph ? { graph: startGraph } : {}),
-        ...(documentKind ? { documentKind } : {}),
-      });
-      const latestState = getStore().state;
-      const disposition = classifySaveCompletion(
-        {
-          requestId,
-          documentEpoch: startEpoch,
-          documentId: startDocumentId,
-          startRevision,
-          startSource,
-        },
-        {
-          latestRequestId: latestSaveRequestIdRef.current,
-          documentEpoch: documentEpochRef.current,
-          activeDocumentId: activeDocumentIdRef.current,
-          revision: latestState.revision,
-          kclSource: latestState.kclSource,
-        },
-        {
-          echoedRequestId: saved.requestId,
-          savedDocumentId: saved.documentId,
-          savedRevision: saved.savedRevision,
-        },
-      );
-      if (disposition === "ignore_stale") {
+    const runTask = async (): Promise<string | null> => {
+      if (documentEpochRef.current !== startEpoch) {
         return null;
       }
-      const fileName = `${aicadProjectName(saved.projectName)}.aicad`;
-      activeDocumentIdRef.current = saved.documentId ?? saved.projectPath;
-      setDocumentFileName(fileName);
-      setDocumentProjectPath(saved.projectPath);
-      setActiveProjectPath(saved.projectPath);
-      setContainerHistory(saved.history ?? null);
-      setBaselineHeadSeq((prev) => (prev === null ? (saved.history?.headSeq ?? null) : prev));
-      const nextSavedSource = saved.source ?? startSource;
-      savedGraphRef.current = saved.graph ?? startGraph;
-      setSavedSource(nextSavedSource);
-      if (disposition === "apply_baseline_preserve_edits") {
+      latestSaveRequestIdRef.current = requestId;
+      const startedAt = Date.now();
+      const currentState = getStore().state;
+      const startRevision = currentState.revision;
+      const startSource = currentState.kclSource;
+      const startGraph = currentState.graphIr;
+      const startDocumentId = activeDocumentIdRef.current;
+      try {
+        const projectName = aicadProjectName(documentFileName);
+        // A queued save must use the last completed write, not the React state captured when it was queued.
+        const container = containerHeadRef.current;
+        const projectPath = container?.path ?? documentProjectPath ?? activeProjectPath ?? defaultAicadPath(documentFileName);
+        const saved = await saveAicadDocument({
+          projectPath,
+          projectName,
+          source: startSource,
+          requestId,
+          clientRevision: startRevision,
+          branch: currentState.preview?.returnBranch ?? currentState.activeBranch,
+          expectedSeq: container?.headSeq,
+          ...(startDocumentId ? { documentId: startDocumentId } : {}),
+          ...(currentState.graphAuthoritative && startGraph ? { graph: startGraph } : {}),
+          ...(documentKind ? { documentKind } : {}),
+        });
+        const latestState = getStore().state;
+        const disposition = classifySaveCompletion(
+          {
+            requestId,
+            documentEpoch: startEpoch,
+            documentId: startDocumentId,
+            startRevision,
+            startSource,
+          },
+          {
+            latestRequestId: latestSaveRequestIdRef.current,
+            documentEpoch: documentEpochRef.current,
+            activeDocumentId: activeDocumentIdRef.current,
+            revision: latestState.revision,
+            kclSource: latestState.kclSource,
+          },
+          {
+            echoedRequestId: saved.requestId,
+            savedDocumentId: saved.documentId,
+            savedRevision: saved.savedRevision,
+          },
+        );
+        if (disposition === "ignore_stale") {
+          return null;
+        }
+        const fileName = `${aicadProjectName(saved.projectName)}.aicad`;
+        activeDocumentIdRef.current = saved.documentId ?? saved.projectPath;
+        setDocumentFileName(fileName);
+        setDocumentProjectPath(saved.projectPath);
+        setActiveProjectPath(saved.projectPath);
+        setContainerHistory(saved.history ?? null, saved.projectPath, saved.savedRevision);
+        setBaselineHeadSeq((prev) => prev ?? saved.history?.previousSeq ?? saved.history?.headSeq ?? saved.savedRevision ?? null);
+        const nextSavedSource = saved.source ?? startSource;
+        if (saved.contentsBase64 !== undefined) {
+          triggerDownload(fileName, base64ToUint8Array(saved.contentsBase64), "application/octet-stream");
+        }
+        if (disposition === "apply_baseline_preserve_edits") {
+          // Compare edits to what was submitted, not to a regenerated representation of it.
+          savedGraphRef.current = startGraph;
+          setSavedSource(startSource);
+          emitSaveCompletionInteropTelemetry({
+            disposition,
+            durationMs: Date.now() - startedAt,
+            onTelemetry,
+          });
+          notify({
+            level: "info",
+            title: `已保存 ${fileName}（保留当前未保存编辑）`,
+            detail: saved.projectPath,
+            source: "文件",
+          });
+          return saved.projectPath;
+        }
+        savedGraphRef.current = saved.graph ?? startGraph;
+        setSavedSource(nextSavedSource);
+        if ((saved.source !== undefined && saved.source !== startSource) || saved.graph !== undefined) {
+          if (saved.graph !== undefined) {
+            dispatchSemanticCommand(
+              { op: "load_kcl_document", source: nextSavedSource, graph: saved.graph, recordHistory: false },
+              `保存同步 ${fileName}`,
+            );
+          } else {
+            dispatchSemanticCommand(
+              { op: "sync_kcl_view", source: nextSavedSource, recordHistory: false },
+              `保存同步 ${fileName}`,
+            );
+          }
+          sourceRevisionRef.current = getStore().state.revision;
+        }
+        markProjectSaved();
+        if (saved.documentKind) {
+          onDocumentKindLoaded?.(saved.documentKind);
+        }
         emitSaveCompletionInteropTelemetry({
           disposition,
           durationMs: Date.now() - startedAt,
           onTelemetry,
         });
         notify({
-          level: "info",
-          title: `已保存 ${fileName}（保留当前未保存编辑）`,
+          level: "success",
+          title: `已保存 ${fileName}`,
           detail: saved.projectPath,
           source: "文件",
         });
         return saved.projectPath;
-      }
-      if ((saved.source !== undefined && saved.source !== startSource) || saved.graph !== undefined) {
-        if (saved.graph !== undefined) {
-          dispatchSemanticCommand(
-            { op: "load_kcl_document", source: nextSavedSource, graph: saved.graph, recordHistory: false },
-            `保存同步 ${fileName}`,
-          );
-        } else {
-          dispatchSemanticCommand(
-            { op: "sync_kcl_view", source: nextSavedSource, recordHistory: false },
-            `保存同步 ${fileName}`,
-          );
+      } catch (error) {
+        if (
+          latestSaveRequestIdRef.current !== requestId ||
+          documentEpochRef.current !== startEpoch
+        ) {
+          return null;
         }
-        sourceRevisionRef.current = getStore().state.revision;
-      }
-      markProjectSaved();
-      if (saved.documentKind) {
-        onDocumentKindLoaded?.(saved.documentKind);
-      }
-      if (saved.contentsBase64) {
-        triggerDownload(fileName, base64ToUint8Array(saved.contentsBase64), "application/octet-stream");
-      }
-      emitSaveCompletionInteropTelemetry({
-        disposition,
-        durationMs: Date.now() - startedAt,
-        onTelemetry,
-      });
-      notify({
-        level: "success",
-        title: `已保存 ${fileName}`,
-        detail: saved.projectPath,
-        source: "文件",
-      });
-      return saved.projectPath;
-    } catch (error) {
-      if (
-        latestSaveRequestIdRef.current !== requestId ||
-        documentEpochRef.current !== startEpoch
-      ) {
+        const rawDetail = error instanceof Error ? error.message : String(error);
+        const isOffline = error instanceof WorkbenchUnavailableError || /404|Not found/i.test(rawDetail);
+        const detail = isOffline
+          ? "未连接本地服务（pnpm dev:server），无法生成 .aicad 容器；离线预览可在「文件 → 导出文件」中导出 .kcl 脚本。"
+          : rawDetail;
+        notify({ level: "error", title: "保存 .aicad 工程失败", detail, source: "文件" });
         return null;
       }
-      const rawDetail = error instanceof Error ? error.message : String(error);
-      const isOffline = error instanceof WorkbenchUnavailableError || /404|Not found/i.test(rawDetail);
-      const detail = isOffline
-        ? "未连接本地服务（pnpm dev:server），无法生成 .aicad 容器；离线预览可在「文件 → 导出文件」中导出 .kcl 脚本。"
-        : rawDetail;
-      notify({ level: "error", title: "保存 .aicad 工程失败", detail, source: "文件" });
-      return null;
-    }
+    };
+    const next = saveQueueRef.current.then(runTask, runTask);
+    saveQueueRef.current = next;
+    return next;
   }, [
     activeProjectPath,
     backend,
@@ -1725,6 +1806,7 @@ export function useWorkbenchDocument(
     onDocumentKindLoaded,
     onTelemetry,
     setActiveProjectPath,
+    setContainerHistory,
   ]);
 
 
@@ -1773,6 +1855,7 @@ export function useWorkbenchDocument(
     handleLoadKclFile,
     handleDownloadSource,
     handleLoadAicadFile,
+    handleLoadDroppedAicad,
     handleSaveAicadProject,
     documentFileName,
     documentProjectPath,

@@ -3,6 +3,7 @@
 //! Strictly isolated from `log_dir` and `spool_dir`: never reads logs, crash
 //! summaries, timestamps, file paths, prompts, raw command args, or model IP.
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::io::{Cursor, Write};
 use std::path::{Path, PathBuf};
@@ -304,6 +305,28 @@ impl UsageSummaryStore {
             rollup.environment.clone(),
         )?;
         Self::merge_rollup(&mut doc, rollup);
+        Self::save(path, &doc)?;
+        Ok(doc)
+    }
+
+    /// Load existing summary (if any), merge ONLY `mcp_tool_counts`, and persist atomically
+    /// without incrementing `sessions_total` or touching network spool queues.
+    pub fn merge_mcp_counts_and_save(
+        path: &Path,
+        settings: &TelemetrySettings,
+        effective_mode: RunMode,
+        app_version: &str,
+        environment: EnvironmentInfo,
+        mcp_tool_counts: &BTreeMap<String, u64>,
+    ) -> Result<UsageSummaryDocument, TelemetryError> {
+        let mut doc = Self::load_or_default_with_mode(
+            path,
+            settings,
+            effective_mode,
+            app_version,
+            environment,
+        )?;
+        merge_safe_counters(&mut doc.ai_mcp_habits.mcp_tool_counts, mcp_tool_counts);
         Self::save(path, &doc)?;
         Ok(doc)
     }

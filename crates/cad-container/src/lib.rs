@@ -1,6 +1,6 @@
 //! Open hybrid `.aicad` project container (SQLite working container & Git-friendly directory/sharded-directory exchange).
 
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)]
 
 pub mod blobs;
 pub mod cache;
@@ -31,16 +31,20 @@ pub use engineering::{
 };
 /// Metadata-first project access, including verified on-demand blob reads.
 pub use lazy::{LazyProjectReader, ProjectInspectionSummary};
-pub use lifecycle::{PackAndGoReport, VacuumReport, pack_and_go, vacuum_container};
+pub use lifecycle::{
+    FileIdentity, PackAndGoReport, VacuumReport, pack_and_go, same_target_path, vacuum_container,
+};
 pub use manifest::{
     CONTAINER_FORMAT_VERSION, ContainerManifest, DocumentKind, KclProjectionPolicy,
     SHARDED_ENTRY_GRAPH_PATH,
 };
-pub use sharded::{GraphNodeShard, ShardedGraphHeader, merge_sharded_graph, split_graph_into_shards};
+pub use sharded::{
+    GraphNodeShard, ShardedGraphHeader, merge_sharded_graph, split_graph_into_shards,
+};
 pub use sqlite::{
-    BranchInfo, BranchPurpose, BranchStatus, BundledRefEntry, NodeBrepCacheEntry, OplogActor,
-    OplogEntry, RedoEntry, SqliteContainer, apply_patch_in_place,
-    apply_patch_in_place_with_expected_seq,
+    BranchInfo, BranchPurpose, BranchStatus, BranchUndoHistory, BundledRefEntry,
+    NodeBrepCacheEntry, OplogActor, OplogEntry, ProjectSnapshot, PromotionOptions, RedoEntry,
+    SqliteContainer, apply_patch_in_place, apply_patch_in_place_with_expected_seq,
 };
 
 /// A project shared across SQLite and unpacked directory (single-graph or sharded) formats.
@@ -104,6 +108,16 @@ pub enum ContainerError {
     CannotDeleteActiveBranch(String),
     #[error("revision conflict: expected seq {expected}, actual seq {actual}")]
     RevisionConflict { expected: u64, actual: u64 },
+    #[error("revision conflict on branch `{branch}`: expected seq {expected}, actual seq {actual}")]
+    BranchRevisionConflict {
+        branch: String,
+        expected: u64,
+        actual: u64,
+    },
+    #[error("active branch conflict: expected `{expected}`, actual `{actual}`")]
+    ActiveBranchConflict { expected: String, actual: String },
+    #[error("container operation cancelled")]
+    Cancelled,
     #[error("nothing to undo on branch `{0}`")]
     NothingToUndo(String),
     #[error("nothing to redo on branch `{0}`")]
@@ -152,6 +166,9 @@ pub(crate) fn container_error_type(err: &ContainerError) -> &'static str {
         ContainerError::UnknownBranch(_) => "UnknownBranch",
         ContainerError::CannotDeleteActiveBranch(_) => "CannotDeleteActiveBranch",
         ContainerError::RevisionConflict { .. } => "RevisionConflict",
+        ContainerError::BranchRevisionConflict { .. } => "BranchRevisionConflict",
+        ContainerError::ActiveBranchConflict { .. } => "ActiveBranchConflict",
+        ContainerError::Cancelled => "Cancelled",
         ContainerError::NothingToUndo(_) => "NothingToUndo",
         ContainerError::NothingToRedo(_) => "NothingToRedo",
         ContainerError::InvalidRollbackTarget { .. } => "InvalidRollbackTarget",

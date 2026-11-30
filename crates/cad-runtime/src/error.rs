@@ -1,6 +1,6 @@
 //! Failures returned by the document runtime.
 //!
-//! A failed command leaves the in-memory graph and the SQLite document unchanged.
+//! Post-commit refresh failures identify the durable change separately.
 
 use cad_api::SemanticApiError;
 use cad_container::ContainerError;
@@ -67,6 +67,17 @@ pub enum RuntimeError {
     #[error("E500_PERSIST_MISMATCH: in-memory session does not match the SQLite head")]
     PersistMismatch,
 
+    /// SQLite committed the mutation, but the session could not refresh.
+    #[error(
+        "E500_PERSIST_MISMATCH: mutation on `{branch}` committed (new revision {revision:?}); session refresh failed: {source}"
+    )]
+    CommittedRefresh {
+        branch: String,
+        revision: Option<u64>,
+        #[source]
+        source: Box<RuntimeError>,
+    },
+
     /// The caller passed an empty name or another rejected argument.
     #[error("E400_INVALID_ARGUMENT: {0}")]
     Invalid(String),
@@ -101,6 +112,14 @@ pub enum RuntimeError {
 }
 
 impl RuntimeError {
+    pub(crate) fn after_commit(self, branch: &str, revision: Option<u64>) -> Self {
+        Self::CommittedRefresh {
+            branch: branch.to_owned(),
+            revision,
+            source: Box::new(self),
+        }
+    }
+
     /// Stable code string, for example `E409_REVISION_CONFLICT`.
     pub fn code(&self) -> &'static str {
         match self {
@@ -114,7 +133,7 @@ impl RuntimeError {
             Self::BranchExists(_) => "E_BRANCH_EXISTS",
             Self::ProtectedBranch(_) => "E_PROTECTED_BRANCH",
             Self::PreviewDiverged { .. } => "E409_PREVIEW_DIVERGED",
-            Self::PersistMismatch => "E500_PERSIST_MISMATCH",
+            Self::PersistMismatch | Self::CommittedRefresh { .. } => "E500_PERSIST_MISMATCH",
             Self::Invalid(_) => "E400_INVALID_ARGUMENT",
             Self::ValidationFailed(_) => "E422_VALIDATION_FAILED",
             Self::Semantic(err) => err.code.as_str(),
@@ -130,10 +149,14 @@ impl RuntimeError {
 impl From<ContainerError> for RuntimeError {
     fn from(err: ContainerError) -> Self {
         match err {
+            ContainerError::Cancelled => Self::Cancelled,
             ContainerError::UnknownBranch(name) => Self::UnknownBranch(name),
             ContainerError::DuplicateBranch(name) => Self::BranchExists(name),
             ContainerError::CannotDeleteActiveBranch(name) => Self::ProtectedBranch(name),
-            ContainerError::RevisionConflict { expected, actual } => Self::RevisionConflict {
+            ContainerError::RevisionConflict { expected, actual }
+            | ContainerError::BranchRevisionConflict {
+                expected, actual, ..
+            } => Self::RevisionConflict {
                 expected,
                 actual,
                 latest_summary: format!("revision {actual}"),
@@ -165,6 +188,7 @@ pub(crate) fn log_runtime_error(
         RuntimeError::ProtectedBranch(_) => "ProtectedBranch",
         RuntimeError::PreviewDiverged { .. } => "PreviewDiverged",
         RuntimeError::PersistMismatch => "PersistMismatch",
+        RuntimeError::CommittedRefresh { .. } => "CommittedRefresh",
         RuntimeError::Invalid(_) => "InvalidArgument",
         RuntimeError::ValidationFailed(_) => "ValidationFailed",
         RuntimeError::Semantic(_) => "SemanticError",

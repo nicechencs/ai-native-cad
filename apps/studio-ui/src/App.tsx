@@ -356,9 +356,13 @@ function WorkbenchApp({ backend }: { readonly backend: WorkbenchBackend }) {
   const assemblyTraceId = latestAssemblyNotice?.traceId;
 
   const sessionTransport = useMemo(() => createSessionTransport(), []);
+  const [mountedCadpackPath, setMountedCadpackPath] = useState<string | null>(null);
+  useEffect(() => {
+    setMountedCadpackPath(null);
+  }, [activeProjectPath]);
   const assemblySessionId = useMemo(
-    () => resolveAssemblySessionId(activeProjectPath, true),
-    [activeProjectPath],
+    () => resolveAssemblySessionId(mountedCadpackPath ?? activeProjectPath, true),
+    [activeProjectPath, mountedCadpackPath],
   );
 
   const [assemblyPreview, setAssemblyPreview] = useState<{
@@ -405,7 +409,9 @@ function WorkbenchApp({ backend }: { readonly backend: WorkbenchBackend }) {
       if (level !== "hlod2") logNotice("info", "装配预览已细化", level.toUpperCase(), "装配树");
     },
     onError(error) {
-      if (error instanceof CadSessionTransportError && (error.status === 0 || error.status === 404)) return;
+      const protoId = assemblyFocus.current?.node.prototype_id;
+      const hasExplicitMapping = protoId !== undefined && prototypeChunksRef.current[String(protoId)] !== undefined;
+      if (error instanceof CadSessionTransportError && (error.status === 0 || (error.status === 404 && !hasExplicitMapping))) return;
       logNotice("error", "装配预览加载失败", error instanceof Error ? error.message : String(error), "装配树", actionTraceId(error));
     },
   }), [assemblySessionId, hlodStreamer, logNotice]);
@@ -686,7 +692,12 @@ function WorkbenchApp({ backend }: { readonly backend: WorkbenchBackend }) {
   return (
     <FeatureTreeMountProvider value={featureTree}>
       <AssemblyTreeMountProvider value={assemblyTree}>
-        <WorkbenchLayout backend={backend} activeProjectPath={activeProjectPath} />
+        <WorkbenchLayout
+          backend={backend}
+          activeProjectPath={activeProjectPath}
+          mountedCadpackPath={mountedCadpackPath}
+          onOpenCadpack={setMountedCadpackPath}
+        />
       </AssemblyTreeMountProvider>
     </FeatureTreeMountProvider>
   );

@@ -1,6 +1,6 @@
 //! Headless WebGPU sampling with persistent buffers for batched TPMS layers.
 
-use std::sync::mpsc;
+use std::sync::{Mutex, OnceLock, mpsc};
 
 use bytemuck::{Pod, Zeroable};
 
@@ -34,61 +34,96 @@ struct CachedBuffers {
     capacity_bytes: u64,
 }
 
-pub(crate) struct WgpuLayerSampler {
+struct SharedWgpuCore {
     device: wgpu::Device,
     queue: wgpu::Queue,
     pipeline: wgpu::ComputePipeline,
+    dispatch_lock: Mutex<()>,
+}
+
+impl SharedWgpuCore {
+    fn get() -> Option<&'static Self> {
+        static CORE: OnceLock<Option<SharedWgpuCore>> = OnceLock::new();
+        CORE.get_or_init(|| {
+            cad_observe::with_gpu_driver_init_lock(|| {
+                pollster::block_on(async {
+                    let instance =
+                        wgpu::Instance::new(&wgpu::InstanceDescriptor::from_env_or_default());
+                    for force_fallback_adapter in [false, true] {
+                        let Some(adapter) = instance
+                            .request_adapter(&wgpu::RequestAdapterOptions {
+                                power_preference: wgpu::PowerPreference::HighPerformance,
+                                force_fallback_adapter,
+                                compatible_surface: None,
+                            })
+                            .await
+                        else {
+                            continue;
+                        };
+                        if let Some(core) = Self::from_adapter(adapter).await {
+                            return Some(core);
+                        }
+                    }
+                    None
+                })
+            })
+        })
+        .as_ref()
+    }
+
+    async fn from_adapter(adapter: wgpu::Adapter) -> Option<Self> {
+        let (device, queue) = adapter
+            .request_device(
+                &wgpu::DeviceDescriptor {
+                    label: Some("TPMS layer sampler"),
+                    required_limits: wgpu::Limits::downlevel_defaults(),
+                    ..Default::default()
+                },
+                None,
+            )
+            .await
+            .ok()?;
+        push_error_scopes(&device);
+        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("TPMS layer shader"),
+            source: wgpu::ShaderSource::Wgsl(WGSL_TPMS_LAYER_SLICE_SHADER.into()),
+        });
+        let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("TPMS layer pipeline"),
+            layout: None,
+            module: &module,
+            entry_point: Some("main"),
+            compilation_options: Default::default(),
+            cache: None,
+        });
+        pop_error_scopes(&device).await.then_some(Self {
+            device,
+            queue,
+            pipeline,
+            dispatch_lock: Mutex::new(()),
+        })
+    }
+}
+
+pub(crate) struct WgpuLayerSampler {
+    core: &'static SharedWgpuCore,
     uniform: wgpu::Buffer,
     cached: Option<CachedBuffers>,
 }
 
 impl WgpuLayerSampler {
     pub(crate) fn try_new() -> Option<Self> {
-        pollster::block_on(async {
-            let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor::from_env_or_default());
-            let adapter = instance
-                .request_adapter(&wgpu::RequestAdapterOptions {
-                    power_preference: wgpu::PowerPreference::HighPerformance,
-                    ..Default::default()
-                })
-                .await?;
-            let (device, queue) = adapter
-                .request_device(
-                    &wgpu::DeviceDescriptor {
-                        label: Some("TPMS layer sampler"),
-                        required_limits: wgpu::Limits::downlevel_defaults(),
-                        ..Default::default()
-                    },
-                    None,
-                )
-                .await
-                .ok()?;
-            push_error_scopes(&device);
-            let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                label: Some("TPMS layer shader"),
-                source: wgpu::ShaderSource::Wgsl(WGSL_TPMS_LAYER_SLICE_SHADER.into()),
-            });
-            let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-                label: Some("TPMS layer pipeline"),
-                layout: None,
-                module: &module,
-                entry_point: Some("main"),
-                compilation_options: Default::default(),
-                cache: None,
-            });
-            let uniform = device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("TPMS parameters"),
-                size: size_of::<SliceParams>() as u64,
-                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            });
-            pop_error_scopes(&device).await.then_some(Self {
-                device,
-                queue,
-                pipeline,
-                uniform,
-                cached: None,
-            })
+        let core = SharedWgpuCore::get()?;
+        let uniform = core.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("TPMS parameters"),
+            size: size_of::<SliceParams>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        Some(Self {
+            core,
+            uniform,
+            cached: None,
         })
     }
 
@@ -163,7 +198,7 @@ impl WgpuLayerSampler {
         let layer_elems = width.checked_mul(height)?;
         let layer_bytes = u64::try_from(layer_elems.checked_mul(size_of::<f32>())?).ok()?;
         let [groups_x, groups_y] = grid_size.map(|v| v.div_ceil(8));
-        let limits = self.device.limits();
+        let limits = self.core.device.limits();
         if groups_x.max(groups_y) > limits.max_compute_workgroups_per_dimension {
             return None;
         }
@@ -241,21 +276,21 @@ impl WgpuLayerSampler {
             .as_ref()
             .is_none_or(|buf| needed_bytes > buf.capacity_bytes);
         if needs_alloc {
-            let output = self.device.create_buffer(&wgpu::BufferDescriptor {
+            let output = self.core.device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("TPMS samples"),
                 size: needed_bytes,
                 usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
                 mapped_at_creation: false,
             });
-            let staging = self.device.create_buffer(&wgpu::BufferDescriptor {
+            let staging = self.core.device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("TPMS readback"),
                 size: needed_bytes,
                 usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
                 mapped_at_creation: false,
             });
-            let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            let bind_group = self.core.device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("TPMS grid bindings"),
-                layout: &self.pipeline.get_bind_group_layout(0),
+                layout: &self.core.pipeline.get_bind_group_layout(0),
                 entries: &[
                     wgpu::BindGroupEntry {
                         binding: 0,
@@ -286,31 +321,37 @@ impl WgpuLayerSampler {
         layer_bytes: u64,
     ) -> Option<Vec<f32>> {
         let needed_bytes = layer_bytes.checked_mul(u64::from(batch_layers))?;
-        push_error_scopes(&self.device);
-        self.queue
+        let _dispatch_guard = self
+            .core
+            .dispatch_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        push_error_scopes(&self.core.device);
+        self.core
+            .queue
             .write_buffer(&self.uniform, 0, bytemuck::bytes_of(params));
 
         self.ensure_buffers(needed_bytes);
         let cached = self.cached.as_ref().expect("cached buffers initialized");
 
-        let mut encoder = self.device.create_command_encoder(&Default::default());
+        let mut encoder = self.core.device.create_command_encoder(&Default::default());
         {
             let mut pass = encoder.begin_compute_pass(&Default::default());
-            pass.set_pipeline(&self.pipeline);
+            pass.set_pipeline(&self.core.pipeline);
             pass.set_bind_group(0, &cached.bind_group, &[]);
             pass.dispatch_workgroups(groups_x, groups_y, batch_layers);
         }
         encoder.copy_buffer_to_buffer(&cached.output, 0, &cached.staging, 0, needed_bytes);
-        self.queue.submit(Some(encoder.finish()));
+        let submission = self.core.queue.submit(Some(encoder.finish()));
 
         let mapped = cached.staging.slice(..needed_bytes);
         let (send, receive) = mpsc::channel();
         mapped.map_async(wgpu::MapMode::Read, move |result| {
             let _ = send.send(result);
         });
-        let _ = self.device.poll(wgpu::Maintain::Wait);
+        let _ = self.core.device.poll(wgpu::Maintain::wait_for(submission));
         let map_ok = receive.try_recv().ok().and_then(Result::ok).is_some();
-        let scope_ok = pollster::block_on(pop_error_scopes(&self.device));
+        let scope_ok = pollster::block_on(pop_error_scopes(&self.core.device));
         if !map_ok || !scope_ok {
             if map_ok {
                 cached.staging.unmap();

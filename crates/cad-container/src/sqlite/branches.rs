@@ -1,25 +1,22 @@
-use cad_ir::{CanonicalGraph, IrError};
+use cad_ir::{CanonicalGraph, GraphPatch, IrError};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 
 use crate::ContainerError;
 
 use super::{
-    BranchInfo, BranchPurpose, BranchStatus, SqliteContainer,
-    project_io::{load_branch_graph_from_conn, verification_reports_table_exists},
+    BranchInfo, BranchPurpose, BranchStatus, OplogActor, OplogEntry, PromotionOptions,
+    SqliteContainer, commit_with_cancel,
+    patch::apply_patch_in_tx,
+    project_io::{
+        ensure_redo_stack_table, load_branch_graph_from_conn, verification_reports_table_exists,
+    },
     unix_now_ms,
 };
 
 impl SqliteContainer {
     /// Return the currently checked-out active branch name.
     pub fn active_branch(&self) -> Result<String, ContainerError> {
-        self.conn
-            .query_row(
-                "SELECT active_branch FROM container_meta WHERE singleton_id = 1",
-                [],
-                |row| row.get(0),
-            )
-            .optional()?
-            .ok_or_else(|| ContainerError::MissingEntry("container_meta".to_owned()))
+        active_branch_from_conn(&self.conn)
     }
 
     /// List all lightweight branches in the container.
@@ -70,7 +67,12 @@ impl SqliteContainer {
         from_branch_opt: Option<&str>,
         purpose: BranchPurpose,
     ) -> Result<BranchInfo, ContainerError> {
-        self.create_branch_with_purpose_and_expected_seq(branch_name, from_branch_opt, purpose, None)
+        self.create_branch_with_purpose_and_expected_seq(
+            branch_name,
+            from_branch_opt,
+            purpose,
+            None,
+        )
     }
 
     /// Create a lightweight branch with an explicit `BranchPurpose` and an atomic `expected_base_seq` guard.
@@ -81,20 +83,60 @@ impl SqliteContainer {
         purpose: BranchPurpose,
         expected_base_seq: Option<u64>,
     ) -> Result<BranchInfo, ContainerError> {
-        if branch_name.trim().is_empty() {
-            return Err(ContainerError::Ir(IrError::EmptyId { entity: "branch" }));
-        }
-
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let active: String = tx.query_row(
-            "SELECT active_branch FROM container_meta WHERE singleton_id = 1",
-            [],
-            |row| row.get(0),
+        let branch = Self::fork_branch_in_tx(
+            &tx,
+            branch_name,
+            from_branch_opt,
+            purpose,
+            expected_base_seq,
         )?;
-        let source_branch = from_branch_opt.unwrap_or(active.as_str());
-        ensure_branch_exists(&tx, source_branch)?;
+        tx.commit()?;
+        Ok(branch)
+    }
+
+    /// Fork a branch and record its first patch in one transaction.
+    #[allow(clippy::too_many_arguments)]
+    pub fn fork_branch_and_apply_patch(
+        &mut self,
+        branch_name: &str,
+        from_branch_opt: Option<&str>,
+        purpose: BranchPurpose,
+        expected_base_seq: Option<u64>,
+        patch: &GraphPatch,
+        actor: OplogActor,
+        cancel_check: Option<&dyn Fn() -> bool>,
+    ) -> Result<OplogEntry, ContainerError> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let branch = Self::fork_branch_in_tx(
+            &tx,
+            branch_name,
+            from_branch_opt,
+            purpose,
+            expected_base_seq,
+        )?;
+        let entry = apply_patch_in_tx(&tx, branch_name, branch.head_seq, patch, actor)?;
+        commit_with_cancel(tx, cancel_check)?;
+        Ok(entry)
+    }
+
+    fn fork_branch_in_tx(
+        tx: &Connection,
+        branch_name: &str,
+        from_branch_opt: Option<&str>,
+        purpose: BranchPurpose,
+        expected_base_seq: Option<u64>,
+    ) -> Result<BranchInfo, ContainerError> {
+        if branch_name.trim().is_empty() {
+            return Err(ContainerError::Ir(IrError::EmptyId { entity: "branch" }));
+        }
+        let active = active_branch_from_conn(tx)?;
+        let source_branch = from_branch_opt.unwrap_or(&active);
+        ensure_branch_exists(tx, source_branch)?;
 
         let exists: Option<i64> = tx
             .query_row(
@@ -216,7 +258,7 @@ impl SqliteContainer {
              FROM whole_graph_brep_cache WHERE branch_name = ?2",
             params![branch_name, source_branch],
         )?;
-        if verification_reports_table_exists(&tx)? {
+        if verification_reports_table_exists(tx)? {
             tx.execute(
                 "INSERT INTO verification_reports (
                     branch_name, schema_version, overall_status, kernel_provider,
@@ -228,8 +270,6 @@ impl SqliteContainer {
                 params![branch_name, source_branch],
             )?;
         }
-
-        tx.commit()?;
 
         Ok(BranchInfo {
             branch_name: branch_name.to_owned(),
@@ -249,22 +289,7 @@ impl SqliteContainer {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let (graph_id, length_unit, angle_unit): (String, String, String) = tx
-            .query_row(
-                "SELECT graph_id, length_unit, angle_unit FROM branches WHERE branch_name = ?1",
-                params![branch_name],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-            )
-            .optional()?
-            .ok_or_else(|| ContainerError::UnknownBranch(branch_name.to_owned()))?;
-
-        let now_ms = unix_now_ms();
-        tx.execute(
-            "UPDATE container_meta
-             SET active_branch = ?1, graph_id = ?2, length_unit = ?3, angle_unit = ?4, updated_at_ms = ?5
-             WHERE singleton_id = 1",
-            params![branch_name, graph_id, length_unit, angle_unit, now_ms],
-        )?;
+        set_active_branch_in_tx(&tx, branch_name)?;
         let graph = load_branch_graph_from_conn(&tx, branch_name)?;
         tx.commit()?;
         Ok(graph)
@@ -300,9 +325,178 @@ impl SqliteContainer {
         )?;
         Ok(())
     }
+
+    /// Atomically verify expected head sequences on `source_branch` and `target_branch`,
+    /// apply `patch` to `target_branch` (if non-empty), switch `active_branch` to
+    /// `target_branch` when needed, and delete `source_branch` in one `BEGIN IMMEDIATE` tx.
+    #[allow(clippy::too_many_arguments)]
+    pub fn promote_branch_patch_atomically(
+        &mut self,
+        source_branch: &str,
+        target_branch: &str,
+        patch: &GraphPatch,
+        actor: OplogActor,
+        expected_target_seq: i64,
+        expected_source_seq: i64,
+    ) -> Result<Option<OplogEntry>, ContainerError> {
+        self.promote_branch_patch_with_options(
+            source_branch,
+            target_branch,
+            patch,
+            actor,
+            expected_target_seq,
+            expected_source_seq,
+            PromotionOptions::default(),
+        )
+    }
+
+    /// Promote a branch with optional cancellation and an atomic checkout of `main`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn promote_branch_patch_with_options(
+        &mut self,
+        source_branch: &str,
+        target_branch: &str,
+        patch: &GraphPatch,
+        actor: OplogActor,
+        expected_target_seq: i64,
+        expected_source_seq: i64,
+        options: PromotionOptions<'_>,
+    ) -> Result<Option<OplogEntry>, ContainerError> {
+        if source_branch == target_branch || (options.checkout_main && source_branch == "main") {
+            return Err(ContainerError::CannotDeleteActiveBranch(
+                source_branch.to_owned(),
+            ));
+        }
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+
+        let source_head = branch_head_from_conn(&tx, source_branch)?;
+        if source_head != expected_source_seq {
+            return Err(ContainerError::BranchRevisionConflict {
+                branch: source_branch.to_owned(),
+                expected: u64::try_from(expected_source_seq).unwrap_or(0),
+                actual: u64::try_from(source_head).unwrap_or(0),
+            });
+        }
+
+        let target_head = branch_head_from_conn(&tx, target_branch)?;
+        if target_head != expected_target_seq {
+            return Err(ContainerError::BranchRevisionConflict {
+                branch: target_branch.to_owned(),
+                expected: u64::try_from(expected_target_seq).unwrap_or(0),
+                actual: u64::try_from(target_head).unwrap_or(0),
+            });
+        }
+
+        let entry = if patch.ops.is_empty() {
+            None
+        } else {
+            let applied = apply_patch_in_tx(&tx, target_branch, target_head, patch, actor)?;
+            ensure_redo_stack_table(&tx)?;
+            tx.execute(
+                "DELETE FROM redo_stack WHERE branch_name = ?1",
+                params![target_branch],
+            )?;
+            Some(applied)
+        };
+
+        if options.checkout_main {
+            set_active_branch_in_tx(&tx, "main")?;
+        } else if active_branch_from_conn(&tx)? == source_branch {
+            set_active_branch_in_tx(&tx, target_branch)?;
+        }
+        tx.execute(
+            "DELETE FROM branches WHERE branch_name = ?1",
+            params![source_branch],
+        )?;
+        commit_with_cancel(tx, options.cancel_check)?;
+        Ok(entry)
+    }
+
+    /// Atomically verify `expected_seq` on `branch_name`, switch `active_branch` to
+    /// `fallback_branch` if needed, and delete `branch_name` in one `BEGIN IMMEDIATE` tx.
+    pub fn discard_branch_atomically(
+        &mut self,
+        branch_name: &str,
+        fallback_branch: &str,
+        expected_seq: Option<i64>,
+    ) -> Result<(), ContainerError> {
+        if branch_name == fallback_branch {
+            return Err(ContainerError::CannotDeleteActiveBranch(
+                branch_name.to_owned(),
+            ));
+        }
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let branch_head = branch_head_from_conn(&tx, branch_name)?;
+        if let Some(expected) = expected_seq
+            && branch_head != expected
+        {
+            return Err(ContainerError::RevisionConflict {
+                expected: u64::try_from(expected).unwrap_or(0),
+                actual: u64::try_from(branch_head).unwrap_or(0),
+            });
+        }
+
+        if active_branch_from_conn(&tx)? == branch_name {
+            set_active_branch_in_tx(&tx, fallback_branch)?;
+        }
+        tx.execute(
+            "DELETE FROM branches WHERE branch_name = ?1",
+            params![branch_name],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
 }
 
-pub(super) fn ensure_branch_exists(conn: &Connection, branch_name: &str) -> Result<(), ContainerError> {
+pub(super) fn active_branch_from_conn(conn: &Connection) -> Result<String, ContainerError> {
+    conn.query_row(
+        "SELECT active_branch FROM container_meta WHERE singleton_id = 1",
+        [],
+        |row| row.get(0),
+    )
+    .optional()?
+    .ok_or_else(|| ContainerError::MissingEntry("container_meta".to_owned()))
+}
+
+pub(super) fn branch_head_from_conn(
+    conn: &Connection,
+    branch_name: &str,
+) -> Result<i64, ContainerError> {
+    conn.query_row(
+        "SELECT head_seq FROM branches WHERE branch_name = ?1",
+        params![branch_name],
+        |row| row.get(0),
+    )
+    .optional()?
+    .ok_or_else(|| ContainerError::UnknownBranch(branch_name.to_owned()))
+}
+
+fn set_active_branch_in_tx(conn: &Connection, branch_name: &str) -> Result<(), ContainerError> {
+    let (graph_id, length_unit, angle_unit): (String, String, String) = conn
+        .query_row(
+            "SELECT graph_id, length_unit, angle_unit FROM branches WHERE branch_name = ?1",
+            params![branch_name],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .optional()?
+        .ok_or_else(|| ContainerError::UnknownBranch(branch_name.to_owned()))?;
+    conn.execute(
+        "UPDATE container_meta
+         SET active_branch = ?1, graph_id = ?2, length_unit = ?3, angle_unit = ?4, updated_at_ms = ?5
+         WHERE singleton_id = 1",
+        params![branch_name, graph_id, length_unit, angle_unit, unix_now_ms()],
+    )?;
+    Ok(())
+}
+
+pub(super) fn ensure_branch_exists(
+    conn: &Connection,
+    branch_name: &str,
+) -> Result<(), ContainerError> {
     let exists: Option<i64> = conn
         .query_row(
             "SELECT 1 FROM branches WHERE branch_name = ?1",

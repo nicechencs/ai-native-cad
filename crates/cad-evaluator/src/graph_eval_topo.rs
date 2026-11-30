@@ -55,30 +55,19 @@ pub fn snapshot_topology_from_solid(node_id: &NodeId, solid: &SolidShape) -> Top
 }
 
 fn face_fingerprint(face: &BRepFace) -> GeometricFingerprint {
-    let (centroid_mm, normal_or_axis) =
-        if matches!(face.surface_type, SurfaceType::Cylinder | SurfaceType::Cone) {
-            let axis_dir = face.axis_dir();
-            let centroid = match (face.axis_origin(), axis_dir) {
-                (Some(origin), Some(dir)) => {
-                    let d = [
-                        face.center_hint[0] - origin[0],
-                        face.center_hint[1] - origin[1],
-                        face.center_hint[2] - origin[2],
-                    ];
-                    let t = d[0] * dir[0] + d[1] * dir[1] + d[2] * dir[2];
-                    [
-                        origin[0] + t * dir[0],
-                        origin[1] + t * dir[1],
-                        origin[2] + t * dir[2],
-                    ]
-                }
-                (Some(origin), None) => origin,
-                (None, _) => face.center_hint,
-            };
-            (centroid, axis_dir)
-        } else {
-            (face.center_hint, Some(face.normal_hint))
-        };
+    let is_axial = matches!(face.surface_type, SurfaceType::Cylinder | SurfaceType::Cone);
+    let normal_or_axis = if is_axial {
+        face.axis_dir()
+    } else {
+        Some(face.normal_hint)
+    };
+    let axis_span_mm = face
+        .axis_origin()
+        .zip(normal_or_axis)
+        .and_then(|(origin, direction)| face_axis_span(face, origin, direction));
+    let centroid_mm = axis_span_mm.map_or(face.center_hint, |[start, end]| {
+        std::array::from_fn(|i| start[i].midpoint(end[i]))
+    });
     GeometricFingerprint {
         entity_kind: EntityKind::Face,
         surface_class: Some(match face.surface_type {
@@ -93,12 +82,38 @@ fn face_fingerprint(face: &BRepFace) -> GeometricFingerprint {
         curve_class: None,
         centroid_mm,
         normal_or_axis,
+        axis_span_mm,
         area_or_length_mm: face.area_mm2,
         radius_mm: face.radius_hint,
         min_curvature: None,
         max_curvature: None,
         adjacent_signature: Vec::new(),
     }
+}
+
+fn face_axis_span(face: &BRepFace, origin: [f64; 3], direction: [f64; 3]) -> Option<[[f64; 3]; 2]> {
+    use cad_math::vec::{add3, dot3, scale3, sub3};
+
+    let vertices = face.vertices.as_chunks::<3>().0;
+    let points = vertices
+        .iter()
+        .chain(&face.outer_loop)
+        .chain(face.top_loop.iter().flatten())
+        .chain(face.inner_loops.iter().flatten());
+    let mut min = f64::INFINITY;
+    let mut max = f64::NEG_INFINITY;
+    for point in points {
+        let t = dot3(sub3(*point, origin), direction);
+        if t.is_finite() {
+            min = min.min(t);
+            max = max.max(t);
+        }
+    }
+    if min > max {
+        return None;
+    }
+    let span = [min, max].map(|t| add3(origin, scale3(direction, t)));
+    span.iter().flatten().all(|x| x.is_finite()).then_some(span)
 }
 
 fn edge_fingerprint(edge: &BRepEdge) -> GeometricFingerprint {
@@ -133,6 +148,7 @@ fn edge_fingerprint(edge: &BRepEdge) -> GeometricFingerprint {
         }),
         centroid_mm: centroid,
         normal_or_axis: None,
+        axis_span_mm: None,
         area_or_length_mm: length,
         radius_mm: None,
         min_curvature: None,
@@ -198,9 +214,11 @@ fn is_solid_chain_node(
     node: &IrNode,
     output_solids: &BTreeMap<NodeId, SolidShape>,
     pattern_ids: &BTreeSet<NodeId>,
+    implicit_ids: &BTreeSet<NodeId>,
 ) -> bool {
     output_solids.contains_key(&node.id)
         || pattern_ids.contains(&node.id)
+        || implicit_ids.contains(&node.id)
         || matches!(node.output_type, IrType::Solid | IrType::Component)
 }
 
@@ -208,12 +226,14 @@ fn build_solid_consumption(
     graph: &CanonicalGraph,
     output_solids: &BTreeMap<NodeId, SolidShape>,
     pattern_ids: &BTreeSet<NodeId>,
+    implicit_ids: &BTreeSet<NodeId>,
 ) -> (BTreeSet<NodeId>, BTreeMap<NodeId, Vec<NodeId>>) {
     let mut consumed = BTreeSet::new();
     let mut consumers: BTreeMap<NodeId, Vec<NodeId>> = BTreeMap::new();
     let mut stack: Vec<NodeId> = output_solids
         .keys()
         .chain(pattern_ids.iter())
+        .chain(implicit_ids.iter())
         .cloned()
         .collect();
     let mut visited = BTreeSet::new();
@@ -225,7 +245,7 @@ fn build_solid_consumption(
         let Some(node) = graph.nodes.get(id.0.as_str()) else {
             continue;
         };
-        if !is_solid_chain_node(node, output_solids, pattern_ids) {
+        if !is_solid_chain_node(node, output_solids, pattern_ids, implicit_ids) {
             continue;
         }
         let mut referenced = BTreeSet::new();
@@ -233,6 +253,7 @@ fn build_solid_consumption(
         for source in referenced {
             let is_solid_source = output_solids.contains_key(&source)
                 || pattern_ids.contains(&source)
+                || implicit_ids.contains(&source)
                 || graph.nodes.get(source.0.as_str()).is_some_and(|src| {
                     matches!(src.output_type, IrType::Solid | IrType::Component)
                 });
@@ -258,7 +279,8 @@ pub fn consumed_solid_ids(
     graph: &CanonicalGraph,
     output_solids: &BTreeMap<NodeId, SolidShape>,
 ) -> BTreeSet<NodeId> {
-    build_solid_consumption(graph, output_solids, &BTreeSet::new()).0
+    let empty = BTreeSet::new();
+    build_solid_consumption(graph, output_solids, &empty, &empty).0
 }
 
 fn terminal_descendants_from<'a>(
@@ -297,7 +319,8 @@ pub fn terminal_descendant_solid_ids<'a>(
     starts: impl IntoIterator<Item = &'a NodeId>,
 ) -> BTreeSet<NodeId> {
     let empty_patterns = BTreeSet::new();
-    let (consumed, consumers) = build_solid_consumption(graph, output_solids, &empty_patterns);
+    let (consumed, consumers) =
+        build_solid_consumption(graph, output_solids, &empty_patterns, &empty_patterns);
     terminal_descendants_from(&consumed, &consumers, output_solids, &empty_patterns, starts)
 }
 
@@ -306,17 +329,21 @@ pub fn select_terminal_solid_ids(
     graph: &CanonicalGraph,
     output_solids: &BTreeMap<NodeId, SolidShape>,
 ) -> Vec<NodeId> {
-    select_terminal_solid_and_pattern_ids(graph, output_solids, &BTreeSet::new()).0
+    let empty = BTreeSet::new();
+    select_terminal_solid_and_pattern_ids(graph, output_solids, &empty, &empty).0
 }
 
 /// Select finished (terminal) solid IDs and instanced-pattern IDs together so an
-/// instanced pattern properly consumes its upstream prototype solid / inner pattern.
+/// instanced pattern properly consumes its upstream prototype solid / inner pattern,
+/// and evaluated implicit infill nodes consume their upstream domain solids.
 pub fn select_terminal_solid_and_pattern_ids(
     graph: &CanonicalGraph,
     output_solids: &BTreeMap<NodeId, SolidShape>,
     pattern_ids: &BTreeSet<NodeId>,
+    implicit_ids: &BTreeSet<NodeId>,
 ) -> (Vec<NodeId>, Vec<NodeId>) {
-    let (consumed, consumers) = build_solid_consumption(graph, output_solids, pattern_ids);
+    let (consumed, consumers) =
+        build_solid_consumption(graph, output_solids, pattern_ids, implicit_ids);
     let has_terminal_candidate =
         |id: &NodeId| output_solids.contains_key(id) || pattern_ids.contains(id);
     let mut seen_declared = BTreeSet::new();
@@ -335,6 +362,11 @@ pub fn select_terminal_solid_and_pattern_ids(
             .collect();
         if !unconsumed.is_empty() {
             unconsumed
+        } else if declared.iter().all(|id| consumed.contains(id))
+            && graph.outputs.iter().any(|id| implicit_ids.contains(id))
+        {
+            // Every declared solid/pattern output was consumed by an implicit infill output.
+            Vec::new()
         } else {
             let descendants = terminal_descendants_from(
                 &consumed,
@@ -376,6 +408,8 @@ pub fn select_terminal_solid_and_pattern_ids(
             .collect();
         if !unconsumed.is_empty() {
             unconsumed
+        } else if !implicit_ids.is_empty() {
+            Vec::new()
         } else {
             all_keys.into_iter().collect()
         }

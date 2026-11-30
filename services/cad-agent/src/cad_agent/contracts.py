@@ -593,6 +593,7 @@ class LoadCase:
     unit: str | None = None
     vector: list[float] = field(default_factory=lambda: [0.0, 0.0, 0.0])
     min_safety_factor: float = 2.0
+    region: dict[str, Any] | None = None
 
     def validate(self) -> list[str]:
         errors: list[str] = []
@@ -622,12 +623,15 @@ class LoadCase:
             payload["magnitude"] = float(self.magnitude)
         if self.unit is not None:
             payload["unit"] = self.unit
+        if isinstance(self.region, Mapping):
+            payload["region"] = dict(self.region)
         return payload
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> LoadCase:
         load_id = str(data.get("load_id") or "")
         vec = data.get("vector")
+        raw_region = data.get("region")
         return cls(
             load_id=load_id,
             kind=str(data.get("kind", "force")),
@@ -636,6 +640,7 @@ class LoadCase:
             unit=str(data["unit"]) if data.get("unit") is not None else None,
             vector=[float(v) for v in vec] if isinstance(vec, list) else [0.0, 0.0, 0.0],
             min_safety_factor=float(data.get("min_safety_factor", 2.0)),
+            region=dict(raw_region) if isinstance(raw_region, Mapping) else None,
         )
 
 

@@ -22,6 +22,7 @@ from typing import Any
 
 from aicad import _observe as _sdk_observe
 from aicad._daemon import (
+    DEFAULT_DAEMON_TIMEOUT,
     CadDaemonClient as _SdkDaemonClient,
     CadDaemonError as _SdkDaemonError,
     DaemonMethodUnsupported as _SdkDaemonUnsupported,
@@ -35,7 +36,7 @@ from aicad.container import save_aicad_directory
 from aicad.graph import GraphBuilder
 
 CliRunner = Callable[[Sequence[str], str | None], Any]
-DEFAULT_CLI_TIMEOUT: float = 120.0
+DEFAULT_CLI_TIMEOUT: float = DEFAULT_DAEMON_TIMEOUT
 _DEFAULT_SUBPROCESS_RUN = subprocess.run
 _SDK_ERR_CODE_RE = re.compile(r"\b(E(?:\d+)?_[A-Z0-9_]+)\b")
 
@@ -271,11 +272,21 @@ def _normalize_project_compare_path(workspace: Path, candidate: str | Path) -> P
         return None
     raw = Path(text)
     base = Path(_strip_windows_verbatim(str(workspace)))
-    resolved = (raw if raw.is_absolute() else base / raw).resolve()
-    stripped = _strip_windows_verbatim(str(resolved))
-    if os.name == "nt":
-        return Path(stripped.replace("/", "\\").lower())
-    return Path(stripped)
+    path = raw if raw.is_absolute() else base / raw
+    try:
+        path = path.resolve()
+    except (OSError, RuntimeError):
+        path = Path(os.path.abspath(path))
+    return Path(_strip_windows_verbatim(str(path)))
+
+
+def _same_project(left: Path | None, right: Path | None) -> bool:
+    if left is None or right is None:
+        return False
+    try:
+        return os.path.samefile(left, right)
+    except (OSError, ValueError):
+        return os.path.normcase(str(left)) == os.path.normcase(str(right))
 
 
 def _call_daemon_with_timeout(
@@ -353,25 +364,25 @@ class RuntimeSession:
     def __exit__(self, *exc_info: object) -> None:
         return None
 
-    def _discovery_mismatches_project(self) -> bool:
+    def _resolve_session(self) -> tuple[str, bool]:
+        """Select a project argument and whether it may attach to the live session."""
+        project = _strip_windows_verbatim(str(self.project))
+        if self.headless:
+            return project, False
         discovery = self.workspace / ".aicad-runtime.json"
-        if not discovery.is_file():
-            return False
         try:
             payload = json.loads(discovery.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
-            return False
-        if not isinstance(payload, Mapping):
-            return False
-        active = payload.get("active_project")
-        if not isinstance(active, str) or not active.strip():
-            return True
-        norm_active = _normalize_project_compare_path(self.workspace, active)
-        norm_self = _normalize_project_compare_path(self.workspace, self.project)
-        return norm_active is None or norm_self is None or norm_active != norm_self
-
-    def _use_headless_flag(self) -> bool:
-        return self.headless or self._discovery_mismatches_project()
+        except (OSError, ValueError):
+            return project, False
+        active = payload.get("active_project") if isinstance(payload, Mapping) else None
+        if isinstance(active, str) and _same_project(
+            _normalize_project_compare_path(self.workspace, active),
+            _normalize_project_compare_path(self.workspace, project),
+        ):
+            # Pass the discovered spelling so the CLI can attach even when the explicit
+            # path reaches the same file through an alias it does not recognize.
+            return _strip_windows_verbatim(active.strip()), True
+        return project, False
 
     def status(self) -> dict[str, Any]:
         """Return ``cad-cli session status --json``."""
@@ -383,8 +394,6 @@ class RuntimeSession:
             "--workspace",
             str(self.workspace),
         ]
-        if self._use_headless_flag():
-            argv.append("--headless")
         argv.append("--json")
         return self._invoke(
             argv,
@@ -437,8 +446,6 @@ class RuntimeSession:
             argv.extend(["--expected-revision", revision])
         if target is not None:
             argv.extend(["--branch", target])
-        if self._use_headless_flag():
-            argv.append("--headless")
         argv.append("--json")
         rpc_params: dict[str, Any] = {
             "project_path": str(self.project),
@@ -497,8 +504,6 @@ class RuntimeSession:
             "--workspace",
             str(self.workspace),
         ]
-        if self._use_headless_flag():
-            argv.append("--headless")
         argv.append("--json")
         return self._invoke(
             argv,
@@ -507,9 +512,8 @@ class RuntimeSession:
         )
 
     def _branch_project_arg(self) -> str:
-        if self.project.is_absolute():
-            return str(self.project)
-        return str(self.workspace / self.project)
+        project = Path(_strip_windows_verbatim(str(self.project)))
+        return str(project if project.is_absolute() else (self.workspace / project).absolute())
 
     def create_candidate(self, name: str | None = None, *, from_branch: str = "main") -> dict[str, Any]:
         """Create an ``ai_candidate`` branch with ``cad-cli project branch create``."""
@@ -679,8 +683,6 @@ class RuntimeSession:
             "--workspace",
             str(self.workspace),
         ]
-        if self._use_headless_flag():
-            prefix.append("--headless")
         prefix.append("--json")
         return prefix
 
@@ -769,7 +771,7 @@ class RuntimeSession:
             return
         norm_actual = _normalize_project_compare_path(self.workspace, raw_project)
         norm_expected = _normalize_project_compare_path(self.workspace, self.project)
-        if norm_actual is not None and norm_expected is not None and norm_actual != norm_expected:
+        if not _same_project(norm_actual, norm_expected):
             err_payload = {
                 "status": "error",
                 "code": "E_PROJECT_MISMATCH",
@@ -798,8 +800,16 @@ class RuntimeSession:
     ) -> dict[str, Any]:
         binary = self._binary()
         argv = [binary, *args]
-        if rpc is not None and self._should_use_daemon():
+        live = False
+        project = self._branch_project_arg()
+        if args[0] != "project":
+            project, live = self._resolve_session()
+            argv[argv.index("--project") + 1] = project
+            if not live and (self.headless or self.workspace.is_dir()):
+                argv.insert(argv.index("--json"), "--headless")
+        if rpc is not None and not live and self._should_use_daemon():
             method, params, is_mutating = rpc
+            params = {**params, "project_path": project}
             if not _SDK_DAEMON_POOL.is_method_unsupported(binary, self.workspace, method):
                 daemon = _SDK_DAEMON_POOL.get_or_create(binary, self.workspace)
                 try:
@@ -814,7 +824,7 @@ class RuntimeSession:
                         "status": "error",
                         "code": "E_TIMEOUT",
                         "message": str(exc),
-                        "uncertain_outcome": bool(is_mutating),
+                        "uncertain_outcome": is_mutating and exc.uncertain_outcome,
                     }
                     err = CliError(
                         argv,
@@ -823,9 +833,15 @@ class RuntimeSession:
                     )
                     self._emit_cli_error(method, err)
                     raise err from exc
-                except (_SdkDaemonDisconnected, DaemonProtocolError) as exc:
-                    if is_mutating:
-                        payload = {"status": "error", "code": "E_IO", "message": str(exc)}
+                except _SdkDaemonError as exc:
+                    transport_error = isinstance(exc, (_SdkDaemonDisconnected, DaemonProtocolError))
+                    if is_mutating and (transport_error or exc.uncertain_outcome):
+                        payload = {
+                            "status": "error",
+                            "code": "E_IO",
+                            "message": str(exc),
+                            "uncertain_outcome": exc.uncertain_outcome,
+                        }
                         err = CliError(
                             argv,
                             _SdkDaemonCompleted(1, json.dumps(payload), str(exc)),
@@ -833,20 +849,20 @@ class RuntimeSession:
                         )
                         self._emit_cli_error(method, err)
                         raise err from exc
-                    _sdk_observe.emit_sdk_event(
-                        "warn",
-                        method,
-                        f"daemon transport fallback to subprocess: {exc}",
-                        component="cad-sdk.session",
-                        trace_id=self.trace_id,
-                        code="R011_IPC_FAILED",
-                        error_type=type(exc).__name__,
-                        session_id=self.session_id,
-                        path=self.project,
-                        workspace_root=self.workspace,
-                    )
-                except _SdkDaemonError as exc:
-                    if exc.code is not None or exc.data is not None:
+                    if transport_error:
+                        _sdk_observe.emit_sdk_event(
+                            "warn",
+                            method,
+                            f"daemon transport fallback to subprocess: {exc}",
+                            component="cad-sdk.session",
+                            trace_id=self.trace_id,
+                            code="R011_IPC_FAILED",
+                            error_type=type(exc).__name__,
+                            session_id=self.session_id,
+                            path=self.project,
+                            workspace_root=self.workspace,
+                        )
+                    elif exc.code is not None or exc.data is not None:
                         message = str(exc)
                         if isinstance(exc.data, Mapping):
                             err_payload = dict(exc.data)
@@ -884,17 +900,11 @@ class RuntimeSession:
         arguments: Mapping[str, Any],
         context: str,
     ) -> dict[str, Any]:
-        argv = [
-            self._binary(),
-            "mcp",
-            "--transport",
-            "stdio",
-            "--headless",
-            "--project",
-            str(self.project),
-            "--workspace",
-            str(self.workspace),
-        ]
+        project, live = self._resolve_session()
+        argv = [self._binary(), "mcp", "--transport", "stdio"]
+        if not live:
+            argv.append("--headless")
+        argv.extend(["--project", project, "--workspace", str(self.workspace)])
         request = {
             "jsonrpc": "2.0",
             "id": 1,
@@ -931,6 +941,7 @@ class RuntimeSession:
             err = CliError(argv, completed, payload=payload)
             self._emit_cli_error(tool_name, err)
             raise err
+        self._validate_returned_project_path(payload, argv)
         return payload
 
 

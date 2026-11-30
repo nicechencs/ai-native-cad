@@ -3,6 +3,7 @@
 //! Stdio attaches to a desktop Live-Attach host when `.aicad-runtime.json`
 //! points at a live loopback session. `--headless` keeps the in-process runtime.
 
+use std::collections::BTreeMap;
 use std::io::Write;
 use std::net::{SocketAddr, TcpListener};
 use std::path::PathBuf;
@@ -134,27 +135,56 @@ impl Drop for McpTelemetryGuard {
     }
 }
 
-fn flush_mcp_metrics_to_telemetry(metrics: &cad_mcp::McpToolMetrics) {
+fn collect_mcp_counts(metrics: &cad_mcp::McpToolMetrics) -> BTreeMap<String, u64> {
     let snapshot = metrics.take_snapshot();
-    let total = snapshot
-        .tools
-        .iter()
-        .map(|tool| tool.ok.saturating_add(tool.err))
-        .fold(0_u64, u64::saturating_add);
-    if total == 0 {
+    let mut counts = BTreeMap::new();
+    for tool in snapshot.tools {
+        let count = tool.ok.saturating_add(tool.err);
+        if count > 0 {
+            counts.insert(tool.name.to_owned(), count);
+        }
+    }
+    counts
+}
+
+fn flush_mcp_metrics_to_telemetry(metrics: &cad_mcp::McpToolMetrics) {
+    let counts = collect_mcp_counts(metrics);
+    if counts.is_empty() {
+        return;
+    }
+    let client =
+        cad_telemetry::TelemetryClient::from_env(cad_telemetry::TelemetryPaths::resolve(None, None));
+    let Ok(settings) = client.load_settings() else {
+        return;
+    };
+    let effective = client.evaluate_gate(&settings);
+    if !effective.local_usage_summary_enabled && !effective.network_allowed {
         return;
     }
     let env_info = crate::telemetry_cmd::detect_env_info();
     let mut acc = cad_telemetry::SessionRollupAccumulator::new(env_info);
-    for tool in snapshot.tools {
-        let count = tool.ok.saturating_add(tool.err);
-        if count > 0 {
-            acc.record_mcp_tool_count(tool.name, count);
-        }
+    for (tool, count) in counts {
+        acc.record_mcp_tool_count(&tool, count);
+    }
+    let _ = client.submit_rollup(&acc, env!("CARGO_PKG_VERSION"));
+}
+
+fn flush_mcp_metrics_local(metrics: &cad_mcp::McpToolMetrics) {
+    let counts = collect_mcp_counts(metrics);
+    if counts.is_empty() {
+        return;
     }
     let client =
         cad_telemetry::TelemetryClient::from_env(cad_telemetry::TelemetryPaths::resolve(None, None));
-    let _ = client.submit_rollup(&acc, env!("CARGO_PKG_VERSION"));
+    let Ok(settings) = client.load_settings() else {
+        return;
+    };
+    let effective = client.evaluate_gate(&settings);
+    if !effective.local_usage_summary_enabled {
+        return;
+    }
+    let env_info = crate::telemetry_cmd::detect_env_info();
+    let _ = client.record_local_mcp_counts(env!("CARGO_PKG_VERSION"), env_info, &counts);
 }
 
 fn serve_stdio_session(server: &mut McpServer) -> ExitCode {
@@ -168,7 +198,8 @@ fn serve_stdio_session(server: &mut McpServer) -> ExitCode {
 }
 
 fn serve_http(server: &mut McpServer, args: &McpArgs) -> ExitCode {
-    let _telemetry_guard = McpTelemetryGuard::new(server.tool_metrics());
+    let metrics = server.tool_metrics();
+    let _telemetry_guard = McpTelemetryGuard::new(metrics.clone());
     let addr: SocketAddr = match args.bind.parse() {
         Ok(addr) => addr,
         Err(err) => {
@@ -204,7 +235,7 @@ fn serve_http(server: &mut McpServer, args: &McpArgs) -> ExitCode {
         Err(err) => {
             return fail(&HostError::new(
                 "E_IO",
-                format!("bound listener has no address: {err}"),
+                format!("bound listener has no address: {err}",),
             ));
         }
     };
@@ -220,6 +251,7 @@ fn serve_http(server: &mut McpServer, args: &McpArgs) -> ExitCode {
                 if let Err(err) = cad_mcp::serve_one_http_connection(&mut stream, server, &config) {
                     eprintln!("cad-cli mcp http connection: {err}");
                 }
+                flush_mcp_metrics_local(&metrics);
             }
             Err(err) => eprintln!("cad-cli mcp http accept: {err}"),
         }

@@ -9,7 +9,121 @@ use cad_ir::{CanonicalGraph, GraphPatch, IrType, IrValue, NodeId, UnitSystem};
 use crate::command::DesignContract;
 
 // The crate root re-exports the DTO module but lists legacy inspect functions explicitly.
-pub use crate::inspect::{inspect_document_summary_paged, read_design_contract};
+pub use crate::inspect::{
+    inspect_document_summary_paged, read_design_contract, try_read_design_contract,
+};
+
+/// A body name, node ID, face ID, datum name, or explicitly scoped selector.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum ContractTarget {
+    Name(String),
+    Selector(ContractSelector),
+}
+
+/// All supplied selectors must match. `axis` extracts a local axis of a datum frame.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ContractSelector {
+    #[serde(default, alias = "solid", skip_serializing_if = "Option::is_none")]
+    pub node_id: Option<NodeId>,
+    #[serde(default, alias = "component", skip_serializing_if = "Option::is_none")]
+    pub component_id: Option<String>,
+    #[serde(default, alias = "face", skip_serializing_if = "Option::is_none")]
+    pub face_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub axis: Option<String>,
+}
+
+/// A symmetric deviation in millimetres. Existing contracts may use text such as `±0.05 mm`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum ContractTolerance {
+    Millimetres(f64),
+    Text(String),
+}
+
+/// A signed axis token or a direction vector in the document coordinate system.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum ContractDirection {
+    Axis(String),
+    Vector([f64; 3]),
+}
+
+/// One independently verified mechanical interface requirement.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct InterfacesCheck {
+    #[serde(default, alias = "id")]
+    pub interface_id: String,
+    pub kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<ContractTarget>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub datum_ref: Option<ContractTarget>,
+    #[serde(
+        default,
+        alias = "tolerance_mm",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub tolerance: Option<ContractTolerance>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub angular_tolerance_deg: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nominal_mm: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diameter_mm: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pitch_circle_diameter_mm: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub count: Option<usize>,
+    #[serde(default, alias = "axis", skip_serializing_if = "Option::is_none")]
+    pub normal: Option<ContractDirection>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub preserve_exact_brep: bool,
+    #[serde(flatten)]
+    pub metadata: BTreeMap<String, serde_json::Value>,
+}
+
+/// One geometric condition on a pair of faces, datums, interface IDs, or solid bodies.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct MatingSpec {
+    #[serde(default, alias = "id", alias = "interface_id")]
+    pub mate_id: String,
+    pub kind: String,
+    #[serde(
+        default,
+        alias = "a",
+        alias = "left",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub target: Option<ContractTarget>,
+    #[serde(
+        default,
+        alias = "b",
+        alias = "right",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub datum_ref: Option<ContractTarget>,
+    #[serde(
+        default,
+        alias = "tolerance_mm",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub tolerance: Option<ContractTolerance>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub angular_tolerance_deg: Option<f64>,
+    #[serde(
+        default,
+        alias = "distance_mm",
+        alias = "clearance_mm",
+        alias = "min_clearance_mm",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub nominal_mm: Option<f64>,
+    #[serde(flatten)]
+    pub metadata: BTreeMap<String, serde_json::Value>,
+}
 
 /// Machine-readable recovery hint attached to a node during evaluation.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

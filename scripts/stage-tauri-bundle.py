@@ -17,15 +17,21 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import platform
 import re
 import shutil
 import subprocess
 import sys
-import tomllib
+import tempfile
 from pathlib import Path
 from typing import Iterable
+
+try:
+    import tomllib
+except ModuleNotFoundError:
+    raise SystemExit("stage-tauri-bundle.py requires Python 3.11 or later") from None
 
 DEFAULT_GITHUB_REPO = "nicechencs/ai-native-cad"
 SEMVER_RE = re.compile(r"^[0-9]+\.[0-9]+\.[0-9]+(?:[-+][0-9A-Za-z.-]+)*$")
@@ -256,16 +262,28 @@ def copy_materials_catalog(repo_root: Path, dest_root: Path) -> Path:
 
 
 def resolve_pdf_requirements(repo_root: Path) -> list[str]:
-    pyproject = repo_root / "services" / "cad-agent" / "pyproject.toml"
-    if pyproject.is_file():
-        try:
-            data = tomllib.loads(pyproject.read_text(encoding="utf-8"))
-            pdf_deps = data.get("project", {}).get("optional-dependencies", {}).get("pdf")
-            if isinstance(pdf_deps, list) and all(isinstance(item, str) and item.strip() for item in pdf_deps):
-                return [item.strip() for item in pdf_deps]
-        except Exception:
-            pass
-    return ["pymupdf>=1.24.0", "pillow>=10.0.0"]
+    pyproject = Path("services/cad-agent/pyproject.toml")
+    try:
+        with (repo_root / pyproject).open("rb") as handle:
+            data = tomllib.load(handle)
+    except OSError as exc:
+        raise ValueError(f"Cannot read {pyproject.as_posix()}: {exc.strerror}") from None
+    except (tomllib.TOMLDecodeError, UnicodeDecodeError) as exc:
+        raise ValueError(f"Invalid TOML in {pyproject.as_posix()}: {exc}") from None
+
+    try:
+        pdf_deps = data["project"]["optional-dependencies"]["pdf"]
+    except (KeyError, TypeError):
+        pdf_deps = None
+    if not isinstance(pdf_deps, list) or not pdf_deps or not all(
+        isinstance(item, str) and item.strip() and "\n" not in item and "\r" not in item
+        for item in pdf_deps
+    ):
+        raise ValueError(
+            f"{pyproject.as_posix()} must define [project.optional-dependencies].pdf "
+            "as a non-empty list of single-line requirement strings"
+        )
+    return pdf_deps
 
 
 def _detect_bundled_python_version(python_dest: Path, target_os: str) -> tuple[str, bool]:
@@ -724,6 +742,121 @@ def stage_tauri_bundle(
     return config_path, summary
 
 
+_BUNDLE_SMOKE_CODE = """
+import sys
+from pathlib import Path
+
+root, cli = (Path(arg) for arg in sys.argv[1:3])
+bundled_python = sys.argv[3] == "bundled"
+deps = root / "python-deps"
+if not bundled_python:
+    sys.path[:0] = [str(path) for path in (
+        root / "services/cad-agent/src", root / "packages/python-sdk/src", deps,
+    )]
+
+import aicad
+from aicad import EngineeringDocument, RuntimeSession, mm
+from cad_agent import drawing_pdf
+from cad_agent.stdlib_digest import default_materials_path, load_material_records
+
+for mod in (aicad, drawing_pdf):
+    assert Path(mod.__file__).resolve().is_relative_to(root), mod.__name__
+assert default_materials_path() == (root / "schemas/materials.json"), "Wrong material catalog"
+assert load_material_records(), "Empty material catalog"
+
+if bundled_python or deps.is_dir():
+    import fitz
+    import PIL
+
+    site_root = root / "python" if bundled_python else deps
+    for mod in (fitz, PIL):
+        assert Path(mod.__file__).resolve().is_relative_to(site_root), mod.__name__
+    if bundled_python:
+        with fitz.open() as pdf:
+            pdf.new_page(width=72, height=72).insert_text((10, 20), "aicad-smoke")
+            rendered, = drawing_pdf.rasterize_pdf_drawing(pdf.tobytes(), dpi=72)
+        assert rendered.png_bytes.startswith(b"\\x89PNG")
+        assert "aicad-smoke" in rendered.analysis.extracted_text
+
+work = Path.cwd()
+doc = EngineeringDocument("SmokeBox", graph_id="smoke-box")
+doc.create_box("SmokeBoxBody", mm(10), mm(20), mm(5), node_id="box_1")
+with RuntimeSession(work / "smoke.aicad", workspace=work, cad_cli_bin=cli,
+                    headless=True, use_daemon=False) as session:
+    assert session.apply(doc.to_commands())["created_nodes"] == ["box_1"]
+    report = session.verify()["report"]
+assert report["overall_status"] in ("PASS", "UNKNOWN"), report
+"""
+
+
+def smoke_bundle(
+    bundle: Path,
+    *,
+    with_occt: bool,
+    with_python: bool | None,
+    library_dir: Path | None = None,
+    kcl_examples: Iterable[Path] = (),
+) -> None:
+    """Exercise staged runtime resources from an empty working directory."""
+    bundle = bundle.resolve()
+    library_dir = library_dir.resolve() if library_dir is not None else bundle
+    windows = os.name == "nt"
+    cli = bundle / ("cad-cli.exe" if windows else "cad-cli")
+    if not cli.is_file():
+        raise FileNotFoundError(f"Missing staged {cli.name}")
+    python_dir = bundle / "python"
+    bundled_py = python_dir / ("python.exe" if windows else "bin/python3")
+    if not windows and not bundled_py.is_file():
+        bundled_py = python_dir / "bin/python"
+    bundled_python = with_python if with_python is not None else bundled_py.is_file()
+    if bundled_python and not bundled_py.is_file():
+        raise FileNotFoundError("Missing staged standalone Python executable")
+    python = bundled_py if bundled_python else Path(sys.executable)
+
+    env = os.environ.copy()
+    for key in ("AICAD_MATERIALS_PATH", "AICAD_REPO_ROOT", "OCCT_BRIDGE_LIB_DIR"):
+        env.pop(key, None)
+    if windows:
+        system_dir = Path(os.environ["SystemRoot"]) / "System32"
+        env["PATH"] = os.pathsep.join((str(library_dir), str(system_dir)))
+    else:
+        loader_path = "DYLD_LIBRARY_PATH" if sys.platform == "darwin" else "LD_LIBRARY_PATH"
+        env[loader_path] = str(library_dir)
+
+    with tempfile.TemporaryDirectory(prefix="aicad-bundle-smoke-") as neutral_dir:
+        work = Path(neutral_dir)
+        env["AICAD_LOG_DIR"] = str(work / "logs")
+
+        def run(*argv: str) -> str:
+            result = subprocess.run(
+                argv, cwd=work, env=env, capture_output=True, text=True,
+                encoding="utf-8", errors="replace", timeout=60,
+            )
+            if result.returncode != 0:
+                raise RuntimeError(
+                    f"{Path(argv[0]).name} {argv[1]} exited with {result.returncode}:\n"
+                    f"{result.stdout}{result.stderr}"
+                )
+            return result.stdout
+
+        doctor = json.loads(run(str(cli), "doctor-agent", "--json"))
+        if doctor.get("status") != "ok" or (with_occt and not doctor["kernel"]["authoritative"]):
+            raise RuntimeError(f"Staged cad-cli doctor-agent failed: {doctor}")
+        run(str(python), "-I", "-B", "-X", "utf8", "-c", _BUNDLE_SMOKE_CODE,
+            str(bundle), str(cli), "bundled" if bundled_python else "host")
+        run(str(cli), "project", "emit-kcl", "smoke.aicad", "--out", "smoke.kcl", "--json")
+        result = json.loads(run(str(cli), "check", "smoke.kcl", "--json"))
+        metrics = result["metrics"]
+        if (result["status"] != "ok" or metrics["eval_path"] != "graph_evaluator"
+                or not metrics["watertight"] or not math.isclose(metrics["volume_mm3"], 1000.0)):
+            raise RuntimeError(f"Staged V2 KCL evaluation failed: {result}")
+        for example in kcl_examples:
+            shutil.copy2(example, work / example.name)
+            result = json.loads(run(str(cli), "check", example.name, "--json"))
+            if result["status"] != "ok":
+                raise RuntimeError(f"Staged cad-cli check failed for {example.name}: {result}")
+
+
 def sanitize_release_filename(name: str, target_name: str, version: str) -> str:
     """Produce a space-free GitHub Release filename with clear platform tag."""
     safe = re.sub(r"\s+", "-", name.strip())
@@ -843,7 +976,19 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default=False,
         help="Clear build.beforeBuildCommand in the overlay when frontend dist is already built",
     )
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument(
+        "--print-pdf-requirements",
+        action="store_true",
+        help="Print cad-agent's [pdf] requirements, one per line",
+    )
+    parser.add_argument("--json", action="store_true", help="Print PDF requirements as a JSON array")
+    mode.add_argument("--smoke-bundle", type=Path, help="Run an isolated staged-bundle smoke check")
+    parser.add_argument("--smoke-library-dir", type=Path, help="Override the staged native library directory")
     parser.add_argument(
+        "--smoke-kcl", type=Path, action="append", default=[], help="Check an additional standalone KCL file",
+    )
+    mode.add_argument(
         "--collect-from",
         type=Path,
         default=None,
@@ -854,11 +999,33 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     args = parser.parse_args(argv)
     if args.skip_python_deps and args.require_python_deps:
         parser.error("Pass only one of --skip-python-deps or --require-python-deps.")
+    if args.json and not args.print_pdf_requirements:
+        parser.error("--json requires --print-pdf-requirements.")
+    if (args.smoke_library_dir or args.smoke_kcl) and args.smoke_bundle is None:
+        parser.error("--smoke-library-dir and --smoke-kcl require --smoke-bundle.")
     return args
 
 
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
+    if args.print_pdf_requirements:
+        try:
+            requirements = resolve_pdf_requirements(args.repo_root)
+        except ValueError as exc:
+            raise SystemExit(str(exc)) from None
+        output = json.dumps(requirements) if args.json else "\n".join(requirements)
+        sys.stdout.buffer.write((output + "\n").encode("utf-8"))
+        return 0
+    if args.smoke_bundle is not None:
+        smoke_bundle(
+            args.smoke_bundle,
+            with_occt=args.with_occt,
+            with_python=args.with_python,
+            library_dir=args.smoke_library_dir,
+            kcl_examples=args.smoke_kcl,
+        )
+        print(f"Verified staged runtime: {args.smoke_bundle.name}")
+        return 0
     if args.collect_from is not None:
         if args.collect_to is None:
             raise SystemExit("--collect-to is required when --collect-from is set")

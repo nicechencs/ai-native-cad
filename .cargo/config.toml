@@ -1,0 +1,7 @@
+# Use Rust's bundled LLD linker on Windows MSVC targets to cut binary/test
+# link times by 3x-8x without requiring external LLVM installations.
+[target.x86_64-pc-windows-msvc]
+linker = "rust-lld.exe"
+
+[target.aarch64-pc-windows-msvc]
+linker = "rust-lld.exe"

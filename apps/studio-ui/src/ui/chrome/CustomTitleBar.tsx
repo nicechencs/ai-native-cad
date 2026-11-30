@@ -18,8 +18,6 @@ export interface CustomTitleBarProps {
   readonly commandMap: ReadonlyMap<string, CommandDefinition>;
   readonly context: CommandContext;
   readonly onExecute: (commandId: string, source?: CommandSource) => void;
-  readonly onOpenFileBackstage: () => void;
-  readonly fileMenuOpen?: boolean;
   readonly hasAppUpdate?: boolean;
   readonly liveAttachControl?: LiveAttachControl;
   readonly documentName: string;
@@ -75,15 +73,13 @@ function TitleQuickButton({
 /**
  * Custom frameless desktop & web studio title bar.
  * Replaces the native OS title bar in Tauri (`decorations: false`) with integrated
- * drag regions, file backstage trigger, quick actions, command search, layout presets,
- * font/appearance shortcut, theme switch, and native window controls.
+ * drag regions, studio brand, quick actions, command search, layout presets,
+ * settings menu, theme switch, and native window controls.
  */
 export function CustomTitleBar({
   commandMap,
   context,
   onExecute,
-  onOpenFileBackstage,
-  fileMenuOpen = false,
   hasAppUpdate = false,
   liveAttachControl,
   documentName,
@@ -146,17 +142,12 @@ export function CustomTitleBar({
       data-tauri-drag-region="deep"
     >
       <div className="ribbon-top-left">
-        <button
-          type="button"
-          className={`ribbon-file-btn${fileMenuOpen ? " is-open" : ""}`}
-          aria-haspopup="dialog"
-          aria-expanded={fileMenuOpen}
-          title="打开文件菜单（新建、打开、保存、导出与偏好设置）"
-          onClick={onOpenFileBackstage}
-        >
-          <CadIcon name="fileMenu" size={13} />
-          <span>文件</span>
-        </button>
+        <div className="studio-brand" title="AI-Native CAD Studio">
+          <span className="brand-icon-wrap">
+            <CadIcon name="logo" size={15} />
+          </span>
+          <span className="brand-name">CAD Studio</span>
+        </div>
 
         <div className="ribbon-qat" role="group" aria-label="快速访问工具栏">
           <TitleQuickButton
@@ -190,13 +181,6 @@ export function CustomTitleBar({
       </div>
 
       <div className="ribbon-top-center">
-        <div className="studio-brand" title="AI-Native CAD Studio">
-          <span className="brand-icon-wrap">
-            <CadIcon name="logo" size={15} />
-          </span>
-          <span className="brand-name">CAD Studio</span>
-        </div>
-
         <div className="doc-pill" title={`当前${documentKind === "assembly" ? "装配体" : "零件"}: ${documentName} · 分支: ${activeBranch}`}>
           <span
             className={`doc-status-dot${compiling ? " is-compiling" : hasError ? " is-error" : " is-ok"}`}

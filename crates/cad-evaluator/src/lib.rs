@@ -1,18 +1,28 @@
 use cad_hir::{Diagnostic, check_and_lower};
+#[cfg(feature = "kcl-source")]
 use cad_ir::{CanonicalGraph, IrValue};
+#[cfg(feature = "kcl-source")]
 use cad_kcl_bridge::{
     KclSourceFlavor, bridge_error_diagnostic, diagnostic_error, inspect_graph_eval_readiness,
 };
+#[cfg(feature = "kcl-source")]
+use cad_kernel_occt::BBox3;
 use cad_kernel_occt::{
-    BBox3, CheckReport, ComponentMeta, GeometryKernel, KernelError, KernelPayload, Mat4 as KernelMat4,
+    CheckReport, ComponentMeta, GeometryKernel, KernelError, KernelPayload, Mat4 as KernelMat4,
     SolidShape, default_brep_kernel,
 };
+#[cfg(feature = "kcl-source")]
 use cad_scene_mesh::{EditHandle, SceneMeshPayload, build_scene_mesh};
+#[cfg(not(feature = "kcl-source"))]
+use cad_scene_mesh::{EditHandle, SceneMeshPayload};
 use cad_syntax::parse;
 use std::collections::HashMap;
+#[cfg(feature = "kcl-source")]
 use std::path::Path;
+#[cfg(feature = "kcl-source")]
 use std::time::Instant;
 
+#[cfg(feature = "kcl-source")]
 use handles::hole_offset_handles;
 
 mod asset_resolver;
@@ -138,11 +148,13 @@ pub(crate) fn placement(origin: [f64; 3], rotation: [f64; 3]) -> KernelMat4 {
 }
 
 /// Evaluate KCL / CAD-DSL source via `CanonicalGraph` + `GraphEvaluator`.
+#[cfg(feature = "kcl-source")]
 pub fn evaluate_source(source: &str) -> EvaluationOutput {
     evaluate_source_with_resolver(source, &NoopAssetResolver)
 }
 
 /// Evaluate source with an explicit resolver for workspace-relative assets.
+#[cfg(feature = "kcl-source")]
 pub fn evaluate_source_with_resolver(
     source: &str,
     resolver: &dyn AssetResolver,
@@ -152,6 +164,7 @@ pub fn evaluate_source_with_resolver(
 }
 
 /// Evaluate source with a caller-supplied geometry kernel and asset resolver.
+#[cfg(feature = "kcl-source")]
 pub fn evaluate_source_with_kernel(
     source: &str,
     resolver: &dyn AssetResolver,
@@ -162,6 +175,7 @@ pub fn evaluate_source_with_kernel(
 
 /// Evaluate source with a caller-supplied geometry kernel, asset resolver, and
 /// optional workspace sandbox root for `ExternalRef` resolution.
+#[cfg(feature = "kcl-source")]
 pub fn evaluate_source_with_kernel_and_workspace(
     source: &str,
     resolver: &dyn AssetResolver,
@@ -215,6 +229,7 @@ pub fn evaluate_source_with_kernel_and_workspace(
 
 /// Evaluate a pre-lowered `CanonicalGraph` into [`EvaluationOutput`], attaching
 /// CAD-DSL edit handles and direct-edit hole offsets when `flavor == DslV02`.
+#[cfg(feature = "kcl-source")]
 pub fn evaluate_graph_source_output(
     source: &str,
     flavor: KclSourceFlavor,
@@ -251,6 +266,7 @@ pub fn evaluate_graph_source_output(
     output
 }
 
+#[cfg(feature = "kcl-source")]
 fn empty_error_output(
     part_name: impl Into<String>,
     diagnostics: Vec<Diagnostic>,
@@ -284,6 +300,7 @@ fn empty_error_output(
     }
 }
 
+#[cfg(feature = "kcl-source")]
 fn enrich_dsl_scene_handles(
     source: &str,
     graph: &CanonicalGraph,
@@ -397,6 +414,7 @@ pub fn extract_source_edit_handles(
         .collect()
 }
 
+#[cfg(feature = "kcl-source")]
 fn record_source_eval_summary(output: &EvaluationOutput) {
     tracing::info!(
         component = "cad-evaluator",

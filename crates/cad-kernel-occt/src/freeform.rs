@@ -1,6 +1,130 @@
+use std::f64::consts::TAU;
+
+use cad_math::CoordFrame3D;
 use cad_syntax::Span;
 
-use crate::{KernelError, SolidShape};
+use crate::{KernelError, SolidShape, SweepSpine3D, types::SweepSpine3D as SampledSweepSpine};
+
+/// Analytic evaluation of a cylindrical sweep spine in its world-space frame.
+#[derive(Debug, Clone, Copy)]
+pub struct Helix3D {
+    frame: CoordFrame3D,
+    radius: f64,
+    pitch: f64,
+    turns: f64,
+    direction: f64,
+    length_per_turn: f64,
+    segments: usize,
+}
+
+impl Helix3D {
+    pub fn point_at(&self, t: f64) -> [f64; 3] {
+        let turns = self.turns * t.clamp(0.0, 1.0);
+        let (sin, cos) = (TAU * turns * self.direction).sin_cos();
+        self.frame
+            .local_to_world_point([self.radius * cos, self.radius * sin, self.pitch * turns])
+    }
+
+    pub fn tangent_at(&self, t: f64) -> [f64; 3] {
+        let turns = self.turns * t.clamp(0.0, 1.0);
+        let (sin, cos) = (TAU * turns * self.direction).sin_cos();
+        let radial = self.direction * (TAU * self.radius / self.length_per_turn);
+        self.frame.local_to_world_dir([
+            -radial * sin,
+            radial * cos,
+            self.pitch / self.length_per_turn,
+        ])
+    }
+
+    pub fn arc_length_mm(&self) -> f64 {
+        self.turns * self.length_per_turn
+    }
+
+    pub fn sample_points(&self) -> Vec<[f64; 3]> {
+        (0..=self.segments)
+            .map(|i| self.point_at(i as f64 / self.segments as f64))
+            .collect()
+    }
+}
+
+impl SweepSpine3D {
+    pub fn helix_geometry(&self) -> Result<Helix3D, String> {
+        let Self::Helix {
+            radius_mm,
+            pitch_mm,
+            turns,
+            origin_mm,
+            axis,
+            x_dir,
+            left_handed,
+            samples_per_turn,
+        } = *self
+        else {
+            return Err("sweep spine is not a helix".into());
+        };
+        if !radius_mm.is_finite() || radius_mm <= 0.0 {
+            return Err(format!(
+                "helix curve requires positive radius, found {radius_mm}"
+            ));
+        }
+        if !pitch_mm.is_finite() || pitch_mm <= 0.0 {
+            return Err(format!(
+                "helix curve requires positive pitch, found {pitch_mm}"
+            ));
+        }
+        if !turns.is_finite() || turns <= 0.0 {
+            return Err(format!(
+                "helix curve requires positive turns, found {turns}"
+            ));
+        }
+        let length_per_turn = (TAU * radius_mm).hypot(pitch_mm);
+        if !(turns * length_per_turn).is_finite() || !(turns * TAU).is_finite() {
+            return Err("helix curve dimensions overflow".into());
+        }
+        let frame = CoordFrame3D::from_origin_z_x(origin_mm, axis, Some(x_dir))
+            .map_err(|error| format!("invalid helix frame: {error}"))?;
+        let samples = if samples_per_turn == 0 {
+            24
+        } else {
+            samples_per_turn.clamp(8, 96)
+        };
+        Ok(Helix3D {
+            frame,
+            radius: radius_mm,
+            pitch: pitch_mm,
+            turns,
+            direction: if left_handed { -1.0 } else { 1.0 },
+            length_per_turn,
+            segments: ((turns * samples as f64).ceil() as usize).clamp(8, 2048),
+        })
+    }
+
+    pub(crate) fn sampled(&self) -> Result<SampledSweepSpine, String> {
+        Ok(match self {
+            Self::Polyline { points, closed } => SampledSweepSpine::Polyline {
+                points: points.clone(),
+                closed: *closed,
+            },
+            Self::BSplineInterpolate {
+                points,
+                closed,
+                start_tangent,
+                end_tangent,
+                samples_per_span,
+            } => SampledSweepSpine::BSplineInterpolate {
+                points: points.clone(),
+                closed: *closed,
+                start_tangent: *start_tangent,
+                end_tangent: *end_tangent,
+                samples_per_span: *samples_per_span,
+            },
+            Self::Helix { .. } => SampledSweepSpine::Polyline {
+                points: self.helix_geometry()?.sample_points(),
+                closed: false,
+            },
+        })
+    }
+}
 
 /// Input sections for a B-spline loft. Each section contains XYZ vertices in
 /// millimetres and is closed by the native bridge.

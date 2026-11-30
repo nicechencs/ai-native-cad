@@ -13,6 +13,7 @@ use crate::{
     sketch_plane_to_occt_code,
 };
 use cad_syntax::Span;
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ffi::{CString, c_char, c_double, c_int, c_void};
 use std::fs::{self, OpenOptions};
@@ -21,7 +22,7 @@ use std::io::{self, Write};
 use std::num::NonZeroU64;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 pub use crate::OcctImportOptions;
 pub use crate::brep_kernel::{EXPECTED_OCCT_ABI_VERSION, validate_occt_abi_version};
@@ -694,6 +695,10 @@ unsafe extern "C" {
         callback: Option<OcctNativeProgressCallback>,
         user_data: *mut c_void,
     );
+    fn occt_bridge_set_cancel_callback(
+        callback: Option<unsafe extern "C" fn(*mut c_void) -> i32>,
+        user_data: *mut c_void,
+    );
     fn occt_bridge_extract_solid_handle(handle: u64, solid_index: i32) -> u64;
 }
 
@@ -711,6 +716,50 @@ pub(crate) fn set_progress_bridge(
     user_data: *mut c_void,
 ) {
     unsafe { occt_bridge_set_progress_callback(callback, user_data) };
+}
+
+std::thread_local! {
+    static CANCEL_CONTEXT: std::cell::Cell<*mut c_void> =
+        const { std::cell::Cell::new(std::ptr::null_mut()) };
+}
+
+pub(crate) fn has_cancel_context() -> bool {
+    CANCEL_CONTEXT.with(|context| !context.get().is_null())
+}
+
+pub(crate) fn with_cancel_flags<R>(flags: &[&AtomicBool], f: impl FnOnce() -> R) -> R {
+    unsafe extern "C" fn poll(user_data: *mut c_void) -> i32 {
+        // SAFETY: `user_data` points to a live slice of borrowed atomics until the guard
+        // restores the previous hook. Native workers finish before the FFI call returns.
+        let flags = unsafe { &*user_data.cast::<&[&AtomicBool]>() };
+        i32::from(flags.iter().any(|flag| flag.load(Ordering::SeqCst)))
+    }
+
+    fn install(context: *mut c_void) {
+        let callback = (!context.is_null()).then_some(poll as unsafe extern "C" fn(_) -> _);
+        // SAFETY: each active context is borrowed for its synchronous scope.
+        unsafe { occt_bridge_set_cancel_callback(callback, context) };
+    }
+
+    struct Restore(*mut c_void);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            install(self.0);
+            CANCEL_CONTEXT.with(|context| context.set(self.0));
+        }
+    }
+
+    if flags.is_empty() && !has_cancel_context() {
+        return f();
+    }
+    let context = if flags.is_empty() {
+        std::ptr::null_mut()
+    } else {
+        std::ptr::from_ref(&flags).cast::<c_void>().cast_mut()
+    };
+    let _restore = Restore(CANCEL_CONTEXT.with(|slot| slot.replace(context)));
+    install(context);
+    f()
 }
 
 #[derive(Debug)]
@@ -3227,7 +3276,7 @@ pub(crate) fn revolve_profile(
 
 struct EncodedSweepSpine<'a> {
     curve_kind: i32,
-    points: &'a [[f64; 3]],
+    points: Cow<'a, [[f64; 3]]>,
     path_count: i32,
     closed: i32,
     has_start_tangent: i32,
@@ -3240,19 +3289,49 @@ fn encode_sweep_spine<'a>(
     spine: &'a SweepSpine3D,
 ) -> Result<EncodedSweepSpine<'a>, KernelOperationError> {
     let (curve_kind, points, closed, start_tangent, end_tangent) = match spine {
-        SweepSpine3D::Polyline { points, closed } => (0, points.as_slice(), *closed, None, None),
+        SweepSpine3D::Polyline { points, closed } => {
+            (0, Cow::Borrowed(points.as_slice()), *closed, None, None)
+        }
         SweepSpine3D::BSplineInterpolate {
             points,
             closed,
             start_tangent,
             end_tangent,
             ..
-        } => (1, points.as_slice(), *closed, *start_tangent, *end_tangent),
+        } => (
+            1,
+            Cow::Borrowed(points.as_slice()),
+            *closed,
+            *start_tangent,
+            *end_tangent,
+        ),
+        SweepSpine3D::Helix {
+            radius_mm,
+            pitch_mm,
+            turns,
+            origin_mm,
+            axis,
+            x_dir,
+            left_handed,
+            ..
+        } => {
+            spine
+                .helix_geometry()
+                .map_err(KernelError::OperationFailed)?;
+            let signed_turns = if *left_handed { -*turns } else { *turns };
+            let parameters = vec![
+                [*radius_mm, *pitch_mm, signed_turns],
+                *origin_mm,
+                *axis,
+                *x_dir,
+            ];
+            (2, Cow::Owned(parameters), false, None, None)
+        }
     };
     if points.len() < 2 {
         return Err(failure("sweep path requires at least 2 3D points").into());
     }
-    for point in points {
+    for point in points.iter() {
         finite_vector(point, "sweep path point")?;
     }
     let path_count = i32::try_from(points.len()).map_err(|_| failure("sweep path is too large"))?;
@@ -4319,7 +4398,7 @@ pub(crate) fn sweep(
     Ok(solid)
 }
 
-/// Native curve sweep of a closed 2D polygon along a 3D spine (`Polyline` or `BSplineInterpolate`).
+/// Native curve sweep of a closed 2D polygon along a 3D spine.
 pub(crate) fn sweep_curve_polygon(
     profile: &[[f64; 2]],
     spine: &SweepSpine3D,
@@ -4386,6 +4465,14 @@ pub(crate) fn sweep_curve_polygon(
                 .unwrap_or_else(|_| points.as_flattened().to_vec());
             (CurveType::Bspline, poly)
         }
+        SweepSpine3D::Helix { .. } => (
+            CurveType::Polyline,
+            spine
+                .helix_geometry()
+                .map_err(KernelError::OperationFailed)?
+                .sample_points()
+                .into_flattened(),
+        ),
     };
     solid.edges.push(BRepEdge {
         edge_id: "sweep_spine".to_string(),

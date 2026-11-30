@@ -875,6 +875,29 @@ fn profile_frame_axes(frame: &ProfileFrame3D) -> Result<([f64; 3], [f64; 3], [f6
     Ok((x, y, z))
 }
 
+fn offset_poly_2d(poly: &[[f64; 2]], off_u: f64, off_v: f64) -> Vec<[f64; 2]> {
+    if off_u.abs() <= 1e-12 && off_v.abs() <= 1e-12 {
+        return poly.to_vec();
+    }
+    poly.iter().map(|&[u, v]| [u + off_u, v + off_v]).collect()
+}
+
+fn ring_from_coord_frame_with_n(
+    prof: &[[f64; 2]],
+    frame: &CoordFrame3D,
+    off_n: f64,
+) -> Vec<[f64; 3]> {
+    if off_n.abs() <= 1e-12 {
+        return ring_from_coord_frame(prof, frame);
+    }
+    let origin = [
+        frame.origin[0] + off_n * frame.z_axis[0],
+        frame.origin[1] + off_n * frame.z_axis[1],
+        frame.origin[2] + off_n * frame.z_axis[2],
+    ];
+    ring_from_axes(prof, origin, frame.x_axis, frame.y_axis)
+}
+
 fn sweep_stations_for_polyline(
     frame: &ProfileFrame3D,
     points: &[[f64; 3]],
@@ -913,64 +936,81 @@ fn sweep_stations_for_polyline(
             });
         }
     } else if !closed {
-        let t0 = normalize_or(sub(pts[1], pts[0]), n0);
-        let mut cur_n = x0;
-        let mut cur_b = y0;
-        let mut prev_t = t0;
+        let raw_t0 = normalize_or(sub(pts[1], pts[0]), n0);
+        let dir_sign = if dot3(raw_t0, n0) < -1e-9 { -1.0 } else { 1.0 };
+        let s0 = scale3(raw_t0, dir_sign);
+        let (mut cur_n, mut cur_b) = parallel_transport_frame(n0, s0, x0, y0);
+        let mut prev_s = s0;
         for i in 0..n {
-            let tangent = if i == 0 {
-                t0
+            let s_tangent = if i == 0 {
+                s0
             } else if i == n - 1 {
-                normalize_or(sub(pts[n - 1], pts[n - 2]), prev_t)
+                scale3(
+                    normalize_or(sub(pts[n - 1], pts[n - 2]), scale3(prev_s, dir_sign)),
+                    dir_sign,
+                )
             } else {
-                let t_in = normalize_or(sub(pts[i], pts[i - 1]), prev_t);
-                let t_out = normalize_or(sub(pts[i + 1], pts[i]), t_in);
-                let (rn, rb) = parallel_transport_frame(prev_t, t_in, cur_n, cur_b);
+                let s_in = scale3(
+                    normalize_or(sub(pts[i], pts[i - 1]), scale3(prev_s, dir_sign)),
+                    dir_sign,
+                );
+                let s_out = scale3(
+                    normalize_or(sub(pts[i + 1], pts[i]), scale3(s_in, dir_sign)),
+                    dir_sign,
+                );
+                let (rn, rb) = parallel_transport_frame(prev_s, s_in, cur_n, cur_b);
                 cur_n = rn;
                 cur_b = rb;
-                prev_t = t_in;
+                prev_s = s_in;
                 normalize_or(
-                    [t_in[0] + t_out[0], t_in[1] + t_out[1], t_in[2] + t_out[2]],
-                    t_in,
+                    [s_in[0] + s_out[0], s_in[1] + s_out[1], s_in[2] + s_out[2]],
+                    s_in,
                 )
             };
             if i == n - 1 && i > 0 {
-                let (rn, rb) = parallel_transport_frame(prev_t, tangent, cur_n, cur_b);
+                let (rn, rb) = parallel_transport_frame(prev_s, s_tangent, cur_n, cur_b);
                 cur_n = rn;
                 cur_b = rb;
             }
             let n_proj = normalize_or(
-                sub(cur_n, scale3(tangent, dot3(cur_n, tangent))),
+                sub(cur_n, scale3(s_tangent, dot3(cur_n, s_tangent))),
                 cur_n,
             );
-            let b_proj = cross_norm(tangent, n_proj);
+            let b_proj = cross_norm(s_tangent, n_proj);
             frames.push(CoordFrame3D {
                 origin: pts[i],
                 x_axis: n_proj,
                 y_axis: b_proj,
-                z_axis: tangent,
+                z_axis: s_tangent,
             });
         }
     } else {
-        let t0 = normalize_or(sub(pts[1], pts[0]), n0);
-        let mut cur_n = x0;
-        let mut cur_b = y0;
-        let mut prev_t = t0;
+        let raw_t0 = normalize_or(sub(pts[1], pts[0]), n0);
+        let dir_sign = if dot3(raw_t0, n0) < -1e-9 { -1.0 } else { 1.0 };
+        let s0 = scale3(raw_t0, dir_sign);
+        let (mut cur_n, mut cur_b) = parallel_transport_frame(n0, s0, x0, y0);
+        let mut prev_s = s0;
         for i in 0..n {
             let p_prev = pts[(i + n - 1) % n];
             let p_curr = pts[i];
             let p_next = pts[(i + 1) % n];
-            let t_in = normalize_or(sub(p_curr, p_prev), prev_t);
-            let t_out = normalize_or(sub(p_next, p_curr), t_in);
+            let s_in = scale3(
+                normalize_or(sub(p_curr, p_prev), scale3(prev_s, dir_sign)),
+                dir_sign,
+            );
+            let s_out = scale3(
+                normalize_or(sub(p_next, p_curr), scale3(s_in, dir_sign)),
+                dir_sign,
+            );
             if i > 0 {
-                let (rn, rb) = parallel_transport_frame(prev_t, t_in, cur_n, cur_b);
+                let (rn, rb) = parallel_transport_frame(prev_s, s_in, cur_n, cur_b);
                 cur_n = rn;
                 cur_b = rb;
-                prev_t = t_in;
+                prev_s = s_in;
             }
             let bis = normalize_or(
-                [t_in[0] + t_out[0], t_in[1] + t_out[1], t_in[2] + t_out[2]],
-                t_in,
+                [s_in[0] + s_out[0], s_in[1] + s_out[1], s_in[2] + s_out[2]],
+                s_in,
             );
             let n_proj = normalize_or(sub(cur_n, scale3(bis, dot3(cur_n, bis))), cur_n);
             let b_proj = cross_norm(bis, n_proj);
@@ -981,7 +1021,7 @@ fn sweep_stations_for_polyline(
                 z_axis: bis,
             });
         }
-        let (rn, _) = parallel_transport_frame(prev_t, t0, cur_n, cur_b);
+        let (rn, _) = parallel_transport_frame(prev_s, s0, cur_n, cur_b);
         let bis0 = frames[0].z_axis;
         let n_end = normalize_or(sub(rn, scale3(bis0, dot3(rn, bis0))), rn);
         let b_end = cross_norm(bis0, n_end);
@@ -999,14 +1039,32 @@ fn sweep_stations_for_polyline(
 
 fn build_multi_loop_ring_solid(
     name: &str,
-    outer_rings: &[Vec<[f64; 3]>],
-    hole_rings_list: &[Vec<Vec<[f64; 3]>>],
+    outer_rings_in: &[Vec<[f64; 3]>],
+    hole_rings_list_in: &[Vec<Vec<[f64; 3]>>],
     closed_loop: bool,
     span: Span,
 ) -> Result<SolidShape, String> {
-    let k = outer_rings.len();
+    let k = outer_rings_in.len();
     if k < 2 {
         return Err("multi-loop sweep/loft requires at least 2 stations".to_string());
+    }
+    let mut outer_rings = outer_rings_in.to_vec();
+    let mut hole_rings_list = hole_rings_list_in.to_vec();
+    let n0_raw = ring_polygon_normal_raw(&outer_rings[0]);
+    let n0_len = norm(n0_raw);
+    if n0_len > 1e-12 {
+        let n0 = scale3(n0_raw, 1.0 / n0_len);
+        let dir = sub(avg_pts(&outer_rings[1]), avg_pts(&outer_rings[0]));
+        if dot3(dir, n0) < 0.0 {
+            for r in &mut outer_rings {
+                r.reverse();
+            }
+            for hr in &mut hole_rings_list {
+                for r in hr {
+                    r.reverse();
+                }
+            }
+        }
     }
     let m_out = outer_rings[0].len();
     let mut faces = Vec::new();
@@ -1192,17 +1250,27 @@ pub fn sweep_profile_loops_analytic(
     span: Span,
 ) -> Result<SolidShape, String> {
     let (outer_poly, hole_polys) = validate_single_outer_loops(loops)?;
+    let (x0, y0, n0) = profile_frame_axes(&frame)?;
     let (frames, pts, closed) = sweep_stations_for_polyline(&frame, path_xyz, false, false)?;
+    let delta = sub(frame.origin_mm, frames[0].origin);
+    let off_u = dot3(delta, x0);
+    let off_v = dot3(delta, y0);
+    let off_n = dot3(delta, n0);
+    let adj_outer = offset_poly_2d(&outer_poly, off_u, off_v);
+    let adj_holes: Vec<Vec<[f64; 2]>> = hole_polys
+        .iter()
+        .map(|hp| offset_poly_2d(hp, off_u, off_v))
+        .collect();
     let outer_rings: Vec<Vec<[f64; 3]>> = frames
         .iter()
-        .map(|f| ring_from_coord_frame(&outer_poly, f))
+        .map(|f| ring_from_coord_frame_with_n(&adj_outer, f, off_n))
         .collect();
-    let hole_rings_list: Vec<Vec<Vec<[f64; 3]>>> = hole_polys
+    let hole_rings_list: Vec<Vec<Vec<[f64; 3]>>> = adj_holes
         .iter()
         .map(|hp| {
             frames
                 .iter()
-                .map(|f| ring_from_coord_frame(hp, f))
+                .map(|f| ring_from_coord_frame_with_n(hp, f, off_n))
                 .collect()
         })
         .collect();
@@ -1231,6 +1299,7 @@ pub fn sweep_curve_profile_loops_analytic(
     span: Span,
 ) -> Result<SolidShape, String> {
     let (outer_poly, hole_polys) = validate_single_outer_loops(loops)?;
+    let (x0, y0, n0) = profile_frame_axes(&frame)?;
     let (frames, spine_poly, curve_kind, closed) = match spine {
         SweepSpine3D::Polyline { points, closed } => {
             let (frames, pts, is_closed) =
@@ -1251,21 +1320,23 @@ pub fn sweep_curve_profile_loops_analytic(
             end_tangent,
             samples_per_span,
         } => {
-            let (_, y0, _) = profile_frame_axes(&frame)?;
             let bspline = BSpline3D::interpolate(points, *closed, *start_tangent, *end_tangent)
                 .map_err(|err| format!("sweep B-spline interpolation failed: {err}"))?;
-            let mut frames = bspline
-                .sample_rmf_frames(*samples_per_span, Some(y0), keep_normal)
-                .map_err(|err| format!("sweep frame generation failed: {err}"))?;
-            let mut poly = Vec::with_capacity(frames.len() * 3);
-            for f in &frames {
-                poly.extend_from_slice(&f.origin);
-            }
-            if *closed {
-                if !keep_normal && frames.len() > 2 {
-                    align_closed_rmf_twist(&mut frames);
+            let (frames, poly) = if keep_normal {
+                let pts = bspline.sample(*samples_per_span);
+                let mut frames = Vec::with_capacity(pts.len());
+                let mut poly = Vec::with_capacity(pts.len() * 3);
+                for p in pts {
+                    poly.extend_from_slice(&p);
+                    frames.push(CoordFrame3D {
+                        origin: p,
+                        x_axis: x0,
+                        y_axis: y0,
+                        z_axis: n0,
+                    });
                 }
-                if frames.len() > 2
+                if *closed
+                    && frames.len() > 2
                     && norm(sub(
                         frames.last().expect("non-empty frames").origin,
                         frames[0].origin,
@@ -1273,20 +1344,72 @@ pub fn sweep_curve_profile_loops_analytic(
                 {
                     frames.pop();
                 }
-            }
+                (frames, poly)
+            } else {
+                let tan0 = bspline
+                    .tangent(0.0)
+                    .map_err(|err| format!("sweep frame generation failed: {err}"))?;
+                let hint = if dot3(tan0, x0).abs() < 0.999 { x0 } else { y0 };
+                let mut frames = bspline
+                    .sample_rmf_frames(*samples_per_span, Some(hint), false)
+                    .map_err(|err| format!("sweep frame generation failed: {err}"))?;
+                let flip_polarity = dot3(tan0, n0) < -1e-9;
+                if flip_polarity {
+                    for f in &mut frames {
+                        f.y_axis = scale3(f.y_axis, -1.0);
+                        f.z_axis = scale3(f.z_axis, -1.0);
+                    }
+                }
+                if dot3(tan0, x0).abs() >= 0.999 && !frames.is_empty() {
+                    // `hint == y0` mapped `x_axis` to `y0`; rotate -90 deg about `z_axis` in-plane to restore `x0`/`y0`.
+                    for f in &mut frames {
+                        let old_x = f.x_axis;
+                        let old_y = f.y_axis;
+                        f.x_axis = scale3(old_y, -1.0);
+                        f.y_axis = old_x;
+                    }
+                }
+                let mut poly = Vec::with_capacity(frames.len() * 3);
+                for f in &frames {
+                    poly.extend_from_slice(&f.origin);
+                }
+                if *closed {
+                    if frames.len() > 2 {
+                        align_closed_rmf_twist(&mut frames);
+                    }
+                    if frames.len() > 2
+                        && norm(sub(
+                            frames.last().expect("non-empty frames").origin,
+                            frames[0].origin,
+                        )) < 1e-6
+                    {
+                        frames.pop();
+                    }
+                }
+                (frames, poly)
+            };
             (frames, poly, CurveType::Bspline, *closed)
         }
     };
+    let delta = sub(frame.origin_mm, frames[0].origin);
+    let off_u = dot3(delta, x0);
+    let off_v = dot3(delta, y0);
+    let off_n = dot3(delta, n0);
+    let adj_outer = offset_poly_2d(&outer_poly, off_u, off_v);
+    let adj_holes: Vec<Vec<[f64; 2]>> = hole_polys
+        .iter()
+        .map(|hp| offset_poly_2d(hp, off_u, off_v))
+        .collect();
     let outer_rings: Vec<Vec<[f64; 3]>> = frames
         .iter()
-        .map(|f| ring_from_coord_frame(&outer_poly, f))
+        .map(|f| ring_from_coord_frame_with_n(&adj_outer, f, off_n))
         .collect();
-    let hole_rings_list: Vec<Vec<Vec<[f64; 3]>>> = hole_polys
+    let hole_rings_list: Vec<Vec<Vec<[f64; 3]>>> = adj_holes
         .iter()
         .map(|hp| {
             frames
                 .iter()
-                .map(|f| ring_from_coord_frame(hp, f))
+                .map(|f| ring_from_coord_frame_with_n(hp, f, off_n))
                 .collect()
         })
         .collect();
@@ -1315,8 +1438,19 @@ pub fn loft_profiles_loops_analytic(
     for (idx, (frame, loops)) in frames.iter().zip(section_loops.iter()).enumerate() {
         let axes = profile_frame_axes(frame)
             .map_err(|e| format!("loft section {idx} invalid frame: {e}"))?;
-        let (outer, holes) = validate_single_outer_loops(loops)
-            .map_err(|e| format!("loft section {idx}: {e}"))?;
+        let (outer, holes) =
+            validate_single_outer_loops(loops).map_err(|e| format!("loft section {idx}: {e}"))?;
+        for (i, a) in holes.iter().enumerate() {
+            for (j, b) in holes[..i].iter().enumerate() {
+                if point_in_polygon_2d(a[0][0], a[0][1], b)
+                    || point_in_polygon_2d(b[0][0], b[0][1], a)
+                {
+                    return Err(format!(
+                        "loft section {idx} inner holes {j} and {i} overlap"
+                    ));
+                }
+            }
+        }
         parsed_sections.push((frame.origin_mm, axes, outer, holes));
     }
     let hole_count = parsed_sections[0].3.len();
@@ -1331,13 +1465,35 @@ pub fn loft_profiles_loops_analytic(
 
     const RESAMPLE_N: usize = 32;
     let mut outer_rings: Vec<Vec<[f64; 3]>> = Vec::with_capacity(frames.len());
-    let mut hole_rings_list: Vec<Vec<Vec<[f64; 3]>>> = vec![Vec::with_capacity(frames.len()); hole_count];
-    for (origin, (x_ax, y_ax, _), outer_2d, holes_2d) in &parsed_sections {
+    let mut hole_rings_list: Vec<Vec<Vec<[f64; 3]>>> =
+        vec![Vec::with_capacity(frames.len()); hole_count];
+    let mut previous_centers = Vec::new();
+    for (section, (origin, (x_ax, y_ax, _), outer_2d, holes_2d)) in
+        parsed_sections.iter().enumerate()
+    {
         let resampled_outer = resample_polygon_2d(outer_2d, RESAMPLE_N);
         outer_rings.push(ring_from_axes(&resampled_outer, *origin, *x_ax, *y_ax));
-        for (hi, h2) in holes_2d.iter().enumerate() {
-            let resampled_hole = resample_polygon_2d(h2, RESAMPLE_N);
-            hole_rings_list[hi].push(ring_from_axes(&resampled_hole, *origin, *x_ax, *y_ax));
+        let centers_2d: Vec<_> = holes_2d.iter().map(|hole| polygon_centroid(hole)).collect();
+        let centers = ring_from_axes(&centers_2d, *origin, *x_ax, *y_ax);
+        let assignment = if section == 0 {
+            (0..hole_count).collect()
+        } else {
+            match_hole_centroids(&previous_centers, &centers).ok_or_else(|| {
+                format!(
+                    "ambiguous inner hole matching between loft sections {} and {section}",
+                    section - 1
+                )
+            })?
+        };
+        previous_centers.clear();
+        for (track, index) in hole_rings_list.iter_mut().zip(assignment) {
+            let resampled = resample_polygon_2d(&holes_2d[index], RESAMPLE_N);
+            let mut ring = ring_from_axes(&resampled, *origin, *x_ax, *y_ax);
+            if let Some(previous) = track.last() {
+                align_ring_start(previous, &mut ring);
+            }
+            track.push(ring);
+            previous_centers.push(centers[index]);
         }
     }
 
@@ -1357,5 +1513,303 @@ pub fn loft_profiles_loops_analytic(
         }
     }
 
-    build_multi_loop_ring_solid("loft", &outer_rings, &hole_rings_list, false, span)
+    let solid = build_multi_loop_ring_solid("loft", &outer_rings, &hole_rings_list, false, span)?;
+    if hole_count != 0 {
+        let faces_per_wall = (frames.len() - 1) * RESAMPLE_N;
+        let mut previous_walls: Vec<(Vec<WallTriangle>, BBox3)> = Vec::new();
+        for (wall, faces) in solid.faces[2..].chunks_exact(faces_per_wall).enumerate() {
+            let mut triangles = Vec::new();
+            let mut bbox = BBox3::empty();
+            for (quad, face) in faces.iter().enumerate() {
+                let section = quad / RESAMPLE_N;
+                let i = quad % RESAMPLE_N;
+                let j = (i + 1) % RESAMPLE_N;
+                let indices = [
+                    section * RESAMPLE_N + j,
+                    section * RESAMPLE_N + i,
+                    (section + 1) * RESAMPLE_N + i,
+                    (section + 1) * RESAMPLE_N + j,
+                ];
+                for tri in face.indices.as_chunks::<3>().0 {
+                    let points = tri.map(|v| face.outer_loop[v as usize]);
+                    for p in points {
+                        bbox.expand_point(p);
+                    }
+                    triangles.push(WallTriangle {
+                        points,
+                        vertices: tri.map(|v| indices[v as usize]),
+                    });
+                }
+            }
+            if wall != 0
+                && (triangles.iter().enumerate().any(|(i, a)| {
+                    a.is_degenerate()
+                        || triangles[..i]
+                            .iter()
+                            .any(|b| loft_triangles_cross(a, b, true))
+                }) || previous_walls.iter().any(|(other, other_bbox)| {
+                    (0..3).all(|i| {
+                        bbox.min[i] <= other_bbox.max[i] && other_bbox.min[i] <= bbox.max[i]
+                    }) && triangles
+                        .iter()
+                        .any(|a| other.iter().any(|b| loft_triangles_cross(a, b, false)))
+                }))
+            {
+                return Err(format!(
+                    "loft inner hole {} self-intersects or crosses another wall",
+                    wall - 1
+                ));
+            }
+            previous_walls.push((triangles, bbox));
+        }
+    }
+    Ok(solid)
+}
+
+fn polygon_centroid(poly: &[[f64; 2]]) -> [f64; 2] {
+    let [x, y] = poly[0];
+    let mut weighted = [0.0; 2];
+    let mut twice_area = 0.0;
+    for (&[ax, ay], &[bx, by]) in poly.iter().zip(poly.iter().cycle().skip(1)) {
+        let (ax, ay, bx, by) = (ax - x, ay - y, bx - x, by - y);
+        let area = ax * by - ay * bx;
+        twice_area += area;
+        weighted[0] += (ax + bx) * area;
+        weighted[1] += (ay + by) * area;
+    }
+    [
+        x + weighted[0] / (3.0 * twice_area),
+        y + weighted[1] / (3.0 * twice_area),
+    ]
+}
+
+fn match_hole_centroids(from: &[[f64; 3]], to: &[[f64; 3]]) -> Option<Vec<usize>> {
+    let n = from.len();
+    if n < 2 {
+        return Some((0..n).collect());
+    }
+    let cost = |row: usize, col: usize| {
+        let delta = sub(from[row - 1], to[col - 1]);
+        dot3(delta, delta)
+    };
+    let mut rows = vec![0.0; n + 1];
+    let mut cols = vec![0.0; n + 1];
+    let mut owner = vec![0; n + 1];
+    let mut predecessor = vec![0; n + 1];
+    let mut slack = vec![0.0; n + 1];
+    let mut visited = vec![false; n + 1];
+
+    // Hungarian assignment. Column zero is the root of each augmenting path.
+    for row in 1..=n {
+        owner[0] = row;
+        let mut col = 0;
+        slack.fill(f64::INFINITY);
+        visited.fill(false);
+        loop {
+            visited[col] = true;
+            let mut next = 0;
+            let mut step = f64::INFINITY;
+            for j in 1..=n {
+                if visited[j] {
+                    continue;
+                }
+                let reduced = cost(owner[col], j) - rows[owner[col]] - cols[j];
+                if reduced < slack[j] {
+                    slack[j] = reduced;
+                    predecessor[j] = col;
+                }
+                if slack[j] < step {
+                    step = slack[j];
+                    next = j;
+                }
+            }
+            if !step.is_finite() {
+                return None;
+            }
+            for j in 0..=n {
+                if visited[j] {
+                    rows[owner[j]] += step;
+                    cols[j] -= step;
+                } else {
+                    slack[j] -= step;
+                }
+            }
+            col = next;
+            if owner[col] == 0 {
+                break;
+            }
+        }
+        while col != 0 {
+            let prev = predecessor[col];
+            owner[col] = owner[prev];
+            col = prev;
+        }
+    }
+    let mut assignment = vec![0; n];
+    for col in 1..=n {
+        assignment[owner[col] - 1] = col - 1;
+    }
+
+    // Any alternative assignment decomposes into disjoint cycles. Its cost
+    // increase is the sum of nonnegative reduced costs along those cycles.
+    let reduced = |row: usize, next: usize| {
+        let col = assignment[next] + 1;
+        (cost(row + 1, col) - rows[row + 1] - cols[col]).max(0.0)
+    };
+    let best_cost: f64 = assignment
+        .iter()
+        .enumerate()
+        .map(|(i, &j)| cost(i + 1, j + 1))
+        .sum();
+    let epsilon = 1e-10 + 16.0 * f64::EPSILON * best_cost;
+    for start in 0..n {
+        slack.fill(f64::INFINITY);
+        visited.fill(false);
+        slack[start] = 0.0;
+        while let Some(row) = (start..n)
+            .filter(|&i| !visited[i] && slack[i] <= epsilon)
+            .min_by(|&i, &j| slack[i].total_cmp(&slack[j]))
+        {
+            visited[row] = true;
+            if row != start && slack[row] + reduced(row, start) <= epsilon {
+                return None;
+            }
+            for next in start + 1..n {
+                if !visited[next] {
+                    slack[next] = slack[next].min(slack[row] + reduced(row, next));
+                }
+            }
+        }
+    }
+    Some(assignment)
+}
+
+fn align_ring_start(previous: &[[f64; 3]], ring: &mut [[f64; 3]]) {
+    let displacement = sub(avg_pts(ring), avg_pts(previous));
+    let cost = |offset| {
+        previous
+            .iter()
+            .enumerate()
+            .map(|(i, &p)| {
+                let d = sub(sub(ring[(i + offset) % ring.len()], p), displacement);
+                dot3(d, d)
+            })
+            .sum::<f64>()
+    };
+    if let Some(offset) = (0..ring.len()).min_by(|&a, &b| cost(a).total_cmp(&cost(b))) {
+        ring.rotate_left(offset);
+    }
+}
+
+struct WallTriangle {
+    points: [[f64; 3]; 3],
+    vertices: [usize; 3],
+}
+
+impl WallTriangle {
+    fn is_degenerate(&self) -> bool {
+        let [a, b, c] = self.points;
+        norm(cross(sub(b, a), sub(c, a))) <= 1e-16
+    }
+}
+
+fn loft_triangles_cross(first: &WallTriangle, second: &WallTriangle, same_wall: bool) -> bool {
+    const EPS: f64 = 1e-9;
+    let [a, b] = [first.points, second.points];
+    let bounds = |tri: &[[f64; 3]; 3], i: usize| {
+        (
+            tri[0][i].min(tri[1][i]).min(tri[2][i]),
+            tri[0][i].max(tri[1][i]).max(tri[2][i]),
+        )
+    };
+    if (0..3).any(|i| {
+        let (lo_a, hi_a) = bounds(&a, i);
+        let (lo_b, hi_b) = bounds(&b, i);
+        hi_a + EPS < lo_b || hi_b + EPS < lo_a
+    }) {
+        return false;
+    }
+    if same_wall {
+        let shared: Vec<_> = (0..3)
+            .filter(|&i| second.vertices.contains(&first.vertices[i]))
+            .collect();
+        match shared.as_slice() {
+            &[i] => {
+                // The only acceptable common point is the shared vertex.
+                // Test whether the two cones at this vertex share a ray.
+                let p = a[i];
+                let j = second
+                    .vertices
+                    .iter()
+                    .position(|&v| v == first.vertices[i])
+                    .unwrap();
+                let rays =
+                    |tri: [[f64; 3]; 3], k| [sub(tri[(k + 1) % 3], p), sub(tri[(k + 2) % 3], p)];
+                let ar = rays(a, i);
+                let br = rays(b, j);
+                let an = cross_norm(ar[0], ar[1]);
+                let bn = cross_norm(br[0], br[1]);
+                let within = |rays: [[f64; 3]; 2], normal, dir| {
+                    dot3(cross(rays[0], dir), normal) >= -EPS * norm(rays[0])
+                        && dot3(cross(dir, rays[1]), normal) >= -EPS * norm(rays[1])
+                };
+                let line = cross(an, bn);
+                if norm(line) > EPS {
+                    let dir = scale3(line, 1.0 / norm(line));
+                    return [dir, scale3(dir, -1.0)]
+                        .into_iter()
+                        .any(|dir| within(ar, an, dir) && within(br, bn, dir));
+                }
+                return ar
+                    .into_iter()
+                    .any(|r| within(br, bn, scale3(r, 1.0 / norm(r))))
+                    || br
+                        .into_iter()
+                        .any(|r| within(ar, an, scale3(r, 1.0 / norm(r))));
+            }
+            &[i, j] => {
+                // Two noncoplanar triangles meet only at their shared edge.
+                // In the coplanar case, the third vertices must lie opposite.
+                let edge = sub(a[j], a[i]);
+                let other_a = cross_norm(edge, sub(a[3 - i - j], a[i]));
+                let other_b = second
+                    .vertices
+                    .iter()
+                    .position(|v| !first.vertices.contains(v))
+                    .unwrap();
+                let other_b = cross_norm(edge, sub(b[other_b], a[i]));
+                return norm(cross(other_a, other_b)) <= EPS && dot3(other_a, other_b) > 0.0;
+            }
+            &[_, _, _] => return true,
+            _ => {}
+        }
+    }
+
+    let edges =
+        |tri: [[f64; 3]; 3]| std::array::from_fn::<_, 3, _>(|i| sub(tri[(i + 1) % 3], tri[i]));
+    let ae = edges(a);
+    let be = edges(b);
+    let na = cross(ae[0], ae[1]);
+    let nb = cross(be[0], be[1]);
+    let separates = |axis| {
+        let len = norm(axis);
+        if len <= 1e-20 {
+            return false;
+        }
+        let interval = |tri: [[f64; 3]; 3]| {
+            let [x, y, z] = tri.map(|p| dot3(sub(p, a[0]), axis));
+            (x.min(y).min(z), x.max(y).max(z))
+        };
+        let (lo_a, hi_a) = interval(a);
+        let (lo_b, hi_b) = interval(b);
+        hi_a + EPS * len < lo_b || hi_b + EPS * len < lo_a
+    };
+    // Include the in-plane separating axes for coplanar triangles.
+    !(separates(na)
+        || separates(nb)
+        || ae.iter().any(|&e| separates(cross(na, e)))
+        || be.iter().any(|&e| separates(cross(nb, e)))
+        || ae
+            .iter()
+            .any(|&e| be.iter().any(|&f| separates(cross(e, f)))))
 }

@@ -601,27 +601,14 @@ stage_python_deps() {
         return 0
     fi
 
+    local requirements="$work_dir/pdf-requirements.txt"
+    command -v python >/dev/null 2>&1 || fail "Python 3.11+ is required to read the [pdf] packaging requirements."
+    python -X utf8 scripts/stage-tauri-bundle.py --print-pdf-requirements > "$requirements" \
+        || fail "Failed to read the [pdf] packaging requirements from stage-tauri-bundle.py."
+    [[ -s "$requirements" ]] || fail "No [pdf] packaging requirements returned by stage-tauri-bundle.py."
+
     local pip_py
     pip_py=$(find_host_pip_python)
-    local reqs=()
-    local pyproject="$repo_root/services/cad-agent/pyproject.toml"
-    if [[ -f "$pyproject" ]]; then
-        while IFS= read -r req; do
-            req=$(printf '%s' "$req" | tr -d '\r')
-            [[ -n "$req" ]] && reqs+=("$req")
-        done < <("$pip_py" - "$pyproject" <<'PY'
-import sys, tomllib
-from pathlib import Path
-data = tomllib.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
-for item in data.get("project", {}).get("optional-dependencies", {}).get("pdf", []):
-    if isinstance(item, str) and item.strip():
-        print(item.strip())
-PY
-        )
-    fi
-    if ((${#reqs[@]} == 0)); then
-        reqs=("pymupdf>=1.24.0" "pillow>=10.0.0")
-    fi
 
     local pip_plat=manylinux_2_28_x86_64
     if [[ "$platform" == windows ]]; then
@@ -648,7 +635,7 @@ PY
         [[ -d "$resolved_wheelhouse" ]] || fail "Python wheelhouse directory not found: $resolved_wheelhouse"
         pip_args+=(--no-index --find-links "$resolved_wheelhouse")
     fi
-    pip_args+=("${reqs[@]}")
+    pip_args+=(--requirement "$requirements")
     "$pip_py" "${pip_args[@]}"
     has_pdf_deps "$target_site" || fail "Python [pdf] dependency installation completed but 'fitz' or 'PIL' is missing in $target_site"
 }

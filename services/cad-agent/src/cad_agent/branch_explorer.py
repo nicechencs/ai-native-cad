@@ -27,7 +27,9 @@ from .daemon_client import (
     CadDaemonClient,
     CadDaemonError,
     DaemonMethodUnsupported,
+    DaemonProtocolError,
     DaemonTimeoutError,
+    _DaemonDisconnected,
 )
 from .grpo_dataset_pipeline import (
     GrpoPromptGroup,
@@ -43,7 +45,7 @@ from .runtime_client import DEFAULT_DAEMON_POOL, _discovery_mismatches_project
 if TYPE_CHECKING:
     from .contracts import DesignContract
     from .graph_patch_agent import TrackRoute, TrajectoryLogger
-    from .semantic_agent import EditContext, SemanticPlanner
+    from .semantic_agent import SemanticPlanner
 
 _CLI_TIMEOUT_SEC = 120.0
 
@@ -733,7 +735,7 @@ class BranchPatchExplorer:
         intent: str = "",
         target: str | None = None,
         instruction: str = "",
-        edit_context: EditContext | None = None,
+        edit_context: Mapping[str, Any] | None = None,
         config: SemanticRolloutConfig | None = None,
         max_workers: int | None = None,
     ) -> SemanticBestOfNResult:
@@ -923,7 +925,7 @@ class BranchPatchExplorer:
         editing: bool,
         target: str,
         instruction: str,
-        resolved_edit_context: EditContext | None,
+        resolved_edit_context: Mapping[str, Any] | None,
         contract: DesignContract | None,
         intent: str,
         effective_workers: int,
@@ -1134,9 +1136,23 @@ class BranchPatchExplorer:
         def cleanup_created_branches() -> None:
             for created in created_branches:
                 try:
-                    daemon.branch_op(proj, "delete", branch_name=created)
-                except Exception:
-                    pass
+                    daemon.branch_op(
+                        proj, "discard_preview", branch_name=created, timeout=self._timeout_sec
+                    )
+                except CadDaemonError as exc:
+                    raise BranchExplorationError(
+                        f"Could not discard candidate {created!r} before CLI fallback: {exc}"
+                    ) from exc
+
+        def check_mutation_failure(exc: CadDaemonError, action: str, branch: str) -> None:
+            if getattr(exc, "uncertain_outcome", isinstance(
+                exc, (_DaemonDisconnected, DaemonProtocolError, DaemonTimeoutError)
+            )):
+                raise BranchExplorationError(
+                    f"Daemon {action} on {branch!r} has an uncertain outcome: {exc}"
+                ) from exc
+            if isinstance(exc, DaemonTimeoutError):
+                raise BranchExplorationError(f"Daemon timed out before {action} on {branch!r}: {exc}") from exc
 
         for entry in planned_entries:
             if not entry["planned_ok"]:
@@ -1150,6 +1166,7 @@ class BranchPatchExplorer:
                     branch_name=branch_name,
                     from_branch=cfg.base_branch,
                     purpose="ai_candidate",
+                    timeout=self._timeout_sec,
                 )
                 created_branches.append(branch_name)
             except DaemonMethodUnsupported:
@@ -1157,20 +1174,8 @@ class BranchPatchExplorer:
                     DEFAULT_DAEMON_POOL.mark_method_unsupported(cli_exec, ws_root, "branch_op")
                 cleanup_created_branches()
                 return None
-            except DaemonTimeoutError as exc:
-                cleanup_created_branches()
-                pre_outcomes[entry["idx"]] = self._failed_semantic_raw(
-                    entry,
-                    diagnostic=f"E_TIMEOUT: daemon timed out creating {branch_name}: {exc}",
-                )
-                for rem in planned_entries:
-                    if rem["idx"] not in pre_outcomes:
-                        pre_outcomes[rem["idx"]] = self._failed_semantic_raw(
-                            rem,
-                            diagnostic=f"E_TIMEOUT: rollout aborted after daemon timeout on {branch_name}",
-                        )
-                return [pre_outcomes[rem["idx"]] for rem in planned_entries]
             except CadDaemonError as exc:
+                check_mutation_failure(exc, "create", branch_name)
                 if exc.code is None and exc.data is None:
                     cleanup_created_branches()
                     return None
@@ -1180,27 +1185,16 @@ class BranchPatchExplorer:
                 continue
 
             try:
-                daemon.api_apply(proj, entry["commands"], branch=branch_name)
+                daemon.api_apply(
+                    proj, entry["commands"], branch=branch_name, timeout=self._timeout_sec
+                )
             except DaemonMethodUnsupported:
                 if self._daemon_client is None:
                     DEFAULT_DAEMON_POOL.mark_method_unsupported(cli_exec, ws_root, "api_apply")
                 cleanup_created_branches()
                 return None
-            except DaemonTimeoutError as exc:
-                # Never fall back to subprocesses on a timed-out mutating api_apply.
-                pre_outcomes[entry["idx"]] = self._failed_semantic_raw(
-                    entry,
-                    diagnostic=f"E_TIMEOUT: daemon timed out applying {branch_name} (uncertain_outcome=True): {exc}",
-                )
-                for rem in planned_entries:
-                    if rem["idx"] not in pre_outcomes:
-                        pre_outcomes[rem["idx"]] = self._failed_semantic_raw(
-                            rem,
-                            applied_ok=rem in applied_entries,
-                            diagnostic=f"E_TIMEOUT: rollout aborted after daemon timeout on {branch_name}",
-                        )
-                return [pre_outcomes[rem["idx"]] for rem in planned_entries]
             except CadDaemonError as exc:
+                check_mutation_failure(exc, "apply", branch_name)
                 if exc.code is None and exc.data is None:
                     cleanup_created_branches()
                     return None
@@ -1215,11 +1209,11 @@ class BranchPatchExplorer:
 
         branch_names = [entry["branch_name"] for entry in applied_entries]
         try:
-            batch_payload = daemon.batch_verify_branches(proj, branch_names)
-        except DaemonMethodUnsupported:
-            if self._daemon_client is None:
+            batch_payload = daemon.batch_verify_branches(proj, branch_names, timeout=self._timeout_sec)
+        except (DaemonMethodUnsupported, _DaemonDisconnected, DaemonProtocolError) as exc:
+            if isinstance(exc, DaemonMethodUnsupported) and self._daemon_client is None:
                 DEFAULT_DAEMON_POOL.mark_method_unsupported(cli_exec, ws_root, "batch_verify_branches")
-            # Branches are already created & applied on `proj`; verify them in parallel on snapshots.
+            # Branches are already applied. Fallback verifies those branches on snapshots.
             verified_map = self._verify_existing_branches_parallel_snapshots(
                 cli_exec=cli_exec,
                 proj=proj,
@@ -1242,8 +1236,6 @@ class BranchPatchExplorer:
                 )
             return [pre_outcomes[entry["idx"]] for entry in planned_entries]
         except CadDaemonError as exc:
-            if exc.code is None and exc.data is None:
-                return None
             for entry in applied_entries:
                 pre_outcomes[entry["idx"]] = self._failed_semantic_raw(
                     entry,
@@ -1776,8 +1768,8 @@ class BranchPatchExplorer:
         project_path: Path,
         workspace_root: Path,
         target: str,
-    ) -> EditContext:
-        from .semantic_agent import EditContext
+    ) -> dict[str, Any]:
+        from .semantic_agent import _allowed_parameters, focus_node_from_target
 
         query_argv = [
             "query",
@@ -1795,29 +1787,31 @@ class BranchPatchExplorer:
         )
         if not ok or payload is None:
             raise BranchExplorationError(f"query explain failed for target {target!r}: {err}")
-        explanation = payload.get("explanation") if isinstance(payload.get("explanation"), dict) else {}
-        node_ids: list[str] = []
-        for candidate_key in ("node_id", "target"):
-            val = explanation.get(candidate_key)
-            if isinstance(val, str) and val.strip() and val.strip() not in node_ids:
-                node_ids.append(val.strip())
-        if not node_ids and target:
-            node_ids.append(target)
-        params: list[str] = []
+        explanation = payload.get("explanation")
+        if not isinstance(explanation, Mapping):
+            explanation = {}
+        focus = next(
+            (
+                value.strip() for key in ("feature_node", "node_id", "target")
+                if isinstance(value := explanation.get(key), str) and value.strip()
+            ),
+            focus_node_from_target(target),
+        )
+        params = _allowed_parameters({}, payload)
         raw_params = explanation.get("parameters") or explanation.get("bound_parameters") or []
         if isinstance(raw_params, Sequence) and not isinstance(raw_params, (str, bytes)):
             for item in raw_params:
-                if isinstance(item, str) and item.strip():
-                    params.append(item.strip())
-                elif isinstance(item, Mapping) and isinstance(item.get("name"), str):
-                    params.append(item["name"].strip())
-        return EditContext(
-            target=target,
-            explanation=explanation,
-            slice_context=payload,
-            editable_node_ids=tuple(node_ids),
-            allowed_parameters=tuple(dict.fromkeys(params)),
-        )
+                name = item.get("name") if isinstance(item, Mapping) else item
+                if isinstance(name, str) and name.strip():
+                    params.add(name.strip())
+        return {
+            "target": target,
+            "focus_node": focus,
+            "explanation": explanation,
+            "slice_context": payload,
+            "editable_node_ids": [focus] if focus else [],
+            "allowed_parameters": sorted(params),
+        }
 
     def _resolve_cli_executable(self) -> str:
         if self._cli_bin is not None:

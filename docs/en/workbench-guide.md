@@ -53,7 +53,7 @@ The viewport defaults to **NX / Creo mouse controls**, and you can switch anytim
 - `Ctrl + K`: Global command search / palette
 - `Alt + A`: Open inline **Point-and-Prompt** near the selected face or edge
 - `Ctrl + Shift + A`: Open right AI Assistant in Generate mode (`Ctrl + Shift + M` for Edit mode; `Ctrl + J` toggles the right dock)
-- `Ctrl + Z` / `Ctrl + Y`: Transactional Undo / Redo (saved in `.aicad` history)
+- `Ctrl + Z` / `Ctrl + Y`: Undo / Redo
 - `Ctrl + S`: Save the current `.aicad` project
 
 ---
@@ -99,14 +99,16 @@ When opening an `.aicad` project in Desktop or Web Studio (connected to `dev-ser
 
 ## 5. Opening Projects, Importing & Exporting
 
-- **Projects & `.kcl` scripts**: Use `File → Open Project (.aicad)...` for single-file `.aicad` projects (pack directory examples under `examples/aicad-projects/` with `cad-cli project pack` first when opening in a browser). Load `.kcl` files via `File → Import → Import Modeling Script (.kcl)...`.
+- **Projects & `.kcl` scripts**: Use `File → Open Project (.aicad)...` for single-file `.aicad` projects, or drag and drop an `.aicad` model file directly into the application window to open it (Desktop supports both single-file and directory-backed `.aicad` containers; Web supports single-file `.aicad`, so pack directory examples under `examples/aicad-projects/` with `cad-cli project pack` first when opening in a browser). Load `.kcl` files via `File → Import → Import Modeling Script (.kcl)...`.
+- **Save and Undo**: Web downloads the `.aicad` snapshot returned by a successful single-file save. Edits made while saving stay in the editor and are not included in that download. Web and Desktop send the last observed container revision for SQLite saves and history undo, so a revision conflict does not silently overwrite a newer commit. Undo handles unsaved edits before rolling back saved modeling history.
 - **Large Workspace Imports**:
   - Direct browser uploads are capped at **32 MiB**.
   - For files already in your local workspace, open **Import 3D Model** (`Ctrl + I`) and mount by workspace relative path to reference up to **128 MiB** meshes or **2 GiB** exact B-Rep files (`STEP/IGES/BREP`/`.cadpack`) without copying them through browser memory.
+  - For browser assembly sessions, put `<session>.cadpack` under `sessions/` or `assets/` in the workspace. The session streams the assembly tree and loads mesh detail on demand. If a detail tier refers to a missing chunk, selecting that tier reports the missing chunk.
   - Open meshes (such as `open_shell.stl`) are limited to preview and measurement and cannot enter exact boolean operations.
 - **2D Profile Wizard**: Click **Import Profile** in the Modeling tab to fit closed 2D outlines from `PNG / JPG / WebP / SVG` images.
 - **Export Deliverables**: Export `STEP AP242`, `3MF`, `DXF` (1:1 XY cut contours), `SVG` / vector `PDF` associative drawings, or `.kcl` source from `File → Export`, the `Export & Draw` tab, `Ctrl + K`, or **Export Deliverables** (use `cad-cli build --component` to export a single assembly part).
-- **Desktop Export & Cancellation**: Desktop writes `3MF`, `DXF`, `SVG`, and `PDF` to `out/` in the workspace. Editing the model or source cancels an in-progress export; if cancellation arrives before final disk write, no partial file is created and you can export again once recompilation finishes.
+- **Desktop Export & Cancellation**: Desktop writes `3MF`, `DXF`, `SVG`, and `PDF` to `out/` in the workspace. Editing the model or changing the preview cancels an in-progress export. If the export already completed, the written file is kept.
 
 ---
 

@@ -2788,9 +2788,61 @@ def _normalized_contract_material(contract: DesignContract) -> str | dict[str, A
             val = _positive_finite_float(contract.material.get(prop))
             if val is not None:
                 mat_obj[prop] = val
+        poisson = _positive_finite_float(contract.material.get("poissons_ratio"))
+        if poisson is not None and poisson < 0.5:
+            mat_obj["poissons_ratio"] = poisson
         return mat_obj
     name = contract.material_name.strip()
     return name if name else None
+
+
+def _verification_specs(
+    contract: DesignContract,
+    key: str,
+    serialized: str | None,
+) -> str | None:
+    specs = contract.feature_params.get(key)
+    if not isinstance(specs, (list, tuple)):
+        try:
+            specs = json.loads(serialized) if serialized else []
+        except ValueError:
+            specs = None
+
+    if key == "interfaces" and contract.interfaces:
+        # The typed interface model carries the standard fields. Structured specs
+        # can also supply selectors such as `target`, keyed by interface identity.
+        extensions = {}
+        if isinstance(specs, (list, tuple)):
+            extensions = {
+                spec["interface_id"]: spec
+                for spec in specs
+                if isinstance(spec, Mapping) and isinstance(spec.get("interface_id"), str)
+            }
+        specs = [
+            {**extensions.get(iface.interface_id, {}), **iface.to_dict()}
+            for iface in contract.interfaces
+        ]
+
+    if not isinstance(specs, (list, tuple)):
+        return serialized  # Keep malformed specifications visible to the runtime verifier.
+    if not specs:
+        return None
+
+    normalized = []
+    for spec in specs:
+        if isinstance(spec, Mapping):
+            spec = dict(spec)
+            tolerance = spec.get("tolerance")
+            if isinstance(tolerance, str):
+                try:
+                    numeric = float(tolerance)
+                except ValueError:
+                    pass  # Retain fit designations such as H7.
+                else:
+                    if math.isfinite(numeric):
+                        spec["tolerance"] = numeric
+        normalized.append(spec)
+    return json.dumps(normalized, ensure_ascii=False, allow_nan=False, separators=(",", ":"))
 
 
 def _design_contract_command(
@@ -2841,24 +2893,12 @@ def _design_contract_command(
     else:
         attrs.pop("keep_out_zones", None)
 
-    if contract.interfaces:
-        attrs["interfaces"] = json.dumps(
-            [iface.to_dict() for iface in contract.interfaces],
-            ensure_ascii=False,
-            separators=(",", ":"),
-        )
-    else:
-        attrs.pop("interfaces", None)
-
-    raw_mates = contract.feature_params.get("mate_specs")
-    if isinstance(raw_mates, list) and raw_mates:
-        attrs["mate_specs"] = json.dumps(
-            raw_mates,
-            ensure_ascii=False,
-            separators=(",", ":"),
-        )
-    elif attrs.get("mate_specs") in {"[]", ""}:
-        attrs.pop("mate_specs", None)
+    for key in ("interfaces", "mate_specs"):
+        specs = _verification_specs(contract, key, attrs.get(key))
+        if specs is None:
+            attrs.pop(key, None)
+        else:
+            attrs[key] = specs
 
     if contract.loads:
         attrs["loads"] = json.dumps(
@@ -2906,6 +2946,64 @@ def _design_contract_command(
     return {"command": "set_design_contract", "args": {"contract": body}}
 
 
+_CONTRACT_AUTHORITATIVE_ATTR_KEYS = frozenset(
+    {
+        "units",
+        "keep_in_bbox_mm",
+        "keep_in_bbox",
+        "keep_out_zones",
+        "interfaces",
+        "mate_specs",
+        "loads",
+        "dfm_constraints",
+        "min_wall_thickness_mm",
+        "min_wall_mm",
+        "max_mass_g",
+        "material_density_g_cm3",
+    }
+)
+
+
+def _merge_authoritative_loads_with_planner_regions(
+    authoritative_loads_json: str,
+    planner_loads_json: str,
+) -> str:
+    """Attach planner spatial ``region`` hints onto matching authoritative load_ids without altering load limits."""
+    try:
+        auth_loads = json.loads(authoritative_loads_json)
+        planner_loads = json.loads(planner_loads_json)
+    except Exception:
+        return authoritative_loads_json
+    if not isinstance(auth_loads, list) or not isinstance(planner_loads, list):
+        return authoritative_loads_json
+    planner_regions: dict[str, dict[str, Any]] = {}
+    for entry in planner_loads:
+        if isinstance(entry, Mapping):
+            load_id = str(entry.get("load_id") or "").strip()
+            region = entry.get("region")
+            if load_id and isinstance(region, Mapping):
+                planner_regions[load_id] = _json_copy(dict(region))
+    if not planner_regions:
+        return authoritative_loads_json
+    updated: list[Any] = []
+    changed = False
+    for entry in auth_loads:
+        if isinstance(entry, Mapping):
+            item = dict(entry)
+            load_id = str(item.get("load_id") or "").strip()
+            if "region" not in item and load_id in planner_regions:
+                item["region"] = planner_regions[load_id]
+                changed = True
+            updated.append(item)
+        else:
+            updated.append(entry)
+    return (
+        json.dumps(updated, ensure_ascii=False, separators=(",", ":"))
+        if changed
+        else authoritative_loads_json
+    )
+
+
 def ensure_full_design_contract_commands(
     commands: Sequence[Mapping[str, Any]],
     contract: DesignContract,
@@ -2926,24 +3024,45 @@ def ensure_full_design_contract_commands(
                 copied["args"] = args
             raw_body = args.get("contract")
             body = dict(raw_body) if isinstance(raw_body, Mapping) else {}
+            body.pop("material_spec", None)
             body["part_name"] = authoritative_body["part_name"]
-            if "summary" in authoritative_body and not body.get("summary"):
+            if "summary" in authoritative_body:
                 body["summary"] = authoritative_body["summary"]
             if "material" in authoritative_body:
                 body["material"] = authoritative_body["material"]
+            else:
+                body.pop("material", None)
             if "manufacturing_method" in authoritative_body:
                 body["manufacturing_method"] = authoritative_body["manufacturing_method"]
+            else:
+                body.pop("manufacturing_method", None)
             merged_attrs: dict[str, str] = {}
             if isinstance(body.get("attributes"), Mapping):
                 for k, v in body["attributes"].items():
-                    if str(k).strip() and v is not None and str(v).strip():
-                        merged_attrs[str(k)] = str(v)
+                    key = str(k).strip()
+                    if (
+                        key
+                        and key not in _CONTRACT_AUTHORITATIVE_ATTR_KEYS
+                        and v is not None
+                        and str(v).strip()
+                    ):
+                        merged_attrs[key] = str(v)
+            planner_raw_loads = (
+                body.get("attributes", {}).get("loads")
+                if isinstance(body.get("attributes"), Mapping)
+                else None
+            )
             for k, v in authoritative_attrs.items():
-                merged_attrs.setdefault(k, v)
-            if "max_mass_g" not in merged_attrs:
-                merged_attrs.pop("material_density_g_cm3", None)
+                merged_attrs[k] = v
+            if isinstance(planner_raw_loads, str) and "loads" in merged_attrs:
+                merged_attrs["loads"] = _merge_authoritative_loads_with_planner_regions(
+                    merged_attrs["loads"],
+                    planner_raw_loads,
+                )
             if merged_attrs:
                 body["attributes"] = merged_attrs
+            else:
+                body.pop("attributes", None)
             args["contract"] = body
         updated.append(copied)
     if not found_contract:

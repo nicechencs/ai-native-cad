@@ -361,6 +361,15 @@ function componentExplodeOffset(componentIndex: number, explodeFactor: number): 
   return [componentIndex * 14 * explodeFactor, 0, componentIndex * 28 * explodeFactor];
 }
 
+/** Some hosts throw from WebGL calls instead of reporting a lost context. */
+export function renderCadWebglFrame(renderer: CadWebglRenderer, camera: CadWebglCamera, state: CadWebglFrameState): boolean {
+  try {
+    return renderer.render(camera, state);
+  } catch {
+    return false;
+  }
+}
+
 export function createCadWebglRenderer(
   canvas: HTMLCanvasElement,
   { onContextLost }: { readonly onContextLost?: () => void } = {},

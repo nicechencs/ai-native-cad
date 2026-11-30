@@ -2,7 +2,17 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { INITIAL_DEMO_KCL, MATERIAL_PRESETS, NEW_ASSEMBLY_KCL, NEW_PART_KCL } from "../data/demoWorkbenchState.ts";
 import { parameterFromDimension, type WorkbenchSessionCommand } from "../core/session/engineeringSession.ts";
 import { workbenchCommandsToCadApi } from "../core/session/cadApiAdapter.ts";
+import { isTauriRuntime } from "../../../desktop/src/ipcBridge.ts";
 import { materialIdInSource, sourceWithMaterial } from "../sync/materialAnnotation.ts";
+import {
+  buildBrowserDragOverlay,
+  buildDesktopDragOverlay,
+  classifyBrowserFileDrop,
+  classifyDesktopFileDrop,
+  hasFileDragPayload,
+  subscribeDesktopFileDrop,
+  type FileDropOverlayState,
+} from "../sync/fileDrop.ts";
 import type { WorkbenchBackend, WorkbenchModel } from "../sync/workbenchBackend.ts";
 import type { CadApiSemanticCommand, DatumPlane } from "../types/apiCommands.ts";
 import type { CanonicalGraph } from "../types/graphIr.ts";
@@ -172,9 +182,13 @@ export function resolveSemanticPartName(
 export function WorkbenchLayout({
   backend,
   activeProjectPath = null,
+  mountedCadpackPath = null,
+  onOpenCadpack,
 }: {
   readonly backend: WorkbenchBackend;
   readonly activeProjectPath?: string | null;
+  readonly mountedCadpackPath?: string | null;
+  readonly onOpenCadpack?: (assetPath: string) => void;
 }) {
   const {
     graphIr,
@@ -471,7 +485,7 @@ export function WorkbenchLayout({
     model, evaluated, compiling, compilePending, currentCompileRevision, showingLastAccepted, transportError, isAssembly, canExport, exporting, currentExport,
     errorCount, statusErrorCount, holeOffsetPending, handleUndo, handleCommitPreview, handleDiscardPreview, previewActionPending,
     showingCandidatePreview, canPreviewCandidate, togglePreviewDisplayMode,
-    handleOffsetHole, handleLoadKclFile, handleSaveAicadProject, documentFileName, documentProjectPath, setDocumentFileName, aicadFileInput,
+    handleOffsetHole, handleLoadKclFile, handleLoadAicadFile, handleLoadDroppedAicad, handleSaveAicadProject, documentFileName, documentProjectPath, setDocumentFileName, aicadFileInput,
     pendingPreviewExport, confirmPreviewExport, cancelPreviewExport,
     aiConfigStatus, aiProfiles, activeAiProfileId, aiProfileStorage,
     handleSaveAiProfiles, handleSelectAiProfile, handleResetAiProfiles, handleTestAiConnection,
@@ -1001,7 +1015,7 @@ export function WorkbenchLayout({
   const documentKind: "part" | "assembly" =
     isAssemblyDetected || explicitDocumentKind === "assembly" ? "assembly" : "part";
 
-  const showAssemblyTab = documentKind === "assembly";
+  const showAssemblyTab = documentKind === "assembly" || Boolean(mountedCadpackPath);
   const [selectionRevealVersion, setSelectionRevealVersion] = useState(0);
   const handleViewportComponentSelection = useCallback((componentId: string | null) => {
     setSelectedComponentId(componentId);
@@ -1147,6 +1161,153 @@ export function WorkbenchLayout({
     onNewAssembly: () => { void handleNewAssembly(); },
     onCommandExecuted: (event) => telemetryCollector.recordCommand(event),
   });
+
+  const [fileDropOverlay, setFileDropOverlay] = useState<FileDropOverlayState | null>(null);
+  const dragDepthRef = useRef(0);
+  const fileDropHandlersRef = useRef({
+    handleLoadDroppedAicad,
+    handleLoadAicadFile,
+    liveAttachApi,
+    notify,
+    setContextMenuPos,
+    setViewportTab,
+  });
+  fileDropHandlersRef.current = {
+    handleLoadDroppedAicad,
+    handleLoadAicadFile,
+    liveAttachApi,
+    notify,
+    setContextMenuPos,
+    setViewportTab,
+  };
+
+  useEffect(() => {
+    let active = true;
+    const unsubscribe = subscribeDesktopFileDrop({
+      onDragState: (event) => {
+        if (!active) return;
+        setFileDropOverlay(buildDesktopDragOverlay(event));
+      },
+      onDrop: (event) => {
+        if (!active) return;
+        setFileDropOverlay(null);
+        setFileBackstageOpen(false);
+        const handlers = fileDropHandlersRef.current;
+        handlers.setContextMenuPos(null);
+        const decision = classifyDesktopFileDrop(event);
+        if (decision.kind === "open") {
+          void handlers.handleLoadDroppedAicad(decision.dropId, {
+            fallbackFileName: decision.primaryFileName,
+            extraNoticeDetail: decision.extraNoticeDetail,
+          }).then((opened) => {
+            if (!active || !opened) return;
+            const latest = fileDropHandlersRef.current;
+            latest.setViewportTab("3d");
+            if (latest.liveAttachApi) {
+              void latest.liveAttachApi.getActiveProject().then(
+                (project) => {
+                  if (active) setAttachedProject(project);
+                },
+                () => {
+                  if (active) setAttachedProject(null);
+                },
+              );
+            }
+          });
+        } else if (decision.kind === "unsupported") {
+          handlers.notify({
+            level: "warning",
+            title: decision.title,
+            detail: decision.detail,
+            source: "文件",
+          });
+        }
+      },
+    });
+    return () => {
+      active = false;
+      unsubscribe();
+    };
+  }, []);
+
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    let active = true;
+    const tauri = isTauriRuntime();
+
+    const handleDragEnter = (event: DragEvent) => {
+      if (!hasFileDragPayload(event.dataTransfer)) return;
+      event.preventDefault();
+      if (tauri) return;
+      dragDepthRef.current += 1;
+      setFileDropOverlay(buildBrowserDragOverlay());
+    };
+
+    const handleDragOver = (event: DragEvent) => {
+      if (!hasFileDragPayload(event.dataTransfer)) return;
+      event.preventDefault();
+      if (event.dataTransfer) {
+        event.dataTransfer.dropEffect = "copy";
+      }
+    };
+
+    const handleDragLeave = (event: DragEvent) => {
+      if (!hasFileDragPayload(event.dataTransfer)) return;
+      event.preventDefault();
+      if (tauri) return;
+      dragDepthRef.current = Math.max(0, dragDepthRef.current - 1);
+      if (dragDepthRef.current === 0) {
+        setFileDropOverlay(null);
+      }
+    };
+
+    const handleDrop = (event: DragEvent) => {
+      if (!hasFileDragPayload(event.dataTransfer)) return;
+      event.preventDefault();
+      dragDepthRef.current = 0;
+      if (tauri) return;
+      setFileDropOverlay(null);
+      setFileBackstageOpen(false);
+      const handlers = fileDropHandlersRef.current;
+      handlers.setContextMenuPos(null);
+      const decision = classifyBrowserFileDrop(Array.from(event.dataTransfer?.files ?? []));
+      if (decision.kind === "open") {
+        void handlers.handleLoadAicadFile(decision.file, {
+          extraNoticeDetail: decision.extraNoticeDetail,
+        }).then((opened) => {
+          if (active && opened) {
+            fileDropHandlersRef.current.setViewportTab("3d");
+          }
+        });
+      } else if (decision.kind === "unsupported") {
+        handlers.notify({
+          level: "warning",
+          title: decision.title,
+          detail: decision.detail,
+          source: "文件",
+        });
+      }
+    };
+
+    const handleWindowBlur = () => {
+      dragDepthRef.current = 0;
+      setFileDropOverlay(null);
+    };
+
+    window.addEventListener("dragenter", handleDragEnter);
+    window.addEventListener("dragover", handleDragOver);
+    window.addEventListener("dragleave", handleDragLeave);
+    window.addEventListener("drop", handleDrop);
+    window.addEventListener("blur", handleWindowBlur);
+    return () => {
+      active = false;
+      window.removeEventListener("dragenter", handleDragEnter);
+      window.removeEventListener("dragover", handleDragOver);
+      window.removeEventListener("dragleave", handleDragLeave);
+      window.removeEventListener("drop", handleDrop);
+      window.removeEventListener("blur", handleWindowBlur);
+    };
+  }, []);
 
   const focusedAssemblyPreview = viewportTab === "3d" && showAssemblyTab && selectedComponentId !== null &&
     assemblyPreview?.scene.faces[0]?.component_id === selectedComponentId ? assemblyPreview : null;
@@ -2118,6 +2279,11 @@ export function WorkbenchLayout({
         onImportTelemetry={(format, durationMs, cancelled) =>
           telemetryCollector.recordInterop({ kind: "import", format, durationMs, cancelled })
         }
+        onOpenCadpack={(asset) => {
+          onOpenCadpack?.(asset.path);
+          setAssetImportOpen(false);
+          openLeftDock("assembly");
+        }}
         onInsert={(asset, options) => {
           const nextSource = options?.previewOpenShell
             ? (asset.previewSource ?? buildOpenShellPreviewSource(asset.path))
@@ -2149,6 +2315,22 @@ export function WorkbenchLayout({
           });
         }}
       />
+
+      {fileDropOverlay && (
+        <div
+          className={`file-drop-overlay${fileDropOverlay.mode === "unsupported" ? " is-unsupported" : ""}`}
+          role="status"
+          aria-live="polite"
+        >
+          <div className="file-drop-card">
+            <div className="file-drop-icon">
+              <CadIcon name={fileDropOverlay.mode === "unsupported" ? "warning" : "cube"} size={30} />
+            </div>
+            <div className="file-drop-title">{fileDropOverlay.title}</div>
+            <div className="file-drop-detail">{fileDropOverlay.detail}</div>
+          </div>
+        </div>
+      )}
     </div>
     </ValidationVerifyProvider>
   );

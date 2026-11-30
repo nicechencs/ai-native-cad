@@ -536,15 +536,7 @@ pub(crate) fn save_step_files_to_aicad(
 
     match format {
         AicadSaveFormat::Sqlite => {
-            if out_path.is_file() {
-                let _ = fs::remove_file(out_path);
-            }
-            project.save_sqlite(out_path).map_err(|e| {
-                diag_error(
-                    "E001_IO_ERROR",
-                    format!("cannot save SQLite `.aicad` `{}`: {e}", out_path.display()),
-                )
-            })?;
+            save_sqlite_atomic(&project, out_path)?;
         }
         AicadSaveFormat::Directory => {
             project.save_directory(out_path).map_err(|e| {
@@ -621,6 +613,64 @@ fn unique_key(base: &str, mut exists: impl FnMut(&str) -> bool) -> String {
         }
         suffix += 1;
     }
+}
+
+fn save_sqlite_atomic(project: &AicadProject, out_path: &Path) -> Result<(), Diagnostic> {
+    if let Some(parent) = out_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent).map_err(|e| {
+            diag_error(
+                "E001_IO_ERROR",
+                format!("cannot create parent directory `{}`: {e}", parent.display()),
+            )
+        })?;
+    }
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let stem = out_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("split.aicad");
+    let tmp_path = out_path.with_file_name(format!(".{stem}.tmp.{}.{}", std::process::id(), nanos));
+    let _ = fs::remove_file(&tmp_path);
+    if let Err(err) = project.save_sqlite(&tmp_path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(diag_error(
+            "E001_IO_ERROR",
+            format!("cannot save SQLite `.aicad` `{}`: {err}", out_path.display()),
+        ));
+    }
+    if out_path.exists() {
+        let bak_path =
+            out_path.with_file_name(format!(".{stem}.bak.{}.{}", std::process::id(), nanos));
+        let _ = fs::remove_file(&bak_path);
+        fs::rename(out_path, &bak_path).map_err(|e| {
+            let _ = fs::remove_file(&tmp_path);
+            diag_error(
+                "E001_IO_ERROR",
+                format!("cannot stage replacement for `{}`: {e}", out_path.display()),
+            )
+        })?;
+        if let Err(err) = fs::rename(&tmp_path, out_path) {
+            let _ = fs::rename(&bak_path, out_path);
+            let _ = fs::remove_file(&tmp_path);
+            return Err(diag_error(
+                "E001_IO_ERROR",
+                format!("cannot commit SQLite `.aicad` `{}`: {err}", out_path.display()),
+            ));
+        }
+        let _ = fs::remove_file(&bak_path);
+    } else if let Err(err) = fs::rename(&tmp_path, out_path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(diag_error(
+            "E001_IO_ERROR",
+            format!("cannot save SQLite `.aicad` `{}`: {err}", out_path.display()),
+        ));
+    }
+    Ok(())
 }
 
 fn diag_error(code: &str, message: impl Into<String>) -> Diagnostic {

@@ -18,8 +18,8 @@ use cad_cadpack::{
     AssemblyTreeNode, RoiInterfaceDigest, VirtualAssemblyIndex, build_roi_interface_digest,
 };
 use cad_container::{
-    AicadProject, BranchInfo, BranchPurpose, ContainerError, ContainerManifest, KernelFingerprint,
-    KclProjectionPolicy, OplogActor, SqliteContainer,
+    AicadProject, BranchInfo, BranchPurpose, ContainerError, ContainerManifest,
+    KclProjectionPolicy, KernelFingerprint, OplogActor, ProjectSnapshot, SqliteContainer,
 };
 use cad_evaluator::{
     CoordFrame3D, EvaluatedCurve3D, MerkleEvalCache, PreloadedExternalRefs, ProjectEvalInput,
@@ -257,6 +257,16 @@ impl DocumentRuntime {
         project_name: impl Into<String>,
         merkle_cache: MerkleEvalCache,
     ) -> Result<DocumentSession, RuntimeError> {
+        self.create_session_with_shared_cache(path, project_name, Arc::new(merkle_cache))
+    }
+
+    /// Create a document using a cache shared by multiple sessions and evaluators.
+    pub fn create_session_with_shared_cache(
+        &self,
+        path: impl AsRef<Path>,
+        project_name: impl Into<String>,
+        merkle_cache: Arc<MerkleEvalCache>,
+    ) -> Result<DocumentSession, RuntimeError> {
         let mut session = DocumentSession::create_with_kernel_identity_and_cache(
             path,
             &self.workspace_root,
@@ -278,6 +288,15 @@ impl DocumentRuntime {
         &self,
         path: impl AsRef<Path>,
         merkle_cache: MerkleEvalCache,
+    ) -> Result<DocumentSession, RuntimeError> {
+        self.open_session_with_shared_cache(path, Arc::new(merkle_cache))
+    }
+
+    /// Open a document using a cache shared by multiple sessions and evaluators.
+    pub fn open_session_with_shared_cache(
+        &self,
+        path: impl AsRef<Path>,
+        merkle_cache: Arc<MerkleEvalCache>,
     ) -> Result<DocumentSession, RuntimeError> {
         let mut session = DocumentSession::open_with_kernel_identity_and_cache(
             path,
@@ -303,7 +322,7 @@ pub struct DocumentSession {
     pub(crate) graph: CanonicalGraph,
     pub(crate) kernel: Arc<dyn GeometryKernel + Send + Sync>,
     pub(crate) kernel_identity: KernelIdentity,
-    pub(crate) merkle_cache: MerkleEvalCache,
+    pub(crate) merkle_cache: Arc<MerkleEvalCache>,
     pub(crate) last_solids: SolidDigest,
     pub(crate) output_solids: BTreeMap<NodeId, SolidShape>,
     datum_points_cache: BTreeMap<NodeId, [f64; 3]>,
@@ -318,6 +337,12 @@ pub struct DocumentSession {
     pub(crate) mode: RuntimeMode,
     pub(crate) ipc_endpoint: String,
     live_attach_approvals: BTreeMap<String, StoredLiveAttachGrant>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct AuthorizedLiveAttach {
+    pub revision: u64,
+    pub main_revision: Option<u64>,
 }
 
 impl DocumentSession {
@@ -367,7 +392,7 @@ impl DocumentSession {
             project_name,
             kernel,
             kernel_identity,
-            MerkleEvalCache::new(),
+            Arc::new(MerkleEvalCache::new()),
         )
     }
 
@@ -377,7 +402,7 @@ impl DocumentSession {
         project_name: impl Into<String>,
         kernel: Arc<dyn GeometryKernel + Send + Sync>,
         kernel_identity: KernelIdentity,
-        merkle_cache: MerkleEvalCache,
+        merkle_cache: Arc<MerkleEvalCache>,
     ) -> Result<Self, RuntimeError> {
         let started = Instant::now();
         let path_ref = path.as_ref();
@@ -415,7 +440,7 @@ impl DocumentSession {
         project_name: String,
         kernel: Arc<dyn GeometryKernel + Send + Sync>,
         kernel_identity: KernelIdentity,
-        merkle_cache: MerkleEvalCache,
+        merkle_cache: Arc<MerkleEvalCache>,
     ) -> Result<Self, RuntimeError> {
         if project_name.trim().is_empty() {
             return Err(RuntimeError::Invalid("project name is empty".into()));
@@ -474,7 +499,7 @@ impl DocumentSession {
             workspace_root,
             kernel,
             kernel_identity,
-            merkle_cache,
+            Arc::new(merkle_cache),
         )
     }
 
@@ -489,7 +514,7 @@ impl DocumentSession {
             workspace_root,
             kernel,
             kernel_identity,
-            MerkleEvalCache::new(),
+            Arc::new(MerkleEvalCache::new()),
         )
     }
 
@@ -498,7 +523,7 @@ impl DocumentSession {
         workspace_root: impl AsRef<Path>,
         kernel: Arc<dyn GeometryKernel + Send + Sync>,
         kernel_identity: KernelIdentity,
-        merkle_cache: MerkleEvalCache,
+        merkle_cache: Arc<MerkleEvalCache>,
     ) -> Result<Self, RuntimeError> {
         let started = Instant::now();
         let path_ref = path.as_ref();
@@ -534,7 +559,7 @@ impl DocumentSession {
         workspace_root: &Path,
         kernel: Arc<dyn GeometryKernel + Send + Sync>,
         kernel_identity: KernelIdentity,
-        merkle_cache: MerkleEvalCache,
+        merkle_cache: Arc<MerkleEvalCache>,
     ) -> Result<Self, RuntimeError> {
         let workspace_root = canonicalize_workspace(workspace_root)?;
         let path = resolve_in_workspace(&workspace_root, path)?;
@@ -551,38 +576,44 @@ impl DocumentSession {
     }
 
     fn from_container(
-        container: SqliteContainer,
+        mut container: SqliteContainer,
         path: PathBuf,
         workspace_root: PathBuf,
         mode: RuntimeMode,
         kernel: Arc<dyn GeometryKernel + Send + Sync>,
         kernel_identity: KernelIdentity,
-        mut merkle_cache: MerkleEvalCache,
+        merkle_cache: Arc<MerkleEvalCache>,
     ) -> Result<Self, RuntimeError> {
-        let project = container.load_project()?;
-        let active_branch = container.active_branch()?;
-        let revision = head_of(&container, &active_branch)?;
-        let graph = project.graph;
+        let ProjectSnapshot {
+            active_branch,
+            head_seq,
+            graph,
+            blobs,
+            ..
+        } = container.load_project_snapshot(None)?;
+        let revision = seq_to_rev(head_seq);
+        let project_name = container.load_project_lazy()?.manifest.project_name;
         let fingerprint = fingerprint_from_identity(&kernel_identity);
         let ext_refs = PreloadedExternalRefs::preload_from_sqlite(&container, &graph)?;
         let product = evaluate_graph_with_cache(
             kernel.as_ref(),
             &fingerprint,
-            &mut merkle_cache,
+            &merkle_cache,
             &ProjectEvalInput {
                 graph: &graph,
-                blobs: &project.blobs,
+                blobs: &blobs,
                 parent_container: Some(&path),
                 workspace_root: Some(&workspace_root),
                 external_refs: Some(&ext_refs),
             },
+            &[],
         )?;
         let ipc_endpoint = crate::discovery::default_ipc_endpoint(&workspace_root);
         Ok(Self {
             container,
             path,
             workspace_root,
-            project_name: project.manifest.project_name,
+            project_name,
             active_branch,
             revision,
             graph,
@@ -613,9 +644,14 @@ impl DocumentSession {
     pub fn save(&self) -> Result<(), RuntimeError> {
         let started = Instant::now();
         let res = (|| -> Result<(), RuntimeError> {
-            let disk = self.container.load_active_graph()?;
-            let head = head_of(&self.container, &self.active_branch)?;
-            if disk != self.graph || head != self.revision {
+            let (disk, seq) = self
+                .container
+                .load_branch_graph_with_seq(&self.active_branch)?;
+            let head = seq_to_rev(seq);
+            if head != self.revision {
+                return Err(self.conflict(self.revision, head, &self.active_branch)?);
+            }
+            if disk != self.graph {
                 return Err(RuntimeError::PersistMismatch);
             }
             Ok(())
@@ -827,6 +863,9 @@ impl DocumentSession {
                 output_solids: &self.output_solids,
                 solid_digest: &self.last_solids,
                 eval_facts: &self.eval_facts,
+                datum_points: &self.datum_points_cache,
+                datum_frames: &self.datum_frames_cache,
+                datum_planes: &self.datum_planes_cache,
                 kernel: self.kernel.as_ref(),
                 kernel_identity: &self.kernel_identity,
             },
@@ -881,13 +920,16 @@ impl DocumentSession {
             return Ok((self.verify(profile), self.last_solids.clone()));
         }
         let graph = self.load_graph_for(branch_name)?;
-        let product = self.evaluate_graph(&graph)?;
+        let product = self.evaluate_graph_cancellable(&graph, None)?;
         let report = verify_view(
             &VerifyView {
                 graph: &graph,
                 output_solids: &product.solids,
                 solid_digest: &product.digest,
                 eval_facts: &product.facts,
+                datum_points: &product.datum_points,
+                datum_frames: &product.datum_frames,
+                datum_planes: &product.datum_planes,
                 kernel: self.kernel.as_ref(),
                 kernel_identity: &self.kernel_identity,
             },
@@ -946,6 +988,9 @@ impl DocumentSession {
                         self.output_solids.clone(),
                         self.eval_facts.clone(),
                         self.last_solids.clone(),
+                        self.datum_points_cache.clone(),
+                        self.datum_frames_cache.clone(),
+                        self.datum_planes_cache.clone(),
                     ))
                 });
                 None
@@ -959,8 +1004,6 @@ impl DocumentSession {
             prepared.push((branch.to_owned(), input));
         }
 
-        let one_evaluation = prepared.iter().filter(|(_, input)| input.is_some()).count() == 1;
-        let seed_cache = Arc::new(self.merkle_cache.clone());
         let fingerprint = self.kernel_fingerprint();
         let jobs = prepared
             .into_iter()
@@ -970,16 +1013,15 @@ impl DocumentSession {
                 let kernel_identity = self.kernel_identity.clone();
                 let path = self.path.clone();
                 let workspace = self.workspace_root.clone();
-                let seed_cache = Arc::clone(&seed_cache);
+                let cache = self.shared_merkle_cache();
+                let cancel = self.cancel_token();
                 let live = live.clone();
                 move || -> Result<_, RuntimeError> {
-                    let (report, solids, cache) = if let Some((graph, blobs, external_refs)) = input
-                    {
-                        let mut cache = (*seed_cache).clone();
+                    let (report, solids) = if let Some((graph, blobs, external_refs)) = input {
                         let product = evaluate_graph_with_cache(
                             kernel.as_ref(),
                             &fingerprint,
-                            &mut cache,
+                            &cache,
                             &ProjectEvalInput {
                                 graph: &graph,
                                 blobs: &blobs,
@@ -987,6 +1029,7 @@ impl DocumentSession {
                                 workspace_root: Some(&workspace),
                                 external_refs: Some(&external_refs),
                             },
+                            &[cancel.atomic_flag_ref()],
                         )?;
                         let report = verify_view(
                             &VerifyView {
@@ -994,36 +1037,46 @@ impl DocumentSession {
                                 output_solids: &product.solids,
                                 solid_digest: &product.digest,
                                 eval_facts: &product.facts,
+                                datum_points: &product.datum_points,
+                                datum_frames: &product.datum_frames,
+                                datum_planes: &product.datum_planes,
                                 kernel: kernel.as_ref(),
                                 kernel_identity: &kernel_identity,
                             },
                             profile,
                         );
-                        (report, product.digest, Some(cache))
+                        (report, product.digest)
                     } else {
-                        let (graph, output_solids, facts, digest) =
-                            live.as_deref().expect("live snapshot");
+                        let (
+                            graph,
+                            output_solids,
+                            facts,
+                            digest,
+                            datum_points,
+                            datum_frames,
+                            datum_planes,
+                        ) = live.as_deref().expect("live snapshot");
                         let report = verify_view(
                             &VerifyView {
                                 graph,
                                 output_solids,
                                 solid_digest: digest,
                                 eval_facts: facts,
+                                datum_points,
+                                datum_frames,
+                                datum_planes,
                                 kernel: kernel.as_ref(),
                                 kernel_identity: &kernel_identity,
                             },
                             profile,
                         );
-                        (report, digest.clone(), None)
+                        (report, digest.clone())
                     };
-                    Ok((
-                        BranchVerificationOutcome {
-                            branch,
-                            report,
-                            solids,
-                        },
-                        cache,
-                    ))
+                    Ok(BranchVerificationOutcome {
+                        branch,
+                        report,
+                        solids,
+                    })
                 }
             })
             .collect();
@@ -1032,33 +1085,20 @@ impl DocumentSession {
             Some(&self.cancel),
             jobs,
         );
-        let mut results = Vec::with_capacity(outputs.len());
-        let mut best_cache = None::<MerkleEvalCache>;
-        for output in outputs {
-            let (outcome, cache) = output.map_err(|error| match error {
-                JobError::Cancelled => RuntimeError::Cancelled,
-                JobError::Panicked => {
-                    RuntimeError::Eval("branch verification worker panicked".into())
-                }
-                JobError::NestedBatch => {
-                    RuntimeError::Eval("nested branch verification batch".into())
-                }
-            })??;
-            if let Some(cache) = cache
-                && (one_evaluation
-                    || cache.len()
-                        > best_cache
-                            .as_ref()
-                            .map_or(self.merkle_cache.len(), MerkleEvalCache::len))
-            {
-                best_cache = Some(cache);
-            }
-            results.push(outcome);
-        }
-        if let Some(cache) = best_cache {
-            self.merkle_cache = cache;
-        }
-        Ok(results)
+        outputs
+            .into_iter()
+            .map(|output| {
+                output.map_err(|error| match error {
+                    JobError::Cancelled => RuntimeError::Cancelled,
+                    JobError::Panicked => {
+                        RuntimeError::Eval("branch verification worker panicked".into())
+                    }
+                    JobError::NestedBatch => {
+                        RuntimeError::Eval("nested branch verification batch".into())
+                    }
+                })?
+            })
+            .collect()
     }
 
     /// Borrow the in-memory node-level Merkle geometry cache.
@@ -1066,9 +1106,14 @@ impl DocumentSession {
         &self.merkle_cache
     }
 
-    /// Consume this session and return its warmed [`MerkleEvalCache`] for reuse across RPC calls.
+    /// Return the shared cache handle used by this session.
+    pub fn shared_merkle_cache(&self) -> Arc<MerkleEvalCache> {
+        Arc::clone(&self.merkle_cache)
+    }
+
+    /// Consume this session and return its warmed cache, cloning it if still shared.
     pub fn into_merkle_cache(self) -> MerkleEvalCache {
-        self.merkle_cache
+        Arc::unwrap_or_clone(self.merkle_cache)
     }
 
     /// Compute the same bounded ROI digest as cadpack inspection, using the checked-out
@@ -1197,7 +1242,7 @@ impl DocumentSession {
     /// Evaluate the open graph again. The Merkle cache is preserved across runs.
     pub fn re_evaluate(&mut self) -> Result<SolidDigest, RuntimeError> {
         let graph = self.graph.clone();
-        let product = self.evaluate_graph(&graph)?;
+        let product = self.evaluate_graph_cancellable(&graph, None)?;
         Ok(self.adopt(product))
     }
 
@@ -1267,7 +1312,7 @@ impl DocumentSession {
         branch: &str,
         expected_revision: Option<u64>,
         approval_token: Option<&str>,
-    ) -> Result<(), RuntimeError> {
+    ) -> Result<AuthorizedLiveAttach, RuntimeError> {
         let Some(raw_token) = approval_token.map(str::trim).filter(|t| !t.is_empty()) else {
             return Err(RuntimeError::Unauthorized(format!(
                 "live_attached {op:?} on `{branch}` requires host approval"
@@ -1316,7 +1361,10 @@ impl DocumentSession {
                 )));
             }
         }
-        Ok(())
+        Ok(AuthorizedLiveAttach {
+            revision: grant.revision,
+            main_revision: grant.main_revision,
+        })
     }
 
     pub fn exec_semantic_cmds(
@@ -1432,42 +1480,37 @@ impl DocumentSession {
         }
         ensure_running(&self.cancel, extra)?;
         // Fail closed before the SQLite commit when the graph itself cannot be evaluated.
-        let preflight = self.evaluate_graph(&applied.graph)?;
+        let preflight = self.evaluate_graph_cancellable(&applied.graph, extra)?;
         ensure_running(&self.cancel, extra)?;
 
-        if write.fork_from_main {
-            self.container
-                .create_branch_with_purpose_and_expected_seq(
-                    &write.branch,
-                    Some("main"),
-                    BranchPurpose::AiCandidate,
-                    Some(seen),
-                )
-                .map_err(|err| self.map_container_err("main", err))?;
-        }
-
-        let entry = self
-            .container
-            .apply_patch_with_expected_seq(
+        let cancel_check = || self.cancel.is_cancelled_with(extra);
+        let entry = if write.fork_from_main {
+            self.container.fork_branch_and_apply_patch(
+                &write.branch,
+                Some("main"),
+                BranchPurpose::AiCandidate,
+                Some(seen),
+                &applied.patch,
+                to_oplog(&actor),
+                Some(&cancel_check),
+            )
+        } else {
+            self.container.apply_patch_with_cancel(
                 &applied.patch,
                 Some(&write.branch),
                 to_oplog(&actor),
                 Some(seen),
+                Some(&cancel_check),
             )
-            .map_err(|err| self.map_container_err(&write.branch, err))?;
+        }
+        .map_err(|err| self.map_container_err(check_branch, err))?;
         if write.branch == self.active_branch {
             self.actor = actor;
         }
-        let persisted = self.container.load_branch_graph(&write.branch)?;
         let revision = seq_to_rev(entry.seq);
-        let (solids, mut recovery_hints) =
-            self.remember_branch(&write.branch, persisted, revision)?;
-        if recovery_hints.is_empty() && !preflight.facts.recovery_hints.is_empty() {
-            recovery_hints = preflight.facts.recovery_hints;
-            if write.branch == self.active_branch {
-                self.eval_facts.recovery_hints = recovery_hints.clone();
-            }
-        }
+        // The patch committed against `seen`, the same revision used to build `applied.graph`.
+        let (solids, recovery_hints) =
+            self.adopt_committed(&write.branch, applied.graph, revision, preflight)?;
         Ok(ExecOutcome {
             revision,
             branch: write.branch,
@@ -1524,14 +1567,16 @@ impl DocumentSession {
                 "main",
                 expected_revision,
                 approval_token,
-            )
+            )?;
+            Ok(())
         } else if Some(&intended_branch) != own_preview.as_ref() || approval_token.is_some() {
             self.authorize_live_attach_mutation(
                 LiveAttachOperation::ApplyBranch,
                 &intended_branch,
                 expected_revision,
                 approval_token,
-            )
+            )?;
+            Ok(())
         } else {
             Ok(())
         }
@@ -1630,7 +1675,14 @@ impl DocumentSession {
             }
         };
         if fast_verification_passes(&report) {
-            let committed = match self.commit_preview_inner(&staging, Some(actor), extra) {
+            let committed = match self.commit_preview_inner(
+                &staging,
+                Some(actor),
+                extra,
+                Some(staged.revision),
+                Some(main_rev),
+                false,
+            ) {
                 Ok(outcome) => outcome,
                 Err(err) => {
                     let _ = self.discard_preview(&staging);
@@ -1816,23 +1868,23 @@ impl DocumentSession {
         staged
             .apply_patch(&patch)
             .map_err(|err| RuntimeError::Eval(err.to_string()))?;
-        let preflight = self.evaluate_graph(&staged)?;
+        let preflight = self.evaluate_graph_cancellable(&staged, extra)?;
         ensure_running(&self.cancel, extra)?;
+        let cancel_check = || self.cancel.is_cancelled_with(extra);
         let entry = self
             .container
-            .apply_patch_with_expected_seq(&patch, Some(&branch), to_oplog(&actor), Some(seen))
+            .apply_patch_with_cancel(
+                &patch,
+                Some(&branch),
+                to_oplog(&actor),
+                Some(seen),
+                Some(&cancel_check),
+            )
             .map_err(|err| self.map_container_err(&branch, err))?;
         self.actor = actor;
-        let persisted = self.container.load_branch_graph(&branch)?;
-        let (created_nodes, modified_nodes, deleted_nodes) = node_delta(&before, &persisted);
+        let (created_nodes, modified_nodes, deleted_nodes) = node_delta(&before, &staged);
         let revision = seq_to_rev(entry.seq);
-        let (solids, mut recovery_hints) = self.remember_branch(&branch, persisted, revision)?;
-        if recovery_hints.is_empty() && !preflight.facts.recovery_hints.is_empty() {
-            recovery_hints = preflight.facts.recovery_hints;
-            if branch == self.active_branch {
-                self.eval_facts.recovery_hints = recovery_hints.clone();
-            }
-        }
+        let (solids, recovery_hints) = self.adopt_committed(&branch, staged, revision, preflight)?;
         Ok(self.current_outcome(
             branch,
             revision,
@@ -1933,18 +1985,8 @@ impl DocumentSession {
         &self,
         branch: &str,
     ) -> Result<(u64, CanonicalGraph), RuntimeError> {
-        for _ in 0..16 {
-            let seq_before = head_of(&self.container, branch)?;
-            if branch == self.active_branch && seq_before == self.revision {
-                return Ok((seq_before, self.graph.clone()));
-            }
-            let graph = self.container.load_branch_graph(branch)?;
-            let seq_after = head_of(&self.container, branch)?;
-            if seq_before == seq_after {
-                return Ok((seq_after, graph));
-            }
-        }
-        Err(RuntimeError::PersistMismatch)
+        let (graph, seq) = self.container.load_branch_graph_with_seq(branch)?;
+        Ok((seq_to_rev(seq), graph))
     }
 
     pub(crate) fn load_graph_for(&self, branch: &str) -> Result<CanonicalGraph, RuntimeError> {
@@ -2031,18 +2073,29 @@ impl DocumentSession {
         }
     }
 
-    /// Keep the session graph when the write landed on the checked-out branch.
-    pub(crate) fn remember_branch(
+    /// Publish the evaluated graph for the revision accepted by the SQLite CAS.
+    pub(crate) fn adopt_committed(
         &mut self,
         branch: &str,
         graph: CanonicalGraph,
         revision: u64,
+        product: EvalProduct,
+    ) -> Result<(SolidDigest, Vec<NodeRecoveryHint>), RuntimeError> {
+        self.remember_branch_with_evaluated(branch, graph, revision, Ok(product))
+    }
+
+    fn remember_branch_with_evaluated(
+        &mut self,
+        branch: &str,
+        graph: CanonicalGraph,
+        revision: u64,
+        evaluated: Result<EvalProduct, RuntimeError>,
     ) -> Result<(SolidDigest, Vec<NodeRecoveryHint>), RuntimeError> {
         if branch == self.active_branch {
-            let solids = self.install_active(graph, revision)?;
+            let solids = self.install_active_evaluation(graph, revision, evaluated)?;
             Ok((solids, self.eval_facts.recovery_hints.clone()))
         } else {
-            let evaluated = self.evaluate_graph(&graph)?;
+            let evaluated = evaluated?;
             let digest = evaluated.digest;
             let recovery_hints = evaluated.facts.recovery_hints;
             self.refresh_live_solids()?;
@@ -2061,6 +2114,15 @@ impl DocumentSession {
         revision: u64,
     ) -> Result<SolidDigest, RuntimeError> {
         let evaluated = self.evaluate_graph(&graph);
+        self.install_active_evaluation(graph, revision, evaluated)
+    }
+
+    fn install_active_evaluation(
+        &mut self,
+        graph: CanonicalGraph,
+        revision: u64,
+        evaluated: Result<EvalProduct, RuntimeError>,
+    ) -> Result<SolidDigest, RuntimeError> {
         self.graph = graph;
         self.revision = revision;
         match evaluated {
@@ -2075,6 +2137,16 @@ impl DocumentSession {
         }
     }
 
+    pub(crate) fn refresh_checkout(&mut self) -> Result<(), RuntimeError> {
+        let snapshot = self.container.load_project_snapshot(None)?;
+        let product = self.evaluate_with_blobs(&snapshot.graph, &snapshot.blobs, &[])?;
+        self.active_branch = snapshot.active_branch;
+        self.graph = snapshot.graph;
+        self.revision = seq_to_rev(snapshot.head_seq);
+        self.adopt(product);
+        Ok(())
+    }
+
     pub(crate) fn refresh_live_solids(&mut self) -> Result<(), RuntimeError> {
         let graph = self.graph.clone();
         let product = self.evaluate_graph(&graph)?;
@@ -2086,20 +2158,54 @@ impl DocumentSession {
         &mut self,
         graph: &CanonicalGraph,
     ) -> Result<EvalProduct, RuntimeError> {
-        let fingerprint = self.kernel_fingerprint();
+        // History and post-commit refreshes must finish installing the stored graph.
+        self.evaluate_graph_with_flags(graph, &[])
+    }
+
+    fn evaluate_graph_cancellable(
+        &self,
+        graph: &CanonicalGraph,
+        extra: Option<&CancelToken>,
+    ) -> Result<EvalProduct, RuntimeError> {
+        ensure_running(&self.cancel, extra)?;
+        let session = self.cancel.atomic_flag_ref();
+        match extra {
+            Some(token) => {
+                self.evaluate_graph_with_flags(graph, &[session, token.atomic_flag_ref()])
+            }
+            None => self.evaluate_graph_with_flags(graph, &[session]),
+        }
+    }
+
+    fn evaluate_graph_with_flags(
+        &self,
+        graph: &CanonicalGraph,
+        cancel: &[&std::sync::atomic::AtomicBool],
+    ) -> Result<EvalProduct, RuntimeError> {
         let blobs = self.container.load_graph_blobs(graph)?;
+        self.evaluate_with_blobs(graph, &blobs, cancel)
+    }
+
+    fn evaluate_with_blobs(
+        &self,
+        graph: &CanonicalGraph,
+        blobs: &BTreeMap<String, Vec<u8>>,
+        cancel: &[&std::sync::atomic::AtomicBool],
+    ) -> Result<EvalProduct, RuntimeError> {
+        let fingerprint = self.kernel_fingerprint();
         let ext_refs = PreloadedExternalRefs::preload_from_sqlite(&self.container, graph)?;
         evaluate_graph_with_cache(
             self.kernel.as_ref(),
             &fingerprint,
-            &mut self.merkle_cache,
+            &self.merkle_cache,
             &ProjectEvalInput {
                 graph,
-                blobs: &blobs,
+                blobs,
                 parent_container: Some(&self.path),
                 workspace_root: Some(&self.workspace_root),
                 external_refs: Some(&ext_refs),
             },
+            cancel,
         )
     }
 

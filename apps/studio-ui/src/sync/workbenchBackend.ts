@@ -1,6 +1,8 @@
 import {
   AI_AGENT_PROGRESS_EVENT,
   Cms2IpcUnavailableError,
+  DESKTOP_FILE_DRAG_STATE_EVENT,
+  DESKTOP_FILE_DROP_EVENT,
   StepExportDiscardError,
   ThreeMfExportDiscardError,
   createDesktopIpcClient,
@@ -14,6 +16,9 @@ import {
   type AppUpdateInstallResult,
   type AppUpdaterInfo,
   type AppUpdaterProgressEvent,
+  type DesktopDroppedFileInfo,
+  type DesktopFileDragStateEvent,
+  type DesktopFileDropEvent,
   type DesktopIpcClient,
   type ExportUsageSummaryOptions,
   type InstallAppUpdateRequest,
@@ -21,6 +26,7 @@ import {
   type McpSetupInfo,
   type WriteMcpConfigResult,
 } from "../../../desktop/src/ipcBridge.ts";
+import { transportExitCodeFrom } from "./cadSessionTransport.ts";
 import type { CadApiSemanticCommand } from "../../../../packages/workbench-shared/src/apiCommands.ts";
 import {
   isValidClearLocalLogsResult,
@@ -54,7 +60,13 @@ import {
 import { decodeCms2EnvelopeAny, splitCms2Envelope } from "../../../../packages/workbench-shared/src/cms2V2Delta.ts";
 import { Cms2DecodeWorkerClient } from "./cms2DecodeWorker.ts";
 
-export { StepExportDiscardError, ThreeMfExportDiscardError, isExportDiscardError };
+export {
+  DESKTOP_FILE_DRAG_STATE_EVENT,
+  DESKTOP_FILE_DROP_EVENT,
+  StepExportDiscardError,
+  ThreeMfExportDiscardError,
+  isExportDiscardError,
+};
 
 export function classifyNativeAgentError(error: unknown): { readonly error_code: string; readonly error: string } {
   const message = error instanceof Error && error.message.trim() ? error.message : String(error);
@@ -108,6 +120,9 @@ export type {
   AppUpdaterInfo,
   AppUpdaterProgressEvent,
   ClearLocalLogsResult,
+  DesktopDroppedFileInfo,
+  DesktopFileDragStateEvent,
+  DesktopFileDropEvent,
   ExportBundleResult,
   ExportSummaryResult,
   ExportUsageSummaryOptions,
@@ -182,6 +197,8 @@ export interface WorkbenchExport {
 export interface PreviewBranchRequest {
   readonly projectPath: string;
   readonly branchName: string;
+  readonly branchRevision?: number;
+  readonly mainRevision?: number;
 }
 
 export interface PreviewBranchActionResult {
@@ -271,6 +288,17 @@ export interface WorkbenchBackend {
     graph: CanonicalGraph;
     history?: { canRollback: boolean; oplogLen: number; headSeq: number | null; previousSeq: number | null };
   }>;
+  importDroppedAicadDocument?(dropId: string): Promise<{
+    projectPath: string;
+    projectName: string;
+    documentKind?: "part" | "assembly";
+    documentId?: string;
+    savedRevision?: number;
+    sourceHash?: string;
+    source: string;
+    graph: CanonicalGraph;
+    history?: { canRollback: boolean; oplogLen: number; headSeq: number | null; previousSeq: number | null };
+  }>;
   saveAicadDocument?(request: {
     projectPath: string;
     projectName: string;
@@ -281,6 +309,8 @@ export interface WorkbenchBackend {
     traceId?: string;
     documentId?: string;
     clientRevision?: number;
+    expectedSeq?: number;
+    branch?: string;
   }): Promise<{
     projectPath: string;
     projectName: string;
@@ -296,7 +326,7 @@ export interface WorkbenchBackend {
     contentsBase64?: string;
     history?: { canRollback: boolean; oplogLen: number; headSeq: number | null; previousSeq: number | null };
   }>;
-  undoAicadContainer?(request: { projectPath: string }): Promise<{
+  undoAicadContainer?(request: { projectPath: string; expectedSeq?: number; branch?: string }): Promise<{
     projectPath: string;
     projectName: string;
     documentKind?: "part" | "assembly";
@@ -346,21 +376,24 @@ export class WorkbenchTransportError extends Error {
   readonly code: string;
   readonly traceId: string;
   readonly operation?: string;
+  readonly exitCode?: number;
 
-  constructor(error: TransportError) {
+  constructor(error: TransportError & { readonly exitCode?: number }) {
     super(error.message);
     this.name = "WorkbenchTransportError";
     this.code = error.code || TRANSPORT_IPC_FAILED;
     this.traceId = error.traceId;
     this.operation = error.operation;
+    this.exitCode = error.exitCode;
   }
 
-  toInfo(): TransportError {
+  toInfo(): TransportError & { readonly exitCode?: number } {
     return {
       code: this.code,
       message: this.message,
       traceId: this.traceId,
       ...(this.operation ? { operation: this.operation } : {}),
+      ...(this.exitCode !== undefined ? { exitCode: this.exitCode } : {}),
     };
   }
 }
@@ -381,11 +414,10 @@ export function compileErrorReport(file: string): DiagnosticsReport {
   };
 }
 
-export function transportErrorFrom(error: unknown, traceId: string, operation: string): TransportError {
+export function transportErrorFrom(error: unknown, traceId: string, operation: string): TransportError & { readonly exitCode?: number } {
   if (error instanceof WorkbenchTransportError) {
     return {
-      code: error.code || TRANSPORT_IPC_FAILED,
-      message: error.message,
+      ...error.toInfo(),
       traceId: error.traceId || traceId,
       operation: error.operation ?? operation,
     };
@@ -427,6 +459,8 @@ interface HttpBuild {
   readonly ok?: boolean;
   readonly code?: string;
   readonly transport_error?: string;
+  readonly exit_code?: number;
+  readonly exitCode?: number;
   readonly diagnostics?: DiagnosticsReport;
   readonly sceneMesh?: SceneMeshPayload | null;
   readonly stepContent?: string;
@@ -546,6 +580,7 @@ function httpModel(build: HttpBuild, traceId: string): WorkbenchModel {
   if (transportCode === TRANSPORT_IPC_FAILED || rawTransportMsg) {
     throw new WorkbenchTransportError({
       code: transportCode ?? TRANSPORT_IPC_FAILED,
+      exitCode: transportExitCodeFrom(build),
       message: rawTransportMsg || transportMessageFrom(build, "工作台 IPC 调用失败。"),
       traceId: finalTraceId,
       operation: "compile",
@@ -719,6 +754,7 @@ export function createHttpWorkbenchBackend(fetcher: typeof fetch = fetch): Workb
       throw new WorkbenchTransportError({
         code: transportCodeFrom(body) ?? TRANSPORT_IPC_FAILED,
         message: transportMessageFrom(body, `工作台服务请求失败 (HTTP ${response.status})`),
+        exitCode: transportExitCodeFrom(body),
         traceId: finalTraceId,
         operation,
       });
@@ -748,8 +784,12 @@ export function createHttpWorkbenchBackend(fetcher: typeof fetch = fetch): Workb
     return json<HttpBuild>("/api/compile", jsonPost(payload, signal), operation);
   }
 
-  async function loadAicadDocument(path: string, projectPath: string, operation: string) {
-    const { value } = await json<AicadDocumentWire>(path, jsonPost({ project_path: projectPath }), operation);
+  async function loadAicadDocument(path: string, req: { projectPath: string; expectedSeq?: number; branch?: string }, operation: string) {
+    const { value } = await json<AicadDocumentWire>(path, jsonPost({
+      project_path: req.projectPath,
+      ...(req.expectedSeq !== undefined ? { expected_seq: req.expectedSeq } : {}),
+      ...(req.branch ? { branch: req.branch } : {}),
+    }), operation);
     return normalizeAicadDocument(value);
   }
 
@@ -788,6 +828,7 @@ export function createHttpWorkbenchBackend(fetcher: typeof fetch = fetch): Workb
         throw new WorkbenchTransportError({
           code: transportCodeFrom(body) ?? TRANSPORT_IPC_FAILED,
           message: transportMessageFrom(body, `工作台服务请求失败 (HTTP ${response.status})`),
+          exitCode: transportExitCodeFrom(body),
           traceId: finalTraceId,
           operation: "compile",
         });
@@ -949,7 +990,11 @@ export function createHttpWorkbenchBackend(fetcher: typeof fetch = fetch): Workb
     async commitPreviewBranch(req, signal) {
       const { value, traceId } = await json<Record<string, unknown>>(
         "/api/project/preview/commit",
-        jsonPost({ relativePath: req.projectPath, branchName: req.branchName }, signal),
+        jsonPost({
+          relativePath: req.projectPath,
+          branchName: req.branchName,
+          ...(req.branchRevision !== undefined ? { expected_revision: req.branchRevision } : {}),
+        }, signal),
         "preview-commit",
       );
       return normalizePreviewBranchResult("commit_preview", req.branchName, value, traceId);
@@ -957,7 +1002,11 @@ export function createHttpWorkbenchBackend(fetcher: typeof fetch = fetch): Workb
     async discardPreviewBranch(req, signal) {
       const { value, traceId } = await json<Record<string, unknown>>(
         "/api/project/preview/discard",
-        jsonPost({ relativePath: req.projectPath, branchName: req.branchName }, signal),
+        jsonPost({
+          relativePath: req.projectPath,
+          branchName: req.branchName,
+          ...(req.branchRevision !== undefined ? { expected_revision: req.branchRevision } : {}),
+        }, signal),
         "preview-discard",
       );
       return normalizePreviewBranchResult("discard_preview", req.branchName, value, traceId);
@@ -995,10 +1044,10 @@ export function createHttpWorkbenchBackend(fetcher: typeof fetch = fetch): Workb
       return { kcl: value.kcl };
     },
     openAicadDocument(req) {
-      return loadAicadDocument("/api/project/open-aicad", req.projectPath, "open-aicad");
+      return loadAicadDocument("/api/project/open-aicad", req, "open-aicad");
     },
     undoAicadContainer(req) {
-      return loadAicadDocument("/api/project/undo-aicad", req.projectPath, "undo-aicad-container");
+      return loadAicadDocument("/api/project/undo-aicad", req, "undo-aicad-container");
     },
     async importAicadDocument(fileName, contentsBase64) {
       const { value } = await json<AicadDocumentWire>(
@@ -1035,6 +1084,8 @@ export function createHttpWorkbenchBackend(fetcher: typeof fetch = fetch): Workb
           ...(req.traceId ? { trace_id: req.traceId } : {}),
           ...(req.documentId ? { document_id: req.documentId } : {}),
           ...(req.clientRevision !== undefined ? { client_revision: req.clientRevision } : {}),
+          ...(req.expectedSeq !== undefined ? { expected_seq: req.expectedSeq } : {}),
+          ...(req.branch ? { branch: req.branch } : {}),
         }),
         "save-aicad",
       );
@@ -1987,6 +2038,8 @@ export function createTauriWorkbenchBackend(
           project_path: req.projectPath,
           action: "commit_preview",
           branch_name: branch,
+          ...(req.branchRevision !== undefined ? { expected_seq: req.branchRevision } : {}),
+          ...(req.mainRevision !== undefined ? { main_revision: req.mainRevision } : {}),
         });
         signal?.throwIfAborted();
         const kcl = await ipc.emitAicadKcl({ project_path: req.projectPath });
@@ -2032,6 +2085,8 @@ export function createTauriWorkbenchBackend(
           project_path: req.projectPath,
           action: "discard_preview",
           branch_name: branch,
+          ...(req.branchRevision !== undefined ? { expected_seq: req.branchRevision } : {}),
+          ...(req.mainRevision !== undefined ? { main_revision: req.mainRevision } : {}),
         });
         signal?.throwIfAborted();
         return {
@@ -2117,6 +2172,18 @@ export function createTauriWorkbenchBackend(
         rethrowIpc(error, traceId, "import-aicad");
       }
     },
+    async importDroppedAicadDocument(dropId) {
+      const traceId = createTraceId();
+      try {
+        const opened = await ipc.importDroppedAicadDocument({
+          drop_id: dropId,
+          trace_id: traceId,
+        });
+        return normalizeAicadDocument(opened);
+      } catch (error) {
+        rethrowIpc(error, traceId, "import-dropped-aicad");
+      }
+    },
     async saveAicadDocument(request) {
       const traceId = request.traceId ?? createTraceId();
       try {
@@ -2130,6 +2197,8 @@ export function createTauriWorkbenchBackend(
           trace_id: traceId,
           ...(request.documentId ? { document_id: request.documentId } : {}),
           ...(request.clientRevision !== undefined ? { client_revision: request.clientRevision } : {}),
+          ...(request.expectedSeq !== undefined ? { expected_seq: request.expectedSeq } : {}),
+          ...(request.branch ? { branch: request.branch } : {}),
         });
         return {
           projectPath: saved.project_path,
@@ -2163,6 +2232,8 @@ export function createTauriWorkbenchBackend(
       try {
         const undone = await ipc.undoAicadContainer({
           project_path: request.projectPath,
+          ...(request.expectedSeq !== undefined ? { expected_seq: request.expectedSeq } : {}),
+          ...(request.branch ? { branch: request.branch } : {}),
         });
         return normalizeAicadDocument(undone);
       } catch (error) {

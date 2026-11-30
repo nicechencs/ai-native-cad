@@ -267,6 +267,7 @@ fn example_command(kind: &str) -> SemanticCommand {
                 part_name: "bracket".into(),
                 summary: None,
                 material: Some("Al-6061-T6".into()),
+                material_spec: None,
                 manufacturing_method: None,
                 attributes: BTreeMap::new(),
             },

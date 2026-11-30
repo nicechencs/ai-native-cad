@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use std::{
     fs,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::Arc,
 };
 use tauri::Manager;
 
@@ -16,11 +16,12 @@ pub struct DesktopWorkspace {
     root: PathBuf,
     kernel: Arc<dyn GeometryKernel + Send + Sync>,
     cadpack_cache: session_commands::CadpackSessionCache,
-    merkle_cache: Arc<Mutex<MerkleEvalCache>>,
+    merkle_cache: Arc<MerkleEvalCache>,
 }
 
 impl DesktopWorkspace {
-    fn with_kernel(
+    /// Create a desktop workspace with the kernel used by UI and runtime requests.
+    pub fn with_kernel(
         root: PathBuf,
         kernel: Arc<dyn GeometryKernel + Send + Sync>,
     ) -> Result<Self, std::io::Error> {
@@ -31,11 +32,24 @@ impl DesktopWorkspace {
             configured_root,
             kernel,
             cadpack_cache: session_commands::new_cadpack_session_cache(),
-            merkle_cache: Arc::new(Mutex::new(MerkleEvalCache::with_limits(
+            merkle_cache: Arc::new(MerkleEvalCache::with_limits(
                 cad_evaluator::merkle_cache::DEFAULT_MAX_CACHE_ENTRIES,
                 Some(128 * 1024 * 1024),
-            ))),
+            )),
         })
+    }
+
+    fn graph_evaluator(&self) -> cad_evaluator::GraphEvaluator<'_> {
+        let kernel = self.kernel.as_ref();
+        let mut evaluator = cad_evaluator::GraphEvaluator::with_shared_merkle_cache(
+            kernel,
+            Arc::clone(&self.merkle_cache),
+        );
+        evaluator.set_kernel_fingerprint(cad_container::KernelFingerprint::new(
+            kernel.backend_name(),
+            kernel.kernel_metadata().version,
+        ));
+        evaluator
     }
 
     pub(crate) fn cadpack_cache(&self) -> &session_commands::CadpackSessionCache {
@@ -279,6 +293,7 @@ fn engine_status_from_runtime() -> EngineStatus {
 }
 
 pub mod ai_bridge;
+pub mod file_drop;
 pub mod live_attach;
 pub mod mcp_setup;
 mod observe;
@@ -454,8 +469,8 @@ pub mod commands {
         build_scene_mesh_with_pmi, component_world_to_local, transform_pmi_anchor,
     };
     use cad_evaluator::{
-        EvaluationOutput, FsAssetResolver, GraphEvaluator, ImportOptions, LengthUnit,
-        evaluate_graph_source_output, evaluate_import_with_kernel, extract_source_edit_handles,
+        EvaluationOutput, FsAssetResolver, ImportOptions, LengthUnit, evaluate_graph_source_output,
+        evaluate_import_with_kernel, extract_source_edit_handles,
         graph_report_to_evaluation_output,
     };
     use cad_hir::{Diagnostic, Severity};
@@ -544,24 +559,10 @@ pub mod commands {
                 started,
             );
         }
-        let report = {
-            let mut cache = workspace
-                .merkle_cache
-                .lock()
-                .unwrap_or_else(|err| err.into_inner());
-            let mut evaluator =
-                GraphEvaluator::with_merkle_cache(kernel, std::mem::take(&mut *cache));
-            evaluator.set_resolver(resolver);
-            evaluator.set_external_ref_roots(None, Some(root.to_path_buf()));
-            evaluator.set_kernel_fingerprint(cad_container::KernelFingerprint::new(
-                kernel.backend_name(),
-                kernel.kernel_metadata().version,
-            ));
-            let report = evaluator.evaluate(graph);
-            *cache = std::mem::take(evaluator.merkle_cache_mut());
-            report
-        };
-        let report = match report {
+        let mut evaluator = workspace.graph_evaluator();
+        evaluator.set_resolver(resolver);
+        evaluator.set_external_ref_roots(None, Some(root.to_path_buf()));
+        let report = match evaluator.evaluate(graph) {
             Ok(report) => report,
             Err(err) => {
                 return empty_error_output(
@@ -579,20 +580,8 @@ pub mod commands {
             started.elapsed().as_secs_f64() * 1000.0,
         );
         if flavor == KclSourceFlavor::DslV02 {
-            // The evaluator's source adapter owns the native through-hole handle extraction.
-            if output.status_ok
-                && output.check_report.watertight
-                && !output.is_assembly
-                && matches!(
-                    output.solid.payload,
-                    cad_kernel_occt::KernelPayload::Occt(_)
-                )
-                && output
-                    .solid
-                    .faces
-                    .iter()
-                    .any(|face| face.surface_type == cad_kernel_occt::SurfaceType::Cylinder)
-            {
+            if !output.is_assembly && !output.scene_mesh.hole_offsets.is_empty() {
+                // The source adapter attaches the original DSL return expression span.
                 let enriched = evaluate_graph_source_output(
                     source,
                     flavor,
@@ -861,22 +850,6 @@ pub mod commands {
             .map_err(|err| err.to_string())
     }
 
-    fn write_optional_output(
-        workspace_root: &Path,
-        out_path: &str,
-        content: &str,
-    ) -> Result<(u64, Option<PathBuf>), String> {
-        let trimmed = out_path.trim();
-        let bytes = content.len() as u64;
-        if trimmed.is_empty() {
-            return Ok((bytes, None));
-        }
-        let path = resolve_export_path(workspace_root, trimmed)?;
-        cad_runtime::write_file_atomic(&path, content.as_bytes())
-            .map_err(|e| format!("Failed to write export file `{trimmed}`: {e}"))?;
-        Ok((bytes, Some(path)))
-    }
-
     const MAX_CANCELLED_EXPORT_IDS: usize = 512;
 
     // Desktop export commands run inside `invoke`, which has no AbortSignal.
@@ -899,7 +872,7 @@ pub mod commands {
         cancelled: HashSet<String>,
         active: HashMap<u64, ActiveExport>,
         latest_by_path: HashMap<String, u64>,
-        writers: HashMap<String, String>,
+        writers: HashMap<String, String>, // Only newly created files are eligible for discard.
     }
 
     fn publication_gate() -> &'static Mutex<ExportPublication> {
@@ -1166,21 +1139,26 @@ pub mod commands {
     }
 
     #[tauri::command]
-    pub fn cancel_active_exports(
+    pub async fn cancel_active_exports(
         request: Option<CancelActiveExportsRequest>,
         workspace: State<'_, DesktopWorkspace>,
-    ) {
-        if let Some(trace_id) = request
-            .as_ref()
-            .and_then(|req| req.trace_id.as_deref())
-            .and_then(|id| export_trace_id(Some(id)))
-        {
-            cancel_publication(trace_id);
-        } else if let Ok(root) = workspace.root_for(None) {
-            cancel_workspace_exports(root);
-        } else {
-            cancel_all_active_exports();
-        }
+    ) -> Result<(), String> {
+        let workspace = workspace.inner().clone();
+        tauri::async_runtime::spawn_blocking(move || {
+            if let Some(trace_id) = request
+                .as_ref()
+                .and_then(|req| req.trace_id.as_deref())
+                .and_then(|id| export_trace_id(Some(id)))
+            {
+                cancel_publication(trace_id);
+            } else if let Ok(root) = workspace.root_for(None) {
+                cancel_workspace_exports(root);
+            } else {
+                cancel_all_active_exports();
+            }
+        })
+        .await
+        .map_err(|err| err.to_string())
     }
 
     #[allow(dead_code)]
@@ -1200,39 +1178,13 @@ pub mod commands {
         out_path: &str,
         content: &str,
     ) -> Result<u64, String> {
-        let mut gate = lock_publication_gate();
-        if let Some(guard) = guard
-            && guard.is_aborted_under_gate(&mut gate, true)
-        {
-            return Err(EXPORT_CLIENT_ABORTED.to_string());
-        }
-        if let Some(id) = export_trace_id(trace_id) {
-            if gate.cancelled.remove(id) {
-                return Err(EXPORT_CLIENT_ABORTED.to_string());
-            }
-        }
-        if guard.is_none()
-            && let Some(key) = resolved_export_path_key(workspace_root, out_path)?
-            && let Some(prior_id) = gate.latest_by_path.remove(&key)
-            && let Some(prior) = gate.active.get(&prior_id)
-        {
-            prior.cancelled.store(true, Ordering::SeqCst);
-        }
-        let (bytes, written_path) = write_optional_output(workspace_root, out_path, content)?;
-        if let Some(path) = written_path {
-            let key = export_path_key(&path);
-            // A write with no trace id must clear the previous owner. Otherwise
-            // discarding that older trace would delete this newer file.
-            match export_trace_id(trace_id) {
-                Some(id) => {
-                    gate.writers.insert(key, id.to_string());
-                }
-                None => {
-                    gate.writers.remove(&key);
-                }
-            }
-        }
-        Ok(bytes)
+        publish_output(
+            workspace_root,
+            guard,
+            trace_id,
+            out_path,
+            content.as_bytes(),
+        )
     }
 
     #[allow(dead_code)]
@@ -1252,50 +1204,90 @@ pub mod commands {
         out_path: &str,
         content: &[u8],
     ) -> Result<u64, String> {
+        if out_path.trim().is_empty() {
+            return Err("Binary export requires out_path".to_owned());
+        }
+        publish_output(workspace_root, guard, trace_id, out_path, content)
+    }
+
+    fn publish_output(
+        workspace_root: &Path,
+        guard: Option<&ExportGuard>,
+        trace_id: Option<&str>,
+        out_path: &str,
+        content: &[u8],
+    ) -> Result<u64, String> {
         let mut gate = lock_publication_gate();
         if let Some(guard) = guard
             && guard.is_aborted_under_gate(&mut gate, true)
         {
             return Err(EXPORT_CLIENT_ABORTED.to_string());
         }
-        if let Some(id) = export_trace_id(trace_id) {
-            if gate.cancelled.remove(id) {
-                return Err(EXPORT_CLIENT_ABORTED.to_string());
-            }
+        let trace_id = export_trace_id(trace_id);
+        if trace_id.is_some_and(|id| gate.cancelled.remove(id)) {
+            return Err(EXPORT_CLIENT_ABORTED.to_string());
         }
+        let trimmed = out_path.trim();
+        let bytes = content.len() as u64;
+        if trimmed.is_empty() {
+            return Ok(bytes);
+        }
+        let path = resolve_export_path(workspace_root, trimmed)?;
+        let key = export_path_key(&path);
         if guard.is_none()
-            && let Some(key) = resolved_export_path_key(workspace_root, out_path)?
             && let Some(prior_id) = gate.latest_by_path.remove(&key)
             && let Some(prior) = gate.active.get(&prior_id)
         {
             prior.cancelled.store(true, Ordering::SeqCst);
         }
-        let (bytes, written_path) = write_output_bytes(workspace_root, out_path, content)?;
-        let key = export_path_key(&written_path);
-        match export_trace_id(trace_id) {
-            Some(id) => {
-                gate.writers.insert(key, id.to_string());
-            }
-            None => {
-                gate.writers.remove(&key);
-            }
+        let created = publish_export_file(&path, content)
+            .map_err(|err| format!("Failed to write export file `{trimmed}`: {err}"))?;
+        if let Some(id) = trace_id.filter(|_| created) {
+            gate.writers.insert(key, id.to_owned());
+        } else {
+            gate.writers.remove(&key);
         }
         Ok(bytes)
     }
 
-    fn write_output_bytes(
-        workspace_root: &Path,
-        out_path: &str,
-        content: &[u8],
-    ) -> Result<(u64, PathBuf), String> {
-        let trimmed = out_path.trim();
-        if trimmed.is_empty() {
-            return Err("Binary export requires out_path".to_string());
+    // Only a no-replace publication can prove that it created the target.
+    fn publish_export_file(path: &Path, content: &[u8]) -> std::io::Result<bool> {
+        use std::io::{ErrorKind, Write};
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        static NEXT_STAGE: AtomicU64 = AtomicU64::new(0);
+        match fs::symlink_metadata(path) {
+            Ok(_) => {
+                cad_runtime::write_file_atomic(path, content)?;
+                return Ok(false);
+            }
+            Err(err) if err.kind() == ErrorKind::NotFound => {}
+            Err(err) => return Err(err),
         }
-        let path = resolve_export_path(workspace_root, trimmed)?;
-        cad_runtime::write_file_atomic(&path, content)
-            .map_err(|err| format!("Failed to write export file `{trimmed}`: {err}"))?;
-        Ok((content.len() as u64, path))
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let (stage, mut file) = loop {
+            let sequence = NEXT_STAGE.fetch_add(1, Ordering::Relaxed);
+            let stage =
+                path.with_file_name(format!(".aicad-export-{}-{sequence}", std::process::id()));
+            match fs::File::create_new(&stage) {
+                Ok(file) => break (stage, file),
+                Err(err) if err.kind() == ErrorKind::AlreadyExists => continue,
+                Err(err) => return Err(err),
+            }
+        };
+        let staged = file.write_all(content).and_then(|()| file.sync_all());
+        drop(file);
+        let linked = staged.map(|()| fs::hard_link(&stage, path));
+        let _ = fs::remove_file(&stage);
+        if linked?.is_ok() {
+            return Ok(true);
+        }
+        // A competing creator or a filesystem without hard links needs the
+        // normal replacement path. Its output is ineligible for late discard.
+        cad_runtime::write_file_atomic(path, content)?;
+        Ok(false)
     }
 
     fn discard_publication(
@@ -1395,10 +1387,13 @@ pub mod commands {
     }
 
     #[tauri::command]
-    pub fn list_workspace_assets(
+    pub async fn list_workspace_assets(
         workspace: State<'_, DesktopWorkspace>,
     ) -> Result<Vec<serde_json::Value>, String> {
-        list_workspace_assets_in(&workspace)
+        let workspace = workspace.inner().clone();
+        tauri::async_runtime::spawn_blocking(move || list_workspace_assets_in(&workspace))
+            .await
+            .map_err(|err| err.to_string())?
     }
 
     pub(super) fn list_workspace_assets_in(
@@ -1438,15 +1433,10 @@ pub mod commands {
     }
 
     #[tauri::command]
-    pub fn upload_workspace_asset(
+    pub async fn upload_workspace_asset(
         request: tauri::ipc::Request<'_>,
         workspace: State<'_, DesktopWorkspace>,
     ) -> Result<serde_json::Value, String> {
-        use std::{
-            io::Write,
-            sync::atomic::{AtomicU64, Ordering},
-        };
-        static NEXT_UPLOAD: AtomicU64 = AtomicU64::new(0);
         let raw_name = request
             .headers()
             .get("x-asset-name")
@@ -1474,28 +1464,39 @@ pub mod commands {
         if bytes.is_empty() || bytes.len() > MAX_ASSET_BYTES {
             return Err("Asset must be non-empty and at most 32 MiB".into());
         }
-        let dir = workspace_asset_directory(&workspace)?;
-        let stage = dir.join(format!(
-            ".upload-{}-{}",
-            std::process::id(),
-            NEXT_UPLOAD.fetch_add(1, Ordering::Relaxed)
-        ));
-        let mut out = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&stage)
-            .map_err(|_| "Could not stage the workspace asset")?;
-        let write_result = out.write_all(bytes);
-        drop(out);
-        let result = write_result.and_then(|()| fs::hard_link(&stage, dir.join(&name)));
-        let _ = fs::remove_file(&stage);
-        match result {
-            Ok(()) => Ok(describe_asset(&name, bytes.len() as u64)),
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                Err("An asset with this name already exists".into())
+        let bytes = bytes.to_vec();
+        let workspace = workspace.inner().clone();
+        tauri::async_runtime::spawn_blocking(move || {
+            use std::{
+                io::Write,
+                sync::atomic::{AtomicU64, Ordering},
+            };
+            static NEXT_UPLOAD: AtomicU64 = AtomicU64::new(0);
+            let dir = workspace_asset_directory(&workspace)?;
+            let stage = dir.join(format!(
+                ".upload-{}-{}",
+                std::process::id(),
+                NEXT_UPLOAD.fetch_add(1, Ordering::Relaxed)
+            ));
+            let mut out = fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&stage)
+                .map_err(|_| "Could not stage the workspace asset")?;
+            let write_result = out.write_all(&bytes);
+            drop(out);
+            let result = write_result.and_then(|()| fs::hard_link(&stage, dir.join(&name)));
+            let _ = fs::remove_file(&stage);
+            match result {
+                Ok(()) => Ok(describe_asset(&name, bytes.len() as u64)),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    Err("An asset with this name already exists".into())
+                }
+                Err(_) => Err("Could not save the workspace asset".into()),
             }
-            Err(_) => Err("Could not save the workspace asset".into()),
-        }
+        })
+        .await
+        .map_err(|err| err.to_string())?
     }
 
     #[tauri::command]
@@ -1516,11 +1517,7 @@ pub mod commands {
         crate::observe::traced("verify_kcl_document", request.trace_id.as_deref(), |_| {
             validate_kcl_source(&request.source)?;
             let root = workspace.root_for(request.workspace_root.as_deref())?;
-            crate::live_attach::verify_kcl_source_with_kernel(
-                root,
-                &request.source,
-                &workspace.kernel,
-            )
+            crate::live_attach::verify_kcl_source(root, &request.source, workspace)
         })
     }
 
@@ -1889,11 +1886,14 @@ pub mod commands {
     }
 
     #[tauri::command]
-    pub fn compile_kcl(
+    pub async fn compile_kcl(
         request: CompileKclRequest,
         workspace: State<'_, DesktopWorkspace>,
     ) -> Result<serde_json::Value, String> {
-        compile_kcl_in(request, &workspace)
+        let workspace = workspace.inner().clone();
+        tauri::async_runtime::spawn_blocking(move || compile_kcl_in(request, &workspace))
+            .await
+            .map_err(|err| err.to_string())?
     }
 
     pub(super) fn compile_kcl_in(
@@ -1930,11 +1930,14 @@ pub mod commands {
     }
 
     #[tauri::command]
-    pub fn build_cad_artifact(
+    pub async fn build_cad_artifact(
         request: CompileKclRequest,
         workspace: State<'_, DesktopWorkspace>,
     ) -> Result<serde_json::Value, String> {
-        build_cad_artifact_in(request, &workspace)
+        let workspace = workspace.inner().clone();
+        tauri::async_runtime::spawn_blocking(move || build_cad_artifact_in(request, &workspace))
+            .await
+            .map_err(|err| err.to_string())?
     }
 
     pub(super) fn build_cad_artifact_in(
@@ -2097,7 +2100,8 @@ pub mod commands {
         Ok(tauri::ipc::Response::new(bytes))
     }
 
-    pub(super) fn compile_graph_ir_in(
+    /// Compile graph IR using the same workspace as the desktop IPC command.
+    pub fn compile_graph_ir_in(
         request: CompileGraphIrRequest,
         workspace: &DesktopWorkspace,
     ) -> Result<Vec<u8>, String> {
@@ -2233,11 +2237,16 @@ pub mod commands {
     }
 
     #[tauri::command]
-    pub fn discard_export_step_ap242(
+    pub async fn discard_export_step_ap242(
         request: ExportControlRequest,
         workspace: State<'_, DesktopWorkspace>,
     ) -> Result<bool, String> {
-        discard_export_step_ap242_in(&workspace, &request.trace_id, &request.out_path)
+        let workspace = workspace.inner().clone();
+        tauri::async_runtime::spawn_blocking(move || {
+            discard_export_step_ap242_in(&workspace, &request.trace_id, &request.out_path)
+        })
+        .await
+        .map_err(|err| err.to_string())?
     }
 
     pub(super) fn export_step_ap242_in(
@@ -2249,8 +2258,11 @@ pub mod commands {
             let workspace_root = workspace.root_for(request.workspace_root.as_deref())?;
             let out_key = resolved_export_path_key(workspace_root, &request.out_path)?;
             let guard = ExportGuard::begin(workspace_root, request.trace_id.as_deref(), out_key)?;
-            let eval_out = evaluate_require_ok(&request, workspace)?;
+            let eval_out = cad_kernel_occt::with_occt_cancel_flag(Some(&guard.cancelled), || {
+                evaluate_require_ok(&request, workspace)
+            });
             guard.ensure_active()?;
+            let eval_out = eval_out?;
             let policy = if request.allow_non_authoritative_preview.unwrap_or(false) {
                 StepExportPolicy::AllowNonAuthoritativePreview
             } else {
@@ -2261,15 +2273,17 @@ pub mod commands {
                 &eval_out.solid,
                 policy,
             )?;
-            let outcome = cad_kernel_occt::export_step_with_policy(
-                workspace.kernel.as_ref(),
-                &eval_out.solid,
-                &eval_out.part_name,
-                request.include_pmi.unwrap_or(true),
-                policy,
-            )?;
-            // The kernel call above is not interruptible. Re-check immediately
-            // before the file becomes visible to anything else.
+            let outcome = cad_kernel_occt::with_occt_cancel_flag(Some(&guard.cancelled), || {
+                cad_kernel_occt::export_step_with_policy(
+                    workspace.kernel.as_ref(),
+                    &eval_out.solid,
+                    &eval_out.part_name,
+                    request.include_pmi.unwrap_or(true),
+                    policy,
+                )
+            });
+            guard.ensure_active()?;
+            let outcome = outcome?;
             before_step_commit();
             #[cfg(all(windows, debug_assertions, feature = "occt-ffi"))]
             hold_publication_for_e2e(
@@ -2528,11 +2542,16 @@ pub mod commands {
     }
 
     #[tauri::command]
-    pub fn discard_export_dxf_drawing(
+    pub async fn discard_export_dxf_drawing(
         request: ExportControlRequest,
         workspace: State<'_, DesktopWorkspace>,
     ) -> Result<bool, String> {
-        discard_export_dxf_drawing_in(&workspace, &request.trace_id, &request.out_path)
+        let workspace = workspace.inner().clone();
+        tauri::async_runtime::spawn_blocking(move || {
+            discard_export_dxf_drawing_in(&workspace, &request.trace_id, &request.out_path)
+        })
+        .await
+        .map_err(|err| err.to_string())?
     }
 
     pub(super) fn export_dxf_drawing_in(
@@ -2609,11 +2628,16 @@ pub mod commands {
     }
 
     #[tauri::command]
-    pub fn discard_export_drawing_svg(
+    pub async fn discard_export_drawing_svg(
         request: ExportControlRequest,
         workspace: State<'_, DesktopWorkspace>,
     ) -> Result<bool, String> {
-        discard_export_drawing_svg_in(&workspace, &request.trace_id, &request.out_path)
+        let workspace = workspace.inner().clone();
+        tauri::async_runtime::spawn_blocking(move || {
+            discard_export_drawing_svg_in(&workspace, &request.trace_id, &request.out_path)
+        })
+        .await
+        .map_err(|err| err.to_string())?
     }
 
     pub(super) fn export_drawing_svg_in(
@@ -2687,11 +2711,16 @@ pub mod commands {
     }
 
     #[tauri::command]
-    pub fn discard_export_drawing_pdf(
+    pub async fn discard_export_drawing_pdf(
         request: ExportControlRequest,
         workspace: State<'_, DesktopWorkspace>,
     ) -> Result<bool, String> {
-        discard_export_drawing_pdf_in(&workspace, &request.trace_id, &request.out_path)
+        let workspace = workspace.inner().clone();
+        tauri::async_runtime::spawn_blocking(move || {
+            discard_export_drawing_pdf_in(&workspace, &request.trace_id, &request.out_path)
+        })
+        .await
+        .map_err(|err| err.to_string())?
     }
 
     pub(super) fn discard_export_drawing_pdf_in(
@@ -2982,11 +3011,16 @@ pub mod commands {
     }
 
     #[tauri::command]
-    pub fn discard_export_3mf(
+    pub async fn discard_export_3mf(
         request: ExportControlRequest,
         workspace: State<'_, DesktopWorkspace>,
     ) -> Result<bool, String> {
-        discard_export_3mf_in(&workspace, &request.trace_id, &request.out_path)
+        let workspace = workspace.inner().clone();
+        tauri::async_runtime::spawn_blocking(move || {
+            discard_export_3mf_in(&workspace, &request.trace_id, &request.out_path)
+        })
+        .await
+        .map_err(|err| err.to_string())?
     }
 
     pub(super) fn cancel_export_3mf_in(trace_id: &str) {
@@ -3147,7 +3181,8 @@ pub mod commands {
             let doc = load_gbt_drawing_doc(&project, &sheet_id)?;
             let resolver = FsAssetResolver::new(root.to_path_buf()).map_err(|err| err.to_string())?;
             let kernel = workspace.kernel.as_ref();
-            let mut evaluator = cad_evaluator::GraphEvaluator::with_resolver(kernel, &resolver);
+            let mut evaluator = workspace.graph_evaluator();
+            evaluator.set_resolver(&resolver);
             let report = evaluator
                 .evaluate_project_at_path(&path, Some(root))
                 .map_err(|err| format!("Failed to evaluate project geometry for drawing: {err}"))?;
@@ -3568,7 +3603,18 @@ pub fn run() {
             attach.attach_app(app.handle().clone());
             app.manage(attach);
             app.manage(telemetry_state);
+            app.manage(file_drop::PendingFileDrops::default());
             Ok(())
+        })
+        .on_window_event(|window, event| {
+            if let tauri::WindowEvent::DragDrop(drag_event) = event {
+                file_drop::handle_drag_drop_event(window.app_handle(), drag_event);
+            }
+        })
+        .on_webview_event(|webview, event| {
+            if let tauri::WebviewEvent::DragDrop(drag_event) = event {
+                file_drop::handle_drag_drop_event(webview.app_handle(), drag_event);
+            }
         })
         .invoke_handler(tauri::generate_handler![
             commands::get_engine_status,
@@ -3616,6 +3662,7 @@ pub fn run() {
             project_commands::pack_and_go_aicad_project,
             project_commands::open_aicad_document,
             project_commands::import_aicad_document,
+            project_commands::import_dropped_aicad_document,
             project_commands::save_aicad_document,
             project_commands::undo_aicad_container,
             session_commands::fetch_tree_slice,

@@ -1,14 +1,17 @@
 use super::ViewKind;
-use cad_kernel_occt::{CheckReport, CurveType, GeometryKernel, SolidShape, SurfaceType};
+use cad_kernel_occt::{BRepFace, CheckReport, CurveType, GeometryKernel, SolidShape, SurfaceType};
+use cad_math::distance::point_triangle_dist_sq_3d;
+use cad_math::{add3, cross3, dot3, norm_sq3, norm3, scale3, sub3};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
 
 type Point = [f64; 2];
 type Key = (i64, i64);
 const EPS: f64 = 1e-7;
-/// Same bound as `OcctImportOptions::linear_deflection_mm`. Tessellated faces
-/// do not share vertices exactly; a larger gap is still an open profile.
-const PROFILE_SNAP_MM: f64 = 0.05;
+/// Largest gap that the boundary chain may bridge between endpoints.
+const CHAIN_SNAP_MM: f64 = 0.05;
+/// Maximum radial residual allowed when replacing a hole profile with a circle.
+const CIRCLE_FIT_MM: f64 = 0.05;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DxfProjectionKind {
@@ -27,6 +30,10 @@ pub struct DxfExportMetadata {
     pub geometry_fidelity: &'static str,
     pub polyline_discretized: bool,
     pub uses_mesh_projection: bool,
+    /// Upper bound on chord deviation for cut profiles. Infinity means the
+    /// source samples lack enough geometry to bound the curvature.
+    /// For curved HLR views, the kernel sampling tolerance is raised if the
+    /// exported chords of an identified circular edge require a larger bound.
     pub deflection_mm: f64,
     pub snap_tolerance_mm: Option<f64>,
     pub vertex_weld_mm: f64,
@@ -54,7 +61,8 @@ pub fn render_dxf_with_metadata(
     shape: &SolidShape,
     check: &CheckReport,
 ) -> Result<DxfExportOutput, String> {
-    let (profiles, tessellated_face_count) = projected_profiles_with_stats(shape, ViewKind::Top)?;
+    let (profiles, tessellated_face_count, weld_displacement_mm) =
+        projected_profiles_with_stats(shape, ViewKind::Top)?;
     let edge_circles = shape.edges.iter().filter_map(|edge| {
         if edge.curve_type != CurveType::Circle {
             return None;
@@ -84,7 +92,10 @@ pub fn render_dxf_with_metadata(
         } else {
             "HOLES"
         };
-        let analytic = circles.iter().find(|circle| circle.matches(&profile)).copied();
+        let analytic = circles
+            .iter()
+            .find(|circle| circle.matches(&profile))
+            .copied();
         let fitted = if analytic.is_none() && layer == "HOLES" {
             fit_circle_profile(&profile)
         } else {
@@ -119,14 +130,26 @@ pub fn render_dxf_with_metadata(
         }
     }
     let circle_count = analytic_circle_count + fitted_circle_count;
+    let sagitta_mm = if lwpolyline_count > 0 {
+        source_profile_deflection(shape)
+    } else {
+        0.0
+    };
+    // Projection preserves the source bound. Key rounding during splitting
+    // and actual vertex movement during welding can shift the chords slightly.
+    let deflection_mm = if sagitta_mm > 0.0 {
+        sagitta_mm + 2.0 * EPS + weld_displacement_mm
+    } else {
+        0.0
+    };
     let metadata = DxfExportMetadata {
         projection_kind: DxfProjectionKind::CutProfileProjection,
         exact_curves: false,
         geometry_fidelity: "APPROXIMATE",
         polyline_discretized: lwpolyline_count > 0 || fitted_circle_count > 0,
         uses_mesh_projection: tessellated_face_count > 0,
-        deflection_mm: PROFILE_SNAP_MM,
-        snap_tolerance_mm: Some(PROFILE_SNAP_MM),
+        deflection_mm,
+        snap_tolerance_mm: Some(CHAIN_SNAP_MM),
         vertex_weld_mm: VERTEX_WELD_MM,
         lwpolyline_count,
         circle_count,
@@ -135,9 +158,9 @@ pub fn render_dxf_with_metadata(
         tessellated_face_count,
     };
     let comment = format!(
-        "cad-render projection=cut_profile fidelity=APPROXIMATE exact_curves=false deflection_mm={:.4} snap_tol_mm={:.4} vertex_weld_mm={:.4} uses_mesh_projection={} lwpolyline_count={} circle_count={}",
+        "cad-render projection=cut_profile fidelity=APPROXIMATE exact_curves=false deflection_mm={} snap_tol_mm={:.4} vertex_weld_mm={:.4} uses_mesh_projection={} lwpolyline_count={} circle_count={}",
         metadata.deflection_mm,
-        PROFILE_SNAP_MM,
+        CHAIN_SNAP_MM,
         metadata.vertex_weld_mm,
         metadata.uses_mesh_projection,
         metadata.lwpolyline_count,
@@ -178,6 +201,23 @@ pub fn render_dxf_view_with_metadata(
     let projection = super::hlr::project_with_kernel(kernel, shape, ViewKind::Top)?.ok_or(
         "the kernel provides no HLR projection for this shape. Use --out-dxf for cut profiles",
     )?;
+    let mut deflection_mm = if !shape.edges.is_empty()
+        && shape
+            .faces
+            .iter()
+            .all(|f| f.surface_type == SurfaceType::Plane)
+        && shape.edges.iter().all(|e| e.curve_type == CurveType::Line)
+    {
+        0.0
+    } else {
+        super::hlr::DEFLECTION_MM
+    };
+    let circular_edges: Vec<_> = shape
+        .edges
+        .iter()
+        .filter(|e| matches!(e.curve_type, CurveType::Arc | CurveType::Circle))
+        .filter_map(|e| SampledCircle::from_points(e.polyline.as_chunks::<3>().0))
+        .collect();
     let mut lwpolyline_count = 0usize;
     let mut body = String::new();
     for (layer, paths) in [
@@ -185,6 +225,13 @@ pub fn render_dxf_view_with_metadata(
         ("HIDDEN", projection.hidden),
     ] {
         for path in paths {
+            if path.len() >= 3 {
+                for circle in &circular_edges {
+                    if let Some(bound) = circle.projected_deflection(&path) {
+                        deflection_mm = deflection_mm.max(bound + 1e-9); // DXF coordinate rounding
+                    }
+                }
+            }
             lwpolyline_count += 1;
             // PLINEGEN (128) keeps the hidden dash pattern continuous through
             // the points generated when sampling a curved B-Rep edge.
@@ -204,7 +251,7 @@ pub fn render_dxf_view_with_metadata(
         geometry_fidelity: "APPROXIMATE",
         polyline_discretized: true,
         uses_mesh_projection: false,
-        deflection_mm: super::hlr::DEFLECTION_MM,
+        deflection_mm,
         snap_tolerance_mm: None,
         vertex_weld_mm: super::hlr::MERGE_MM,
         lwpolyline_count,
@@ -214,7 +261,7 @@ pub fn render_dxf_view_with_metadata(
         tessellated_face_count: 0,
     };
     let comment = format!(
-        "cad-render projection=hlr_polyline fidelity=APPROXIMATE exact_curves=false deflection_mm={:.4} vertex_weld_mm={:.7} lwpolyline_count={}",
+        "cad-render projection=hlr_polyline fidelity=APPROXIMATE exact_curves=false deflection_mm={} vertex_weld_mm={:.7} lwpolyline_count={}",
         metadata.deflection_mm, metadata.vertex_weld_mm, metadata.lwpolyline_count,
     );
     let mut out = begin_file(true, &comment);
@@ -356,17 +403,223 @@ struct Segment {
 const VERTEX_WELD_MM: f64 = 1.0e-4;
 const PROBE_DISTANCES_MM: [f64; 4] = [EPS * 4.0, 1.0e-4, 1.0e-3, 0.01];
 
+fn source_profile_deflection(shape: &SolidShape) -> f64 {
+    let faces = shape.faces.iter().map(face_deflection);
+    let edges = shape.edges.iter().map(|edge| match edge.curve_type {
+        CurveType::Circle | CurveType::Arc => {
+            circular_edge_deflection(edge.polyline.as_chunks::<3>().0).unwrap_or(f64::INFINITY)
+        }
+        CurveType::Ellipse | CurveType::Bspline => f64::INFINITY,
+        CurveType::Line | CurveType::Polyline => 0.0,
+    });
+    faces.chain(edges).fold(0.0, f64::max)
+}
+
+fn face_deflection(face: &BRepFace) -> f64 {
+    if face.indices.len() < 3 {
+        return 0.0;
+    }
+    let axis = match face.surface_type {
+        SurfaceType::Plane | SurfaceType::Mesh => return 0.0,
+        SurfaceType::Sphere => None,
+        SurfaceType::Cylinder | SurfaceType::Cone => {
+            let Some(axis) = face.axis_dir() else {
+                return f64::INFINITY;
+            };
+            Some(axis)
+        }
+        SurfaceType::Torus | SurfaceType::Bspline => return f64::INFINITY,
+    };
+    let cone = face.surface_type == SurfaceType::Cone;
+    let radius = face.radius_hint.unwrap_or(f64::INFINITY);
+    if (!cone && (!radius.is_finite() || radius <= 0.0))
+        || face.center_hint.iter().any(|x| !x.is_finite())
+    {
+        return f64::INFINITY;
+    }
+    let radial = |p| {
+        let offset = sub3(p, face.center_hint);
+        axis.map_or(offset, |axis| {
+            sub3(offset, scale3(axis, dot3(offset, axis)))
+        })
+    };
+    mesh_triangles(face)
+        .map(|triangle| {
+            let [a, b, c] = triangle.map(radial);
+            let radii = [a, b, c].map(norm3);
+            if radii.iter().any(|r| !r.is_finite()) {
+                return f64::INFINITY;
+            }
+            let max_radius = radii.into_iter().fold(0.0, f64::max);
+            if cone {
+                // At a given axial position the cone's radius is linear. The
+                // radial deficit is bounded by the largest angular sagitta
+                // scaled to the triangle's largest radius. Apex vertices
+                // contribute zero weight to the radial direction.
+                let vertices = [a, b, c];
+                let dirs: [_; 3] = std::array::from_fn(|i| {
+                    (radii[i] > 0.0).then(|| scale3(vertices[i], radii[i].recip()))
+                });
+                let Some(first) = dirs.into_iter().flatten().next() else {
+                    return 0.0;
+                };
+                let [a, b, c] = dirs.map(|d| d.unwrap_or(first));
+                return max_radius * (1.0 - point_triangle_dist_sq_3d([0.0; 3], a, b, c).sqrt());
+            }
+            // The closest point to the axis (or sphere center) can be in the
+            // facet interior. Removing the axial component excludes cylinder
+            // height from the chord length, even on diagonal mesh edges.
+            let min_radius = point_triangle_dist_sq_3d([0.0; 3], a, b, c).sqrt();
+            (radius - min_radius).max(max_radius - radius)
+        })
+        .fold(0.0, f64::max)
+}
+
+struct SampledCircle {
+    center: [f64; 3],
+    axis: [f64; 3],
+    radius: f64,
+}
+
+impl SampledCircle {
+    fn from_points(points: &[[f64; 3]]) -> Option<Self> {
+        // Use a long baseline, even when the last vertex closes the loop.
+        // Keep the three anchors in chain order to orient the normal.
+        let &origin = points.first()?;
+        let (b, _) = points.iter().enumerate().max_by(|(_, a), (_, b)| {
+            norm_sq3(sub3(**a, origin)).total_cmp(&norm_sq3(sub3(**b, origin)))
+        })?;
+        let baseline = sub3(points[b], origin);
+        let (c, _) = points.iter().enumerate().max_by(|(_, a), (_, b)| {
+            let area = |p| norm3(cross3(baseline, sub3(p, origin)));
+            area(**a).total_cmp(&area(**b))
+        })?;
+        let [b, c] = [points[b.min(c)], points[b.max(c)]].map(|p| sub3(p, origin));
+        let normal = cross3(b, c);
+        let area_sq = dot3(normal, normal);
+        if area_sq <= EPS.powi(4) || !area_sq.is_finite() {
+            return None;
+        }
+        let center_offset = scale3(
+            cross3(sub3(scale3(c, dot3(b, b)), scale3(b, dot3(c, c))), normal),
+            0.5 / area_sq,
+        );
+        Some(Self {
+            center: add3(origin, center_offset),
+            axis: scale3(normal, area_sq.sqrt().recip()),
+            radius: norm3(center_offset),
+        })
+    }
+
+    fn projected_deflection(&self, path: &[Point]) -> Option<f64> {
+        // An edge-on circle projects to a line. Two-point paths cannot be
+        // distinguished from straight HLR edges using their endpoints alone.
+        let &[p, q, r, ..] = path else { return None };
+        let [nx, ny, nz] = self.axis;
+        if nz.abs() <= EPS {
+            return None;
+        }
+        let lift = |[x, y]: Point| {
+            let x = x - self.center[0];
+            let y = y - self.center[1];
+            let radial = [x, y, -(nx * x + ny * y) / nz];
+            let residual = (norm3(radial) - self.radius).abs();
+            (residual <= 10.0 * EPS).then_some((radial, residual))
+        };
+        let (a, mut residual) = lift(p)?;
+        let (b, _) = lift(q)?;
+        let (c, _) = lift(r)?;
+        let orientation = dot3(self.axis, cross3(sub3(b, a), sub3(c, a)));
+        if orientation == 0.0 {
+            return None;
+        }
+        let axis = scale3(self.axis, orientation.signum());
+        let mut previous = a;
+        let mut total_step = 0.0;
+        let mut bound: f64 = 0.0;
+        for &point in &path[1..] {
+            let (next, error) = lift(point)?;
+            let step = circular_step(axis, previous, next);
+            // On a minor arc, pair each arc point with the chord point at
+            // the same tangential coordinate. Their separation is radial at
+            // the arc midpoint, so project that direction to tighten the bound.
+            let midpoint = add3(
+                scale3(previous, norm3(previous).recip()),
+                scale3(next, norm3(next).recip()),
+            );
+            let mid_length = norm3(midpoint);
+            let scale = if step < std::f64::consts::PI && mid_length > EPS {
+                midpoint[0].hypot(midpoint[1]) / mid_length
+            } else {
+                1.0
+            };
+            bound = bound.max(scale * sagitta(self.radius, step));
+            residual = residual.max(error);
+            total_step += step;
+            previous = next;
+        }
+        (total_step <= std::f64::consts::TAU + EPS).then_some(bound + residual)
+    }
+}
+
+fn circular_edge_deflection(points: &[[f64; 3]]) -> Option<f64> {
+    let circle = SampledCircle::from_points(points)?;
+    let mut previous = sub3(points[0], circle.center);
+    let mut max_step: f64 = 0.0;
+    let mut total_step = 0.0;
+    let mut residual: f64 = 0.0;
+    for &point in &points[1..] {
+        let offset = sub3(point, circle.center);
+        let height = dot3(offset, circle.axis);
+        let next = sub3(offset, scale3(circle.axis, height));
+        residual = residual.max(height.hypot(norm3(next) - circle.radius));
+        if norm3(sub3(previous, next)) > EPS {
+            let step = circular_step(circle.axis, previous, next);
+            max_step = max_step.max(step);
+            total_step += step;
+        }
+        previous = next;
+    }
+    (total_step <= std::f64::consts::TAU + EPS && residual <= 10.0 * EPS)
+        .then(|| sagitta(circle.radius, max_step) + residual)
+}
+
+fn circular_step(axis: [f64; 3], a: [f64; 3], b: [f64; 3]) -> f64 {
+    dot3(axis, cross3(a, b))
+        .atan2(dot3(a, b))
+        .rem_euclid(std::f64::consts::TAU)
+}
+
+fn sagitta(radius: f64, step: f64) -> f64 {
+    2.0 * radius * (0.25 * step).sin().powi(2)
+}
+
+fn mesh_triangles(face: &BRepFace) -> impl Iterator<Item = [[f64; 3]; 3]> + '_ {
+    let vertices = face.vertices.as_chunks::<3>().0;
+    face.indices
+        .as_chunks::<3>()
+        .0
+        .iter()
+        .filter_map(|&[a, b, c]| {
+            Some([
+                *vertices.get(a as usize)?,
+                *vertices.get(b as usize)?,
+                *vertices.get(c as usize)?,
+            ])
+        })
+}
+
 pub(super) fn projected_profiles(
     shape: &SolidShape,
     view: ViewKind,
 ) -> Result<Vec<Vec<Point>>, String> {
-    projected_profiles_with_stats(shape, view).map(|(profiles, _)| profiles)
+    projected_profiles_with_stats(shape, view).map(|(profiles, _, _)| profiles)
 }
 
 fn projected_profiles_with_stats(
     shape: &SolidShape,
     view: ViewKind,
-) -> Result<(Vec<Vec<Point>>, usize), String> {
+) -> Result<(Vec<Vec<Point>>, usize, f64), String> {
     let project = |p| {
         let (x, y, _) = view.project(p);
         [x, y]
@@ -390,19 +643,8 @@ fn projected_profiles_with_stats(
             if !triangles.is_empty() {
                 tessellated_face_count += 1;
             }
-            for triangle in triangles {
-                let points: Vec<_> = triangle
-                    .iter()
-                    .filter_map(|&i| {
-                        let n = i as usize * 3;
-                        Some(project([
-                            *face.vertices.get(n)?,
-                            *face.vertices.get(n + 1)?,
-                            *face.vertices.get(n + 2)?,
-                        ]))
-                    })
-                    .collect();
-                regions.extend(Region::new(points, Vec::new()));
+            for triangle in mesh_triangles(face) {
+                regions.extend(Region::new(triangle.map(project).to_vec(), Vec::new()));
             }
         }
     }
@@ -511,7 +753,7 @@ fn projected_profiles_with_stats(
             }
         }
     }
-    weld_boundary(&mut boundary, VERTEX_WELD_MM);
+    let weld_displacement_mm = weld_boundary(&mut boundary, VERTEX_WELD_MM);
     let mut profiles = Vec::new();
     while let Some((&start, _)) = boundary.first_key_value() {
         let mut ring = vec![point(start)];
@@ -528,7 +770,7 @@ fn projected_profiles_with_stats(
                 })
             });
             let Some(next) = next else {
-                if ring.len() >= 3 && length(sub(point(current), point(start))) <= PROFILE_SNAP_MM {
+                if ring.len() >= 3 && length(sub(point(current), point(start))) <= CHAIN_SNAP_MM {
                     break;
                 }
                 let Some(stitched) = closest_unfinished(&boundary, current) else {
@@ -561,13 +803,12 @@ fn projected_profiles_with_stats(
     if profiles.is_empty() {
         return Err("DXF projection has no closed XY profiles".into());
     }
-    Ok((profiles, tessellated_face_count))
+    Ok((profiles, tessellated_face_count, weld_displacement_mm))
 }
 
-/// Collapse numerically coincident boundary vertices (within `tol_mm`, e.g. 0.1 µm)
-/// caused by triple intersections or collinear quantization drift, dropping self-loops
-/// and cancelling opposite sliver edge pairs.
-fn weld_boundary(boundary: &mut BTreeMap<Key, BTreeSet<Key>>, tol_mm: f64) {
+/// Collapse numerically coincident boundary vertices, dropping self-loops and
+/// cancelling opposite sliver edge pairs. Return the largest displacement.
+fn weld_boundary(boundary: &mut BTreeMap<Key, BTreeSet<Key>>, tol_mm: f64) -> f64 {
     let mut vertices: BTreeSet<Key> = BTreeSet::new();
     for (&u, vs) in boundary.iter() {
         vertices.insert(u);
@@ -575,6 +816,7 @@ fn weld_boundary(boundary: &mut BTreeMap<Key, BTreeSet<Key>>, tol_mm: f64) {
     }
     let mut reps: Vec<Key> = Vec::with_capacity(vertices.len());
     let mut remap: BTreeMap<Key, Key> = BTreeMap::new();
+    let mut max_displacement: f64 = 0.0;
     for v in vertices {
         let vp = point(v);
         let rep = reps
@@ -585,6 +827,7 @@ fn weld_boundary(boundary: &mut BTreeMap<Key, BTreeSet<Key>>, tol_mm: f64) {
                 reps.push(v);
                 v
             });
+        max_displacement = max_displacement.max(length(sub(point(rep), vp)));
         remap.insert(v, rep);
     }
     let mut welded: BTreeMap<Key, BTreeSet<Key>> = BTreeMap::new();
@@ -605,6 +848,7 @@ fn weld_boundary(boundary: &mut BTreeMap<Key, BTreeSet<Key>>, tol_mm: f64) {
         }
     }
     *boundary = welded;
+    max_displacement
 }
 
 fn split(a: &Segment, b: &Segment, ta: &mut Vec<(f64, Key)>, tb: &mut Vec<(f64, Key)>) {
@@ -680,7 +924,7 @@ pub(crate) fn fit_circle_profile(ring: &[Point]) -> Option<Circle> {
     }
     if ring
         .iter()
-        .any(|p| (length(sub(*p, center)) - radius).abs() > PROFILE_SNAP_MM)
+        .any(|p| (length(sub(*p, center)) - radius).abs() > CIRCLE_FIT_MM)
     {
         return None;
     }
@@ -775,7 +1019,7 @@ pub(super) fn closest_unfinished(
             continue;
         }
         let distance = length(sub(point(candidate), origin));
-        if distance <= PROFILE_SNAP_MM && best.is_none_or(|(best_d, _)| distance < best_d) {
+        if distance <= CHAIN_SNAP_MM && best.is_none_or(|(best_d, _)| distance < best_d) {
             best = Some((distance, candidate));
         }
     }

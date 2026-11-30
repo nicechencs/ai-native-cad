@@ -445,6 +445,9 @@ pub enum SketchConstraint2D {
         name: Option<String>,
         a: SketchEntityId,
         b: SketchEntityId,
+        /// Optional contact point for a line–arc tangent constraint.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        at: Option<SketchPointRef>,
     },
     Concentric {
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -788,10 +791,16 @@ impl StructuredSketch2D {
                 | SketchConstraint2D::Vertical { entity, .. } => {
                     check_entity_exists(node_id, &entity_ids, entity)?;
                 }
+                SketchConstraint2D::Tangent { a, b, at, .. } => {
+                    check_entity_exists(node_id, &entity_ids, a)?;
+                    check_entity_exists(node_id, &entity_ids, b)?;
+                    if let Some(point) = at {
+                        check_entity_exists(node_id, &entity_ids, &point.entity_id)?;
+                    }
+                }
                 SketchConstraint2D::Parallel { a, b, .. }
                 | SketchConstraint2D::Collinear { a, b, .. }
                 | SketchConstraint2D::Perpendicular { a, b, .. }
-                | SketchConstraint2D::Tangent { a, b, .. }
                 | SketchConstraint2D::Concentric { a, b, .. }
                 | SketchConstraint2D::Equal { a, b, .. } => {
                     check_entity_exists(node_id, &entity_ids, a)?;

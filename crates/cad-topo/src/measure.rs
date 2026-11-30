@@ -1,8 +1,8 @@
 //! Exact measurements between two topology entities.
 //!
 //! Distances use the fingerprint centroid. Plane spacing treats that centroid as
-//! a point on the plane. Coaxiality treats it as a point on the axis. The kernel
-//! adapter is responsible for storing those points that way.
+//! a point on the plane. Coaxiality uses the stored axis span when available and
+//! falls back to the centroid as a point on the axis.
 
 use std::f64::consts::PI;
 
@@ -277,12 +277,12 @@ fn coaxiality(
         })?;
     let within_angle_tolerance = angular <= options.angle_tol_deg + 1.0e-9;
     let (radial, radial_note) = if within_angle_tolerance {
-        let left_half_length = entity_axis_half_length(left, left_axis.direction);
-        let right_half_length = entity_axis_half_length(right, right_axis.direction);
-        let radial = max_axis_endpoint_distance(&left_axis, left_half_length, &right_axis).max(
-            max_axis_endpoint_distance(&right_axis, right_half_length, &left_axis),
-        );
-        let note = if left_half_length > 0.0 || right_half_length > 0.0 {
+        let radial = max_axis_endpoint_distance(&left_axis, &right_axis)
+            .max(max_axis_endpoint_distance(&right_axis, &left_axis));
+        let note = if [&left_axis, &right_axis]
+            .iter()
+            .any(|axis| axis.span.is_some() || axis.estimated_half_length > 0.0)
+        {
             "radial offset is the maximum endpoint-to-axis distance in either direction using the available finite axial extent"
         } else {
             "radial offset is the maximum distance from either centroid to the other axis"
@@ -311,7 +311,8 @@ fn coaxiality(
         notes: vec![
             "axis direction sign is ignored".to_owned(),
             radial_note.to_owned(),
-            "centroids are treated as points on those axes".to_owned(),
+            "the centroid serves as an axis point when the fingerprint has no bounded span"
+                .to_owned(),
         ],
     })
 }
@@ -367,8 +368,10 @@ fn require_plane(entity: &CandidateEntity) -> Result<Support, MeasurementError> 
 }
 
 struct Axis {
-    centroid: [f64; 3],
+    origin: [f64; 3],
     direction: [f64; 3],
+    span: Option<[[f64; 3]; 2]>,
+    estimated_half_length: f64,
 }
 
 fn require_axis(entity: &CandidateEntity) -> Result<Axis, MeasurementError> {
@@ -378,10 +381,23 @@ fn require_axis(entity: &CandidateEntity) -> Result<Axis, MeasurementError> {
         });
     }
     let direction = require_direction(entity)?;
-    let centroid = finite_centroid(entity)?;
+    let span = entity.fingerprint.axis_span_mm;
+    let (origin, estimated_half_length) = if let Some([start, end]) = span {
+        if ![start, end].into_iter().flatten().all(f64::is_finite) {
+            return Err(MeasurementError::Invalid(format!(
+                "axis span of '{}' is not finite",
+                entity.entity_id.0
+            )));
+        }
+        (std::array::from_fn(|i| start[i].midpoint(end[i])), 0.0)
+    } else {
+        (finite_centroid(entity)?, entity_axis_half_length(entity))
+    };
     Ok(Axis {
-        centroid,
+        origin,
         direction,
+        span,
+        estimated_half_length,
     })
 }
 
@@ -418,7 +434,7 @@ fn finite_centroid(entity: &CandidateEntity) -> Result<[f64; 3], MeasurementErro
 }
 
 fn axis_separation(left: &Axis, right: &Axis) -> f64 {
-    let delta = sub(right.centroid, left.centroid);
+    let delta = sub(right.origin, left.origin);
     let axis_cross = cross(left.direction, right.direction);
     let cross_length = vector_norm(axis_cross);
     if cross_length <= 1.0e-12 {
@@ -428,7 +444,7 @@ fn axis_separation(left: &Axis, right: &Axis) -> f64 {
     }
 }
 
-fn entity_axis_half_length(candidate: &CandidateEntity, _axis_dir: [f64; 3]) -> f64 {
+fn entity_axis_half_length(candidate: &CandidateEntity) -> f64 {
     let fingerprint = &candidate.fingerprint;
     let area = fingerprint.area_or_length_mm;
     let Some(radius) = fingerprint.radius_mm else {
@@ -450,12 +466,17 @@ fn entity_axis_half_length(candidate: &CandidateEntity, _axis_dir: [f64; 3]) -> 
     0.0
 }
 
-fn max_axis_endpoint_distance(feature: &Axis, half_length: f64, datum: &Axis) -> f64 {
+fn max_axis_endpoint_distance(feature: &Axis, datum: &Axis) -> f64 {
     // Distance to a line is convex, so only the two endpoints can set the maximum.
-    // Apply the cross product before adding the axial shift to keep small offsets
-    // when a centroid or half-length is large.
-    let center_offset = cross(sub(feature.centroid, datum.centroid), datum.direction);
-    let axial_offset = cross(feature.direction, datum.direction).map(|c| c * half_length);
+    if let Some([start, end]) = feature.span {
+        let distance = |point| vector_norm(cross(sub(point, datum.origin), datum.direction));
+        return distance(start).max(distance(end));
+    }
+    // Apply the cross product before adding the estimated axial shift to keep
+    // small offsets when a centroid or half-length is large.
+    let center_offset = cross(sub(feature.origin, datum.origin), datum.direction);
+    let axial_offset =
+        cross(feature.direction, datum.direction).map(|c| c * feature.estimated_half_length);
     let start = sub(center_offset, axial_offset);
     let end = std::array::from_fn(|i| center_offset[i] + axial_offset[i]);
     vector_norm(start).max(vector_norm(end))

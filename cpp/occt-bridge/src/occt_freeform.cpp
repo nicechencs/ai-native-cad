@@ -15,6 +15,7 @@
 #include <BRepBuilderAPI_Sewing.hxx>
 #include <BRepBuilderAPI_TransitionMode.hxx>
 #include <BRepFilletAPI_MakeFillet.hxx>
+#include <BRepGProp.hxx>
 #include <BRepLib.hxx>
 #include <BRepOffsetAPI_DraftAngle.hxx>
 #include <BRepOffsetAPI_MakePipeShell.hxx>
@@ -22,11 +23,15 @@
 #include <BRepPrimAPI_MakePrism.hxx>
 #include <BRepPrimAPI_MakeRevol.hxx>
 #include <BRep_Tool.hxx>
+#include <Bnd_Box.hxx>
+#include <GCE2d_MakeSegment.hxx>
 #include <GC_MakeArcOfCircle.hxx>
 #include <GeomAPI_Interpolate.hxx>
 #include <GeomAPI_PointsToBSplineSurface.hxx>
 #include <Geom_BSplineCurve.hxx>
 #include <Geom_BSplineSurface.hxx>
+#include <Geom_CylindricalSurface.hxx>
+#include <GProp_GProps.hxx>
 #include <NCollection_Array1.hxx>
 #include <NCollection_Array2.hxx>
 #include <NCollection_HArray1.hxx>
@@ -51,14 +56,17 @@
 #include <gp_Dir.hxx>
 #include <gp_Pln.hxx>
 #include <gp_Pnt.hxx>
+#include <gp_Pnt2d.hxx>
 #include <gp_Trsf.hxx>
 #include <gp_Vec.hxx>
+#include <gp_XYZ.hxx>
 
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
 #include <limits>
 #include <numbers>
+#include <numeric>
 #include <optional>
 #include <vector>
 
@@ -317,6 +325,144 @@ std::optional<ProfileLoopsSection> make_profile_loops_section(
     return result;
 }
 
+std::optional<std::vector<gp_XYZ>> centered_hole_centroids(const ProfileLoopsSection& section) {
+    const gp_Pln plane(gp_Ax3(section.frame));
+    std::vector<gp_XYZ> centers;
+    centers.reserve(section.hole_solid_wires.size());
+    Bnd_Box bounds;
+    for (const auto& wire : section.hole_solid_wires) {
+        BRepBuilderAPI_MakeFace cap(plane, wire, Standard_True);
+        if (!cap.IsDone()) return std::nullopt;
+        GProp_GProps props(section.frame.Location());
+        BRepGProp::SurfaceProperties(cap.Face(), props, 1.0e-10);
+        const gp_Pnt center = props.CentreOfMass();
+        if (!(props.Mass() > 0.0) || !std::isfinite(props.Mass()) ||
+            !std::isfinite(center.X()) || !std::isfinite(center.Y()) || !std::isfinite(center.Z())) {
+            return std::nullopt;
+        }
+        centers.push_back(center.XYZ());
+        bounds.Add(center);
+    }
+
+    // Independent translations of the two point sets add the same constant to
+    // every complete assignment. Center them to remove the common loft travel.
+    const gp_Pnt lo = bounds.CornerMin();
+    const gp_Pnt hi = bounds.CornerMax();
+    const gp_XYZ midpoint(std::midpoint(lo.X(), hi.X()), std::midpoint(lo.Y(), hi.Y()),
+                          std::midpoint(lo.Z(), hi.Z()));
+    for (auto& center : centers) center -= midpoint;
+    return centers;
+}
+
+template <typename ReducedCost>
+bool has_near_tied_assignment(std::size_t count, ReducedCost reduced_cost) {
+    constexpr double tolerance = 1.0e-5; // Costs use the squared section centroid scale.
+    constexpr double infinity = std::numeric_limits<double>::infinity();
+    std::vector<double> distance(count);
+    std::vector<bool> settled(count);
+
+    // An alternative assignment is a set of cycles exchanging matched columns.
+    // Reduced costs are nonnegative, so the cheapest alternative is a single
+    // cheapest cycle. Search for it with bounded Dijkstra from each cycle's first row.
+    for (std::size_t start = 0; start + 1 < count; ++start) {
+        std::fill(distance.begin() + start, distance.end(), infinity);
+        std::fill(settled.begin() + start, settled.end(), false);
+        distance[start] = 0.0;
+        while (true) {
+            std::size_t row = count;
+            double best = infinity;
+            for (std::size_t i = start; i < count; ++i) {
+                if (!settled[i] && distance[i] < best) {
+                    row = i;
+                    best = distance[i];
+                }
+            }
+            if (best > tolerance) break;
+            if (row != start && best + reduced_cost(row, start) <= tolerance) return true;
+            settled[row] = true;
+            for (std::size_t next = start + 1; next < count; ++next) {
+                if (!settled[next]) {
+                    distance[next] = std::min(distance[next], best + reduced_cost(row, next));
+                }
+            }
+        }
+    }
+    return false;
+}
+
+std::optional<std::vector<std::size_t>> match_holes(
+    const BridgeError& error, const std::vector<gp_XYZ>& from, const std::vector<gp_XYZ>& to) {
+    const std::size_t count = from.size();
+    double scale = 0.0;
+    for (const auto* centers : {&from, &to}) {
+        for (const auto& p : *centers) {
+            scale = std::max({scale, std::abs(p.X()), std::abs(p.Y()), std::abs(p.Z())});
+        }
+    }
+    const auto ambiguous = [&]() -> std::nullopt_t {
+        error.no_handle(-1, "Ambiguous inner hole matching between consecutive loft sections");
+        return std::nullopt;
+    };
+    if (scale == 0.0) return ambiguous();
+
+    // Use one-based rows and columns. Column zero is the augmenting path root.
+    const auto cost = [&](std::size_t row, std::size_t col) {
+        return (from[row - 1] / scale - to[col - 1] / scale).SquareModulus();
+    };
+    std::vector<double> row_potential(count + 1), col_potential(count + 1), slack(count + 1);
+    std::vector<std::size_t> col_row(count + 1), previous(count + 1);
+    std::vector<bool> visited(count + 1);
+    const auto reduced = [&](std::size_t row, std::size_t col) {
+        return cost(row, col) - row_potential[row] - col_potential[col];
+    };
+
+    // Hungarian shortest augmenting paths, O(k^3) time and O(k) working storage.
+    for (std::size_t row = 1; row <= count; ++row) {
+        col_row[0] = row;
+        std::fill(slack.begin(), slack.end(), std::numeric_limits<double>::infinity());
+        std::fill(visited.begin(), visited.end(), false);
+        std::size_t col = 0;
+        do {
+            visited[col] = true;
+            double delta = std::numeric_limits<double>::infinity();
+            std::size_t next = 0;
+            for (std::size_t j = 1; j <= count; ++j) {
+                if (visited[j]) continue;
+                const double candidate = reduced(col_row[col], j);
+                if (candidate < slack[j]) {
+                    slack[j] = candidate;
+                    previous[j] = col;
+                }
+                if (slack[j] < delta) {
+                    delta = slack[j];
+                    next = j;
+                }
+            }
+            for (std::size_t j = 0; j <= count; ++j) {
+                if (visited[j]) {
+                    row_potential[col_row[j]] += delta;
+                    col_potential[j] -= delta;
+                } else {
+                    slack[j] -= delta;
+                }
+            }
+            col = next;
+        } while (col_row[col] != 0);
+        while (col != 0) {
+            const std::size_t pred = previous[col];
+            col_row[col] = col_row[pred];
+            col = pred;
+        }
+    }
+
+    std::vector<std::size_t> match(count);
+    for (std::size_t col = 1; col <= count; ++col) match[col_row[col] - 1] = col - 1;
+    if (has_near_tied_assignment(count, [&](std::size_t row, std::size_t next) {
+            return std::max(0.0, reduced(row + 1, match[next] + 1));
+        })) return ambiguous();
+    return match;
+}
+
 bool finalize_boolean_cut_solid(const BridgeError& error, TopoDS_Shape* shape) {
     if (!shape || shape->IsNull()) {
         error.no_handle(-3, "Boolean subtraction produced null shape");
@@ -345,6 +491,53 @@ bool has_solid(const TopoDS_Shape& shape) {
     return TopExp_Explorer(shape, TopAbs_SOLID).More();
 }
 
+TopoDS_Wire make_helix_spine_wire(const BridgeError& error, const double* parameters) {
+    const double radius = parameters[0];
+    const double pitch = parameters[1];
+    const double turns = parameters[2];
+    const double angle = 2.0 * std::numbers::pi * turns;
+    const double height = pitch * std::abs(turns);
+    const double segment_count = std::ceil(std::abs(turns));
+    const auto axis = profile_direction(parameters + 6);
+    const auto x_dir = profile_direction(parameters + 9);
+    if (!std::isfinite(radius) || radius <= 0.0 || !std::isfinite(pitch) || pitch <= 0.0 ||
+        !std::isfinite(angle) || angle == 0.0 || !std::isfinite(height) ||
+        !finite_xyz(parameters + 3) || !axis || !x_dir ||
+        axis->IsParallel(*x_dir, Precision::Angular())) {
+        error.no_handle(-1, "Sweep helix requires finite positive dimensions and a valid frame");
+        return {};
+    }
+
+    if (segment_count > max_profile_items) {
+        error.no_handle(-1, "Sweep helix has too many turns");
+        return {};
+    }
+
+    const gp_Ax3 frame(point_from_xyz(parameters + 3), *axis, *x_dir);
+    const Handle(Geom_CylindricalSurface) cylinder = new Geom_CylindricalSurface(frame, radius);
+    // At most one turn per edge keeps the swept surfaces small enough for
+    // faster B-Rep validation and tessellation, with tangent-continuous joins.
+    const int edge_count = static_cast<int>(segment_count);
+    BRepBuilderAPI_MakeWire wire;
+    for (int i = 0; i < edge_count; ++i) {
+        const double start = static_cast<double>(i) / edge_count;
+        const double end = static_cast<double>(i + 1) / edge_count;
+        const auto pcurve = GCE2d_MakeSegment(
+            gp_Pnt2d(angle * start, height * start), gp_Pnt2d(angle * end, height * end)).Value();
+        BRepBuilderAPI_MakeEdge edge(pcurve, cylinder);
+        if (!edge.IsDone() || !BRepLib::BuildCurve3d(edge.Edge())) {
+            error.no_handle(-3, "OCCT could not construct the helical sweep edge");
+            return {};
+        }
+        wire.Add(edge.Edge());
+        if (!wire.IsDone()) {
+            error.no_handle(-3, "OCCT could not construct the helical sweep wire");
+            return {};
+        }
+    }
+    return wire.Wire();
+}
+
 TopoDS_Wire make_curve_spine_wire(
     const BridgeError& error,
     int32_t curve_kind,
@@ -355,6 +548,14 @@ TopoDS_Wire make_curve_spine_wire(
     const double* start_tangent,
     int32_t has_end_tangent,
     const double* end_tangent) {
+    if (curve_kind == 2) {
+        if (!path_xyz || path_count != 4 || closed != 0 ||
+            has_start_tangent != 0 || has_end_tangent != 0) {
+            error.no_handle(-1, "Sweep helix needs four parameter triples and an open path");
+            return {};
+        }
+        return make_helix_spine_wire(error, path_xyz);
+    }
     if (!path_xyz || (curve_kind != 0 && curve_kind != 1) ||
         path_count < 2 || path_count > max_profile_items) {
         error.no_handle(-1, "Sweep curve needs a valid curve_kind and at least two path points");
@@ -494,7 +695,7 @@ TopoDS_Shape sweep_wire_shape(
     pipe.SetTransitionMode(BRepBuilderAPI_RightCorner);
     pipe.SetForceApproxC1(Standard_True);
     pipe.Add(profile_wire, start_vertex, Standard_False, Standard_False);
-    pipe.Build();
+    build_with_bridge_progress(pipe, "sweep");
     if (!pipe.IsDone()) {
         error.no_handle(-3, "OCCT pipe-shell sweep did not complete");
         return {};
@@ -667,7 +868,7 @@ uint64_t occt_bridge_sweep_profile(
         pipe.SetTransitionMode(BRepBuilderAPI_RightCorner);
         // Attach the supplied world-space section to the first spine vertex, without correction.
         pipe.Add(section->wire, start, Standard_False, Standard_False);
-        pipe.Build();
+        build_with_bridge_progress(pipe, "sweep");
         return pipe.IsDone() && pipe.MakeSolid() ? store_valid_solid(pipe.Shape(), MeshOptions{}) : 0;
     });
 }
@@ -893,7 +1094,7 @@ uint64_t occt_bridge_sweep_profile_loops(
             BRepOffsetAPI_MakePipeShell pipe(spine.Wire());
             pipe.SetTransitionMode(BRepBuilderAPI_RightCorner);
             pipe.Add(wire, start, Standard_False, Standard_False);
-            pipe.Build();
+            build_with_bridge_progress(pipe, "sweep");
             if (!pipe.IsDone() || !pipe.MakeSolid()) return {};
             TopoDS_Shape s = pipe.Shape();
             occt_construct::orient_solid_outward(&s);
@@ -909,8 +1110,9 @@ uint64_t occt_bridge_sweep_profile_loops(
             if (hole_solid.IsNull()) {
                 return error.no_handle(-3, "OCCT sweep of inner hole loop failed");
             }
-            BRepAlgoAPI_Cut cut(result, hole_solid);
-            cut.Build();
+            BRepAlgoAPI_Cut cut;
+            set_binary_shape_arguments(cut, result, hole_solid);
+            build_with_bridge_progress(cut, "boolean_cut");
             if (!cut.IsDone() || cut.Shape().IsNull()) {
                 return error.no_handle(-3, "OCCT failed to subtract swept inner hole");
             }
@@ -984,8 +1186,9 @@ uint64_t occt_bridge_sweep_curve_profile_loops(
             const TopoDS_Shape hole_solid = occt_freeform::sweep_wire_shape(
                 error, hole_wire, spine_wire, start_vertex, section->frame, keep_normal);
             if (hole_solid.IsNull()) return 0;
-            BRepAlgoAPI_Cut cut(result, hole_solid);
-            cut.Build();
+            BRepAlgoAPI_Cut cut;
+            set_binary_shape_arguments(cut, result, hole_solid);
+            build_with_bridge_progress(cut, "boolean_cut");
             if (!cut.IsDone() || cut.Shape().IsNull()) {
                 return error.no_handle(-3, "OCCT failed to subtract curve-swept inner hole");
             }
@@ -1071,6 +1274,20 @@ uint64_t occt_bridge_loft_profiles_loops(
             }
         }
 
+        std::vector<std::vector<std::size_t>> hole_matches;
+        if (hole_count > 1) {
+            hole_matches.reserve(sections.size() - 1);
+            auto from = occt_freeform::centered_hole_centroids(sections.front());
+            for (std::size_t s = 1; s < sections.size(); ++s) {
+                auto to = occt_freeform::centered_hole_centroids(sections[s]);
+                if (!from || !to) return error.no_handle(-3, "Could not measure loft inner hole centroids");
+                auto match = occt_freeform::match_holes(error, *from, *to);
+                if (!match) return 0;
+                hole_matches.push_back(std::move(*match));
+                from = std::move(to);
+            }
+        }
+
         BRepOffsetAPI_ThruSections outer_loft(Standard_True, ruled != 0, 1.0e-6);
         for (const auto& sec : sections) {
             outer_loft.AddWire(sec.outer_wire);
@@ -1082,19 +1299,42 @@ uint64_t occt_bridge_loft_profiles_loops(
         TopoDS_Shape result = outer_loft.Shape();
         occt_construct::orient_solid_outward(&result);
 
+        std::vector<TopoDS_Shape> hole_solids;
+        hole_solids.reserve(hole_count);
         for (std::size_t h = 0; h < hole_count; ++h) {
             BRepOffsetAPI_ThruSections hole_loft(Standard_True, ruled != 0, 1.0e-6);
-            for (const auto& sec : sections) {
-                hole_loft.AddWire(sec.hole_solid_wires[h]);
+            std::size_t index = h;
+            hole_loft.AddWire(sections.front().hole_solid_wires[index]);
+            for (std::size_t s = 1; s < sections.size(); ++s) {
+                if (hole_count > 1) index = hole_matches[s - 1][index];
+                hole_loft.AddWire(sections[s].hole_solid_wires[index]);
             }
             hole_loft.Build();
             if (!hole_loft.IsDone() || hole_loft.Shape().IsNull()) {
                 return error.no_handle(-3, "OCCT inner hole loft builder did not complete");
             }
-            TopoDS_Shape hole_solid = hole_loft.Shape();
+            TopoDS_Shape hole_solid = single_solid(hole_loft.Shape());
             occt_construct::orient_solid_outward(&hole_solid);
-            BRepAlgoAPI_Cut cut(result, hole_solid);
-            cut.Build();
+            if (hole_solid.IsNull() || !BRepCheck_Analyzer(hole_solid).IsValid()) {
+                return error.no_handle(-3, "Lofted inner hole is not a valid solid");
+            }
+            hole_solids.push_back(hole_solid);
+        }
+
+        if (!hole_solids.empty()) {
+            // A compound makes OCCT check both each tool and every pair of tools.
+            const auto interferences = checker_interference_pairs(combine_shapes(hole_solids));
+            if (!interferences) {
+                return error.no_handle(-3, "OCCT could not check lofted inner holes for intersections");
+            }
+            if (*interferences > 0) {
+                return error.no_handle(-3, "Lofted inner holes intersect each other or themselves");
+            }
+        }
+        for (const auto& hole_solid : hole_solids) {
+            BRepAlgoAPI_Cut cut;
+            set_binary_shape_arguments(cut, result, hole_solid);
+            build_with_bridge_progress(cut, "boolean_cut");
             if (!cut.IsDone() || cut.Shape().IsNull()) {
                 return error.no_handle(-3, "OCCT failed to subtract lofted inner hole");
             }
@@ -1189,7 +1429,7 @@ uint64_t occt_bridge_variable_fillet(uint64_t handle, double r_start_mm, double 
         if (fillet.NbContours() == 0) {
             return error.no_handle(-3, "Shape has no edges for variable fillet");
         }
-        fillet.Build();
+        build_with_bridge_progress(fillet, "fillet");
         if (!fillet.IsDone()) return error.no_handle(-3, fillet_failure(fillet));
         return occt_freeform::store_result(fillet.Shape(), occt_freeform::has_solid(shape),
                                            &*parent, dressup_history(shape, fillet));

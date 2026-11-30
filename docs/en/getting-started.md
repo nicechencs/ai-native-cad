@@ -25,7 +25,7 @@ pnpm cad check                                 # Run workspace checks (cargo che
 pnpm cad build [--target all|rust|cli|ui|desktop] [--release]
 pnpm cad dev [--target web|web-hot|desktop]    # Launch the web or desktop workbench
 pnpm cad package [--cli-only] [--without-occt] [--dry-run]
-pnpm cad clean [--all] [--dry-run]             # Clean rebuildable caches and temporary outputs
+pnpm cad clean [--all] [--test-bins] [--cargo-cache] [--dry-run]  # Clean rebuildable caches, temp outputs, and stale Cargo artifacts
 ```
 
 If you prefer calling Python directly, replace `pnpm cad` with `python -X utf8 scripts/dev.py`.

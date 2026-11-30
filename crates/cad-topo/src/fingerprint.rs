@@ -46,6 +46,9 @@ pub struct GeometricFingerprint {
     pub curve_class: Option<CurveClass>,
     pub centroid_mm: [f64; 3],
     pub normal_or_axis: Option<[f64; 3]>,
+    /// Bounded endpoints of a cylindrical or conical face's axis in millimetres.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub axis_span_mm: Option<[[f64; 3]; 2]>,
     pub area_or_length_mm: f64,
     pub radius_mm: Option<f64>,
     pub min_curvature: Option<f64>,

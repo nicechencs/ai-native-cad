@@ -231,113 +231,42 @@ jobs:
           fi
           ./scripts/package-release.sh "${ARGS[@]}"
 
-      - name: Smoke-verify packaged portable bundle (isolated runtime check)
+      - name: Smoke-verify packaged portable bundle
         shell: bash
+        env:
+          WITH_OCCT: ${{ steps.opts.outputs.with_occt }}
+          CLI_ONLY: ${{ steps.opts.outputs.cli_only }}
         run: |
-          PY_BIN=$(command -v python3 || command -v python)
-          "$PY_BIN" - <<'PY'
-          import json, os, subprocess, sys, tempfile
+          python -X utf8 - <<'PY'
+          import os, subprocess, sys
           from pathlib import Path
 
-          with_occt = "${{ steps.opts.outputs.with_occt }}" == "true"
-          cli_only = "${{ steps.opts.outputs.cli_only }}" == "true"
-          release_dir = Path("dist/release").resolve()
-          bundle_dirs = [p for p in release_dir.iterdir() if p.is_dir()]
-          assert len(bundle_dirs) == 1, f"Expected 1 bundle dir, found {bundle_dirs}"
-          bundle = bundle_dirs[0]
-
-          exe = ".exe" if os.name == "nt" else ""
-          cli_bin = bundle / f"cad-cli{exe}"
-          desktop_bin = bundle / f"ai-native-cad-desktop{exe}"
-          assert cli_bin.is_file(), f"Missing {cli_bin}"
+          with_occt = os.environ["WITH_OCCT"] == "true"
+          cli_only = os.environ["CLI_ONLY"] == "true"
+          bundles = [path for path in Path("dist/release").iterdir() if path.is_dir()]
+          assert len(bundles) == 1, f"Expected one portable bundle, found {bundles}"
+          bundle = bundles[0]
+          for name in (
+              "BUILD-MANIFEST.json",
+              "SHA256SUMS.txt",
+              "services/cad-agent/src/cad_agent/cli.py",
+              "docs/zh/workbench-guide.md",
+              "skills/aicad-engineering/SKILL.md",
+          ):
+              assert (bundle / name).is_file(), f"Missing staged {name}"
           if not cli_only:
-              assert desktop_bin.is_file(), f"Missing {desktop_bin}"
-          assert (bundle / "BUILD-MANIFEST.json").is_file()
-          assert (bundle / "SHA256SUMS.txt").is_file()
-          assert (bundle / "services" / "cad-agent" / "src" / "cad_agent" / "cli.py").is_file()
-          assert (bundle / "packages" / "python-sdk" / "src" / "aicad" / "__init__.py").is_file()
-          assert (bundle / "schemas" / "materials.json").is_file()
-          assert (bundle / "docs" / "zh" / "workbench-guide.md").is_file()
-          assert (bundle / "skills" / "aicad-engineering" / "SKILL.md").is_file()
-          if not cli_only:
-              bundled_py = bundle / "python" / ("python.exe" if os.name == "nt" else "bin/python3")
-              assert bundled_py.is_file(), f"Missing bundled Python runtime: {bundled_py}"
-              py_ver = subprocess.run([str(bundled_py), "--version"], capture_output=True, text=True)
-              assert py_ver.returncode == 0, f"Bundled Python --version failed: {py_ver.stdout}\n{py_ver.stderr}"
-              with tempfile.TemporaryDirectory() as neutral_dir:
-                  py_env = os.environ.copy()
-                  py_env["PYTHONNOUSERSITE"] = "1"
-                  py_env["BUNDLE_ROOT"] = str(bundle)
-                  py_env.pop("PYTHONPATH", None)
-                  py_env.pop("AICAD_MATERIALS_PATH", None)
-                  py_env.pop("AICAD_REPO_ROOT", None)
-                  smoke_code = (
-                      "import os\n"
-                      "from pathlib import Path\n"
-                      "import aicad, cad_agent, fitz, PIL\n"
-                      "from PIL import Image\n"
-                      "from cad_agent.stdlib_digest import default_materials_path\n"
-                      "root = Path(os.environ['BUNDLE_ROOT']).resolve()\n"
-                      "for mod in (aicad, cad_agent, fitz, PIL):\n"
-                      "    assert Path(mod.__file__).resolve().is_relative_to(root), mod.__file__\n"
-                      "mat = default_materials_path().resolve()\n"
-                      "assert mat.is_file() and mat.is_relative_to(root), mat\n"
-                      "img = Image.new('RGB', (8, 8), 'white')\n"
-                      "assert img.size == (8, 8)\n"
-                      "doc = fitz.open()\n"
-                      "page = doc.new_page()\n"
-                      "page.insert_text((10, 20), 'aicad-smoke')\n"
-                      "pdf_bytes = doc.tobytes()\n"
-                      "doc.close()\n"
-                      "doc2 = fitz.open(stream=pdf_bytes, filetype='pdf')\n"
-                      "assert 'aicad-smoke' in doc2[0].get_text()\n"
-                      "doc2.close()\n"
-                  )
-                  py_smoke = subprocess.run(
-                      [str(bundled_py), "-X", "utf8", "-c", smoke_code],
-                      cwd=neutral_dir,
-                      env=py_env,
-                      capture_output=True,
-                      text=True,
-                  )
-                  assert py_smoke.returncode == 0, (
-                      f"Bundled Python out-of-tree smoke failed:\n{py_smoke.stdout}\n{py_smoke.stderr}"
-                  )
+              exe = ".exe" if os.name == "nt" else ""
+              assert (bundle / f"ai-native-cad-desktop{exe}").is_file()
 
-          # Isolate loader paths to the bundle directory itself so missing bundled libs fail loudly.
-          env = os.environ.copy()
-          if sys.platform == "win32":
-              env["PATH"] = f"{bundle};{env.get('PATH', '')}"
-          elif sys.platform == "darwin":
-              env["DYLD_LIBRARY_PATH"] = str(bundle)
-          else:
-              env["LD_LIBRARY_PATH"] = str(bundle)
-
-          doctor = subprocess.run([str(cli_bin), "doctor-agent", "--json"], env=env, capture_output=True, text=True)
-          assert doctor.returncode == 0, f"doctor-agent failed: {doctor.stdout}\n{doctor.stderr}"
-          doc_json = json.loads(doctor.stdout)
-          assert doc_json.get("status") == "ok", doc_json
+          args = [
+              "--smoke-bundle", str(bundle),
+              "--with-occt" if with_occt else "--without-occt",
+              "--without-python" if cli_only else "--with-python",
+              "--smoke-kcl", "examples/mvp-tier1-plates/01_mounting_plate.kcl",
+          ]
           if with_occt:
-              assert doc_json.get("kernel", {}).get("authoritative") is True, (
-                  f"Expected authoritative OCCT kernel in bundled cad-cli, got: {doc_json}"
-              )
-
-          plate = subprocess.run(
-              [str(cli_bin), "check", "examples/mvp-tier1-plates/01_mounting_plate.kcl", "--json"],
-              env=env, capture_output=True, text=True,
-          )
-          assert plate.returncode == 0, f"01_mounting_plate failed: {plate.stdout}\n{plate.stderr}"
-          assert json.loads(plate.stdout).get("status") == "ok"
-
-          if with_occt:
-              cap = subprocess.run(
-                  [str(cli_bin), "check", "examples/mvp-tier1-plates/05_bearing_end_cap.kcl", "--json"],
-                  env=env, capture_output=True, text=True,
-              )
-              assert cap.returncode == 0, f"05_bearing_end_cap (OCCT) failed: {cap.stdout}\n{cap.stderr}"
-              assert json.loads(cap.stdout).get("status") == "ok"
-
-          print(f"Verified packaged bundle: {bundle.name} (with_occt={with_occt}, cli_only={cli_only})")
+              args.extend(["--smoke-kcl", "examples/mvp-tier1-plates/05_bearing_end_cap.kcl"])
+          subprocess.run([sys.executable, "-X", "utf8", "scripts/stage-tauri-bundle.py", *args], check=True)
           PY
 
       - name: Build formal Tauri v2 installer & updater bundle (Windows)
@@ -385,7 +314,7 @@ jobs:
           }
 
           python scripts/stage-tauri-bundle.py `
-            --collect-from apps/desktop/src-tauri/target/release/bundle `
+            --collect-from target/desktop/release/bundle `
             --collect-to dist/publish `
             --target-name "${{ matrix.target_name }}" `
             --version "${{ steps.opts.outputs.release_version }}"
@@ -443,10 +372,28 @@ jobs:
           )
 
           "$PY_BIN" scripts/stage-tauri-bundle.py \
-            --collect-from apps/desktop/src-tauri/target/release/bundle \
+            --collect-from target/desktop/release/bundle \
             --collect-to dist/publish \
             --target-name "${{ matrix.target_name }}" \
             --version "${{ steps.opts.outputs.release_version }}"
+
+      - name: Smoke-verify staged Tauri installer resources
+        if: steps.opts.outputs.cli_only != 'true'
+        shell: bash
+        env:
+          WITH_OCCT: ${{ steps.opts.outputs.with_occt }}
+        run: |
+          stage=apps/desktop/src-tauri/.bundle-stage
+          args=(--smoke-bundle "$stage/resources" --with-python)
+          if [[ "$WITH_OCCT" == "true" ]]; then
+            args+=(--with-occt)
+            if [[ "$RUNNER_OS" == "Linux" ]]; then
+              args+=(--smoke-library-dir "$stage/linux-lib")
+            fi
+          else
+            args+=(--without-occt)
+          fi
+          python -X utf8 scripts/stage-tauri-bundle.py "${args[@]}"
 
       - name: Stage portable archive into flat publish directory
         shell: bash

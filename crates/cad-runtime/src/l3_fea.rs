@@ -10,7 +10,7 @@
 
 use std::collections::BTreeMap;
 
-use cad_api::DesignContract;
+use cad_api::{DesignContract, DesignContractMaterial};
 use cad_gpu_compute::{
     FeaGateVerdict, FeaMaterial, FeaRegion, FixedConstraint, ForceLoad, TriRef,
     VoxelDisplacementField, VoxelFeaConfig, VoxelFeaReport, solve_mesh_voxel_fea_auto,
@@ -784,6 +784,14 @@ fn extract_contract_fea_request(
     };
 
     parsed.contract.material_id = contract.material.clone();
+    let structured_fea_material = contract
+        .material_spec
+        .as_ref()
+        .and_then(fea_material_from_contract_spec);
+    if let Some((mat_id, mat)) = structured_fea_material.as_ref() {
+        parsed.contract.material_id = Some(mat_id.clone());
+        parsed.contract.material = Some(*mat);
+    }
     let attrs = &contract.attributes;
 
     // 1. Direct structured `fea_config` / `structural_fea` JSON payload.
@@ -793,6 +801,13 @@ fn extract_contract_fea_request(
             parsed.requested = true;
             match serde_json::from_str::<StructuralFeaContract>(trimmed) {
                 Ok(mut cfg) => {
+                    if cfg.material.is_none()
+                        && cfg.material_id.is_none()
+                        && let Some((mat_id, mat)) = structured_fea_material.as_ref()
+                    {
+                        cfg.material_id = Some(mat_id.clone());
+                        cfg.material = Some(*mat);
+                    }
                     if cfg.material_id.is_none() {
                         cfg.material_id = contract.material.clone();
                     }
@@ -929,6 +944,32 @@ fn extract_contract_fea_request(
     }
 
     parsed
+}
+
+fn fea_material_from_contract_spec(
+    spec: &DesignContractMaterial,
+) -> Option<(String, FeaMaterial)> {
+    let name = spec.name.trim();
+    if name.is_empty() {
+        return None;
+    }
+    let catalog = cad_stdlib::lookup_material(name).ok();
+    let youngs_modulus_mpa = spec
+        .elastic_modulus_gpa
+        .map(|gpa| gpa * 1000.0)
+        .or_else(|| catalog.as_ref().map(|c| c.youngs_modulus_gpa * 1000.0))?;
+    let poissons_ratio = spec
+        .poissons_ratio
+        .or_else(|| catalog.as_ref().map(|c| c.poissons_ratio))?;
+    let yield_strength_mpa = spec
+        .yield_strength_mpa
+        .or_else(|| catalog.as_ref().map(|c| c.yield_strength_mpa))?;
+    let mat = FeaMaterial {
+        youngs_modulus_mpa,
+        poissons_ratio,
+        yield_strength_mpa,
+    };
+    mat.is_valid().then(|| (name.to_owned(), mat))
 }
 
 fn parse_inline_material_object(

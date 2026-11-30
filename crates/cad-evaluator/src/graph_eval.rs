@@ -41,7 +41,7 @@ use cad_ir::{
     PmiAnnotation3D, PmiDimKind, PmiDocument, PmiPayload, RoughnessSpec, ToleranceSpec, WeldSpec,
     compute_node_merkle_hashes,
 };
-use cad_kcl_bridge::eval_bridge::PmiOperation;
+use cad_ir::PmiOperation;
 #[cfg(feature = "implicit")]
 use cad_kernel_occt::CsgNode;
 use cad_kernel_occt::{
@@ -71,15 +71,14 @@ use crate::{
     },
     graph_eval_output::source_node_span,
     graph_eval_topo::{
-        BOOLEAN_BASE_PORTS, BOOLEAN_TOOL_PORTS, SOLID_PORTS, edge_samples, face_samples,
-        primary_node_value,
+        BOOLEAN_BASE_PORTS, BOOLEAN_TOOL_PORTS, edge_samples, face_samples, primary_node_value,
     },
     import_geometry::{
         ImportFormat, ImportOptions, evaluate_import_for_family, evaluate_import_with_kernel,
         operation_diagnostic,
     },
     instanced_pattern::{EvaluatedDatumArray, EvaluatedInstancedPattern},
-    merkle_cache::MerkleEvalCache,
+    merkle_cache::{CachedNodeFailure, MerkleEvalCache, MerkleNodeLookup, MerkleNodeOutcome},
     placement,
     scene_graph::{
         EvaluatedInstance, EvaluatedPrototype, EvaluatedScene, PrototypeHash, fingerprint,
@@ -216,7 +215,17 @@ impl GraphEvalReport {
     pub fn terminal_solid_and_pattern_ids(&self, graph: &CanonicalGraph) -> (Vec<NodeId>, Vec<NodeId>) {
         let pattern_ids: BTreeSet<NodeId> =
             self.output_instanced_patterns.keys().cloned().collect();
-        select_terminal_solid_and_pattern_ids(graph, &self.output_solids, &pattern_ids)
+        #[cfg(feature = "implicit")]
+        let implicit_ids: BTreeSet<NodeId> =
+            self.output_implicit_meshes.keys().cloned().collect();
+        #[cfg(not(feature = "implicit"))]
+        let implicit_ids = BTreeSet::new();
+        select_terminal_solid_and_pattern_ids(
+            graph,
+            &self.output_solids,
+            &pattern_ids,
+            &implicit_ids,
+        )
     }
 
     /// Build an instanced scene from local solids and solved placements.
@@ -555,7 +564,8 @@ pub struct GraphEvaluator<'kernel> {
     resolver: &'kernel dyn AssetResolver,
     next_import_instance: AtomicUsize,
     cache: GraphEvalCache,
-    merkle_cache: MerkleEvalCache,
+    merkle_cache: Arc<MerkleEvalCache>,
+    shared_merkle: bool,
     explicit_kernel_fingerprint: Option<KernelFingerprint>,
     ext_ref_ctx: ExternalRefContext,
     brep_only_intermediates: bool,
@@ -572,17 +582,9 @@ impl<'kernel> GraphEvaluator<'kernel> {
         kernel: &'kernel dyn GeometryKernel,
         resolver: &'kernel dyn AssetResolver,
     ) -> Self {
-        Self {
-            kernel,
-            resolver,
-            next_import_instance: AtomicUsize::new(0),
-            cache: GraphEvalCache::default(),
-            merkle_cache: MerkleEvalCache::new(),
-            explicit_kernel_fingerprint: None,
-            ext_ref_ctx: ExternalRefContext::default(),
-            brep_only_intermediates: false,
-            kernel_identity: None,
-        }
+        let mut evaluator = Self::with_merkle_cache(kernel, MerkleEvalCache::new());
+        evaluator.resolver = resolver;
+        evaluator
     }
 
     /// Construct a `GraphEvaluator` seeded with an existing node-level `MerkleEvalCache`.
@@ -590,12 +592,23 @@ impl<'kernel> GraphEvaluator<'kernel> {
         kernel: &'kernel dyn GeometryKernel,
         merkle_cache: MerkleEvalCache,
     ) -> Self {
+        let mut evaluator = Self::with_shared_merkle_cache(kernel, Arc::new(merkle_cache));
+        evaluator.shared_merkle = false;
+        evaluator
+    }
+
+    /// Construct an evaluator that shares node results with other evaluators and sessions.
+    pub fn with_shared_merkle_cache(
+        kernel: &'kernel dyn GeometryKernel,
+        merkle_cache: Arc<MerkleEvalCache>,
+    ) -> Self {
         Self {
             kernel,
             resolver: &NoopAssetResolver,
             next_import_instance: AtomicUsize::new(0),
             cache: GraphEvalCache::default(),
             merkle_cache,
+            shared_merkle: true,
             explicit_kernel_fingerprint: None,
             ext_ref_ctx: ExternalRefContext::default(),
             brep_only_intermediates: false,
@@ -623,14 +636,18 @@ impl<'kernel> GraphEvaluator<'kernel> {
         &self.merkle_cache
     }
 
-    /// Mutably access the node-level Merkle geometry snapshot cache.
+    /// Mutably access the cache, taking an independent copy if it is shared.
     pub fn merkle_cache_mut(&mut self) -> &mut MerkleEvalCache {
-        &mut self.merkle_cache
+        self.shared_merkle = false;
+        Arc::make_mut(&mut self.merkle_cache)
     }
 
     /// Override the `(kernel_id, kernel_version)` fingerprint used for Merkle cache keys.
     pub fn set_kernel_fingerprint(&mut self, fingerprint: KernelFingerprint) {
-        self.explicit_kernel_fingerprint = Some(fingerprint);
+        if self.explicit_kernel_fingerprint.as_ref() != Some(&fingerprint) {
+            self.cache = GraphEvalCache::default();
+            self.explicit_kernel_fingerprint = Some(fingerprint);
+        }
     }
 
     /// Resolve the active `KernelFingerprint` for `kernel`.
@@ -729,7 +746,7 @@ impl<'kernel> GraphEvaluator<'kernel> {
         let kernel_fp = self.effective_kernel_fingerprint(self.kernel);
         let hashes = compute_node_merkle_hashes(&graph)?;
         self.merkle_cache
-            .load_hashes_from_persistent_cache(container, &hashes, &kernel_fp)?;
+            .load_hashes_from_persistent_cache_shared(container, &hashes, &kernel_fp)?;
         let report = self.evaluate_project_input(&input)?;
 
         let mut nominal_persistable_hashes = BTreeMap::new();
@@ -881,15 +898,18 @@ impl<'kernel> GraphEvaluator<'kernel> {
         );
         if self.kernel_identity.is_some_and(|old| old != identity) {
             self.cache = GraphEvalCache::default();
-            if shared_merkle.is_none() && self.explicit_kernel_fingerprint.is_none() {
-                self.merkle_cache = MerkleEvalCache::new();
+            if shared_merkle.is_none()
+                && !self.shared_merkle
+                && self.explicit_kernel_fingerprint.is_none()
+            {
+                self.merkle_cache = Arc::new(MerkleEvalCache::new());
             }
         }
         self.kernel_identity = Some(identity);
 
         let kernel_fp = self.effective_kernel_fingerprint(kernel);
         let merkle_hashes = compute_merkle_hashes_for_eval(graph, &order)?;
-        let active_merkle = shared_merkle.unwrap_or(&self.merkle_cache);
+        let active_merkle = shared_merkle.unwrap_or(self.merkle_cache.as_ref());
         let mut nominal_clean = BTreeSet::<NodeId>::new();
 
         let mut report = GraphEvalReport {
@@ -908,7 +928,6 @@ impl<'kernel> GraphEvaluator<'kernel> {
             MerkleHit { duration_ms: f64 },
             Scheduled { task_idx: usize },
             Deferred {
-                id: NodeId,
                 input_hash: String,
                 merkle_brep_eligible: bool,
                 node_t0: Instant,
@@ -963,10 +982,10 @@ impl<'kernel> GraphEvaluator<'kernel> {
                     inputs.input_hash(&self.ext_ref_ctx)?
                 };
 
-                let direct_cache_hit = self
-                    .cache
-                    .get(&id)
-                    .is_some_and(|snapshot| snapshot.input_hash == input_hash);
+                let direct_cache_hit = self.cache.get(&id).is_some_and(|snapshot| {
+                    snapshot.input_hash == input_hash
+                        && !matches!(snapshot.state, NodeState::FailedWithRollback { .. })
+                });
 
                 if direct_cache_hit {
                     if merkle_brep_eligible
@@ -995,19 +1014,17 @@ impl<'kernel> GraphEvaluator<'kernel> {
                 if !merkle_already_planned
                     && merkle_brep_eligible
                     && let Some(merkle_hash) = merkle_hash
-                    && let Some((solid, topo_snapshot)) = active_merkle.get_shared(
-                        merkle_hash,
-                        &kernel_fp,
-                        &id,
-                        node.kind == NodeKind::TagFaces,
-                    )
+                    && let Some(entry) = active_merkle.peek_entry(merkle_hash, &kernel_fp)
                 {
+                    active_merkle.record_hit_shared();
+                    let (solid, topo_snapshot) =
+                        entry.geometry_for(&id, node.kind == NodeKind::TagFaces);
                     self.cache.snapshots.insert(
                         id.clone(),
                         NodeSnapshot {
                             input_hash,
                             state: NodeState::Valid,
-                            solid: Some(solid),
+                            solid: Some((*solid).clone()),
                             topo_snapshot: Some(topo_snapshot),
                             sheet_metal: None,
                             diagnostic: None,
@@ -1043,10 +1060,9 @@ impl<'kernel> GraphEvaluator<'kernel> {
 
                 if merkle_already_planned || ext_ref_duplicate {
                     prepared.push(LevelPrepared {
-                        id: id.clone(),
+                        id,
                         upstream_nominal,
                         state: WaveItemState::Deferred {
-                            id,
                             input_hash,
                             merkle_brep_eligible,
                             node_t0,
@@ -1078,8 +1094,7 @@ impl<'kernel> GraphEvaluator<'kernel> {
                 });
             }
 
-            let mut computed: Vec<Option<(NodeSnapshot, Option<CachedOutput>, f64)>> =
-                (0..tasks.len()).map(|_| None).collect();
+            let mut computed: Vec<Option<_>> = (0..tasks.len()).map(|_| None).collect();
 
             if !tasks.is_empty() {
                 if tasks.len() >= 2
@@ -1120,15 +1135,19 @@ impl<'kernel> GraphEvaluator<'kernel> {
                                             import_instance_override: task.import_instance_override,
                                         };
                                         inputs.blob = inputs.resolve_blob();
-                                        let (snapshot, output) = inputs.evaluate(
+                                        let result = inputs.evaluate(
                                             sync_kernel,
                                             task.input_hash.clone(),
                                             &self.ext_ref_ctx,
                                             active_merkle,
+                                            merkle_hashes
+                                                .get(&task.id)
+                                                .filter(|_| task.merkle_brep_eligible)
+                                                .map(|hash| (hash.as_str(), &kernel_fp)),
                                         );
                                         let elapsed_ms =
                                             task.node_t0.elapsed().as_secs_f64() * 1000.0;
-                                        local.push((idx, (snapshot, output, elapsed_ms)));
+                                        local.push((idx, (result, elapsed_ms)));
                                     }
                                     local
                                 })
@@ -1160,14 +1179,18 @@ impl<'kernel> GraphEvaluator<'kernel> {
                             import_instance_override: None,
                         };
                         inputs.blob = inputs.resolve_blob();
-                        let (snapshot, output) = inputs.evaluate(
+                        let result = inputs.evaluate(
                             kernel,
                             task.input_hash.clone(),
                             &self.ext_ref_ctx,
                             active_merkle,
+                            merkle_hashes
+                                .get(&task.id)
+                                .filter(|_| task.merkle_brep_eligible)
+                                .map(|hash| (hash.as_str(), &kernel_fp)),
                         );
                         let elapsed_ms = task.node_t0.elapsed().as_secs_f64() * 1000.0;
-                        computed[idx] = Some((snapshot, output, elapsed_ms));
+                        computed[idx] = Some((result, elapsed_ms));
                     }
                 }
             }
@@ -1175,119 +1198,60 @@ impl<'kernel> GraphEvaluator<'kernel> {
             for item in prepared {
                 let id = item.id;
                 let upstream_nominal = item.upstream_nominal;
-                let (from_cache, node_duration_ms) = match item.state {
+                let (result, node_duration_ms) = match item.state {
                     WaveItemState::DirectHit { duration_ms }
-                    | WaveItemState::MerkleHit { duration_ms } => (true, duration_ms),
+                    | WaveItemState::MerkleHit { duration_ms } => (None, duration_ms),
                     WaveItemState::Scheduled { task_idx } => {
-                        let task = &tasks[task_idx];
-                        let (snapshot, output, duration_ms) =
+                        let (result, duration_ms) =
                             computed[task_idx].take().expect("scheduled task completed");
-                        if task.merkle_brep_eligible
-                            && snapshot.state == NodeState::Valid
-                            && let (Some(merkle_hash), Some(solid), Some(topo)) = (
-                                merkle_hashes.get(&id),
-                                snapshot.solid.as_ref(),
-                                snapshot.topo_snapshot.as_ref(),
-                            )
-                        {
-                            active_merkle.insert_shared(
-                                merkle_hash.clone(),
-                                &kernel_fp,
-                                &id,
-                                solid.clone(),
-                                topo.clone(),
-                            );
-                        }
-                        self.cache.snapshots.insert(id.clone(), snapshot);
-                        if let Some(output) = output {
-                            self.cache.outputs.insert(id.clone(), output);
-                        } else {
-                            self.cache.outputs.remove(&id);
-                        }
-                        report.recomputed_nodes += 1;
-                        report.cache_misses += 1;
-                        (false, duration_ms)
+                        (Some(result), duration_ms)
                     }
                     WaveItemState::Deferred {
-                        id: def_id,
                         input_hash,
                         merkle_brep_eligible,
                         node_t0,
                     } => {
-                        let node = &graph.nodes[&def_id.0];
-                        if merkle_brep_eligible
-                            && let Some(merkle_hash) = merkle_hashes.get(&def_id)
-                            && let Some((solid, topo_snapshot)) = active_merkle.get_shared(
-                                merkle_hash,
-                                &kernel_fp,
-                                &def_id,
-                                node.kind == NodeKind::TagFaces,
-                            )
-                        {
-                            self.cache.snapshots.insert(
-                                def_id.clone(),
-                                NodeSnapshot {
-                                    input_hash,
-                                    state: NodeState::Valid,
-                                    solid: Some(solid),
-                                    topo_snapshot: Some(topo_snapshot),
-                                    sheet_metal: None,
-                                    diagnostic: None,
-                                    detail: None,
-                                    warnings: Vec::new(),
-                                    recovery_hint: None,
-                                },
-                            );
-                            self.cache.outputs.remove(&def_id);
-                            report.cache_hits += 1;
-                            (true, node_t0.elapsed().as_secs_f64() * 1000.0)
-                        } else {
-                            let mut inputs = NodeInputs {
-                                graph,
-                                node,
-                                cache: &self.cache,
-                                blobs,
-                                blob: None,
-                                resolver: self.resolver,
-                                next_import_instance: &self.next_import_instance,
-                                brep_only_intermediates: self.brep_only_intermediates,
-                                import_instance_override: None,
-                            };
-                            inputs.blob = inputs.resolve_blob();
-                            let (snapshot, output) = inputs.evaluate(
-                                kernel,
-                                input_hash,
-                                &self.ext_ref_ctx,
-                                active_merkle,
-                            );
-                            if merkle_brep_eligible
-                                && snapshot.state == NodeState::Valid
-                                && let (Some(merkle_hash), Some(solid), Some(topo)) = (
-                                    merkle_hashes.get(&def_id),
-                                    snapshot.solid.as_ref(),
-                                    snapshot.topo_snapshot.as_ref(),
-                                )
-                            {
-                                active_merkle.insert_shared(
-                                    merkle_hash.clone(),
-                                    &kernel_fp,
-                                    &def_id,
-                                    solid.clone(),
-                                    topo.clone(),
-                                );
-                            }
-                            self.cache.snapshots.insert(def_id.clone(), snapshot);
-                            if let Some(output) = output {
-                                self.cache.outputs.insert(def_id.clone(), output);
-                            } else {
-                                self.cache.outputs.remove(&def_id);
-                            }
-                            report.recomputed_nodes += 1;
-                            report.cache_misses += 1;
-                            (false, node_t0.elapsed().as_secs_f64() * 1000.0)
-                        }
+                        let mut inputs = NodeInputs {
+                            graph,
+                            node: &graph.nodes[&id.0],
+                            cache: &self.cache,
+                            blobs,
+                            blob: None,
+                            resolver: self.resolver,
+                            next_import_instance: &self.next_import_instance,
+                            brep_only_intermediates: self.brep_only_intermediates,
+                            import_instance_override: None,
+                        };
+                        inputs.blob = inputs.resolve_blob();
+                        let result = inputs.evaluate(
+                            kernel,
+                            input_hash,
+                            &self.ext_ref_ctx,
+                            active_merkle,
+                            merkle_hashes
+                                .get(&id)
+                                .filter(|_| merkle_brep_eligible)
+                                .map(|hash| (hash.as_str(), &kernel_fp)),
+                        );
+                        (Some(result), node_t0.elapsed().as_secs_f64() * 1000.0)
                     }
                 };
+                let mut from_cache = true;
+                if let Some((snapshot, output, hit)) = result {
+                    self.cache.snapshots.insert(id.clone(), snapshot);
+                    if let Some(output) = output {
+                        self.cache.outputs.insert(id.clone(), output);
+                    } else {
+                        self.cache.outputs.remove(&id);
+                    }
+                    from_cache = hit;
+                    if from_cache {
+                        report.cache_hits += 1;
+                    } else {
+                        report.recomputed_nodes += 1;
+                        report.cache_misses += 1;
+                    }
+                }
 
                 let snapshot = &self.cache.snapshots[&id];
                 if upstream_nominal && snapshot.state == NodeState::Valid {
@@ -2345,92 +2309,13 @@ fn all_upstream_nominal_clean(
 
 fn compute_merkle_hashes_for_eval(
     graph: &CanonicalGraph,
-    order: &[NodeId],
+    _order: &[NodeId],
 ) -> Result<BTreeMap<NodeId, String>, IrError> {
-    if let Ok(hashes) = compute_node_merkle_hashes(graph) {
-        return Ok(hashes);
-    }
-    let mut hashes = BTreeMap::new();
-    for node_id in order {
-        let node = &graph.nodes[&node_id.0];
-        let parameter = match &node.kind {
-            NodeKind::ParameterRef { param_id } => graph.parameters.get(&param_id.0),
-            _ => None,
-        };
-        let mut upstream = BTreeMap::new();
-        for value in node.inputs.values() {
-            visit_values(value, &mut |inner| {
-                if let IrValue::NodeRef { node_id: up_id, .. } = inner
-                    && let Some(up_hash) = hashes.get(up_id)
-                {
-                    upstream.insert(&up_id.0, up_hash);
-                }
-            });
-        }
-        let bytes = serde_json::to_vec(&(
-            "cad-ir:node-merkle:eval-fallback:v1",
-            &graph.units,
-            &node.kind,
-            node.output_type,
-            &node.kernel_op_version,
-            parameter,
-            &node.inputs,
-            upstream,
-        ))?;
-        hashes.insert(node_id.clone(), format!("{:x}", Sha256::digest(&bytes)));
-    }
-    Ok(hashes)
+    compute_node_merkle_hashes(graph)
 }
 
-// Validate the existing IR contracts first, then restore the evaluator's
-// additional connections as dynamic call ports for the final dependency order.
 fn execution_order(graph: &CanonicalGraph) -> Result<Vec<NodeId>, IrError> {
-    let connections: Vec<_> = graph
-        .nodes
-        .iter()
-        .flat_map(|(key, node)| {
-            node.inputs.iter().filter_map(move |(port, value)| {
-                let IrValue::NodeRef { node_id, .. } = value else {
-                    return None;
-                };
-                let expected = extra_input_types(&node.kind, port)?;
-                Some((key, port.as_str(), value, node_id, expected))
-            })
-        })
-        .collect();
-    if connections.is_empty() {
-        return cad_ir::validate_graph(graph);
-    }
-
-    let mut validation_graph = graph.clone();
-    for &(key, port, value, _, _) in &connections {
-        let node = validation_graph.nodes.get_mut(key).unwrap();
-        node.inputs.remove(port);
-        if port == "domain" && !SOLID_PORTS.iter().any(|p| node.inputs.contains_key(*p)) {
-            node.inputs.insert("solid".into(), value.clone());
-        }
-    }
-    cad_ir::validate_graph(&validation_graph)?;
-
-    for (key, port, value, upstream, expected) in connections {
-        let actual = graph
-            .nodes
-            .get(&upstream.0)
-            .ok_or_else(|| IrError::DanglingNode(upstream.clone()))?
-            .output_type;
-        if !expected.contains(&actual) {
-            return Err(IrError::TypeMismatch {
-                location: format!("node `{key}` input `{port}`"),
-                expected: expected.to_vec(),
-                actual: Some(actual),
-            });
-        }
-
-        let node = validation_graph.nodes.get_mut(key).unwrap();
-        node.kind = NodeKind::StdLibCall;
-        node.inputs.insert(port.into(), value.clone());
-    }
-    cad_ir::validate_graph(&validation_graph)
+    cad_ir::validate_graph(graph)
 }
 
 fn partition_wavefronts(graph: &CanonicalGraph, order: &[NodeId]) -> Vec<Vec<NodeId>> {
@@ -2472,46 +2357,6 @@ fn partition_wavefronts(graph: &CanonicalGraph, order: &[NodeId]) -> Vec<Vec<Nod
     levels
 }
 
-fn extra_input_types(kind: &NodeKind, port: &str) -> Option<&'static [IrType]> {
-    use IrType::{
-        Angle, Bool, Component, Int, Length, Scalar, ScalarField, Solid, String, Vec3Dir,
-        Vec3Length,
-    };
-    use NodeKind::{
-        AssemblyComponent, AssemblyMate, AssertGate, FieldFromFeaBlob, FieldRamp, FieldTpms,
-        ImplicitLatticeInfill, SubDFromBlob, SubDToNurbs,
-    };
-
-    Some(match (kind, port) {
-        (AssertGate, "solid") | (ImplicitLatticeInfill, "domain") => &[Solid],
-        (AssertGate, "material") => &[String],
-        (AssertGate, "min_safety_factor") => &[Scalar, Int],
-        (
-            FieldRamp,
-            "start_mm" | "start" | "end_mm" | "end" | "min_val" | "min_value" | "min" | "max_val"
-            | "max_value" | "max",
-        )
-        | (ImplicitLatticeInfill, "skin_thickness_mm") => &[Length, Scalar, Int],
-        (FieldTpms { .. }, "period_mm") => &[Length, Scalar, Int, Vec3Length, Vec3Dir],
-        (FieldTpms { .. }, "thickness_mm" | "thickness") => &[Length, Scalar, Int, ScalarField],
-        (FieldTpms { .. }, "thickness_field") => &[ScalarField],
-        (ImplicitLatticeInfill, "resolution") | (SubDFromBlob, "levels") => &[Int, Scalar],
-        (FieldFromFeaBlob, "min_stress_mpa" | "max_stress_mpa") => &[Scalar, Int],
-        (FieldFromFeaBlob, "min_thickness_mm" | "max_thickness_mm") => &[Length, Scalar, Int],
-        (SubDToNurbs, "thickness_mm" | "thickness") => &[Length, Scalar, Int],
-        (AssemblyComponent, "origin" | "rotation") => &[Vec3Length, Vec3Dir],
-        (AssemblyComponent, "grounded") => &[Bool],
-        (AssemblyMate, "a" | "b") => &[Component],
-        (AssemblyMate, "origin_a" | "origin_b") => &[Vec3Length, Vec3Dir],
-        (AssemblyMate, "axis_a" | "axis_b") => &[Vec3Dir, Vec3Length],
-        (AssemblyMate, "offset" | "target") => &[Angle, Length, Scalar, Int],
-        (AssemblyMate, "anti_aligned") => &[Bool],
-        (AssemblyMate, "weight") => &[Scalar, Int],
-        (AssemblyMate, "mate_kind") => &[String],
-        _ => return None,
-    })
-}
-
 #[cfg(feature = "implicit")]
 const TPMS_THICKNESS_PORTS: &[&str] = &["thickness_mm", "thickness_field", "thickness"];
 const Z_AXIS: [f64; 3] = [0.0, 0.0, 1.0];
@@ -2547,6 +2392,85 @@ struct FeatureError {
     /// Present when a sketch was solved (or failed to solve) before the node failed.
     sketch: Option<Box<graph_sketch_form::SolvedSketch>>,
     recovery_hint: Option<RecoveryHint>,
+}
+
+impl FeatureError {
+    fn is_deterministic(&self) -> bool {
+        let reason = self.reason.to_ascii_lowercase();
+        let detail_message = self
+            .detail
+            .as_ref()
+            .map(|detail| detail.message.to_ascii_lowercase());
+        // Some kernel APIs flatten transport errors and cancellation into strings.
+        let retryable = [
+            "cancel",
+            "abort",
+            "transient",
+            "temporary",
+            "retry",
+            "timeout",
+            "timed out",
+            "unavailable",
+            "i/o",
+            "io error",
+            "ipc",
+            "geomd",
+            "pipe",
+            "connection",
+            "socket",
+            "network",
+            "os error",
+            "permission denied",
+            "unexpected eof",
+            "would block",
+            "out of memory",
+            "failed to read",
+            "failed to write",
+            "failed to open",
+            "no such file",
+            "non-deterministic",
+        ];
+        // Topology hints can carry producer-specific entity IDs, which the Merkle key omits.
+        if self.sketch.is_some()
+            || matches!(
+                self.recovery_hint,
+                Some(RecoveryHint::AmbiguousTopology { .. } | RecoveryHint::MissingTopology { .. })
+            )
+            || retryable.iter().any(|marker| {
+                reason.contains(marker)
+                    || detail_message
+                        .as_ref()
+                        .is_some_and(|message| message.contains(marker))
+            })
+        {
+            return false;
+        }
+        if let Some(detail) = &self.detail {
+            return match detail.code.as_str() {
+                "R012_KERNEL_NATIVE" => matches!(detail.native_status, Some(-4..=-1)),
+                "E205_INVALID_FILLET_CHAMFER"
+                | "E206_INVALID_SHELL_THICKNESS"
+                | "E207_INVALID_FEATURE"
+                | "E209_INVALID_THREAD_SPEC"
+                | "E507_UNSUPPORTED_MIXED_BOOLEAN" => true,
+                _ => false,
+            };
+        }
+        // Only recognize explicit geometry failures after the error type has been erased.
+        [
+            "deterministic",
+            "non-manifold",
+            "open shell",
+            "empty solid",
+            "invalid bounding box",
+            "invalid geometry",
+            "invalid topology",
+            "self-intersect",
+            "invalid radius",
+        ]
+        .iter()
+        .any(|marker| reason.contains(marker))
+    }
 }
 
 impl From<String> for FeatureError {
@@ -2648,7 +2572,8 @@ impl<'a> NodeInputs<'a> {
             visit_values_with_ext_refs(self.graph, input, &mut |value| match value {
                 IrValue::NodeRef { node_id, .. } => {
                     if let Some(snap) = self.cache.snapshots.get(node_id) {
-                        upstream.insert(node_id, &snap.input_hash);
+                        // A retry can replace rollback geometry with a valid result at the same input hash.
+                        upstream.insert(node_id, (&snap.input_hash, &snap.state));
                     }
                 }
                 IrValue::ExternalRef(ref_id) => {
@@ -2713,7 +2638,8 @@ impl<'a> NodeInputs<'a> {
         input_hash: String,
         ext_ref_ctx: &ExternalRefContext,
         merkle_cache: &MerkleEvalCache,
-    ) -> (NodeSnapshot, Option<CachedOutput>) {
+        merkle_key: Option<(&str, &KernelFingerprint)>,
+    ) -> (NodeSnapshot, Option<CachedOutput>, bool) {
         let mut snapshot = NodeSnapshot {
             input_hash,
             state: NodeState::Valid,
@@ -2767,22 +2693,48 @@ impl<'a> NodeInputs<'a> {
         if self.node.state == NodeState::Suppressed {
             pass_through(NodeState::Suppressed, None, &mut snapshot);
             let forwarded = pass_through_track(&snapshot);
-            return (snapshot, forwarded);
+            return (snapshot, forwarded, false);
         }
 
-        let eval_result = self.execute(kernel, ext_ref_ctx, merkle_cache);
+        let lookup =
+            merkle_key.map(|(hash, fingerprint)| merkle_cache.lookup_or_reserve(hash, fingerprint));
+        let (eval_result, flight, from_cache) = match lookup {
+            Some(MerkleNodeLookup::Hit(MerkleNodeOutcome::Success(entry))) => {
+                let (solid, topo) =
+                    entry.geometry_for(&self.node.id, self.node.kind == NodeKind::TagFaces);
+                snapshot.solid = Some((*solid).clone());
+                snapshot.topo_snapshot = Some(topo);
+                return (snapshot, None, true);
+            }
+            Some(MerkleNodeLookup::Hit(MerkleNodeOutcome::Failure(failure))) => (
+                Err(FeatureError {
+                    reason: failure.reason.clone(),
+                    detail: failure.detail.clone(),
+                    sketch: None,
+                    recovery_hint: failure.recovery_hint.clone(),
+                }),
+                None,
+                true,
+            ),
+            Some(MerkleNodeLookup::Leader(flight)) => (
+                self.execute(kernel, ext_ref_ctx, merkle_cache),
+                Some(flight),
+                false,
+            ),
+            None => (self.execute(kernel, ext_ref_ctx, merkle_cache), None, false),
+        };
 
         match eval_result {
             Ok(Evaluated::PassThrough) => {
                 pass_through(NodeState::Valid, None, &mut snapshot);
                 let forwarded = pass_through_track(&snapshot);
-                return (snapshot, forwarded);
+                return (snapshot, forwarded, false);
             }
             Ok(Evaluated::PassThroughWithWarnings(warnings)) => {
                 pass_through(NodeState::Valid, None, &mut snapshot);
                 snapshot.warnings = warnings;
                 let forwarded = pass_through_track(&snapshot);
-                return (snapshot, forwarded);
+                return (snapshot, forwarded, false);
             }
             Ok(Evaluated::Solid(solid, topo_snapshot)) => {
                 self.finalize_solid_snapshot(
@@ -2814,13 +2766,24 @@ impl<'a> NodeInputs<'a> {
                     &mut snapshot,
                 );
             }
-            Ok(Evaluated::Track(output)) => return (snapshot, Some(output)),
-            Err(FeatureError {
-                reason,
-                detail,
-                sketch,
-                recovery_hint,
-            }) => {
+            Ok(Evaluated::Track(output)) => return (snapshot, Some(output), false),
+            Err(error) => {
+                if let Some(flight) = flight
+                    && self.node.kind != NodeKind::ImportAsset
+                    && error.is_deterministic()
+                {
+                    flight.complete_failure(CachedNodeFailure {
+                        reason: error.reason.clone(),
+                        detail: error.detail.clone(),
+                        recovery_hint: error.recovery_hint.clone(),
+                    });
+                }
+                let FeatureError {
+                    reason,
+                    detail,
+                    sketch,
+                    recovery_hint,
+                } = error;
                 pass_through(
                     NodeState::FailedWithRollback {
                         reason: reason.clone(),
@@ -2834,10 +2797,15 @@ impl<'a> NodeInputs<'a> {
                 let output = sketch
                     .map(CachedOutput::Sketch)
                     .or_else(|| pass_through_track(&snapshot));
-                return (snapshot, output);
+                return (snapshot, output, from_cache);
             }
         }
-        (snapshot, None)
+        if let Some(flight) = flight
+            && let (Some(solid), Some(topo)) = (&snapshot.solid, &snapshot.topo_snapshot)
+        {
+            flight.complete_success(&self.node.id, Arc::new(solid.clone()), topo.clone());
+        }
+        (snapshot, None, false)
     }
 
     fn finalize_solid_snapshot(

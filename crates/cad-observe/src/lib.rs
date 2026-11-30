@@ -6,6 +6,7 @@
 
 pub mod codes;
 pub mod env;
+pub mod gpu_gate;
 pub mod ids;
 pub mod log_dir;
 pub mod sanitize;
@@ -13,6 +14,7 @@ pub mod schema_constants;
 #[cfg(feature = "sink")]
 pub mod sink;
 
+pub use gpu_gate::with_gpu_driver_init_lock;
 pub use ids::{
     current_trace_id, new_span_id, new_trace_id, resolve_trace_id, set_process_trace_id,
 };

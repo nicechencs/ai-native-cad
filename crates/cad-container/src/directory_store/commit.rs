@@ -1,5 +1,6 @@
 use std::{
     borrow::Cow,
+    collections::{BTreeSet, HashSet},
     fs,
     io::{self, ErrorKind},
     path::{Path, PathBuf},
@@ -9,7 +10,9 @@ use std::{
     },
 };
 
-use crate::ContainerError;
+use crate::{ContainerError, FileIdentity, SHARDED_ENTRY_GRAPH_PATH};
+
+use super::{GRAPHS_DIR, directory_shards, optional_io};
 
 pub(crate) static DIRECTORY_IO: RwLock<()> = RwLock::new(());
 
@@ -24,13 +27,51 @@ pub(super) fn commit<'a>(
 ) -> Result<(), ContainerError> {
     fs::create_dir_all(root)?;
     let mut stage = Stage::new(root)?;
-    let changes = entries
-        .into_iter()
-        .enumerate()
-        .map(|(index, (target, bytes))| {
-            Change::prepare(root, &stage.path, index, target, bytes.as_deref())
-        })
-        .collect::<io::Result<Vec<_>>>()?;
+    let entries: Vec<_> = entries.into_iter().collect();
+    let write_paths: BTreeSet<_> = entries
+        .iter()
+        .filter(|(_, bytes)| bytes.is_some())
+        .map(|(path, _)| path.clone())
+        .collect();
+    let mut changes = Vec::new();
+    let mut old_shards = BTreeSet::new();
+    let mut moved_shards = HashSet::new();
+    if write_paths.contains(&root.join(SHARDED_ENTRY_GRAPH_PATH)) {
+        // Compare exact directory entries so a spelling-only change still removes the old name.
+        // Moving stale shards first lets the replacement install its requested spelling on NTFS.
+        for name in directory_shards(root)? {
+            let target = root.join(name);
+            if !write_paths.contains(&target) {
+                moved_shards.insert(FileIdentity::from_path(&target)?);
+                changes.push(Change {
+                    target: target.clone(),
+                    replacement: None,
+                    backup: Some(stage.path.join(format!(".tmp-case-{}", changes.len()))),
+                });
+            }
+            old_shards.insert(target);
+        }
+    }
+    let graphs_dir = root.join(GRAPHS_DIR);
+    for (target, bytes) in entries {
+        if bytes.is_none() && old_shards.contains(&target) {
+            continue;
+        }
+        // A new spelling may resolve to a stale shard until the preceding move runs.
+        let follows_stale_shard = bytes.is_some()
+            && target.parent() == Some(graphs_dir.as_path())
+            && !old_shards.contains(&target)
+            && !moved_shards.is_empty()
+            && optional_io(FileIdentity::from_path(&target))?
+                .is_some_and(|id| moved_shards.contains(&id));
+        changes.push(Change::prepare(
+            &stage.path,
+            changes.len(),
+            target,
+            bytes.as_deref(),
+            follows_stale_shard,
+        )?);
+    }
 
     for (index, change) in changes.iter().enumerate() {
         if let Err(save_error) = change.apply() {
@@ -62,11 +103,11 @@ struct Change {
 
 impl Change {
     fn prepare(
-        root: &Path,
         stage: &Path,
         index: usize,
         target: PathBuf,
         bytes: Option<&[u8]>,
+        follows_stale_shard: bool,
     ) -> io::Result<Self> {
         let replacement = if let Some(bytes) = bytes {
             if let Some(parent) = target.parent() {
@@ -78,20 +119,20 @@ impl Change {
         } else {
             None
         };
-        let backup = match fs::symlink_metadata(&target) {
-            Ok(_) => {
-                let relative = target.strip_prefix(root).map_err(io::Error::other)?;
-                let backup = stage.join("backup").join(relative);
-                if let Some(parent) = backup.parent() {
-                    fs::create_dir_all(parent)?;
+        let backup = if follows_stale_shard {
+            None
+        } else {
+            match fs::symlink_metadata(&target) {
+                Ok(_) => {
+                    let backup = stage.join(format!("{index}.backup"));
+                    if replacement.is_some() && fs::hard_link(&target, &backup).is_err() {
+                        fs::copy(&target, &backup)?;
+                    }
+                    Some(backup)
                 }
-                if fs::hard_link(&target, &backup).is_err() {
-                    fs::copy(&target, &backup)?;
-                }
-                Some(backup)
+                Err(error) if error.kind() == ErrorKind::NotFound && replacement.is_some() => None,
+                Err(error) => return Err(error),
             }
-            Err(error) if error.kind() == ErrorKind::NotFound && replacement.is_some() => None,
-            Err(error) => return Err(error),
         };
         Ok(Self {
             target,
@@ -103,7 +144,10 @@ impl Change {
     fn apply(&self) -> io::Result<()> {
         match &self.replacement {
             Some(path) => fs::rename(path, &self.target),
-            None => fs::remove_file(&self.target),
+            None => fs::rename(
+                &self.target,
+                self.backup.as_ref().expect("removal has a backup path"),
+            ),
         }
     }
 

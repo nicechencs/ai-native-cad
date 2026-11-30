@@ -137,9 +137,19 @@ export interface CadSessionTransport {
   applyProjectPatch(relativePath: string, patch: GraphPatch): Promise<ProjectPatchResult>;
 }
 
+/** Read the numeric subprocess exit code from either wire spelling. */
+export function transportExitCodeFrom(payload: unknown): number | undefined {
+  if (!isRecord(payload)) return undefined;
+  for (const value of [payload.exit_code, payload.exitCode]) {
+    if (typeof value === "number" && Number.isInteger(value)) return value;
+  }
+  return undefined;
+}
+
 /** Failure from a session transport call. `status` is the HTTP status, or `0` when no response arrived. */
 export class CadSessionTransportError extends Error {
   readonly status: number;
+  readonly exitCode?: number;
   readonly payload: unknown;
   readonly traceId?: string;
 
@@ -148,6 +158,7 @@ export class CadSessionTransportError extends Error {
     this.name = "CadSessionTransportError";
     this.status = status;
     this.payload = payload;
+    this.exitCode = transportExitCodeFrom(payload);
     this.traceId = traceId ?? readTraceId(undefined, payload, "");
     if (!this.traceId) this.traceId = undefined;
   }

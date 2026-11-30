@@ -25,7 +25,7 @@ pub use hybrid::{
     wall_thickness_for_relative_density,
 };
 pub use isosurface::{ImplicitMesh, estimate_volume_mm3, extract_isosurface, relative_density};
-pub use primitives::{BoxSdf, CylinderSdf, SphereSdf};
+pub use primitives::{BoxSdf, CylinderSdf, OrientedCylinderSdf, SphereSdf};
 pub use sparse_chunk::{
     SparseChunkConfig, SparseChunkStats, estimate_volume_parallel_mc, extract_roi_isosurface,
 };

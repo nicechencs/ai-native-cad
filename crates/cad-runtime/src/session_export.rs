@@ -100,17 +100,22 @@ fn export_artifact_with_step_policy_inner(
         session.is_authoritative_occt()
     };
 
-    let (exported_node_id, bytes, is_exact) = match format {
+    let (exported_node_id, bytes, is_exact, deflection_mm) = match format {
         "3mf" => (
             export_scope_ids(&selected),
             mesh_bytes(&selected, label.unwrap_or(&session.project_name))?,
             false,
+            None,
         ),
         "dxf" => {
-            let (ids, bytes) = export_drawing_bytes(&selected, label, kernel, drawing_dxf)?;
-            (ids, bytes, false)
+            let (ids, bytes, deflection) =
+                export_drawing_bytes(&selected, label, kernel, drawing_dxf)?;
+            (ids, bytes, false, Some(deflection))
         }
-        "svg" => export_drawing_bytes_with_exact(&selected, label, kernel, drawing_svg)?,
+        "svg" => {
+            let (ids, bytes, exact) = export_drawing_bytes(&selected, label, kernel, drawing_svg)?;
+            (ids, bytes, exact, None)
+        }
         _ => {
             let (ids, bytes) = export_step_bytes(
                 &selected,
@@ -118,7 +123,7 @@ fn export_artifact_with_step_policy_inner(
                 kernel,
                 step_policy,
             )?;
-            (ids, bytes, authoritative)
+            (ids, bytes, authoritative, None)
         }
     };
     let (geometry_bytes, preserved, not_preserved) = fidelity(format, is_exact);
@@ -135,6 +140,7 @@ fn export_artifact_with_step_policy_inner(
         kernel_backend: session.kernel_backend_name().to_owned(),
         kernel_authoritative: authoritative,
         geometry_bytes: geometry_bytes.to_owned(),
+        deflection_mm,
         preserved: owned_words(preserved),
         not_preserved: owned_words(not_preserved),
         exported_node_id,
@@ -170,7 +176,6 @@ fn fidelity(
             &[
                 "exact_brep",
                 "exact_curves",
-                "polyline_discretized_deflection_0.05mm",
                 "solid_brep",
                 "pmi",
                 "materials",
@@ -449,42 +454,24 @@ fn export_step_bytes(
     Ok((ids, text_bytes(&outcome.step_text)))
 }
 
-type DrawingRenderFn = fn(&dyn GeometryKernel, (&NodeId, &SolidShape)) -> Result<String, RuntimeError>;
-type ExactDrawingRenderFn =
-    fn(&dyn GeometryKernel, (&NodeId, &SolidShape)) -> Result<(String, bool), RuntimeError>;
-
-fn export_drawing_bytes(
+fn export_drawing_bytes<T>(
     selected: &[(&NodeId, &SolidShape)],
     label: Option<&str>,
     kernel: &dyn GeometryKernel,
-    render: DrawingRenderFn,
-) -> Result<(Option<String>, Vec<u8>), RuntimeError> {
+    render: impl FnOnce(
+        &dyn GeometryKernel,
+        (&NodeId, &SolidShape),
+    ) -> Result<(String, T), RuntimeError>,
+) -> Result<(Option<String>, Vec<u8>, T), RuntimeError> {
     let ids = export_scope_ids(selected);
-    if selected.len() == 1 {
-        return Ok((ids, text_bytes(&render(kernel, selected[0])?)));
-    }
-    let name = label.unwrap_or("export");
-    let group = grouped_finished_solid(selected, name);
-    let group_id = NodeId::from(name);
-    Ok((ids, text_bytes(&render(kernel, (&group_id, &group))?)))
-}
-
-fn export_drawing_bytes_with_exact(
-    selected: &[(&NodeId, &SolidShape)],
-    label: Option<&str>,
-    kernel: &dyn GeometryKernel,
-    render: ExactDrawingRenderFn,
-) -> Result<(Option<String>, Vec<u8>, bool), RuntimeError> {
-    let ids = export_scope_ids(selected);
-    if selected.len() == 1 {
-        let (text, exact) = render(kernel, selected[0])?;
-        return Ok((ids, text_bytes(&text), exact));
-    }
-    let name = label.unwrap_or("export");
-    let group = grouped_finished_solid(selected, name);
-    let group_id = NodeId::from(name);
-    let (text, exact) = render(kernel, (&group_id, &group))?;
-    Ok((ids, text_bytes(&text), exact))
+    let (text, metadata) = if let [solid] = selected {
+        render(kernel, *solid)?
+    } else {
+        let name = label.unwrap_or("export");
+        let group = grouped_finished_solid(selected, name);
+        render(kernel, (&NodeId::from(name), &group))?
+    };
+    Ok((ids, text_bytes(&text), metadata))
 }
 
 pub(crate) fn primary_solid<'a>(
@@ -526,9 +513,11 @@ pub(crate) fn primary_solid<'a>(
 fn drawing_dxf(
     kernel: &dyn GeometryKernel,
     solid: (&NodeId, &SolidShape),
-) -> Result<String, RuntimeError> {
+) -> Result<(String, f64), RuntimeError> {
     let check = kernel.check_solid(solid.1);
-    cad_render::render_dxf(solid.1, &check).map_err(RuntimeError::Eval)
+    let output =
+        cad_render::render_dxf_with_metadata(solid.1, &check).map_err(RuntimeError::Eval)?;
+    Ok((output.dxf, output.metadata.deflection_mm))
 }
 
 fn drawing_svg(

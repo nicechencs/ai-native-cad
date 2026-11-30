@@ -1680,7 +1680,17 @@ fn as_constraint(fx: &Fx) -> Result<SketchConstraint2D, BridgeError> {
                 entity: as_text(must_named(&call, "entity")?)?,
             })
         }
-        "parallel" | "collinear" | "perpendicular" | "tangent" | "concentric" | "equal" => {
+        "tangent" => {
+            allow_named(&call, &["name", "a", "b", "at"])?;
+            expect_positional(&call, 0)?;
+            Ok(SketchConstraint2D::Tangent {
+                name,
+                a: as_text(must_named(&call, "a")?)?,
+                b: as_text(must_named(&call, "b")?)?,
+                at: named(&call, "at").map(as_point_ref).transpose()?,
+            })
+        }
+        "parallel" | "collinear" | "perpendicular" | "concentric" | "equal" => {
             allow_named(&call, &["name", "a", "b"])?;
             expect_positional(&call, 0)?;
             let a = as_text(must_named(&call, "a")?)?;
@@ -1689,7 +1699,6 @@ fn as_constraint(fx: &Fx) -> Result<SketchConstraint2D, BridgeError> {
                 "parallel" => SketchConstraint2D::Parallel { name, a, b },
                 "collinear" => SketchConstraint2D::Collinear { name, a, b },
                 "perpendicular" => SketchConstraint2D::Perpendicular { name, a, b },
-                "tangent" => SketchConstraint2D::Tangent { name, a, b },
                 "concentric" => SketchConstraint2D::Concentric { name, a, b },
                 _ => SketchConstraint2D::Equal { name, a, b },
             })

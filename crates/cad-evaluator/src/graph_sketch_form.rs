@@ -592,7 +592,6 @@ pub(super) fn eval_sweep(
                     &loops,
                     outer_idx,
                     &spine,
-                    curve.is_closed(),
                     curve.start_point(),
                     curve.start_tangent(),
                     keep_normal,
@@ -636,7 +635,6 @@ pub(super) fn eval_sweep(
                     &loops,
                     outer_idx,
                     &spine,
-                    spline.closed,
                     start_point,
                     start_tangent,
                     keep_normal,
@@ -652,6 +650,7 @@ pub(super) fn eval_sweep(
                         points: path_3d.clone(),
                         closed: false,
                     };
+                    let normalized_loops = split_curve_sweep_circles(&loops);
                     if has_holes {
                         if !matches_start {
                             return Err(
@@ -661,7 +660,7 @@ pub(super) fn eval_sweep(
                         }
                         kernel.try_sweep_curve_profile_loops(
                             exact_form_frame(&solved.frame),
-                            &loops,
+                            &normalized_loops,
                             &spine,
                             true,
                             span,
@@ -672,7 +671,7 @@ pub(super) fn eval_sweep(
                             || {
                                 kernel.try_sweep_curve_profile_loops(
                                     exact_form_frame(&solved.frame),
-                                    &loops,
+                                    &normalized_loops,
                                     &spine,
                                     true,
                                     span,
@@ -718,24 +717,12 @@ pub(super) fn eval_sweep(
     accept_solid(solid)
 }
 
-#[allow(clippy::too_many_arguments)]
-fn sweep_along_bspline_spine(
-    kernel: &dyn GeometryKernel,
-    profile_frame: &SketchFrame,
-    loops: &[ProfileLoop2D],
-    outer_idx: usize,
-    spine: &cad_kernel_occt::SweepSpine3D,
-    closed: bool,
-    start_point: [f64; 3],
-    start_tangent: [f64; 3],
-    keep_normal: bool,
-    span: Span,
-) -> Result<SolidShape, FeatureError> {
-    let normalized_loops: Vec<ProfileLoop2D> = loops
+// A periodic section edge can leave an invalid seam on the swept surface.
+fn split_curve_sweep_circles(loops: &[ProfileLoop2D]) -> Vec<ProfileLoop2D> {
+    loops
         .iter()
         .map(|lp| {
-            let segments = if closed
-                && lp.segments.len() == 1
+            let segments = if lp.segments.len() == 1
                 && let ProfileSegment2D::Circle {
                     center,
                     radius,
@@ -752,7 +739,22 @@ fn sweep_along_bspline_spine(
                 is_outer: lp.is_outer,
             }
         })
-        .collect();
+        .collect()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn sweep_along_bspline_spine(
+    kernel: &dyn GeometryKernel,
+    profile_frame: &SketchFrame,
+    loops: &[ProfileLoop2D],
+    outer_idx: usize,
+    spine: &cad_kernel_occt::SweepSpine3D,
+    start_point: [f64; 3],
+    start_tangent: [f64; 3],
+    keep_normal: bool,
+    span: Span,
+) -> Result<SolidShape, FeatureError> {
+    let normalized_loops = split_curve_sweep_circles(loops);
     let outer = &normalized_loops[outer_idx];
     let matches_start = sweep_profile_matches_curve_start(
         profile_frame,
@@ -2611,24 +2613,47 @@ fn build_frame(inputs: &NodeInputs<'_>, plane: &SketchPlaneSpec) -> Result<Sketc
                 anchor_solid.center_hint[1] + normal[1] * offset,
                 anchor_solid.center_hint[2] + normal[2] * offset,
             ];
-            let datum = if normal[0].abs() <= 1e-6 && normal[1].abs() <= 1e-6 && normal[2].abs() > 0.999 {
-                Some((SketchPlane::Xy, origin[2]))
-            } else if normal[0].abs() <= 1e-6 && normal[2].abs() <= 1e-6 && normal[1].abs() > 0.999 {
-                Some((SketchPlane::Xz, origin[1]))
-            } else if normal[1].abs() <= 1e-6 && normal[2].abs() <= 1e-6 && normal[0].abs() > 0.999 {
-                Some((SketchPlane::Yz, origin[0]))
-            } else {
-                None
-            };
-            let (x_axis, y_axis) = match datum {
-                Some((SketchPlane::Xy, _)) => ([1.0, 0.0, 0.0], [0.0, 1.0, 0.0]),
-                Some((SketchPlane::Xz, _)) => ([1.0, 0.0, 0.0], [0.0, 0.0, 1.0]),
-                Some((SketchPlane::Yz, _)) => ([0.0, 1.0, 0.0], [0.0, 0.0, 1.0]),
-                None => {
+            let (x_axis, y_axis, datum) = if normal[0].abs() <= 1e-6 && normal[1].abs() <= 1e-6 {
+                if normal[2] > 0.999 {
+                    let on_canon_axis = origin[0].abs() <= 1e-9 && origin[1].abs() <= 1e-9;
+                    (
+                        [1.0, 0.0, 0.0],
+                        [0.0, 1.0, 0.0],
+                        on_canon_axis.then_some((SketchPlane::Xy, origin[2])),
+                    )
+                } else if normal[2] < -0.999 {
+                    ([1.0, 0.0, 0.0], [0.0, -1.0, 0.0], None)
+                } else {
                     let x = perpendicular(normal);
-                    let y = cross(normal, x);
-                    (x, y)
+                    (x, cross(normal, x), None)
                 }
+            } else if normal[0].abs() <= 1e-6 && normal[2].abs() <= 1e-6 {
+                if normal[1] > 0.999 {
+                    // SketchPlane::Xz uses non-right-handed axes; use SO(3) Frame placement instead.
+                    ([-1.0, 0.0, 0.0], [0.0, 0.0, 1.0], None)
+                } else if normal[1] < -0.999 {
+                    ([1.0, 0.0, 0.0], [0.0, 0.0, 1.0], None)
+                } else {
+                    let x = perpendicular(normal);
+                    (x, cross(normal, x), None)
+                }
+            } else if normal[1].abs() <= 1e-6 && normal[2].abs() <= 1e-6 {
+                if normal[0] > 0.999 {
+                    let on_canon_axis = origin[1].abs() <= 1e-9 && origin[2].abs() <= 1e-9;
+                    (
+                        [0.0, 1.0, 0.0],
+                        [0.0, 0.0, 1.0],
+                        on_canon_axis.then_some((SketchPlane::Yz, origin[0])),
+                    )
+                } else if normal[0] < -0.999 {
+                    ([0.0, -1.0, 0.0], [0.0, 0.0, 1.0], None)
+                } else {
+                    let x = perpendicular(normal);
+                    (x, cross(normal, x), None)
+                }
+            } else {
+                let x = perpendicular(normal);
+                (x, cross(normal, x), None)
             };
             Ok(SketchFrame {
                 origin,
@@ -2684,8 +2709,30 @@ fn build_system(
             build_entity(inputs, &mut sys, sketch, entity, &unspecified_ccw)?,
         );
     }
+    let mut coincidences = BTreeMap::<PointId, Vec<PointId>>::new();
+    if sketch
+        .constraints
+        .iter()
+        .any(|c| matches!(c, SketchConstraint2D::Tangent { at: None, .. }))
+    {
+        for constraint in &sketch.constraints {
+            if let SketchConstraint2D::Coincident { a, b, .. } = constraint {
+                let a = anchor_point(&mut sys, &mut entities, a)?;
+                let b = anchor_point(&mut sys, &mut entities, b)?;
+                coincidences.entry(a).or_default().push(b);
+                coincidences.entry(b).or_default().push(a);
+            }
+        }
+    }
     for (index, constraint) in sketch.constraints.iter().enumerate() {
-        lower_constraint(inputs, &mut sys, &mut entities, constraint, index)?;
+        lower_constraint(
+            inputs,
+            &mut sys,
+            &mut entities,
+            &coincidences,
+            constraint,
+            index,
+        )?;
     }
     if let Some(raw_tangents) = inputs.node.metadata.get("dsl.sketch_anchor_tangents")
         && let Ok(tangents) = serde_json::from_str::<Vec<AnchorTangentMeta>>(raw_tangents)
@@ -3056,6 +3103,7 @@ fn lower_constraint(
     inputs: &NodeInputs<'_>,
     sys: &mut SketchSystem,
     entities: &mut BTreeMap<String, EntityRec>,
+    coincidences: &BTreeMap<PointId, Vec<PointId>>,
     constraint: &SketchConstraint2D,
     index: usize,
 ) -> Result<(), String> {
@@ -3144,8 +3192,16 @@ fn lower_constraint(
                 b2,
             }
         }
-        SketchConstraint2D::Tangent { name, a, b } => {
-            return lower_tangent(sys, entities, &name_of(name, "tangent"), a, b);
+        SketchConstraint2D::Tangent { name, a, b, at } => {
+            return lower_tangent(
+                sys,
+                entities,
+                &name_of(name, "tangent"),
+                a,
+                b,
+                at.as_ref(),
+                coincidences,
+            );
         }
         SketchConstraint2D::Concentric { name, a, b } => Constraint::Concentric {
             name: name_of(name, "concentric"),
@@ -3256,13 +3312,23 @@ fn lower_constraint(
 
 fn lower_tangent(
     sys: &mut SketchSystem,
-    entities: &BTreeMap<String, EntityRec>,
+    entities: &mut BTreeMap<String, EntityRec>,
     name: &str,
     a: &str,
     b: &str,
+    at: Option<&SketchPointRef>,
+    coincidences: &BTreeMap<PointId, Vec<PointId>>,
 ) -> Result<(), String> {
-    let (left, right) = (entity(entities, a)?, entity(entities, b)?);
-    match (left.kind, right.kind) {
+    let (left, right) = (entity(entities, a)?.kind, entity(entities, b)?.kind);
+    if at.is_some()
+        && !matches!(
+            (left, right),
+            (RecKind::Line, RecKind::Arc) | (RecKind::Arc, RecKind::Line)
+        )
+    {
+        return Err("a tangent contact point requires a line and an arc".into());
+    }
+    match (left, right) {
         (RecKind::Line, RecKind::Circle) => lower_line_circle_tangent(sys, entities, name, a, b),
         (RecKind::Circle, RecKind::Line) => lower_line_circle_tangent(sys, entities, name, b, a),
         (RecKind::Circle, RecKind::Circle | RecKind::Arc) | (RecKind::Arc, RecKind::Circle) => {
@@ -3329,23 +3395,54 @@ fn lower_tangent(
             Ok(())
         }
         (RecKind::Line, RecKind::Arc) | (RecKind::Arc, RecKind::Line) => {
-            let (line, arc) = if left.kind == RecKind::Line {
+            let (line, arc) = if left == RecKind::Line {
                 (a, b)
             } else {
                 (b, a)
             };
             let (line_p1, line_p2) = line_ends(entities, line)?;
+            let arc_id = curve_edge(entities, arc)?;
+            let at_point = match at {
+                Some(point) => Some(anchor_point(sys, entities, point)?),
+                None => {
+                    let SketchGeom::Arc { p1, p2, .. } = sys.geoms[arc_id] else {
+                        unreachable!("arc entity must have arc geometry");
+                    };
+                    coincident_arc_endpoint(coincidences, [line_p1, line_p2], [p1, p2])
+                }
+            };
             sys.add_constraint(Constraint::TangentLineArcLive {
                 name: name.to_owned(),
-                arc_id: curve_edge(entities, arc)?,
+                arc_id,
                 line_p1,
                 line_p2,
-                at_point: None,
+                at_point,
             });
             Ok(())
         }
         _ => Err("tangent requires a line and a circular curve, or two circular curves".into()),
     }
+}
+
+fn coincident_arc_endpoint(
+    coincidences: &BTreeMap<PointId, Vec<PointId>>,
+    line_ends: [PointId; 2],
+    arc_ends: [PointId; 2],
+) -> Option<PointId> {
+    // Endpoints may be connected through a named point, as in the DSL.
+    let mut pending = Vec::from(line_ends);
+    let mut visited = BTreeSet::new();
+    while let Some(point) = pending.pop() {
+        if arc_ends.contains(&point) {
+            return Some(point);
+        }
+        if visited.insert(point)
+            && let Some(neighbors) = coincidences.get(&point)
+        {
+            pending.extend(neighbors);
+        }
+    }
+    None
 }
 
 fn lower_line_circle_tangent(
@@ -3587,11 +3684,13 @@ fn constraint_mentions(constraint: &SketchConstraint2D, id: &str) -> bool {
         | SketchConstraint2D::Diameter { entity, .. } => entity == id,
         SketchConstraint2D::Parallel { a, b, .. }
         | SketchConstraint2D::Perpendicular { a, b, .. }
-        | SketchConstraint2D::Tangent { a, b, .. }
         | SketchConstraint2D::Concentric { a, b, .. }
         | SketchConstraint2D::Collinear { a, b, .. }
         | SketchConstraint2D::Equal { a, b, .. }
         | SketchConstraint2D::Angle { a, b, .. } => a == id || b == id,
+        SketchConstraint2D::Tangent { a, b, at, .. } => {
+            a == id || b == id || at.as_ref().is_some_and(|point| point.entity_id == id)
+        }
         SketchConstraint2D::Symmetric {
             a, b, axis_line, ..
         } => a.entity_id == id || b.entity_id == id || axis_line == id,

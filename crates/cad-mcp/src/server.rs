@@ -4,20 +4,25 @@
 //! It does not evaluate geometry or edit the graph itself.
 
 use std::borrow::Cow;
+use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
-use cad_runtime::{DocumentRuntime, DocumentSession};
+use cad_runtime::{Actor, DocumentRuntime, DocumentSession, RuntimeMode};
 use serde_json::{Value, json};
 
 use crate::error::GatewayError;
+use crate::http::HttpClient;
 use crate::prompts::{get_prompt, list_prompts};
-use crate::protocol::{self, failure, parse_request, success};
+use crate::protocol::{self, RpcRequest, failure, parse_request, success};
 use crate::resources::{list_resources, read_resource};
 use crate::sanitize::sanitize_untrusted_label;
-use crate::tools::{TOOL_NAMES, call_tool_with_context, tool_error_result, tools_list_result};
+use crate::tools::{
+    TOOL_NAMES, call_tool_with_context, named_branch_policy, preview_branch, tool_error_result,
+    tools_list_result,
+};
 
 const KNOWN_PROTOCOL_VERSIONS: [&str; 3] = ["2024-11-05", "2025-03-26", "2025-06-18"];
 
@@ -113,12 +118,151 @@ impl McpToolMetrics {
     }
 }
 
+struct HttpSession {
+    client: HttpClient,
+    actor: Option<Actor>,
+}
+
+#[derive(Default)]
+struct HttpSessions {
+    sessions: HashMap<String, HttpSession>,
+    // Index the branch slot to detect collisions after identifier sanitization.
+    preview_owners: HashMap<String, (HttpClient, Actor)>,
+}
+
+impl HttpSessions {
+    fn open(&mut self, mut client: HttpClient) -> String {
+        let mut id = cad_observe::ids::new_trace_id();
+        while self.sessions.contains_key(&id) {
+            id = cad_observe::ids::new_trace_id();
+        }
+        client.session_id = Some(id.clone());
+        self.sessions.insert(
+            id.clone(),
+            HttpSession {
+                client,
+                actor: None,
+            },
+        );
+        id
+    }
+
+    fn claim(&mut self, client: &HttpClient, actor: Actor) -> Result<(), GatewayError> {
+        let transport_session = client
+            .session_id
+            .as_ref()
+            .and_then(|id| self.sessions.get_mut(id));
+        if transport_session
+            .as_ref()
+            .and_then(|session| session.actor.as_ref())
+            .is_some_and(|bound| *bound != actor)
+        {
+            return Err(GatewayError::unauthorized(
+                "HTTP session is bound to a different actor",
+            ));
+        }
+        let branch = preview_branch(&actor);
+        if let Some((owner, principal)) = self.preview_owners.get(&branch) {
+            if owner != client || *principal != actor {
+                return Err(GatewayError::unauthorized(
+                    "preview identity belongs to another HTTP session",
+                ));
+            }
+        } else {
+            self.preview_owners
+                .insert(branch, (client.clone(), actor.clone()));
+        }
+        if let Some(session) = transport_session {
+            session.actor = Some(actor);
+        }
+        Ok(())
+    }
+
+    fn authorize_tool(
+        &mut self,
+        client: &HttpClient,
+        document: &DocumentSession,
+        name: &str,
+        args: &Value,
+        header_approval_present: bool,
+    ) -> Result<Option<Actor>, GatewayError> {
+        let action = args["action"].as_str().unwrap_or_default();
+        let mut actor = client
+            .session_id
+            .as_ref()
+            .and_then(|id| self.sessions.get(id))
+            .and_then(|session| session.actor.clone());
+        let actor_call =
+            name == "cad_apply_commands" || (name == "cad_sync_kcl_view" && action == "sync");
+        if actor_call {
+            // Invalid claims are rejected by the tool's existing actor validation.
+            if let Ok(claim @ Actor::ExternalAgent { .. }) =
+                serde_json::from_value::<Actor>(args["actor"].clone())
+                && let Actor::ExternalAgent {
+                    client: label,
+                    session_id,
+                } = &claim
+                && !label.trim().is_empty()
+                && !session_id.trim().is_empty()
+            {
+                self.claim(client, claim.clone())?;
+                actor = Some(claim);
+            }
+        }
+        let target = match name {
+            "cad_apply_commands" => match args["branch_policy"].as_str().unwrap_or("preview") {
+                "preview" => actor.as_ref().map(preview_branch),
+                "active" if document.mode() == RuntimeMode::LiveAttached => {
+                    actor.as_ref().map(preview_branch)
+                }
+                "active" => Some(document.active_branch().to_owned()),
+                policy => named_branch_policy(policy).map(str::to_owned),
+            },
+            "cad_sync_kcl_view" if action == "sync" => Some(document.active_branch().to_owned()),
+            "cad_branch_control"
+                if matches!(
+                    action,
+                    "commit_preview" | "discard_preview" | "request_review"
+                ) =>
+            {
+                Some(
+                    args["branch"]
+                        .as_str()
+                        .filter(|name| !name.is_empty())
+                        .unwrap_or(document.active_branch())
+                        .to_owned(),
+                )
+            }
+            "cad_branch_control" if matches!(action, "undo" | "redo") => {
+                Some(document.active_branch().to_owned())
+            }
+            _ => None,
+        };
+        if let Some((owner, principal)) = target
+            .as_ref()
+            .and_then(|branch| self.preview_owners.get(branch))
+        {
+            let has_host_approval = document.mode() == RuntimeMode::LiveAttached
+                && action != "request_review"
+                && (header_approval_present || args["approval_token"].is_string());
+            let owns_target = owner == client
+                && (actor.as_ref() == Some(principal)
+                    || (!actor_call && client.session_id.is_none()));
+            if !has_host_approval && !owns_target {
+                return Err(GatewayError::unauthorized(
+                    "preview belongs to another HTTP principal",
+                ));
+            }
+        }
+        Ok(actor)
+    }
+}
+
 /// One MCP session bound to one `.aicad` document.
 pub struct McpServer {
     session: DocumentSession,
     metrics: Arc<McpToolMetrics>,
-    in_http_request: bool,
-    http_approval_token: Option<String>,
+    http_sessions: HttpSessions,
 }
 
 impl McpServer {
@@ -130,20 +274,14 @@ impl McpServer {
     ) -> Result<Self, GatewayError> {
         let runtime = DocumentRuntime::headless(workspace)?;
         let session = runtime.create_session(document, project_name)?;
-        Ok(Self {
-            session,
-            metrics: Arc::new(McpToolMetrics::new()),
-            in_http_request: false,
-            http_approval_token: None,
-        })
+        Ok(Self::from_session(session))
     }
 
     pub fn from_session(session: DocumentSession) -> Self {
         Self {
             session,
             metrics: Arc::new(McpToolMetrics::new()),
-            in_http_request: false,
-            http_approval_token: None,
+            http_sessions: HttpSessions::default(),
         }
     }
 
@@ -167,23 +305,57 @@ impl McpServer {
         self.session
     }
 
-    /// Handle one JSON-RPC message over an untrusted HTTP transport with an optional
-    /// `X-Aicad-Approval-Token` header fallback.
+    /// Handle one message after HTTP bearer and origin validation.
     pub(crate) fn handle_http_message(
         &mut self,
         line: &str,
+        client: &HttpClient,
         approval_token: Option<&str>,
-    ) -> Option<String> {
-        self.in_http_request = true;
-        self.http_approval_token = approval_token.map(str::to_owned);
-        let result = self.handle_message(line);
-        self.in_http_request = false;
-        self.http_approval_token = None;
-        result
+    ) -> Result<(Option<String>, Option<String>), ()> {
+        if let Some(id) = &client.session_id
+            && !self
+                .http_sessions
+                .sessions
+                .get(id)
+                .is_some_and(|session| session.client == *client)
+        {
+            return Err(());
+        }
+        let request = match Self::parse_message(line) {
+            Ok(request) => request,
+            Err(response) => return Ok((Some(response), None)),
+        };
+        let Some(id) = request.id else {
+            return Ok((None, None));
+        };
+        let session_id = if request.method == "initialize" && client.session_id.is_none() {
+            Some(self.http_sessions.open(client.clone()))
+        } else {
+            None
+        };
+        let response = self.dispatch(
+            &id,
+            &request.method,
+            &request.params,
+            Some((client, approval_token)),
+        );
+        Ok((Some(response.to_string()), session_id))
     }
 
     /// Handle one JSON-RPC message. Notifications return `None`.
     pub fn handle_message(&mut self, line: &str) -> Option<String> {
+        let request = match Self::parse_message(line) {
+            Ok(request) => request,
+            Err(response) => return Some(response),
+        };
+        let id = request.id?;
+        Some(
+            self.dispatch(&id, &request.method, &request.params, None)
+                .to_string(),
+        )
+    }
+
+    fn parse_message(line: &str) -> Result<RpcRequest, String> {
         let request = match parse_request(line) {
             Ok(request) => request,
             Err(err) => {
@@ -201,21 +373,24 @@ impl McpServer {
                     "{}",
                     cad_observe::sanitize_message(&err.message)
                 );
-                return Some(failure(None, code, err.message).to_string());
+                return Err(failure(None, code, err.message).to_string());
             }
         };
-        let Some(id) = request.id else {
-            return None;
-        };
-        Some(self.dispatch(&id, &request.method, &request.params).to_string())
+        Ok(request)
     }
 
-    fn dispatch(&mut self, id: &Value, method: &str, params: &Value) -> Value {
+    fn dispatch(
+        &mut self,
+        id: &Value,
+        method: &str,
+        params: &Value,
+        http: Option<(&HttpClient, Option<&str>)>,
+    ) -> Value {
         match method {
             "initialize" => success(id, initialize_result(params)),
             "ping" => success(id, json!({})),
             "tools/list" => success(id, tools_list_result()),
-            "tools/call" => self.tools_call(id, params),
+            "tools/call" => self.tools_call(id, params, http),
             "resources/list" => success(id, list_resources()),
             "resources/read" => self.resources_read(id, params),
             "prompts/list" => success(id, list_prompts()),
@@ -248,7 +423,12 @@ impl McpServer {
         }
     }
 
-    fn tools_call(&mut self, id: &Value, params: &Value) -> Value {
+    fn tools_call(
+        &mut self,
+        id: &Value,
+        params: &Value,
+        http: Option<(&HttpClient, Option<&str>)>,
+    ) -> Value {
         let Some(name) = params.get("name").and_then(Value::as_str) else {
             cad_observe::tracing::warn!(
                 component = "cad-mcp",
@@ -267,13 +447,27 @@ impl McpServer {
         };
         let started = Instant::now();
         let arguments = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
-        match call_tool_with_context(
-            &mut self.session,
-            name,
-            &arguments,
-            self.in_http_request,
-            self.http_approval_token.as_deref(),
-        ) {
+        let result = (|| {
+            let http_actor = match http {
+                Some((client, token)) => self.http_sessions.authorize_tool(
+                    client,
+                    &self.session,
+                    name,
+                    &arguments,
+                    token.is_some(),
+                )?,
+                None => None,
+            };
+            call_tool_with_context(
+                &mut self.session,
+                name,
+                &arguments,
+                http.is_some(),
+                http.and_then(|(_, token)| token),
+                http_actor.as_ref(),
+            )
+        })();
+        match result {
             Ok(result) => {
                 self.metrics.record(name, true);
                 cad_observe::tracing::info!(

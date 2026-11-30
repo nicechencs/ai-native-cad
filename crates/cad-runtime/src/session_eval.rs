@@ -1,4 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 use cad_api::{NodeId, NodeRecoveryHint};
@@ -48,11 +50,24 @@ pub(crate) struct SketchFact {
 pub(crate) fn evaluate_graph_with_cache(
     kernel: &dyn GeometryKernel,
     kernel_fingerprint: &KernelFingerprint,
-    merkle_cache: &mut MerkleEvalCache,
+    merkle_cache: &Arc<MerkleEvalCache>,
     input: &ProjectEvalInput<'_>,
+    cancel: &[&AtomicBool],
 ) -> Result<EvalProduct, RuntimeError> {
     let started = Instant::now();
-    let res = evaluate_graph_with_cache_inner(kernel, kernel_fingerprint, merkle_cache, input);
+    let is_cancelled = || cancel.iter().any(|flag| flag.load(Ordering::SeqCst));
+    let res = if is_cancelled() {
+        Err(RuntimeError::Cancelled)
+    } else {
+        let result = cad_kernel_occt::with_occt_cancel_flags(cancel, || {
+            evaluate_graph_with_cache_inner(kernel, kernel_fingerprint, merkle_cache, input)
+        });
+        if is_cancelled() {
+            Err(RuntimeError::Cancelled)
+        } else {
+            result
+        }
+    };
     let duration_ms = started.elapsed().as_millis() as u64;
     if let Err(err) = &res {
         log_runtime_error(
@@ -69,10 +84,10 @@ pub(crate) fn evaluate_graph_with_cache(
 fn evaluate_graph_with_cache_inner(
     kernel: &dyn GeometryKernel,
     kernel_fingerprint: &KernelFingerprint,
-    merkle_cache: &mut MerkleEvalCache,
+    merkle_cache: &Arc<MerkleEvalCache>,
     input: &ProjectEvalInput<'_>,
 ) -> Result<EvalProduct, RuntimeError> {
-    let mut evaluator = GraphEvaluator::with_merkle_cache(kernel, std::mem::take(merkle_cache));
+    let mut evaluator = GraphEvaluator::with_shared_merkle_cache(kernel, Arc::clone(merkle_cache));
     evaluator.set_kernel_fingerprint(kernel_fingerprint.clone());
     let graph = input.graph;
     let eval_result = evaluator.evaluate_project_input(input);
@@ -80,6 +95,20 @@ fn evaluate_graph_with_cache_inner(
     let mut terminal_ids: BTreeSet<NodeId> = BTreeSet::new();
     let mut terminal_pattern_ids: BTreeSet<NodeId> = BTreeSet::new();
     if let Ok(ref report) = eval_result {
+        // Node failures normally roll back. Propagate native cancellation to the caller
+        // even if its flag was reset after the kernel observed it.
+        let cancelled = report.node_reports.values().any(|node| {
+            node.error
+                .as_ref()
+                .is_some_and(|error| error.contains("operation cancelled"))
+                || node
+                    .detail
+                    .as_ref()
+                    .is_some_and(|detail| detail.message.contains("operation cancelled"))
+        });
+        if cancelled {
+            return Err(RuntimeError::Cancelled);
+        }
         let (solids, patterns) = report.terminal_solid_and_pattern_ids(graph);
         for id in solids {
             let Some(solid) = report.output_solids.get(&id) else {
@@ -98,24 +127,30 @@ fn evaluate_graph_with_cache_inner(
             terminal_pattern_ids.insert(id);
         }
     }
-    *merkle_cache = std::mem::take(evaluator.merkle_cache_mut());
     let report = eval_result.map_err(|err| RuntimeError::Eval(err.to_string()))?;
+    let (imp_count, imp_volume, imp_bbox) = report.implicit_output_summary();
+    let has_terminal_selection =
+        imp_count > 0 || !terminal_ids.is_empty() || !terminal_pattern_ids.is_empty();
     let mut volume = 0.0;
     let mut bbox = BBox3::empty();
     let mut output_count = 0usize;
     for (id, solid) in &report.output_solids {
-        if (!terminal_ids.is_empty() || !terminal_pattern_ids.is_empty())
-            && !terminal_ids.contains(id)
-        {
+        if has_terminal_selection && !terminal_ids.contains(id) {
             continue;
         }
         output_count += 1;
-        let check = kernel.check_solid(solid);
+        let computed;
+        let check = if let Some(check) = report.output_checks.get(id) {
+            check
+        } else {
+            computed = kernel.check_solid(solid);
+            &computed
+        };
         volume += check.volume_mm3;
         bbox = bbox.union(check.bbox_mm);
     }
     for (id, pat) in &report.output_instanced_patterns {
-        if !terminal_pattern_ids.is_empty() && !terminal_pattern_ids.contains(id) {
+        if has_terminal_selection && !terminal_pattern_ids.contains(id) {
             continue;
         }
         output_count += 1;
@@ -124,7 +159,6 @@ fn evaluate_graph_with_cache_inner(
             .unwrap_or_else(|| pat.prototype_check.volume_mm3 * pat.total_instances as f64);
         bbox = bbox.union(pat.total_bbox_mm);
     }
-    let (imp_count, imp_volume, imp_bbox) = report.implicit_output_summary();
     output_count += imp_count;
     volume += imp_volume;
     bbox = bbox.union(imp_bbox);

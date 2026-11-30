@@ -146,13 +146,47 @@
           "diameter_mm": { "type": "number", "exclusiveMinimum": 0 },
           "pitch_circle_diameter_mm": { "type": "number", "exclusiveMinimum": 0 },
           "count": { "type": "integer", "minimum": 1 },
-          "tolerance": { "type": "string" },
+          "target": { "$ref": "#/$defs/target" },
+          "tolerance": { "$ref": "#/$defs/tolerance" },
+          "angular_tolerance_deg": { "type": "number", "minimum": 0, "maximum": 180 },
           "roughness": { "type": "string" },
-          "datum_ref": { "type": "string" },
-          "normal": { "type": "string", "enum": ["+X", "-X", "+Y", "-Y", "+Z", "-Z"] },
-          "preserve_exact_brep": { "type": "boolean", "default": true },
+          "datum_ref": { "$ref": "#/$defs/target" },
+          "normal": {
+            "oneOf": [
+              { "type": "string", "enum": ["+X", "-X", "+Y", "-Y", "+Z", "-Z"] },
+              { "$ref": "#/$defs/vec3" }
+            ]
+          },
+          "preserve_exact_brep": { "type": "boolean", "default": false },
           "notes": { "type": "string" }
         },
+        "additionalProperties": true
+      }
+    },
+    "mate_specs": {
+      "type": "array",
+      "default": [],
+      "description": "Geometric constraints on individually bound pairs. A face denotes its supporting plane or cylindrical axis for distance measurements.",
+      "items": {
+        "type": "object",
+        "required": ["mate_id", "kind", "target", "datum_ref"],
+        "properties": {
+          "mate_id": { "type": "string", "minLength": 1 },
+          "kind": { "enum": ["concentric", "coplanar", "coaxial", "distance", "clearance", "coincident", "parallel", "perpendicular"] },
+          "target": { "$ref": "#/$defs/target" },
+          "datum_ref": { "$ref": "#/$defs/target" },
+          "nominal_mm": {
+            "type": "number",
+            "minimum": 0,
+            "description": "Required for distance and clearance. Distance is a nominal measurement and clearance is a minimum separation. For a coaxial bore and shaft this is radial clearance."
+          },
+          "tolerance": { "$ref": "#/$defs/tolerance" },
+          "angular_tolerance_deg": { "type": "number", "minimum": 0, "maximum": 180 }
+        },
+        "allOf": [{
+          "if": { "properties": { "kind": { "enum": ["distance", "clearance"] } } },
+          "then": { "required": ["nominal_mm"] }
+        }],
         "additionalProperties": true
       }
     },
@@ -176,6 +210,28 @@
     }
   },
   "$defs": {
+    "target": {
+      "oneOf": [
+        { "type": "string", "minLength": 1, "description": "A node, body, component, face, datum, or verified interface ID." },
+        {
+          "type": "object",
+          "minProperties": 1,
+          "properties": {
+            "node_id": { "type": "string", "minLength": 1 },
+            "component_id": { "type": "string", "minLength": 1 },
+            "face_id": { "type": "string", "minLength": 1 },
+            "axis": { "type": "string", "enum": ["+X", "-X", "+Y", "-Y", "+Z", "-Z"] }
+          },
+          "anyOf": [{ "required": ["node_id"] }, { "required": ["component_id"] }, { "required": ["face_id"] }],
+          "dependentRequired": { "axis": ["node_id"] },
+          "additionalProperties": false
+        }
+      ]
+    },
+    "tolerance": {
+      "description": "Symmetric permissible deviation in millimetres. Numeric strings such as ±0.05 mm are accepted. Legacy fit designations are preserved for review.",
+      "oneOf": [{ "type": "number", "minimum": 0 }, { "type": "string", "minLength": 1 }]
+    },
     "vec3": {
       "type": "array",
       "items": { "type": "number" },

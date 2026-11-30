@@ -42,6 +42,7 @@
   --z-file-submenu: 100;
   --z-modal-backdrop: 120;
   --z-confirm-backdrop: 135;
+  --z-drop-overlay: 145;
   --z-toast: 150;
 
   /* Motion */

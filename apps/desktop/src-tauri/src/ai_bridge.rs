@@ -420,7 +420,10 @@ pub fn save_ai_profiles_at(
     path: &Path,
     request: &SaveAiProfilesRequest,
 ) -> Result<AiProfilesBody, String> {
-    let existing = read_store(path)?;
+    let _guard = PROFILE_STORE_LOCK
+        .lock()
+        .unwrap_or_else(|err| err.into_inner());
+    let existing = read_store_unlocked(path)?;
     let existing_by_id: HashMap<_, _> = existing
         .profiles
         .iter()
@@ -1484,28 +1487,42 @@ pub fn get_ai_config() -> AiConfigStatus {
 }
 
 #[tauri::command]
-pub fn get_ai_profiles() -> Result<AiProfilesBody, String> {
-    let mut body = load_ai_profiles_at(&default_store_path()?)?;
-    body.env_status = Some(ai_config_from_env(&current_env()));
-    Ok(body)
+pub async fn get_ai_profiles() -> Result<AiProfilesBody, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut body = load_ai_profiles_at(&default_store_path()?)?;
+        body.env_status = Some(ai_config_from_env(&current_env()));
+        Ok(body)
+    })
+    .await
+    .map_err(|err| err.to_string())?
 }
 
 #[tauri::command]
-pub fn save_ai_profiles(request: SaveAiProfilesRequest) -> Result<AiProfilesBody, String> {
-    let mut body = save_ai_profiles_at(&default_store_path()?, &request)?;
-    body.env_status = Some(ai_config_from_env(&current_env()));
-    Ok(body)
+pub async fn save_ai_profiles(request: SaveAiProfilesRequest) -> Result<AiProfilesBody, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut body = save_ai_profiles_at(&default_store_path()?, &request)?;
+        body.env_status = Some(ai_config_from_env(&current_env()));
+        Ok(body)
+    })
+    .await
+    .map_err(|err| err.to_string())?
 }
 
 #[tauri::command]
-pub fn test_ai_connection(request: AiConnectionRequest) -> Result<AiConnectionResult, String> {
-    let path = default_store_path()?;
-    Ok(test_ai_connection_with(
-        &request,
-        Some(path.as_path()),
-        &current_env(),
-        &OsConnectionProbe,
-    ))
+pub async fn test_ai_connection(
+    request: AiConnectionRequest,
+) -> Result<AiConnectionResult, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let path = default_store_path()?;
+        Ok(test_ai_connection_with(
+            &request,
+            Some(path.as_path()),
+            &current_env(),
+            &OsConnectionProbe,
+        ))
+    })
+    .await
+    .map_err(|err| err.to_string())?
 }
 
 #[tauri::command]
@@ -1514,13 +1531,14 @@ pub async fn run_ai_agent(
     workspace: tauri::State<'_, crate::DesktopWorkspace>,
     app: tauri::AppHandle,
 ) -> Result<AgentRunResult, String> {
-    let root = workspace
-        .authorized_root(request.workspace_root.as_deref())?
-        .to_path_buf();
+    let workspace = workspace.inner().clone();
     let sink = AppProgressSink(app);
-    tauri::async_runtime::spawn_blocking(move || run_ai_agent_blocking(request, &root, &sink))
-        .await
-        .map_err(|err| err.to_string())?
+    tauri::async_runtime::spawn_blocking(move || {
+        let root = workspace.authorized_root(request.workspace_root.as_deref())?;
+        run_ai_agent_blocking(request, root, &sink)
+    })
+    .await
+    .map_err(|err| err.to_string())?
 }
 
 #[tauri::command]
@@ -2055,7 +2073,17 @@ fn client_profile(profile: &StoredProfile) -> AiProfileClientView {
     }
 }
 
+// The on-disk store is written in place. Serialize snapshots with updates.
+static PROFILE_STORE_LOCK: Mutex<()> = Mutex::new(());
+
 fn read_store(path: &Path) -> Result<ProfileStoreFile, String> {
+    let _guard = PROFILE_STORE_LOCK
+        .lock()
+        .unwrap_or_else(|err| err.into_inner());
+    read_store_unlocked(path)
+}
+
+fn read_store_unlocked(path: &Path) -> Result<ProfileStoreFile, String> {
     let text = match fs::read_to_string(path) {
         Ok(text) => text,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {

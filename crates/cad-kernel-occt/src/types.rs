@@ -295,7 +295,8 @@ pub struct ProfileLoop2D {
     pub is_outer: bool,
 }
 
-/// 3D spine path definition for curve-guided sweeps.
+/// Point-based spine used by the low-level analytic B-Rep sweep helpers.
+/// Kernel sweeps also accept helices via [`crate::SweepSpine3D`].
 #[derive(Debug, Clone, PartialEq)]
 pub enum SweepSpine3D {
     Polyline {
@@ -309,4 +310,34 @@ pub enum SweepSpine3D {
         end_tangent: Option<[f64; 3]>,
         samples_per_span: usize,
     },
+}
+
+pub(crate) mod curve_sweep {
+    /// 3D spine path definition for curve-guided sweeps.
+    #[derive(Debug, Clone, PartialEq)]
+    pub enum SweepSpine3D {
+        Polyline {
+            points: Vec<[f64; 3]>,
+            closed: bool,
+        },
+        BSplineInterpolate {
+            points: Vec<[f64; 3]>,
+            closed: bool,
+            start_tangent: Option<[f64; 3]>,
+            end_tangent: Option<[f64; 3]>,
+            samples_per_span: usize,
+        },
+        /// Open cylindrical helix advancing along `axis`, starting at `origin_mm + radius_mm * X`.
+        /// `X` is `x_dir` projected onto the plane perpendicular to `axis` and normalized.
+        Helix {
+            radius_mm: f64,
+            pitch_mm: f64,
+            turns: f64,
+            origin_mm: [f64; 3],
+            axis: [f64; 3],
+            x_dir: [f64; 3],
+            left_handed: bool,
+            samples_per_turn: usize,
+        },
+    }
 }

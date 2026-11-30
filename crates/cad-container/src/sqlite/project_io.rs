@@ -2,7 +2,6 @@ use std::{
     collections::{BTreeMap, btree_map::Entry},
     fs,
     path::Path,
-    sync::atomic::{AtomicU64, Ordering},
 };
 
 use cad_ir::{
@@ -20,14 +19,13 @@ use crate::{
 };
 
 use super::{
-    SqliteContainer,
+    ProjectSnapshot, SqliteContainer,
     blobs::{
         blob_kind_str, compress_payload, parse_blob_kind, read_raw_blob_by_sha256,
         stream_blob_by_sha256, upsert_content_addressed_blob_at,
     },
     branches::ensure_branch_exists,
     cache::load_whole_graph_cache_from_conn,
-    remove_wal_sidecars,
     schema::VERIFICATION_REPORTS_DDL,
     unix_now_ms,
 };
@@ -44,34 +42,18 @@ impl AicadProject {
         path: &Path,
         policy: JournalPolicy,
     ) -> Result<(), ContainerError> {
-        let _container = SqliteContainer::create_with_policy(path, self, policy)?;
-        Ok(())
+        SqliteContainer::save_sqlite_checked(path, self, policy)
     }
 
     /// Serialize this project as deterministic standalone single-file SQLite container bytes.
     pub fn to_sqlite_bytes(&self) -> Result<Vec<u8>, ContainerError> {
-        static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
-        let id = NEXT_TEMP.fetch_add(1, Ordering::Relaxed);
-        let temp_path = std::env::temp_dir().join(format!(
-            "aicad-serialize-{}-{id}.sqlite",
-            std::process::id()
-        ));
-        let write_res = SqliteContainer::create_with_policy_at(
-            &temp_path,
+        let staging = SqliteContainer::stage_project(
+            &std::env::temp_dir().join("serialize.sqlite"),
             self,
             JournalPolicy::SafeRollback,
             0,
-        );
-        let result = match write_res {
-            Ok(container) => {
-                drop(container);
-                fs::read(&temp_path).map_err(ContainerError::from)
-            }
-            Err(err) => Err(err),
-        };
-        let _ = fs::remove_file(&temp_path);
-        remove_wal_sidecars(&temp_path);
-        result
+        )?;
+        Ok(fs::read(&staging.0)?)
     }
 
     /// Load an `AicadProject` from its active branch in a SQLite `.aicad` container.
@@ -125,6 +107,28 @@ impl SqliteContainer {
         }
         tx.commit()?;
         Ok(project)
+    }
+
+    /// Read a named branch (or the active branch) and its verified blobs in one deferred transaction.
+    pub fn load_project_snapshot(
+        &mut self,
+        branch_opt: Option<&str>,
+    ) -> Result<ProjectSnapshot, ContainerError> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Deferred)?;
+        let active_branch = super::branches::active_branch_from_conn(&tx)?;
+        let branch = branch_opt.unwrap_or(&active_branch).to_owned();
+        let (graph, head_seq) = load_branch_graph_with_seq_from_conn(&tx, &branch)?;
+        let blobs = load_graph_blobs_from_conn(&tx, &graph)?;
+        tx.commit()?;
+        Ok(ProjectSnapshot {
+            active_branch,
+            branch,
+            head_seq,
+            graph,
+            blobs,
+        })
     }
 
     /// Load the active project metadata and graph without materializing any binary payloads.
@@ -181,6 +185,18 @@ impl SqliteContainer {
     pub fn load_branch_graph(&self, branch_name: &str) -> Result<CanonicalGraph, ContainerError> {
         ensure_branch_exists(&self.conn, branch_name)?;
         load_branch_graph_from_conn(&self.conn, branch_name)
+    }
+
+    /// Atomically load both the `CanonicalGraph` and `head_seq` of `branch_name`
+    /// inside a single snapshot read transaction.
+    pub fn load_branch_graph_with_seq(
+        &self,
+        branch_name: &str,
+    ) -> Result<(CanonicalGraph, i64), ContainerError> {
+        let tx = self.conn.unchecked_transaction()?;
+        let snapshot = load_branch_graph_with_seq_from_conn(&tx, branch_name)?;
+        tx.commit()?;
+        Ok(snapshot)
     }
 
     /// Persist or replace the latest tri-state [`VerificationReport`] on `branch_opt`
@@ -269,6 +285,15 @@ impl SqliteContainer {
         )?;
         Ok(())
     }
+}
+
+fn load_branch_graph_with_seq_from_conn(
+    conn: &Connection,
+    branch_name: &str,
+) -> Result<(CanonicalGraph, i64), ContainerError> {
+    let head_seq = super::branches::branch_head_from_conn(conn, branch_name)?;
+    let graph = load_branch_graph_from_conn(conn, branch_name)?;
+    Ok((graph, head_seq))
 }
 
 fn load_graph_blobs_from_conn(

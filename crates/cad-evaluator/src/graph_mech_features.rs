@@ -371,6 +371,19 @@ pub(super) fn eval_polar_pattern(
         let radial_dist = dot(perp, perp).sqrt();
         radius_mm.filter(|_| radial_dist < 1e-3)
     };
+    let radial_dir = {
+        let cand = resolved_frame
+            .as_ref()
+            .map(|f| f.x_axis)
+            .unwrap_or([1.0, 0.0, 0.0]);
+        let proj = sub(cand, scale(axis, dot(cand, axis)));
+        let len = dot(proj, proj).sqrt();
+        if len > 1e-6 {
+            scale(proj, 1.0 / len)
+        } else {
+            ortho(axis).0
+        }
+    };
     let make_polar_rule = |radial: Option<f64>| PatternTransformRule::PolarRing {
         axis_origin_mm: origin,
         axis_direction: axis,
@@ -378,6 +391,7 @@ pub(super) fn eval_polar_pattern(
         step_angle_deg: step,
         start_angle_deg,
         radial_offset_mm: radial,
+        radial_dir: radial.map(|_| radial_dir),
     };
 
     if let Some(output) = inputs.cache.outputs.get(&solid) {
@@ -423,20 +437,6 @@ pub(super) fn eval_polar_pattern(
         }
         return accept(kernel, unite(kernel, shape, placed, &inputs.node.name)?);
     }
-
-    let radial_dir = {
-        let cand = resolved_frame
-            .as_ref()
-            .map(|f| f.x_axis)
-            .unwrap_or([1.0, 0.0, 0.0]);
-        let proj = sub(cand, scale(axis, dot(cand, axis)));
-        let len = dot(proj, proj).sqrt();
-        if len > 1e-6 {
-            scale(proj, 1.0 / len)
-        } else {
-            ortho(axis).0
-        }
-    };
     let mut instances = Vec::with_capacity(count_usize);
     for index in 0..count_usize {
         let angle_deg = start_angle_deg + step * index as f64;

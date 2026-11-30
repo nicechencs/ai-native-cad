@@ -1,5 +1,5 @@
 use super::face_loops::{circle_strictly_inside_face, make_circle_ring, retriangulate_face_in_place};
-use super::primitives::make_cyl_wall_face;
+use super::primitives::{cylinder_segments, make_cyl_wall_face};
 use super::{BBox3, CsgNode, KernelPayload, SolidShape, Span, SurfaceType, ortho_basis, planar_cut};
 
 /// R02: Union with coplanar contact face removal & clean stitching (preserves closed manifold).
@@ -79,7 +79,13 @@ pub fn union_solids(items: Vec<SolidShape>, name: &str) -> SolidShape {
                                     .csg
                                     .contains([origin[0], origin[1], origin[2] + 1e-3 * axis[2]])
                             {
-                                let ring = make_circle_ring(c_on_plane, u_dir, v_dir, radius, 32);
+                                let ring = make_circle_ring(
+                                    c_on_plane,
+                                    u_dir,
+                                    v_dir,
+                                    radius,
+                                    cylinder_segments(radius),
+                                );
                                 split_hit = Some((fi, t, ring));
                                 break;
                             }
@@ -114,7 +120,13 @@ pub fn union_solids(items: Vec<SolidShape>, name: &str) -> SolidShape {
                             origin[1] + axis[1] * height,
                             origin[2] + axis[2] * height,
                         ];
-                        let top_ring = make_circle_ring(top_center, u_dir, v_dir, radius, 32);
+                        let top_ring = make_circle_ring(
+                            top_center,
+                            u_dir,
+                            v_dir,
+                            radius,
+                            cylinder_segments(radius),
+                        );
                         let mut new_wall = make_cyl_wall_face(
                             "cyl_face_lateral_clipped",
                             new_origin,

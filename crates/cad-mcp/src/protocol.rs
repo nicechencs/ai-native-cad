@@ -1,5 +1,6 @@
 //! JSON-RPC 2.0 envelopes for the MCP methods this gateway serves.
 
+use serde::Serialize;
 use serde_json::{Value, json};
 
 use crate::error::GatewayError;
@@ -13,6 +14,12 @@ pub struct RpcRequest {
     pub id: Option<Value>,
     pub method: String,
     pub params: Value,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub(crate) struct ReviewRevisions {
+    pub branch_revision: u64,
+    pub main_revision: u64,
 }
 
 pub fn parse_request(line: &str) -> Result<RpcRequest, GatewayError> {

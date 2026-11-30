@@ -37,7 +37,7 @@ import { sanitizeDrawingSvg, type AssociativeDrawingSheetData } from "../feature
 import { isCancelledDrawingExportError, type AuthoritativeDrawingExport } from "../features/drawing/svgToPdf.ts";
 import { clipToSection, generateFallbackDrawingSvg, handleRange, normalizePolyline } from "../utils/studioHelpers.ts";
 import { createAssemblyRenderer } from "../utils/assemblyRenderer.ts";
-import { createCadWebglRenderer, type CadWebglRenderer } from "../utils/cadWebglRenderer.ts";
+import { createCadWebglRenderer, renderCadWebglFrame, type CadWebglRenderer } from "../utils/cadWebglRenderer.ts";
 import { STAGE_HEX } from "../ui/theme/viewportPalette.ts";
 import {
   createCms2WebgpuRenderer,
@@ -994,6 +994,9 @@ export function CenterViewport({
   const cadWebglRendererRef = useRef<CadWebglRenderer | null>(null);
   const cadWebglFrameRef = useRef(false);
   const [cadWebglReady, setCadWebglReady] = useState<boolean | null>(null);
+  const [cadWebglUnavailable, setCadWebglUnavailable] = useState(false);
+  const [cadWebglFailedScene, setCadWebglFailedScene] = useState<SceneMeshPayload | null>(null);
+  const cadWebglRenderFailed = cadWebglFailedScene === sceneMesh;
   const assemblyCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const assemblyRendererRef = useRef<Extract<ReturnType<typeof createAssemblyRenderer>, { status: "ready" }>["renderer"] | null>(null);
   const assemblyFrameRef = useRef(false);
@@ -1519,10 +1522,11 @@ export function CenterViewport({
         webgpuDeviceLost,
         deviceLostReason: webgpuDeviceLostReason,
         webgpuInitPending,
+        cadWebglUnavailable: cadWebglUnavailable || cadWebglRenderFailed,
         displayState: resolvedDisplay,
         lastFrameStats: cms2LastPlanRef.current?.stats ?? null,
       }),
-    [compactScene, resolvedDisplay, webgpuCapability, webgpuDeviceLost, webgpuDeviceLostReason, webgpuInitPending, webgpuRendererReady, graphicsRevision],
+    [compactScene, resolvedDisplay, webgpuCapability, webgpuDeviceLost, webgpuDeviceLostReason, webgpuInitPending, webgpuRendererReady, cadWebglUnavailable, cadWebglRenderFailed, graphicsRevision],
   );
 
   useEffect(() => {
@@ -1540,10 +1544,15 @@ export function CenterViewport({
     const renderer = createCadWebglRenderer(canvas, {
       onContextLost: () => {
         setCadWebglReady(false);
+        setCadWebglUnavailable(true);
         setGraphicsRevision((revision) => revision + 1);
       },
     });
-    if (!renderer) return;
+    if (!renderer) {
+      setCadWebglUnavailable(true);
+      return;
+    }
+    setCadWebglUnavailable(false);
     cadWebglRendererRef.current = renderer;
     return () => {
       cadWebglRendererRef.current = null;
@@ -1860,7 +1869,8 @@ export function CenterViewport({
     let cadGpuFrame = false;
     const cadRenderer = cadWebglRendererRef.current;
     if (!cms2WebgpuFrame && cadRenderer && sceneMesh.faces.length > 0) {
-      cadGpuFrame = cadRenderer.render(
+      cadGpuFrame = renderCadWebglFrame(
+        cadRenderer,
         {
           yaw: camera.yaw,
           pitch: camera.pitch,
@@ -1887,6 +1897,7 @@ export function CenterViewport({
           theme,
         },
       );
+      if (!cadGpuFrame) setCadWebglFailedScene(sceneMesh);
     }
     cadWebglFrameRef.current = cadGpuFrame;
     if (cadWebglCanvas) cadWebglCanvas.style.visibility = cadGpuFrame ? "visible" : "hidden";
@@ -2065,7 +2076,7 @@ export function CenterViewport({
                   (hoveredTarget?.kind === "edge" && hoveredTarget.edge.edge_id === edge.edge_id),
               )
           : []
-      : hasLazySceneMeshGetter(sceneMesh, "edges")
+      : hasLazySceneMeshGetter(sceneMesh, "edges") && compactScene && compactScene.instances.length > 256
         ? []
         : sceneMesh.edges;
     const nextProjectedEdges: ProjectedEdgeSegment[] = [];
@@ -3758,7 +3769,9 @@ export function CenterViewport({
             <span
               className="badge badge-backend"
               data-render-backend={renderBackendStatus.backend}
-              title={renderBackendStatus.reason}
+              title={cadWebglRenderFailed && renderBackendStatus.backend === "canvas2d-fallback"
+                ? "WebGL2 渲染失败，已切换到 Canvas 2D。"
+                : renderBackendStatus.reason}
             >
               {renderBackendStatus.label}
             </span>

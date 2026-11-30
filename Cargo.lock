@@ -558,6 +558,7 @@ version = "0.1.0"
 dependencies = [
  "bytemuck",
  "cad-math",
+ "cad-observe",
  "pollster",
  "serde",
  "serde_json",

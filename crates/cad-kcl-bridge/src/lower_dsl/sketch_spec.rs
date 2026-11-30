@@ -411,10 +411,18 @@ impl Lowering {
                     let a = arg_local_index(args, &["edge", "a", "0"])?;
                     let a_id = local_ids.get(&a)?.clone();
                     if let Some(b) = arg_local_index(args, &["target", "b", "1"]) {
+                        let at = if let Some(value) = args.get("at").or_else(|| args.get("2")) {
+                            let point = local_index(value)?;
+                            local_points.get(&point)?;
+                            Some(SketchPointRef::point(local_ids.get(&point)?.clone()))
+                        } else {
+                            None
+                        };
                         constraints.push(SketchConstraint2D::Tangent {
                             name: None,
                             a: a_id,
                             b: local_ids.get(&b)?.clone(),
+                            at,
                         });
                     } else if let Some((anchor_index, face_query)) =
                         arg_anchor_ref(args, &["target", "b", "1"])

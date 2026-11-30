@@ -420,3 +420,51 @@ pub(crate) fn check_curve_3d_def(
     }
     Ok(())
 }
+
+impl crate::ContractTolerance {
+    pub fn millimetres(&self) -> Result<f64, &'static str> {
+        let tolerance = match self {
+            Self::Millimetres(value) => *value,
+            Self::Text(text) => {
+                let text = text.trim();
+                let text = text
+                    .strip_prefix("±")
+                    .or_else(|| text.strip_prefix("+/-"))
+                    .unwrap_or(text)
+                    .trim();
+                text.strip_suffix("mm")
+                    .unwrap_or(text)
+                    .trim()
+                    .parse()
+                    .map_err(|_| "expected a numeric tolerance in millimetres, such as ±0.05 mm")?
+            }
+        };
+        if tolerance.is_finite() && tolerance >= 0.0 {
+            Ok(tolerance)
+        } else {
+            Err("tolerance must be finite and nonnegative")
+        }
+    }
+}
+
+impl crate::ContractDirection {
+    pub fn unit_vector(&self) -> Result<[f64; 3], &'static str> {
+        let [x, y, z] = match self {
+            Self::Vector(vector) => *vector,
+            Self::Axis(axis) => match axis.trim().to_ascii_uppercase().as_str() {
+                "+X" | "X" | "X_AXIS" => [1.0, 0.0, 0.0],
+                "-X" => [-1.0, 0.0, 0.0],
+                "+Y" | "Y" | "Y_AXIS" => [0.0, 1.0, 0.0],
+                "-Y" => [0.0, -1.0, 0.0],
+                "+Z" | "Z" | "Z_AXIS" => [0.0, 0.0, 1.0],
+                "-Z" => [0.0, 0.0, -1.0],
+                _ => return Err("unrecognized axis name"),
+            },
+        };
+        let norm = x.hypot(y).hypot(z);
+        if !norm.is_finite() || norm <= 1.0e-12 {
+            return Err("axis direction must be finite and non-zero");
+        }
+        Ok([x / norm, y / norm, z / norm])
+    }
+}

@@ -73,10 +73,13 @@ cad-mcp = { path = "crates/cad-mcp" }
 tracing = { version = "0.1", default-features = false, features = ["std"] }
 tracing-subscriber = { version = "0.3", default-features = false, features = ["std", "registry", "env-filter"] }
 
-# Root crates keep line tables. Dependencies omit debuginfo so each test
-# binary does not embed a full copy of the crate graph in its PDB.
+# Omit debuginfo and incremental caches in dev/test builds to prevent
+# multi-gigabyte PDB and target/**/incremental bloat across rapid iterations.
+# Keeps debug-assertions and overflow-checks intact; override locally with
+# CARGO_PROFILE_DEV_DEBUG=line-tables-only / CARGO_INCREMENTAL=1 when debugging.
 [profile.dev]
-debug = "line-tables-only"
+debug = false
+incremental = false
 
 [profile.dev.package."*"]
 debug = false

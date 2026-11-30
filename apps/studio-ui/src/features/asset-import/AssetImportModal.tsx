@@ -32,6 +32,7 @@ export interface AssetImportModalProps {
   readonly backend: WorkbenchBackend;
   readonly onClose: () => void;
   readonly onInsert: (asset: WorkspaceAsset, options?: { readonly previewOpenShell?: boolean }) => void;
+  readonly onOpenCadpack?: (asset: WorkspaceAsset) => void;
   readonly onImportTelemetry?: (format: string, durationMs: number, cancelled: boolean) => void;
 }
 
@@ -44,6 +45,7 @@ export function AssetImportModal({
   backend,
   onClose,
   onInsert,
+  onOpenCadpack,
   onImportTelemetry,
 }: AssetImportModalProps) {
   const [hostAssets, setHostAssets] = useState<readonly WorkspaceAsset[]>([]);
@@ -263,34 +265,42 @@ export function AssetImportModal({
                       </div>
                     )}
                     <div className="asset-import-item-actions">
+                      <button
+                        type="button"
+                        className="pill-btn"
+                        disabled={busy}
+                        onClick={() => void run(async () => {
+                          setInspection(null);
+                          const result = (await backend.inspectAsset(asset)) as AssetInspectionSummary;
+                          setInspection({ path: asset.path, result });
+                          if (isMeshAssetFormat(asset.format) && result?.watertight === false) {
+                            setNotice(`${asset.name} · ${OPEN_SHELL_NON_WATERTIGHT_HINT}`);
+                          } else {
+                            setNotice(`${asset.name} · 资产检查`);
+                          }
+                        })}
+                      >
+                        检查
+                      </button>
+                      {isCadpackHandle && onOpenCadpack && (
+                        <button
+                          type="button"
+                          className="pill-btn"
+                          disabled={busy}
+                          onClick={() => onOpenCadpack(asset)}
+                        >
+                          在装配树打开
+                        </button>
+                      )}
                       {!isCadpackHandle && (
-                        <>
-                          <button
-                            type="button"
-                            className="pill-btn"
-                            disabled={busy}
-                            onClick={() => void run(async () => {
-                              setInspection(null);
-                              const result = (await backend.inspectAsset(asset)) as AssetInspectionSummary;
-                              setInspection({ path: asset.path, result });
-                              if (isMeshAssetFormat(asset.format) && result?.watertight === false) {
-                                setNotice(`${asset.name} · ${OPEN_SHELL_NON_WATERTIGHT_HINT}`);
-                              } else {
-                                setNotice(`${asset.name} · 资产检查`);
-                              }
-                            })}
-                          >
-                            检查
-                          </button>
-                          <button
-                            type="button"
-                            className="pill-btn"
-                            disabled={busy || !asset.source}
-                            onClick={() => onInsert(asset)}
-                          >
-                            {isNonWatertightMesh ? "插入并预览（实体）" : "插入并预览"}
-                          </button>
-                        </>
+                        <button
+                          type="button"
+                          className="pill-btn"
+                          disabled={busy || !asset.source}
+                          onClick={() => onInsert(asset)}
+                        >
+                          {isNonWatertightMesh ? "插入并预览（实体）" : "插入并预览"}
+                        </button>
                       )}
                       {isNonWatertightMesh && (
                         <button

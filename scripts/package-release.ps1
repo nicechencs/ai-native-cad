@@ -153,29 +153,26 @@ function Test-HasPdfDeps {
 function Get-PdfRequirements {
     param([string]$BaseRoot)
 
-    $PyProject = Join-Path $BaseRoot "services/cad-agent/pyproject.toml"
-    if (Test-Path -LiteralPath $PyProject -PathType Leaf) {
-        $Raw = Get-Content -Raw -LiteralPath $PyProject -Encoding UTF8
-        if ($Raw -match '(?ms)^\s*pdf\s*=\s*\[(.*?)\]') {
-            $Block = $Matches[1]
-            $Parsed = @()
-            foreach ($Match in [regex]::Matches($Block, '"([^"]+)"|''([^'']+)''')) {
-                $Item = if ($Match.Groups[1].Success) { $Match.Groups[1].Value } else { $Match.Groups[2].Value }
-                if ($Item.Trim()) {
-                    $Parsed += $Item.Trim()
-                }
-            }
-            if ($Parsed.Count -gt 0) {
-                return $Parsed
-            }
-        }
+    $Python = Get-Command python -CommandType Application -TotalCount 1 -ErrorAction SilentlyContinue
+    if (-not $Python) {
+        throw "Python 3.11+ is required to read the [pdf] packaging requirements."
     }
-    return @("pymupdf>=1.24.0", "pillow>=10.0.0")
+    $OriginalOutputEncoding = [Console]::OutputEncoding
+    try {
+        [Console]::OutputEncoding = New-Object System.Text.UTF8Encoding $false
+        $Requirements = @(& $Python.Source -X utf8 (Join-Path $BaseRoot "scripts/stage-tauri-bundle.py") --print-pdf-requirements)
+        if ($LASTEXITCODE -ne 0 -or $Requirements.Count -eq 0) {
+            throw "Failed to read the [pdf] packaging requirements from stage-tauri-bundle.py."
+        }
+        return $Requirements
+    } finally {
+        [Console]::OutputEncoding = $OriginalOutputEncoding
+    }
 }
 
 function Find-HostPipPython {
     foreach ($Cmd in @("python", "python3")) {
-        $Found = Get-Command $Cmd -ErrorAction SilentlyContinue
+        $Found = Get-Command $Cmd -CommandType Application -TotalCount 1 -ErrorAction SilentlyContinue
         if ($Found) {
             $ProbeOut = & $Found.Source -m pip --version 2>&1
             if ($LASTEXITCODE -eq 0) {
@@ -552,8 +549,11 @@ try {
                 }
             } elseif (-not (Test-HasPdfDeps -SiteDir $TargetSiteDir)) {
                 if (-not ($ResolvedPythonDir -and -not $IsRunnablePython -and -not $ResolvedWheelhouse -and -not $RequirePythonDeps)) {
-                    $PdfReqs = Get-PdfRequirements -BaseRoot $RepoRoot
+                    $PdfReqs = @(Get-PdfRequirements -BaseRoot $RepoRoot)
                     $PipPy = Find-HostPipPython
+                    # A requirements file preserves marker quotes through PowerShell 5.1's native argument handling.
+                    $RequirementsPath = Join-Path $WorkDir "pdf-requirements.txt"
+                    [System.IO.File]::WriteAllLines($RequirementsPath, [string[]]$PdfReqs)
                     $AbiTag = "cp$($PyVer.Replace('.', ''))"
                     [System.IO.Directory]::CreateDirectory($TargetSiteDir) | Out-Null
                     $PipArgs = @(
@@ -573,7 +573,7 @@ try {
                         }
                         $PipArgs += @("--no-index", "--find-links", $ResolvedWheelhouse)
                     }
-                    $PipArgs += $PdfReqs
+                    $PipArgs += @("--requirement", $RequirementsPath)
                     Invoke-BuildStep -Tool $PipPy -Arguments $PipArgs
                     if (-not (Test-HasPdfDeps -SiteDir $TargetSiteDir)) {
                         throw "Python [pdf] dependency installation completed but 'fitz' or 'PIL' is missing in $TargetSiteDir."

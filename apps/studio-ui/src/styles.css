@@ -34,6 +34,7 @@ body,
   font-size: 15px;
 }
 
+:root[data-font-scale="comfortable"] .ribbon-file-btn,
 :root[data-font-scale="comfortable"] .ribbon-tab,
 :root[data-font-scale="comfortable"] .ribbon-btn-compact,
 :root[data-font-scale="comfortable"] .dock-tab,
@@ -43,6 +44,7 @@ body,
   font-size: 13px;
 }
 
+:root[data-font-scale="large"] .ribbon-file-btn,
 :root[data-font-scale="large"] .ribbon-tab,
 :root[data-font-scale="large"] .ribbon-btn-compact,
 :root[data-font-scale="large"] .dock-tab,
@@ -202,7 +204,7 @@ button:disabled {
   display: inline-flex;
   align-items: center;
   gap: 7px;
-  padding: 2px 4px;
+  padding: 2px 4px 2px 0;
   font-weight: 600;
   letter-spacing: -0.01em;
   flex-shrink: 0;
@@ -3195,6 +3197,14 @@ button.status-pill:focus-visible {
   border-bottom: 1px solid var(--border-subtle);
 }
 
+.ribbon-tab-nav {
+  display: flex;
+  align-items: flex-end;
+  gap: 6px;
+  height: 100%;
+  min-width: 0;
+}
+
 .ribbon-qat {
   display: inline-flex;
   align-items: center;
@@ -5601,15 +5611,17 @@ button.status-pill:focus-visible {
   display: inline-flex;
   align-items: center;
   gap: 5px;
-  height: var(--control-h-sm);
-  padding: 0 10px;
-  border-radius: var(--radius-xs);
+  height: 27px;
+  margin-bottom: -1px;
+  padding: 0 12px;
+  border-radius: var(--radius-sm) var(--radius-sm) 0 0;
   border: 1px solid transparent;
   background: var(--accent-primary);
   color: #ffffff;
-  font-size: 12px;
+  font-size: var(--text-base);
   font-weight: 600;
   white-space: nowrap;
+  flex-shrink: 0;
   transition: background var(--transition-fast);
 }
 
@@ -8615,6 +8627,74 @@ button.status-pill:focus-visible {
   .mcp-client-tabs {
     grid-template-columns: 1fr;
   }
+}
+
+/* ============================================================================
+ * Drag-and-Drop .aicad File Overlay
+ * ============================================================================ */
+
+.file-drop-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: var(--z-drop-overlay);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 24px;
+  background: var(--bg-scrim);
+  backdrop-filter: blur(4px);
+  pointer-events: none;
+  animation: cad-fade-in 120ms var(--ease-standard);
+}
+
+.file-drop-card {
+  width: min(440px, 100%);
+  padding: 28px 24px;
+  border-radius: var(--radius-lg);
+  background: var(--bg-elevated);
+  border: 2px dashed var(--accent-primary);
+  box-shadow: var(--shadow-lg);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  text-align: center;
+  gap: 10px;
+  pointer-events: none;
+  animation: cad-pop-in 140ms var(--ease-standard);
+}
+
+.file-drop-overlay.is-unsupported .file-drop-card {
+  border-color: var(--status-warn);
+}
+
+.file-drop-icon {
+  width: 54px;
+  height: 54px;
+  border-radius: var(--radius-pill);
+  background: var(--accent-primary-soft);
+  color: var(--accent-primary);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.file-drop-overlay.is-unsupported .file-drop-icon {
+  background: var(--status-warn-soft);
+  color: var(--status-warn);
+}
+
+.file-drop-title {
+  font-size: 15px;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.file-drop-detail {
+  font-size: 12.5px;
+  color: var(--text-secondary);
+  line-height: 1.5;
+  max-width: 380px;
+  word-break: break-word;
 }
 
 /* ============================================================================

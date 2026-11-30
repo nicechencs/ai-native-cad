@@ -187,32 +187,29 @@ impl GpuComputeBackend {
 
 impl GpuComputeContext {
     pub fn try_new() -> Result<Self, GpuComputeError> {
-        // Serialize DX12/DXC/Vulkan adapter and pipeline initialization across
-        // threads so parallel tests and multi-threaded callers do not contend
-        // inside driver init.
-        static INIT_LOCK: Mutex<()> = Mutex::new(());
-        let _init_guard = INIT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        pollster::block_on(async {
-            let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor::from_env_or_default());
-            let mut last_error = GpuComputeError::NoAdapter;
-            for force_fallback_adapter in [false, true] {
-                let Some(adapter) = instance
-                    .request_adapter(&wgpu::RequestAdapterOptions {
-                        power_preference: wgpu::PowerPreference::HighPerformance,
-                        force_fallback_adapter,
-                        compatible_surface: None,
-                    })
-                    .await
-                else {
-                    continue;
-                };
-                warn_if_fallback_adapter(&adapter.get_info(), force_fallback_adapter);
-                match Self::from_adapter(adapter).await {
-                    Ok(context) => return Ok(context),
-                    Err(error) => last_error = error,
+        cad_observe::with_gpu_driver_init_lock(|| {
+            pollster::block_on(async {
+                let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor::from_env_or_default());
+                let mut last_error = GpuComputeError::NoAdapter;
+                for force_fallback_adapter in [false, true] {
+                    let Some(adapter) = instance
+                        .request_adapter(&wgpu::RequestAdapterOptions {
+                            power_preference: wgpu::PowerPreference::HighPerformance,
+                            force_fallback_adapter,
+                            compatible_surface: None,
+                        })
+                        .await
+                    else {
+                        continue;
+                    };
+                    warn_if_fallback_adapter(&adapter.get_info(), force_fallback_adapter);
+                    match Self::from_adapter(adapter).await {
+                        Ok(context) => return Ok(context),
+                        Err(error) => last_error = error,
+                    }
                 }
-            }
-            Err(last_error)
+                Err(last_error)
+            })
         })
     }
 

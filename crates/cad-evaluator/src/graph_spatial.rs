@@ -4,7 +4,7 @@ use cad_ir::{
     Curve3DDef, DatumFrameDef, DatumPlane, DatumPlaneDef, FeatureSpec, IrType, NodeId,
     Point3Input, SketchDimValue, TransformSpec,
 };
-use cad_kernel_occt::{GeometryKernel, SweepSpine3D};
+use cad_kernel_occt::{GeometryKernel, SweepSpine3D, freeform::Helix3D};
 use cad_math::{
     BSpline3D, CoordFrame3D, Mat4, add3, cross3, dist3, dot3, finite3, normalize3, scale3, sub3,
     tolerance::LINEAR_TOLERANCE_MM,
@@ -25,6 +25,7 @@ pub struct EvaluatedCurve3D {
     start_tangent: [f64; 3],
     end_tangent: [f64; 3],
     bspline: Option<BSpline3D>,
+    helix: Option<Helix3D>,
     spine: SweepSpine3D,
 }
 
@@ -64,6 +65,9 @@ impl EvaluatedCurve3D {
         if !t.is_finite() {
             return [f64::NAN; 3];
         }
+        if let Some(helix) = &self.helix {
+            return helix.point_at(t);
+        }
         self.polyline_eval_at(t)
             .map(|(pt, _)| pt)
             .unwrap_or([f64::NAN; 3])
@@ -76,6 +80,9 @@ impl EvaluatedCurve3D {
         if let Some(bspline) = &self.bspline {
             return bspline.tangent(t).map_err(|err| err.to_string());
         }
+        if let Some(helix) = &self.helix {
+            return Ok(helix.tangent_at(t));
+        }
         self.polyline_eval_at(t).map(|(_, tan)| tan)
     }
 
@@ -85,6 +92,18 @@ impl EvaluatedCurve3D {
         }
         if let Some(bspline) = &self.bspline {
             return bspline.frame_at(t, up_hint).map_err(|err| err.to_string());
+        }
+        if let Some(helix) = &self.helix {
+            let t = self.normalize_param(t);
+            let mut frame =
+                CoordFrame3D::from_origin_z_x(self.start_point(), self.start_tangent(), up_hint)
+                    .map_err(|err| err.to_string())?;
+            let steps = (t * (self.sampled_points.len() - 1) as f64).ceil() as usize;
+            for i in 1..=steps {
+                let u = t * i as f64 / steps as f64;
+                frame = advance_rmf_frame(frame, helix.point_at(u), helix.tangent_at(u))?;
+            }
+            return Ok(frame);
         }
         let (origin, tan) = self.polyline_eval_at(t)?;
         CoordFrame3D::from_origin_z_x(origin, tan, up_hint).map_err(|err| err.to_string())
@@ -109,6 +128,13 @@ impl EvaluatedCurve3D {
     ) -> Result<Vec<(f64, CoordFrame3D)>, String> {
         if let Some(bspline) = &self.bspline {
             return sample_rmf_stations_bspline(bspline, num_stations, keep_normal);
+        }
+        if let Some(helix) = &self.helix {
+            return sample_rmf_stations_parametric(
+                |u| Ok((helix.point_at(u), helix.tangent_at(u))),
+                num_stations,
+                keep_normal,
+            );
         }
         sample_rmf_stations_polyline(&self.sampled_points, num_stations, keep_normal)
     }
@@ -242,9 +268,6 @@ pub(super) fn sample_rmf_stations_polyline(
     num_stations: usize,
     keep_normal: bool,
 ) -> Result<Vec<(f64, CoordFrame3D)>, String> {
-    if num_stations < 2 {
-        return Err("sample_rmf_stations requires at least 2 stations".to_owned());
-    }
     if points.len() < 2 {
         return Err("polyline curve has fewer than 2 points".to_owned());
     }
@@ -278,6 +301,17 @@ pub(super) fn sample_rmf_stations_polyline(
         unreachable!("loop returns at idx == last_idx")
     };
 
+    sample_rmf_stations_parametric(eval_at, num_stations, keep_normal)
+}
+
+fn sample_rmf_stations_parametric(
+    eval_at: impl Fn(f64) -> Result<([f64; 3], [f64; 3]), String>,
+    num_stations: usize,
+    keep_normal: bool,
+) -> Result<Vec<(f64, CoordFrame3D)>, String> {
+    if num_stations < 2 {
+        return Err("sample_rmf_stations requires at least 2 stations".to_owned());
+    }
     let (pos0, tan0) = eval_at(0.0)?;
     let frame0 = CoordFrame3D::from_origin_z_x(pos0, tan0, None).map_err(|err| err.to_string())?;
     let mut stations = Vec::with_capacity(num_stations);
@@ -587,6 +621,7 @@ fn build_bspline_curve(
         start_tangent,
         end_tangent,
         bspline: Some(bspline),
+        helix: None,
         spine,
     })
 }
@@ -672,6 +707,7 @@ pub(super) fn eval_curve_3d(inputs: &NodeInputs<'_>) -> Result<Evaluated, Featur
                 start_tangent,
                 end_tangent,
                 bspline: None,
+                helix: None,
                 spine,
             }
         }
@@ -683,31 +719,30 @@ pub(super) fn eval_curve_3d(inputs: &NodeInputs<'_>) -> Result<Evaluated, Featur
             left_handed,
             samples_per_turn,
         } => {
-            let r = resolve_dim(inputs, &radius, IrType::Length)?;
-            let p = resolve_dim(inputs, &pitch, IrType::Length)?;
-            if !r.is_finite() || r <= 0.0 {
-                return Err(format!("helix curve requires positive radius, found {r}").into());
-            }
-            if !p.is_finite() || p <= 0.0 {
-                return Err(format!("helix curve requires positive pitch, found {p}").into());
-            }
-            if !turns.is_finite() || turns <= 0.0 {
-                return Err(format!("helix curve requires positive turns, found {turns}").into());
-            }
-            let mut world_pts = crate::sketch_sample::sample_helix_path(
-                r,
-                p,
+            let parent = parent.unwrap_or_else(CoordFrame3D::world);
+            let spine = SweepSpine3D::Helix {
+                radius_mm: resolve_dim(inputs, &radius, IrType::Length)?,
+                pitch_mm: resolve_dim(inputs, &pitch, IrType::Length)?,
                 turns,
-                origin_mm,
-                samples_per_turn.unwrap_or(24) as usize,
+                origin_mm: parent.local_to_world_point(origin_mm),
+                axis: parent.z_axis,
+                x_dir: parent.x_axis,
                 left_handed,
-            )?;
-            if let Some(frame) = parent.as_ref() {
-                for pt in &mut world_pts {
-                    *pt = frame.local_to_world_point(*pt);
-                }
+                samples_per_turn: samples_per_turn
+                    .map(|samples| samples as usize)
+                    .unwrap_or(crate::sketch_sample::DEFAULT_HELIX_SEGMENTS_PER_TURN),
+            };
+            let helix = spine.helix_geometry()?;
+            EvaluatedCurve3D {
+                closed: false,
+                arc_length_mm: helix.arc_length_mm(),
+                sampled_points: helix.sample_points(),
+                start_tangent: helix.tangent_at(0.0),
+                end_tangent: helix.tangent_at(1.0),
+                bspline: None,
+                helix: Some(helix),
+                spine,
             }
-            build_bspline_curve(world_pts, false, None, None, 4)?
         }
     };
 

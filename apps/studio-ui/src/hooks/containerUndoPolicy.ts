@@ -25,7 +25,7 @@ export function shouldUndoContainerHistory(
   if (history?.canRollback !== true) return false;
   if (options.hasUnsavedEdits) return false;
   if (options.baselineHeadSeq === null || history.headSeq === null) return false;
-  return history.headSeq !== options.baselineHeadSeq;
+  return history.headSeq > options.baselineHeadSeq;
 }
 
 export function historyFromIpc(raw?: {

@@ -11,6 +11,8 @@ import tempfile
 import time
 from collections.abc import Callable
 from contextlib import suppress
+from contextvars import ContextVar, copy_context
+from functools import partial
 from itertools import count
 from numbers import Real
 from pathlib import Path
@@ -40,6 +42,7 @@ _RETRYABLE_METHODS = frozenset(
     }
 )
 _JSONRPC_METHOD_NOT_FOUND = -32601
+DEFAULT_DAEMON_TIMEOUT = 120.0
 _SHUTDOWN_TIMEOUT_SECONDS = 1.0
 _UNSET = object()
 
@@ -83,10 +86,18 @@ def find_cad_cli(
 class CadDaemonError(RuntimeError):
     """A daemon transport, protocol, or JSON-RPC error."""
 
-    def __init__(self, message: str, *, code: int | None = None, data: Any = None) -> None:
+    def __init__(
+        self,
+        message: str,
+        *,
+        code: int | None = None,
+        data: Any = None,
+        uncertain_outcome: bool = False,
+    ) -> None:
         super().__init__(message)
         self.code = code
         self.data = data
+        self.uncertain_outcome = uncertain_outcome
 
 
 class DaemonMethodUnsupported(CadDaemonError):
@@ -114,6 +125,34 @@ class DaemonProtocolError(CadDaemonError):
 
 class DaemonTimeoutError(CadDaemonError, TimeoutError):
     """The request or daemon lock wait exceeded its deadline."""
+
+
+class _RequestDeadline:
+    def __init__(self, deadline: float) -> None:
+        self.deadline = deadline
+        self._lock = Lock()
+        self._write_started = False
+
+    def remaining(self) -> float:
+        return max(0.0, self.deadline - time.monotonic())
+
+    def begin_write(self, method: str) -> None:
+        with self._lock:
+            if not self.remaining():
+                raise DaemonTimeoutError(f"cad-cli daemon timed out before writing {method}")
+            self._write_started = True
+
+    def timeout_error(self, method: str) -> DaemonTimeoutError:
+        with self._lock:
+            phase = "after starting to write" if self._write_started else "before writing"
+            return DaemonTimeoutError(
+                f"cad-cli daemon timed out {phase} {method}",
+                uncertain_outcome=self._write_started,
+            )
+
+
+# Bind the write phase to the request worker, even if a timed-out worker outlives its client call.
+_request_deadline: ContextVar[_RequestDeadline | None] = ContextVar("daemon_deadline", default=None)
 
 
 class CadDaemonClient:
@@ -208,15 +247,18 @@ class CadDaemonClient:
             proc = self._proc
             if proc is None:
                 return
+            force_kill = False
             try:
                 if proc.poll() is None:
-                    # The shutdown reply fits in the pipe. Wait on the process so a
-                    # daemon that never replies cannot block us reading stdout.
-                    with suppress(_DaemonDisconnected, subprocess.TimeoutExpired):
-                        self._send_request(proc, "shutdown", None)
-                        proc.wait(timeout=_SHUTDOWN_TIMEOUT_SECONDS)
+                    deadline = time.monotonic() + _SHUTDOWN_TIMEOUT_SECONDS
+                    self._run_exchange(proc, "shutdown", None, deadline)
+                    proc.wait(timeout=max(0.0, deadline - time.monotonic()))
+            except (DaemonTimeoutError, subprocess.TimeoutExpired):
+                force_kill = True
+            except CadDaemonError:
+                pass
             finally:
-                self._stop_process(proc)
+                self._stop_process(proc, force_kill=force_kill)
 
     def call(
         self,
@@ -273,7 +315,7 @@ class CadDaemonClient:
                 try:
                     if deadline is None:
                         return self._exchange(proc, method, params)
-                    return self._exchange(proc, method, params, deadline=deadline)
+                    return self._run_exchange(proc, method, params, deadline)
                 except DaemonTimeoutError as exc:
                     self._stop_process(proc, force_kill=True)
                     _emit_sdk_event(
@@ -286,6 +328,9 @@ class CadDaemonClient:
                         path=self.workspace_root,
                         workspace_root=self.workspace_root,
                     )
+                    raise
+                except DaemonProtocolError:
+                    self._stop_process(proc)
                     raise
                 except _DaemonDisconnected as exc:
                     self._stop_process(proc)
@@ -319,30 +364,41 @@ class CadDaemonClient:
 
     def _stop_process(self, proc: subprocess.Popen[bytes], *, force_kill: bool = False) -> None:
         self._proc = None
+        if force_kill:
+            if proc.poll() is None:
+                with suppress(ProcessLookupError):
+                    proc.kill()
+            # Closing buffered pipes can wait for a worker holding their internal lock.
+            Thread(target=self._reap_killed_process, args=(proc,), daemon=True).start()
+            return
+
         try:
             if proc.poll() is None:
-                if force_kill:
+                with suppress(ProcessLookupError):
+                    proc.terminate()
+                try:
+                    proc.wait(timeout=_SHUTDOWN_TIMEOUT_SECONDS)
+                except subprocess.TimeoutExpired:
                     with suppress(ProcessLookupError):
                         proc.kill()
                     with suppress(subprocess.TimeoutExpired):
                         proc.wait(timeout=_SHUTDOWN_TIMEOUT_SECONDS)
-                else:
-                    with suppress(ProcessLookupError):
-                        proc.terminate()
-                    try:
-                        proc.wait(timeout=_SHUTDOWN_TIMEOUT_SECONDS)
-                    except subprocess.TimeoutExpired:
-                        with suppress(ProcessLookupError):
-                            proc.kill()
-                        with suppress(subprocess.TimeoutExpired):
-                            proc.wait(timeout=_SHUTDOWN_TIMEOUT_SECONDS)
         finally:
-            if proc.stdin is not None:
+            self._close_pipes(proc)
+
+    def _reap_killed_process(self, proc: subprocess.Popen[bytes]) -> None:
+        try:
+            with suppress(subprocess.TimeoutExpired):
+                proc.wait(timeout=_SHUTDOWN_TIMEOUT_SECONDS)
+        finally:
+            self._close_pipes(proc)
+
+    @staticmethod
+    def _close_pipes(proc: subprocess.Popen[bytes]) -> None:
+        for pipe in (proc.stdin, proc.stdout):
+            if pipe is not None:
                 with suppress(OSError, ValueError, RuntimeError):
-                    proc.stdin.close()
-            if proc.stdout is not None:
-                with suppress(OSError, ValueError, RuntimeError):
-                    proc.stdout.close()
+                    pipe.close()
 
     def _send_request(
         self, proc: subprocess.Popen[bytes], method: str, params: dict[str, Any] | None
@@ -358,68 +414,69 @@ class CadDaemonClient:
             request["trace_id"] = self._trace_id()
         line = json.dumps(request, ensure_ascii=False, allow_nan=False).encode("utf-8") + b"\n"
         assert proc.stdin is not None
+        if (deadline := _request_deadline.get()) is not None:
+            deadline.begin_write(method)
         try:
             proc.stdin.write(line)
             proc.stdin.flush()
-        except OSError as exc:
-            raise _DaemonDisconnected(f"Could not send {method} to cad-cli daemon: {exc}") from exc
+        except (OSError, ValueError) as exc:
+            raise _DaemonDisconnected(
+                f"Could not send {method} to cad-cli daemon: {exc}", uncertain_outcome=True
+            ) from exc
         return request_id
 
-    def _readline_with_timeout(
+    def _run_exchange(
         self,
-        stdout: Any,
+        proc: subprocess.Popen[bytes],
         method: str,
-        deadline: float | None,
-    ) -> bytes:
-        if deadline is None:
-            return stdout.readline()
-        remaining = deadline - time.monotonic()
-        if remaining <= 0.0:
-            raise DaemonTimeoutError(f"cad-cli daemon timed out before reading {method} reply")
+        params: dict[str, Any] | None,
+        deadline: float,
+    ) -> dict[str, Any]:
+        budget = _RequestDeadline(deadline)
+        if not budget.remaining():
+            raise budget.timeout_error(method)
         done = Event()
-        result_box: list[bytes] = []
-        err_box: list[BaseException] = []
+        result: dict[str, Any]
+        error: BaseException | None = None
 
-        def _read() -> None:
+        def exchange() -> None:
+            nonlocal result, error
+            _request_deadline.set(budget)
             try:
-                result_box.append(stdout.readline())
-            except BaseException as exc:  # pragma: no cover - surfaced on caller thread
-                err_box.append(exc)
+                result = self._exchange(proc, method, params)
+            except BaseException as exc:
+                error = exc
             finally:
                 done.set()
 
-        reader = Thread(target=_read, name=f"aicad-daemon-read-{method}", daemon=True)
-        reader.start()
-        if not done.wait(timeout=remaining):
-            raise DaemonTimeoutError(f"cad-cli daemon timed out waiting for {method} reply")
-        if err_box:
-            raise err_box[0]
-        return result_box[0]
+        Thread(target=copy_context().run, args=(exchange,), name="aicad-daemon-rpc", daemon=True).start()
+        if not done.wait(timeout=budget.remaining()) or not budget.remaining():
+            raise budget.timeout_error(method)
+        if error is not None:
+            raise error
+        return result
 
     def _exchange(
         self,
         proc: subprocess.Popen[bytes],
         method: str,
         params: dict[str, Any] | None,
-        *,
-        deadline: float | None = None,
     ) -> dict[str, Any]:
         request_id = self._send_request(proc, method, params)
         assert proc.stdout is not None
         try:
-            line = self._readline_with_timeout(proc.stdout, method, deadline)
-        except DaemonTimeoutError:
-            raise
+            line = proc.stdout.readline()
         except (OSError, ValueError) as exc:
             raise _DaemonDisconnected(
-                f"Could not read {method} reply from cad-cli daemon: {exc}"
+                f"Could not read {method} reply from cad-cli daemon: {exc}", uncertain_outcome=True
             ) from exc
         if not line.endswith(b"\n"):
-            raise _DaemonDisconnected(f"cad-cli daemon closed stdout before completing {method}")
+            raise _DaemonDisconnected(
+                f"cad-cli daemon closed stdout before completing {method}", uncertain_outcome=True
+            )
         try:
             response = json.loads(line.decode("utf-8"))
-        except (UnicodeError, json.JSONDecodeError) as exc:
-            self._stop_process(proc)
+        except (ValueError, RecursionError) as exc:
             _emit_sdk_event(
                 "error",
                 method,
@@ -429,7 +486,9 @@ class CadDaemonClient:
                 error_type="DaemonProtocolError",
                 workspace_root=self.workspace_root,
             )
-            raise DaemonProtocolError(f"Invalid JSON from cad-cli daemon for {method}") from exc
+            raise DaemonProtocolError(
+                f"Invalid JSON from cad-cli daemon for {method}", uncertain_outcome=True
+            ) from exc
         if (
             not isinstance(response, dict)
             or response.get("jsonrpc") != "2.0"
@@ -437,8 +496,9 @@ class CadDaemonClient:
             or response["id"] != request_id
             or ("result" in response) == ("error" in response)
         ):
-            self._stop_process(proc)
-            raise DaemonProtocolError(f"Invalid JSON-RPC response from cad-cli daemon for {method}")
+            raise DaemonProtocolError(
+                f"Invalid JSON-RPC response from cad-cli daemon for {method}", uncertain_outcome=True
+            )
 
         if "error" in response:
             error = response["error"]
@@ -447,8 +507,9 @@ class CadDaemonClient:
                 or not isinstance(error.get("message"), str)
                 or type(error.get("code")) is not int
             ):
-                self._stop_process(proc)
-                raise DaemonProtocolError(f"Invalid JSON-RPC error from cad-cli daemon for {method}")
+                raise DaemonProtocolError(
+                    f"Invalid JSON-RPC error from cad-cli daemon for {method}", uncertain_outcome=True
+                )
             code = error["code"]
             if code == _JSONRPC_METHOD_NOT_FOUND:
                 raise DaemonMethodUnsupported(
@@ -461,8 +522,9 @@ class CadDaemonClient:
 
         result = response["result"]
         if not isinstance(result, dict):
-            self._stop_process(proc)
-            raise DaemonProtocolError(f"Expected an object from cad-cli daemon for {method}")
+            raise DaemonProtocolError(
+                f"Expected an object from cad-cli daemon for {method}", uncertain_outcome=True
+            )
         return result
 
 
@@ -477,7 +539,7 @@ class PersistentDaemonPool:
         self._lock = Lock()
         self._clients: dict[tuple[str, str], CadDaemonClient] = {}
         self._unsupported: dict[tuple[str, str], set[str]] = {}
-        self._factory = client_factory or CadDaemonClient
+        self._factory = client_factory or partial(CadDaemonClient, timeout=DEFAULT_DAEMON_TIMEOUT)
 
     @staticmethod
     def normalize_key(cli_bin: str | Path, workspace_root: str | Path) -> tuple[str, str]:

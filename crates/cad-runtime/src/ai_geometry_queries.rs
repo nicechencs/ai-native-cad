@@ -162,6 +162,16 @@ pub struct BoltHolePattern {
     pub hole_centers_mm: Vec<Point>,
 }
 
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct PlanarHoleGroup {
+    pub face_id: String,
+    pub center_mm: Point,
+    pub axis: Point,
+    pub hole_radius_mm: f64,
+    pub hole_centers_mm: Vec<Point>,
+    pub pitch_circle_radius_mm: Option<f64>,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize)]
 pub struct MatingInterfaceSummary {
     pub planar_datums: Vec<PlanarDatumFace>,
@@ -252,7 +262,53 @@ fn cylindrical_interface(face: &BRepFace) -> Option<CylindricalInterface> {
     })
 }
 
-fn bolt_patterns(face: &BRepFace, plane: &Plane) -> Vec<BoltHolePattern> {
+pub(crate) fn query_planar_hole_groups(solid: &SolidShape) -> Vec<PlanarHoleGroup> {
+    let mut groups = Vec::new();
+    for face in &solid.faces {
+        let Some(plane) = Plane::from_face(face) else {
+            continue;
+        };
+        let equal_holes = equal_radius_hole_loops(face, &plane);
+        let pcd_patterns = pcd_bolt_patterns(face, &plane, &equal_holes);
+        let mut emitted_pcd: Vec<(usize, f64)> = Vec::with_capacity(pcd_patterns.len());
+        for pattern in pcd_patterns {
+            emitted_pcd.push((pattern.hole_centers_mm.len(), pattern.hole_radius_mm));
+            groups.push(PlanarHoleGroup {
+                face_id: pattern.face_id,
+                center_mm: pattern.center_mm,
+                axis: pattern.axis,
+                hole_radius_mm: pattern.hole_radius_mm,
+                hole_centers_mm: pattern.hole_centers_mm,
+                pitch_circle_radius_mm: Some(pattern.pitch_circle_radius_mm),
+            });
+        }
+        for group in equal_holes {
+            if group.len() < 2 {
+                continue;
+            }
+            let hole_radius_mm = group[0].radius;
+            if emitted_pcd.iter().any(|&(count, radius)| {
+                count == group.len() && (radius - hole_radius_mm).abs() <= GEOMETRY_TOL_MM
+            }) {
+                continue;
+            }
+            let center_2d = std::array::from_fn(|i| {
+                group.iter().map(|hole| hole.center[i]).sum::<f64>() / group.len() as f64
+            });
+            groups.push(PlanarHoleGroup {
+                face_id: face.face_id.clone(),
+                center_mm: plane.lift(center_2d),
+                axis: plane.normal,
+                hole_radius_mm,
+                hole_centers_mm: group.iter().map(|hole| plane.lift(hole.center)).collect(),
+                pitch_circle_radius_mm: None,
+            });
+        }
+    }
+    groups
+}
+
+fn equal_radius_hole_loops(face: &BRepFace, plane: &Plane) -> Vec<Vec<Circle>> {
     let mut equal_holes: Vec<Vec<Circle>> = Vec::new();
     for hole in face
         .inner_loops
@@ -268,6 +324,19 @@ fn bolt_patterns(face: &BRepFace, plane: &Plane) -> Vec<BoltHolePattern> {
             equal_holes.push(vec![hole]);
         }
     }
+    equal_holes
+}
+
+fn bolt_patterns(face: &BRepFace, plane: &Plane) -> Vec<BoltHolePattern> {
+    let equal_holes = equal_radius_hole_loops(face, plane);
+    pcd_bolt_patterns(face, plane, &equal_holes)
+}
+
+fn pcd_bolt_patterns(
+    face: &BRepFace,
+    plane: &Plane,
+    equal_holes: &[Vec<Circle>],
+) -> Vec<BoltHolePattern> {
     let mut patterns = Vec::new();
     for group in equal_holes {
         if group.len() < 3 {
@@ -277,7 +346,7 @@ fn bolt_patterns(face: &BRepFace, plane: &Plane) -> Vec<BoltHolePattern> {
             group.iter().map(|hole| hole.center[i]).sum::<f64>() / group.len() as f64
         });
         let mut rings: Vec<(f64, Vec<Point2>)> = Vec::new();
-        for hole in &group {
+        for hole in group {
             let radius = distance2(center, hole.center);
             if radius <= hole.radius {
                 continue;

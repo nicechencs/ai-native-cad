@@ -1,19 +1,25 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
-use cad_api::{CanonicalGraph, DesignContract, NodeId, inspect_document_summary};
-use cad_evaluator::SolveStatus;
+use cad_api::{
+    CanonicalGraph, ContractDirection, ContractSelector, ContractTarget, ContractTolerance,
+    DesignContract, InterfacesCheck, MatingSpec, NodeId, inspect_document_summary,
+    try_read_design_contract,
+};
+use cad_evaluator::{CoordFrame3D, SolveStatus};
 use cad_ir::{
     DesignAssertionKind, DimInput, FeatureSpec, IrValue, KernelIdentity, NodeKind, NodeState,
     TriVerdict, VerificationCheck, VerificationLayer, VerificationReport, resolve_formula_values,
     validate_graph,
 };
 use cad_kernel_occt::{
-    BBox3, GeometryKernel, KernelError, OcctImportFormat, OcctImportOptions, SolidShape,
-    import_occt_bytes,
+    BBox3, BRepFace, CsgNode, GeometryKernel, KernelError, OcctImportFormat, OcctImportOptions,
+    SolidShape, import_occt_bytes,
 };
 use serde_json::Value;
 
-use crate::ai_geometry_queries::{CylindricalKind, query_mating_interfaces};
+use crate::ai_geometry_queries::{
+    CylindricalKind, PlanarHoleGroup, query_mating_interfaces, query_planar_hole_groups,
+};
 use crate::l3_dfm::L3ChecksOutput;
 use crate::session_eval::{EvalFacts, SketchFact};
 use crate::session_export::{primary_solid, select_solids};
@@ -26,6 +32,9 @@ pub(crate) struct VerifyView<'a> {
     pub(crate) eval_facts: &'a EvalFacts,
     pub(crate) kernel: &'a dyn GeometryKernel,
     pub(crate) kernel_identity: &'a KernelIdentity,
+    pub(crate) datum_points: &'a BTreeMap<NodeId, [f64; 3]>,
+    pub(crate) datum_frames: &'a BTreeMap<NodeId, CoordFrame3D>,
+    pub(crate) datum_planes: &'a BTreeMap<NodeId, CoordFrame3D>,
 }
 
 /// `Fast` commits when these three layers pass. L3 and L4 may stay unknown.
@@ -239,13 +248,20 @@ fn interface_checks(
     if let Some(check) = mate_check(view) {
         checks.push(check);
     }
-    if let Some(contract) = inspect_document_summary(view.graph).design_contract {
-        checks.extend(evaluate_design_contract_l2(
+    match try_read_design_contract(view.graph) {
+        Ok(Some(contract)) => checks.extend(evaluate_design_contract_l2(
             view,
             &contract,
             l3_verified_attrs,
             l3_unverified_subkeys,
-        ));
+        )),
+        Ok(None) => {}
+        Err(err) => checks.push(VerificationCheck::new(
+            "L2_CONTRACT",
+            VerificationLayer::L2InterfacesConstraints,
+            TriVerdict::Unknown,
+            err.to_string(),
+        )),
     }
     if checks.is_empty() {
         checks.push(VerificationCheck::new(
@@ -296,7 +312,21 @@ fn evaluate_design_contract_l2(
         }
     }
 
-    let mut contract_check = if unverified_keys.is_empty() {
+    let failed: Vec<_> = checks
+        .iter()
+        .filter(|check| check.status == TriVerdict::Fail)
+        .map(|check| check.code.clone())
+        .collect();
+    let mut contract_check = if !failed.is_empty() {
+        VerificationCheck::new(
+            "L2_CONTRACT",
+            VerificationLayer::L2InterfacesConstraints,
+            TriVerdict::Fail,
+            "evaluated geometry violates the design contract",
+        )
+        .with_evidence("failed_checks", failed)
+        .with_evidence("unverified_attributes", unverified_keys)
+    } else if unverified_keys.is_empty() {
         VerificationCheck::new(
             "L2_CONTRACT",
             VerificationLayer::L2InterfacesConstraints,
@@ -481,6 +511,11 @@ fn evaluate_max_mass_check(
         ));
     };
 
+    let density_from_spec = contract
+        .material_spec
+        .as_ref()
+        .and_then(|spec| spec.density_g_cm3)
+        .filter(|v| v.is_finite() && *v > 0.0);
     let density_from_catalog = contract
         .material
         .as_deref()
@@ -491,7 +526,10 @@ fn evaluate_max_mass_check(
         .get("material_density_g_cm3")
         .and_then(|s| s.trim().parse::<f64>().ok())
         .filter(|v| v.is_finite() && *v > 0.0);
-    let Some(density_g_cm3) = density_from_catalog.or(density_from_attr) else {
+    let Some(density_g_cm3) = density_from_spec
+        .or(density_from_catalog)
+        .or(density_from_attr)
+    else {
         return Some(
             VerificationCheck::new(
                 "L2_MASS",
@@ -575,307 +613,1055 @@ fn evaluate_interfaces_check(
     contract: &DesignContract,
     verified_attrs: &mut BTreeSet<String>,
 ) -> Option<VerificationCheck> {
-    let keys: Vec<&str> = ["interfaces", "mate_specs"]
-        .into_iter()
-        .filter(|key| contract.attributes.contains_key(*key))
-        .collect();
-    if keys.is_empty() {
+    let interfaces = contract_rows::<InterfacesCheck>(contract, "interfaces");
+    let mates = contract_rows::<MatingSpec>(contract, "mate_specs");
+    let total = interfaces.len() + mates.len();
+    if total == 0 {
+        verified_attrs.extend(["interfaces".to_owned(), "mate_specs".to_owned()]);
         return None;
     }
 
-    let mut all_specs: Vec<(&str, Vec<Value>)> = Vec::new();
-    for key in &keys {
-        let raw = contract.attributes[*key].trim();
-        if raw.is_empty() {
-            verified_attrs.insert((*key).to_owned());
-            continue;
-        }
-        match serde_json::from_str::<Value>(raw) {
-            Ok(Value::Array(items)) => {
-                if items.is_empty() {
-                    verified_attrs.insert((*key).to_owned());
-                } else {
-                    all_specs.push((*key, items));
-                }
-            }
-            _ => {
-                return Some(
-                    VerificationCheck::new(
-                        "L2_INTERFACES",
-                        VerificationLayer::L2InterfacesConstraints,
-                        TriVerdict::Unknown,
-                        format!("design contract `{key}` could not be parsed as a JSON array"),
-                    )
-                    .with_evidence("attribute", (*key).to_owned()),
-                );
-            }
-        }
-    }
-
-    if all_specs.is_empty() {
-        return None;
-    }
-
-    let terminal = select_solids(view.graph, view.output_solids, None, None).unwrap_or_default();
-    let summaries: Vec<_> = terminal
-        .iter()
-        .map(|(_, solid)| query_mating_interfaces(solid))
-        .collect();
-
+    let geometry = ContractGeometry::new(view);
     let mut failures = Vec::new();
     let mut unknowns = Vec::new();
-    let mut total_checked = 0usize;
-
-    for (attr_key, items) in all_specs {
-        let mut key_unknown = false;
-        for (idx, item) in items.iter().enumerate() {
-            total_checked += 1;
-            let Some(obj) = item.as_object() else {
-                unknowns.push(format!("{attr_key}[{idx}] is not a JSON object"));
-                key_unknown = true;
+    let mut labels = Vec::new();
+    let mut candidates = Vec::new();
+    let mut interface_ids = BTreeMap::new();
+    for (index, row) in interfaces.into_iter().enumerate() {
+        let spec = match row {
+            Ok(spec) => spec,
+            Err(err) => {
+                unknowns.push(format!("interfaces[{index}]: {err}"));
                 continue;
-            };
-            let label = obj
-                .get("interface_id")
-                .or_else(|| obj.get("id"))
-                .and_then(Value::as_str)
-                .unwrap_or("unnamed");
-            let Some(kind) = obj.get("kind").and_then(Value::as_str).map(str::to_ascii_lowercase) else {
-                unknowns.push(format!("{attr_key}[{idx}] (`{label}`) missing `kind`"));
-                key_unknown = true;
+            }
+        };
+        let label = format!("interface `{}` ({})", spec.interface_id, spec.kind);
+        if !spec.interface_id.is_empty() {
+            let slot = candidates.len();
+            interface_ids
+                .entry(spec.interface_id.clone())
+                .and_modify(|binding| *binding = None)
+                .or_insert(Some(slot));
+        }
+        let options = match interface_candidates(&geometry, &spec) {
+            Ok(options) if options.is_empty() => {
+                failures.push(format!(
+                    "{label}: no matching geometry within the specified limits"
+                ));
+                options
+            }
+            Ok(options) => options,
+            Err(reason) => {
+                unknowns.push(format!("{label}: {reason}"));
+                Vec::new()
+            }
+        };
+        labels.push(label);
+        candidates.push(options);
+    }
+
+    let mut owners = vec![None; geometry.resource_count];
+    let mut bindings = vec![None; candidates.len()];
+    for (slot, options) in candidates.iter().enumerate() {
+        if !options.is_empty()
+            && !assign_feature(
+                slot,
+                &candidates,
+                &geometry.features,
+                &mut owners,
+                &mut bindings,
+            )
+        {
+            failures.push(format!(
+                "{}: matching geometry is already assigned to another interface",
+                labels[slot]
+            ));
+        }
+    }
+    let matched_interfaces = interface_ids
+        .into_iter()
+        .map(|(id, slot)| (id, slot.and_then(|slot| bindings[slot])))
+        .collect();
+    if unknowns.is_empty() {
+        verified_attrs.insert("interfaces".to_owned());
+    }
+
+    let unknown_before_mates = unknowns.len();
+    let mut used_pairs = BTreeSet::new();
+    let mut mate_results = Vec::new();
+    for (index, row) in mates.into_iter().enumerate() {
+        let spec = match row {
+            Ok(spec) => spec,
+            Err(err) => {
+                unknowns.push(format!("mate_specs[{index}]: {err}"));
+                mate_results.push(serde_json::json!({
+                    "index": index, "status": TriVerdict::Unknown, "reason": err.to_string()
+                }));
                 continue;
+            }
+        };
+        let label = format!("mate `{}` ({})", spec.mate_id, spec.kind);
+        let (status, reason) =
+            match evaluate_mate_pair(&geometry, &spec, &matched_interfaces, &mut used_pairs) {
+                Ok(Some(reason)) => {
+                    failures.push(format!("{label}: {reason}"));
+                    (TriVerdict::Fail, Some(reason))
+                }
+                Ok(None) => (TriVerdict::Pass, None),
+                Err(reason) => {
+                    unknowns.push(format!("{label}: {reason}"));
+                    (TriVerdict::Unknown, Some(reason))
+                }
             };
+        mate_results.push(serde_json::json!({
+            "mate_id": spec.mate_id, "kind": spec.kind, "status": status, "reason": reason
+        }));
+    }
+    if unknowns.len() == unknown_before_mates {
+        verified_attrs.insert("mate_specs".to_owned());
+    }
 
-            match kind.as_str() {
-                "coaxial" | "coincident" | "concentric" | "distance" | "parallel"
-                | "perpendicular" | "mate" => {
-                    if view.eval_facts.mates_converged == Some(false)
-                        || !view.eval_facts.conflicting_mates.is_empty()
-                        || view.eval_facts.unsatisfied_mates > 0
-                    {
-                        failures.push(format!(
-                            "mate `{label}` ({kind}) failed assembly mate convergence"
-                        ));
-                    } else if view.eval_facts.mates_converged.is_none()
-                        || view.eval_facts.total_mates == 0
-                    {
-                        unknowns.push(format!(
-                            "mate `{label}` ({kind}) has no evaluated assembly mate report"
-                        ));
-                        key_unknown = true;
-                    }
-                }
-                "bore" | "shaft_seat" => {
-                    if terminal.is_empty() {
-                        unknowns.push(format!(
-                            "interface `{label}` ({kind}) has no evaluated solid"
-                        ));
-                        key_unknown = true;
-                        continue;
-                    }
-                    let expected_kind = if kind == "bore" {
-                        CylindricalKind::Bore
-                    } else {
-                        CylindricalKind::Boss
-                    };
-                    let diam_opt = match parse_optional_positive_f64(
-                        obj.get("diameter_mm").or_else(|| obj.get("nominal_mm")),
-                    ) {
-                        Ok(d) => d,
-                        Err(msg) => {
-                            unknowns.push(format!("interface `{label}` ({kind}): {msg}"));
-                            key_unknown = true;
-                            continue;
-                        }
-                    };
-                    let axis_opt = match parse_optional_unit_axis(
-                        obj.get("normal").or_else(|| obj.get("axis")),
-                    ) {
-                        Ok(a) => a,
-                        Err(msg) => {
-                            unknowns.push(format!("interface `{label}` ({kind}): {msg}"));
-                            key_unknown = true;
-                            continue;
-                        }
-                    };
-                    let require_exact = obj
-                        .get("preserve_exact_brep")
-                        .and_then(Value::as_bool)
-                        .unwrap_or(false);
-                    let matched = summaries.iter().flat_map(|s| s.cylindrical_interfaces.iter()).any(|cyl| {
-                        cyl.kind == expected_kind
-                            && diam_opt.is_none_or(|d| (cyl.radius_mm * 2.0 - d).abs() <= 0.05)
-                            && axis_opt.is_none_or(|a| dot3(cyl.axis, a).abs() >= 0.99)
-                            && (!require_exact || cyl.exact_interface)
-                    });
-                    if !matched {
-                        failures.push(format!(
-                            "interface `{label}` ({kind}) not found on evaluated solids"
-                        ));
-                    }
-                }
-                "mounting_face" => {
-                    if terminal.is_empty() {
-                        unknowns.push(format!(
-                            "interface `{label}` (mounting_face) has no evaluated solid"
-                        ));
-                        key_unknown = true;
-                        continue;
-                    }
-                    let normal_opt = match parse_optional_unit_axis(obj.get("normal")) {
-                        Ok(n) => n,
-                        Err(msg) => {
-                            unknowns.push(format!("interface `{label}` (mounting_face): {msg}"));
-                            key_unknown = true;
-                            continue;
-                        }
-                    };
-                    let Some(target_normal) = normal_opt else {
-                        unknowns.push(format!(
-                            "interface `{label}` (mounting_face) omits `normal` orientation"
-                        ));
-                        key_unknown = true;
-                        continue;
-                    };
-                    let matched = summaries
-                        .iter()
-                        .flat_map(|s| s.planar_datums.iter())
-                        .any(|datum| dot3(datum.normal, target_normal) >= 0.99);
-                    if !matched {
-                        failures.push(format!(
-                            "interface `{label}` (mounting_face) normal {:?} not found",
-                            target_normal
-                        ));
-                    }
-                }
-                "bolt_pattern" => {
-                    if terminal.is_empty() {
-                        unknowns.push(format!(
-                            "interface `{label}` (bolt_pattern) has no evaluated solid"
-                        ));
-                        key_unknown = true;
-                        continue;
-                    }
-                    let count_opt = match obj.get("count") {
-                        None => None,
-                        Some(v) => match v.as_u64().filter(|c| *c >= 1) {
-                            Some(c) => Some(c as usize),
-                            None => {
-                                unknowns.push(format!(
-                                    "interface `{label}` (bolt_pattern) invalid `count`"
-                                ));
-                                key_unknown = true;
-                                continue;
-                            }
-                        },
-                    };
-                    let diam_opt = match parse_optional_positive_f64(
-                        obj.get("diameter_mm").or_else(|| obj.get("nominal_mm")),
-                    ) {
-                        Ok(d) => d,
-                        Err(msg) => {
-                            unknowns.push(format!("interface `{label}` (bolt_pattern): {msg}"));
-                            key_unknown = true;
-                            continue;
-                        }
-                    };
-                    let pcd_opt =
-                        match parse_optional_positive_f64(obj.get("pitch_circle_diameter_mm")) {
-                            Ok(p) => p,
-                            Err(msg) => {
-                                unknowns.push(format!("interface `{label}` (bolt_pattern): {msg}"));
-                                key_unknown = true;
-                                continue;
-                            }
-                        };
-                    let normal_opt = match parse_optional_unit_axis(
-                        obj.get("normal").or_else(|| obj.get("axis")),
-                    ) {
-                        Ok(n) => n,
-                        Err(msg) => {
-                            unknowns.push(format!("interface `{label}` (bolt_pattern): {msg}"));
-                            key_unknown = true;
-                            continue;
-                        }
-                    };
+    let (status, summary) = if !failures.is_empty() {
+        (TriVerdict::Fail, failures.join("; "))
+    } else if !unknowns.is_empty() {
+        (TriVerdict::Unknown, unknowns.join("; "))
+    } else {
+        (
+            TriVerdict::Pass,
+            format!("verified {total} declared interface/mate specification(s)"),
+        )
+    };
+    Some(
+        VerificationCheck::new(
+            "L2_INTERFACES",
+            VerificationLayer::L2InterfacesConstraints,
+            status,
+            summary,
+        )
+        .with_evidence("checked_count", total as u64)
+        .with_evidence("mate_results", mate_results)
+        .with_evidence("failures", failures)
+        .with_evidence("unknowns", unknowns),
+    )
+}
 
-                    let mut matched = summaries
-                        .iter()
-                        .flat_map(|s| s.bolt_hole_patterns.iter())
-                        .any(|pat| {
-                            count_opt.is_none_or(|c| pat.hole_centers_mm.len() == c)
-                                && diam_opt
-                                    .is_none_or(|d| (pat.hole_radius_mm * 2.0 - d).abs() <= 0.05)
-                                && pcd_opt.is_none_or(|p| {
-                                    (pat.pitch_circle_radius_mm * 2.0 - p).abs() <= 0.05
-                                })
-                                && normal_opt.is_none_or(|n| dot3(pat.axis, n).abs() >= 0.99)
-                        });
-                    if !matched && pcd_opt.is_none() {
-                        let req_count = count_opt.unwrap_or(1);
-                        let matching_bores = summaries
-                            .iter()
-                            .flat_map(|s| s.cylindrical_interfaces.iter())
-                            .filter(|cyl| {
-                                cyl.kind == CylindricalKind::Bore
-                                    && diam_opt
-                                        .is_none_or(|d| (cyl.radius_mm * 2.0 - d).abs() <= 0.05)
-                                    && normal_opt.is_none_or(|n| dot3(cyl.axis, n).abs() >= 0.99)
-                            })
-                            .count();
-                        matched = matching_bores >= req_count;
-                    }
-                    if !matched {
-                        failures.push(format!(
-                            "interface `{label}` (bolt_pattern) not matched on evaluated solids"
-                        ));
-                    }
-                }
-                other => {
-                    unknowns.push(format!(
-                        "interface `{label}` uses unsupported kind `{other}`"
-                    ));
-                    key_unknown = true;
-                }
+// Decode entries independently so a malformed legacy row cannot hide other failures.
+fn contract_rows<T: serde::de::DeserializeOwned>(
+    contract: &DesignContract,
+    key: &str,
+) -> Vec<Result<T, serde_json::Error>> {
+    let Some(raw) = contract
+        .attributes
+        .get(key)
+        .filter(|value| !value.trim().is_empty())
+    else {
+        return Vec::new();
+    };
+    match serde_json::from_str::<Vec<Value>>(raw) {
+        Ok(rows) => rows.into_iter().map(serde_json::from_value).collect(),
+        Err(err) => vec![Err(err)],
+    }
+}
+
+// Augment earlier assignments when a later requirement has fewer candidates.
+fn assign_feature(
+    root: usize,
+    candidates: &[Vec<usize>],
+    features: &[ContractFeature<'_>],
+    owners: &mut [Option<(usize, usize)>],
+    bindings: &mut [Option<usize>],
+) -> bool {
+    let mut pending = VecDeque::from([root]);
+    let mut predecessor = vec![None; owners.len()];
+    while let Some(slot) = pending.pop_front() {
+        for &feature in &candidates[slot] {
+            let resource = features[feature].resource;
+            if predecessor[resource].is_some() {
+                continue;
+            }
+            predecessor[resource] = Some((slot, feature));
+            if let Some((other, _)) = owners[resource] {
+                pending.push_back(other);
+                continue;
+            }
+            let mut free_resource = resource;
+            while let Some((slot, feature)) = predecessor[free_resource] {
+                owners[free_resource] = Some((slot, feature));
+                let Some(previous) = bindings[slot].replace(feature) else {
+                    return true;
+                };
+                free_resource = features[previous].resource;
             }
         }
-        if !key_unknown {
-            verified_attrs.insert(attr_key.to_owned());
+    }
+    false
+}
+
+fn same_coaxial_hole_group(a: &PlanarHoleGroup, b: &PlanarHoleGroup) -> bool {
+    if (a.hole_radius_mm - b.hole_radius_mm).abs() > 1.0e-3
+        || a.hole_centers_mm.len() != b.hole_centers_mm.len()
+        || a.pitch_circle_radius_mm.is_some() != b.pitch_circle_radius_mm.is_some()
+        || axis_angle(a.axis, b.axis, true) > 0.1
+    {
+        return false;
+    }
+    let mut used = vec![false; b.hole_centers_mm.len()];
+    a.hole_centers_mm.iter().all(|&ca| {
+        let Some(pos) = b.hole_centers_mm.iter().enumerate().position(|(idx, &cb)| {
+            !used[idx] && norm3(cross3(sub3(ca, cb), a.axis)) <= 1.0e-2
+        }) else {
+            return false;
+        };
+        used[pos] = true;
+        true
+    })
+}
+
+#[derive(Clone, Copy)]
+struct Support {
+    origin: [f64; 3],
+    direction: [f64; 3],
+}
+
+#[derive(Clone, Copy)]
+enum DatumGeometry {
+    Point([f64; 3]),
+    Axis(Support),
+    Plane(Support),
+}
+
+struct ContractFeature<'a> {
+    body: usize,
+    face: &'a BRepFace,
+    datum: DatumGeometry,
+    cylinder: Option<(CylindricalKind, f64)>,
+    pattern: Option<PlanarHoleGroup>,
+    resource: usize,
+}
+
+#[derive(Clone, Copy)]
+struct Scope<'a> {
+    body: usize,
+    component: Option<&'a str>,
+    face: Option<&'a str>,
+}
+
+impl Scope<'_> {
+    fn contains(self, body: usize, face: &BRepFace) -> bool {
+        self.body == body
+            && self
+                .component
+                .is_none_or(|id| face.component_id.as_deref() == Some(id))
+            && self.face.is_none_or(|id| face.face_id == id)
+    }
+}
+
+struct ContractGeometry<'a, 'v> {
+    view: &'v VerifyView<'a>,
+    bodies: Vec<(&'a NodeId, &'a SolidShape)>,
+    features: Vec<ContractFeature<'a>>,
+    resource_count: usize,
+}
+
+impl<'a, 'v> ContractGeometry<'a, 'v> {
+    fn new(view: &'v VerifyView<'a>) -> Self {
+        let bodies = select_solids(view.graph, view.output_solids, None, None).unwrap_or_default();
+        let mut features: Vec<ContractFeature<'a>> = Vec::new();
+        let mut resource_count = 0usize;
+        let mut next_resource = || {
+            let id = resource_count;
+            resource_count += 1;
+            id
+        };
+        for (body, (_, solid)) in bodies.iter().enumerate() {
+            let summary = query_mating_interfaces(solid);
+            let faces: BTreeMap<_, _> = solid
+                .faces
+                .iter()
+                .map(|face| (face.face_id.as_str(), face))
+                .collect();
+            for plane in summary.planar_datums {
+                let resource = next_resource();
+                features.push(ContractFeature {
+                    body,
+                    face: faces[plane.face_id.as_str()],
+                    datum: DatumGeometry::Plane(Support {
+                        origin: plane.origin_mm,
+                        direction: plane.normal,
+                    }),
+                    cylinder: None,
+                    pattern: None,
+                    resource,
+                });
+            }
+            for cylinder in summary.cylindrical_interfaces {
+                let resource = next_resource();
+                features.push(ContractFeature {
+                    body,
+                    face: faces[cylinder.face_id.as_str()],
+                    datum: DatumGeometry::Axis(Support {
+                        origin: cylinder.origin_mm,
+                        direction: cylinder.axis,
+                    }),
+                    cylinder: Some((cylinder.kind, cylinder.radius_mm)),
+                    pattern: None,
+                    resource,
+                });
+            }
+            for group in query_planar_hole_groups(solid) {
+                let resource = features
+                    .iter()
+                    .find(|existing| {
+                        existing.body == body
+                            && existing
+                                .pattern
+                                .as_ref()
+                                .is_some_and(|prev| same_coaxial_hole_group(prev, &group))
+                    })
+                    .map_or_else(&mut next_resource, |existing| existing.resource);
+                features.push(ContractFeature {
+                    body,
+                    face: faces[group.face_id.as_str()],
+                    datum: DatumGeometry::Axis(Support {
+                        origin: group.center_mm,
+                        direction: group.axis,
+                    }),
+                    cylinder: None,
+                    pattern: Some(group),
+                    resource,
+                });
+            }
+        }
+        Self {
+            view,
+            bodies,
+            features,
+            resource_count,
         }
     }
 
-    if !failures.is_empty() {
-        Some(
-            VerificationCheck::new(
-                "L2_INTERFACES",
-                VerificationLayer::L2InterfacesConstraints,
-                TriVerdict::Fail,
-                format!("interface/mate verification failed: {}", failures.join("; ")),
+    fn scope(&self, target: Option<&ContractTarget>) -> Result<Vec<Scope<'a>>, String> {
+        let mut result = Vec::new();
+        for (body, (node, solid)) in self.bodies.iter().enumerate() {
+            let whole = Scope {
+                body,
+                component: None,
+                face: None,
+            };
+            match target {
+                None => result.push(whole),
+                Some(ContractTarget::Name(name)) if !name.trim().is_empty() => {
+                    let name = name.trim();
+                    if node.0 == name
+                        || solid.part_name.eq_ignore_ascii_case(name)
+                        || self
+                            .view
+                            .graph
+                            .nodes
+                            .get(&node.0)
+                            .is_some_and(|node| node.name.eq_ignore_ascii_case(name))
+                    {
+                        result.push(whole);
+                        continue;
+                    }
+                    result.extend(
+                        solid
+                            .components
+                            .iter()
+                            .filter(|component| {
+                                component.component_id == name
+                                    || component.part_name.eq_ignore_ascii_case(name)
+                            })
+                            .map(|component| Scope {
+                                component: Some(component.component_id.as_str()),
+                                ..whole
+                            }),
+                    );
+                    result.extend(solid.faces.iter().filter(|face| face.face_id == name).map(
+                        |face| Scope {
+                            face: Some(face.face_id.as_str()),
+                            ..whole
+                        },
+                    ));
+                }
+                Some(ContractTarget::Selector(selector)) if selector.axis.is_none() => {
+                    let ContractSelector {
+                        node_id,
+                        component_id,
+                        face_id,
+                        ..
+                    } = selector;
+                    if (node_id.is_none() && component_id.is_none() && face_id.is_none())
+                        || node_id.as_ref().is_some_and(|id| id != *node)
+                    {
+                        continue;
+                    }
+                    let component = match component_id {
+                        None => None,
+                        Some(id) if id == &node.0 && solid.components.is_empty() => None,
+                        Some(id) => {
+                            let Some(component) = solid
+                                .components
+                                .iter()
+                                .find(|component| &component.component_id == id)
+                            else {
+                                continue;
+                            };
+                            Some(component.component_id.as_str())
+                        }
+                    };
+                    let selected = Scope { component, ..whole };
+                    if let Some(id) = face_id {
+                        result.extend(
+                            solid
+                                .faces
+                                .iter()
+                                .filter(|face| selected.contains(body, face) && face.face_id == *id)
+                                .map(|face| Scope {
+                                    face: Some(face.face_id.as_str()),
+                                    ..selected
+                                }),
+                        );
+                    } else {
+                        result.push(selected);
+                    }
+                }
+                _ => {}
+            }
+        }
+        if result.is_empty()
+            && let Some(ContractTarget::Name(name)) = target
+            && !name.trim().is_empty()
+            && let Ok(selected) = select_solids(
+                self.view.graph,
+                self.view.output_solids,
+                Some(name.trim()),
+                None,
             )
-            .with_evidence("checked_count", total_checked as u64)
-            .with_evidence("failures", failures),
-        )
-    } else if !unknowns.is_empty() {
-        Some(
-            VerificationCheck::new(
-                "L2_INTERFACES",
-                VerificationLayer::L2InterfacesConstraints,
-                TriVerdict::Unknown,
-                format!("interface/mate verification incomplete: {}", unknowns.join("; ")),
-            )
-            .with_evidence("checked_count", total_checked as u64)
-            .with_evidence("unknowns", unknowns),
-        )
+        {
+            result.extend(
+                self.bodies
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, (id, _))| {
+                        selected.iter().any(|(selected_id, _)| id == selected_id)
+                    })
+                    .map(|(body, _)| Scope {
+                        body,
+                        component: None,
+                        face: None,
+                    }),
+            );
+        }
+        if target.is_some() && result.len() > 1 {
+            return Err(format!(
+                "target {target:?} is ambiguous; specify node_id, component_id, or face_id"
+            ));
+        }
+        if result.is_empty() {
+            Err(match target {
+                Some(target) => {
+                    format!("target {target:?} has no matching evaluated solid, component, or face")
+                }
+                None => "no evaluated solid is available".to_owned(),
+            })
+        } else {
+            Ok(result)
+        }
+    }
+
+    fn reference(
+        &self,
+        target: &ContractTarget,
+        interfaces: &BTreeMap<String, Option<usize>>,
+        accepts: impl Fn(DatumGeometry) -> bool,
+    ) -> Result<Endpoint, String> {
+        if let ContractTarget::Name(label) = target
+            && let Some(binding) = interfaces.get(label.trim())
+        {
+            let index = binding
+                .ok_or_else(|| format!("interface `{label}` has no unique verified binding"))?;
+            return Ok(self.endpoint(index));
+        }
+        if let Some(endpoint) = self.named_datum(target)? {
+            return Ok(endpoint);
+        }
+        let scope = self.scope(Some(target))?;
+        let mut hits = self.features.iter().enumerate().filter(|(_, feature)| {
+            feature.pattern.is_none()
+                && accepts(feature.datum)
+                && scope
+                    .iter()
+                    .any(|scope| scope.contains(feature.body, feature.face))
+        });
+        let (index, _) = hits
+            .next()
+            .ok_or_else(|| format!("reference {target:?} has no usable datum geometry"))?;
+        if hits.next().is_some() {
+            return Err(format!(
+                "reference {target:?} resolves to multiple faces; specify a face_id"
+            ));
+        }
+        Ok(self.endpoint(index))
+    }
+
+    fn endpoint(&self, index: usize) -> Endpoint {
+        let feature = &self.features[index];
+        Endpoint {
+            key: format!("face:{index}"),
+            geometry: feature.datum,
+            cylinder: feature.cylinder,
+        }
+    }
+
+    fn named_datum(&self, target: &ContractTarget) -> Result<Option<Endpoint>, String> {
+        let (id, axis) = match target {
+            ContractTarget::Name(name) => (NodeId::from(name.trim()), None),
+            ContractTarget::Selector(selector)
+                if selector.component_id.is_none() && selector.face_id.is_none() =>
+            {
+                let Some(id) = &selector.node_id else {
+                    return Ok(None);
+                };
+                (id.clone(), selector.axis.as_deref())
+            }
+            _ => return Ok(None),
+        };
+        if let Some(frame) = self
+            .view
+            .datum_frames
+            .get(&id)
+            .or_else(|| self.view.datum_planes.get(&id))
+        {
+            let (geometry, axis_key) = if let Some(axis) = axis {
+                let [x, y, z] = ContractDirection::Axis(axis.to_owned()).unit_vector()?;
+                let direction = std::array::from_fn(|i| {
+                    x * frame.x_axis[i] + y * frame.y_axis[i] + z * frame.z_axis[i]
+                });
+                (
+                    DatumGeometry::Axis(Support {
+                        origin: frame.origin,
+                        direction,
+                    }),
+                    format!(":{:?}", [x.abs(), y.abs(), z.abs()]),
+                )
+            } else {
+                (
+                    DatumGeometry::Plane(Support {
+                        origin: frame.origin,
+                        direction: frame.z_axis,
+                    }),
+                    String::new(),
+                )
+            };
+            return Ok(Some(Endpoint {
+                key: format!("datum:{id}{axis_key}"),
+                geometry,
+                cylinder: None,
+            }));
+        }
+        if axis.is_some() {
+            return Err(format!(
+                "datum frame `{id}` is missing or was not evaluated"
+            ));
+        }
+        if let Some(point) = self.view.datum_points.get(&id) {
+            return Ok(Some(Endpoint {
+                key: format!("datum:{id}"),
+                geometry: DatumGeometry::Point(*point),
+                cylinder: None,
+            }));
+        }
+        if matches!(target, ContractTarget::Name(_)) {
+            let name = id.0.to_ascii_uppercase();
+            let origin = [0.0; 3];
+            let geometry = match name.as_str() {
+                "XY" => DatumGeometry::Plane(Support {
+                    origin,
+                    direction: [0.0, 0.0, 1.0],
+                }),
+                "XZ" => DatumGeometry::Plane(Support {
+                    origin,
+                    direction: [0.0, 1.0, 0.0],
+                }),
+                "YZ" => DatumGeometry::Plane(Support {
+                    origin,
+                    direction: [1.0, 0.0, 0.0],
+                }),
+                "X_AXIS" | "Y_AXIS" | "Z_AXIS" | "+X" | "-X" | "+Y" | "-Y" | "+Z" | "-Z" => {
+                    let direction = ContractDirection::Axis(name).unit_vector()?.map(f64::abs);
+                    return Ok(Some(Endpoint {
+                        key: format!("world-axis:{direction:?}"),
+                        geometry: DatumGeometry::Axis(Support { origin, direction }),
+                        cylinder: None,
+                    }));
+                }
+                _ => return Ok(None),
+            };
+            return Ok(Some(Endpoint {
+                key: format!("world:{name}"),
+                geometry,
+                cylinder: None,
+            }));
+        }
+        Ok(None)
+    }
+}
+
+struct Endpoint {
+    key: String,
+    geometry: DatumGeometry,
+    cylinder: Option<(CylindricalKind, f64)>,
+}
+
+fn interface_candidates(
+    geometry: &ContractGeometry<'_, '_>,
+    spec: &InterfacesCheck,
+) -> Result<Vec<usize>, String> {
+    let kind = spec.kind.trim().to_ascii_lowercase();
+    if !matches!(
+        kind.as_str(),
+        "bore" | "shaft_seat" | "mounting_face" | "bolt_pattern" | "datum"
+    ) {
+        return Err(format!("unsupported interface kind `{kind}`"));
+    }
+    let linear = linear_tolerance(spec.tolerance.as_ref(), 0.05)?;
+    let angular = angular_tolerance(spec.angular_tolerance_deg)?;
+    let normal = spec
+        .normal
+        .as_ref()
+        .map(ContractDirection::unit_vector)
+        .transpose()?;
+    let nominal_is_diameter = matches!(kind.as_str(), "bore" | "shaft_seat" | "bolt_pattern")
+        && spec.diameter_mm.is_none();
+    let diameter = spec.diameter_mm.or(if nominal_is_diameter {
+        spec.nominal_mm
     } else {
-        Some(
-            VerificationCheck::new(
-                "L2_INTERFACES",
-                VerificationLayer::L2InterfacesConstraints,
-                TriVerdict::Pass,
-                format!("verified {total_checked} declared interface/mate specification(s)"),
-            )
-            .with_evidence("checked_count", total_checked as u64),
+        None
+    });
+    if diameter
+        .into_iter()
+        .chain(spec.pitch_circle_diameter_mm)
+        .any(|value| !value.is_finite() || value <= 0.0)
+    {
+        return Err("diameters must be finite and positive".to_owned());
+    }
+    if spec.count == Some(0)
+        || (kind != "bolt_pattern" && spec.count.is_some_and(|count| count > 1))
+    {
+        return Err(
+            "declare each required interface separately, or use count for a bolt pattern"
+                .to_owned(),
+        );
+    }
+    let offset = if nominal_is_diameter {
+        0.0
+    } else {
+        spec.nominal_mm.unwrap_or(0.0)
+    };
+    if !offset.is_finite() {
+        return Err("nominal_mm must be finite".to_owned());
+    }
+    let scope = geometry.scope(spec.target.as_ref())?;
+    let datum = spec
+        .datum_ref
+        .as_ref()
+        .map(|target| {
+            geometry
+                .reference(target, &BTreeMap::new(), |_| true)
+                .map(|endpoint| endpoint.geometry)
+                .map_err(|reason| format!("datum_ref: {reason}"))
+        })
+        .transpose()?;
+    if kind == "mounting_face" && normal.is_none() && datum.is_none() && spec.target.is_none() {
+        return Err("mounting face needs a target, normal, or datum_ref".to_owned());
+    }
+    let matches = geometry
+        .features
+        .iter()
+        .enumerate()
+        .filter(|(_, feature)| {
+            if !scope
+                .iter()
+                .any(|scope| scope.contains(feature.body, feature.face))
+                || (spec.preserve_exact_brep && !feature.face.exact_interface)
+            {
+                return false;
+            }
+            let diameter_matches =
+                |radius: f64| diameter.is_none_or(|d| (2.0 * radius - d).abs() <= linear);
+            let valid_cylinder = |kind| {
+                feature
+                    .cylinder
+                    .is_some_and(|(actual, radius)| actual == kind && diameter_matches(radius))
+            };
+            let correct_kind = match kind.as_str() {
+                "bore" => valid_cylinder(CylindricalKind::Bore),
+                "shaft_seat" => valid_cylinder(CylindricalKind::Boss),
+                "mounting_face" => matches!(feature.datum, DatumGeometry::Plane(_)),
+                "bolt_pattern" => {
+                    feature.pattern.as_ref().is_some_and(|pattern| {
+                        spec.count
+                            .is_none_or(|count| count == pattern.hole_centers_mm.len())
+                            && diameter_matches(pattern.hole_radius_mm)
+                            && match spec.pitch_circle_diameter_mm {
+                                Some(pitch) => pattern
+                                    .pitch_circle_radius_mm
+                                    .is_some_and(|actual| (2.0 * actual - pitch).abs() <= linear),
+                                None => true,
+                            }
+                    }) || (spec.pitch_circle_diameter_mm.is_none()
+                        && spec.count.is_none_or(|count| count == 1)
+                        && valid_cylinder(CylindricalKind::Bore))
+                }
+                "datum" => feature.pattern.is_none(),
+                _ => false,
+            };
+            correct_kind
+                && normal.is_none_or(|normal| {
+                    feature.datum.direction().is_some_and(|actual| {
+                        axis_angle(actual, normal, kind != "mounting_face") <= angular
+                    })
+                })
+                && datum.is_none_or(|datum| {
+                    datum_matches(feature.datum, datum, offset, linear, angular)
+                })
+                && (datum.is_some()
+                    || !matches!(kind.as_str(), "mounting_face" | "datum")
+                    || spec.nominal_mm.is_none_or(|offset| match feature.datum {
+                        DatumGeometry::Plane(plane) => {
+                            (dot3(plane.origin, plane.direction) - offset).abs() <= linear
+                        }
+                        _ => false,
+                    }))
+        })
+        .map(|(index, _)| index)
+        .collect();
+    Ok(matches)
+}
+
+fn evaluate_mate_pair(
+    geometry: &ContractGeometry<'_, '_>,
+    spec: &MatingSpec,
+    interfaces: &BTreeMap<String, Option<usize>>,
+    used_pairs: &mut BTreeSet<(String, String, String)>,
+) -> Result<Option<String>, String> {
+    let kind = match spec.kind.trim().to_ascii_lowercase().as_str() {
+        "coaxial" | "concentric" => "coaxial",
+        "coplanar" => "coplanar",
+        "coincident" => "coincident",
+        "distance" => "distance",
+        "clearance" => "clearance",
+        "parallel" => "parallel",
+        "perpendicular" => "perpendicular",
+        other => return Err(format!("unsupported mate kind `{other}`")),
+    };
+    let a = spec.target.as_ref().ok_or("missing target endpoint")?;
+    let b = spec
+        .datum_ref
+        .as_ref()
+        .ok_or("missing datum_ref endpoint")?;
+    let linear = linear_tolerance(spec.tolerance.as_ref(), 1.0e-6)?;
+    let angular = angular_tolerance(spec.angular_tolerance_deg)?;
+    let nominal = if matches!(kind, "distance" | "clearance") {
+        spec.nominal_mm
+            .filter(|value| value.is_finite() && *value >= 0.0)
+            .ok_or("distance or clearance needs a finite nonnegative nominal_mm")?
+    } else {
+        0.0
+    };
+    if matches!(kind, "distance" | "clearance")
+        && let (Some(a), Some(b)) = (
+            whole_body(geometry, a, interfaces),
+            whole_body(geometry, b, interfaces),
         )
+    {
+        if let Some(reason) =
+            reserve_pair(used_pairs, kind, format!("body:{a}"), format!("body:{b}"))
+        {
+            return Ok(Some(reason));
+        }
+        let (distance, overlaps) = body_distance(
+            geometry.view.kernel,
+            geometry.bodies[a].1,
+            geometry.bodies[b].1,
+        )?;
+        return Ok(if kind == "clearance" && overlaps {
+            Some("the paired solids overlap".to_owned())
+        } else {
+            distance_mismatch(kind, distance, nominal, linear)?
+        });
+    }
+    let accepts = |datum| match kind {
+        "coaxial" => matches!(datum, DatumGeometry::Axis(_)),
+        "coplanar" => matches!(datum, DatumGeometry::Plane(_)),
+        _ => true,
+    };
+    let a = geometry
+        .reference(a, interfaces, accepts)
+        .map_err(|err| format!("target: {err}"))?;
+    let b = geometry
+        .reference(b, interfaces, accepts)
+        .map_err(|err| format!("datum_ref: {err}"))?;
+    if !accepts(a.geometry) || !accepts(b.geometry) {
+        return Err(format!("incompatible datum geometry for {kind}"));
+    }
+    if let Some(reason) = reserve_pair(used_pairs, kind, a.key, b.key) {
+        return Ok(Some(reason));
+    }
+    let mismatch = match kind {
+        "coaxial" | "coplanar" | "coincident" => {
+            (!datum_matches(a.geometry, b.geometry, 0.0, linear, angular))
+                .then(|| format!("alignment exceeds {linear} mm or {angular} degrees"))
+        }
+        "distance" => distance_mismatch(
+            kind,
+            support_distance(a.geometry, b.geometry),
+            nominal,
+            linear,
+        )?,
+        "clearance" => {
+            let clearance = match (a.geometry, b.geometry, a.cylinder, b.cylinder) {
+                (
+                    DatumGeometry::Axis(a),
+                    DatumGeometry::Axis(b),
+                    Some((ka, ra)),
+                    Some((kb, rb)),
+                ) => {
+                    let gap = match (ka, kb) {
+                        (CylindricalKind::Bore, CylindricalKind::Boss) => ra - rb,
+                        (CylindricalKind::Boss, CylindricalKind::Bore) => rb - ra,
+                        _ => return Err("radial clearance requires a bore and a shaft".to_owned()),
+                    };
+                    if axis_angle(a.direction, b.direction, true) > 1.0e-8 {
+                        return Err("radial clearance requires parallel cylinder axes".to_owned());
+                    }
+                    gap - axis_offset(a, b)
+                }
+                (DatumGeometry::Plane(a), DatumGeometry::Plane(b), _, _) => {
+                    support_distance(DatumGeometry::Plane(a), DatumGeometry::Plane(b))
+                }
+                _ => {
+                    return Err(
+                        "clearance needs two solids, two planes, or a bore/shaft pair".to_owned(),
+                    );
+                }
+            };
+            distance_mismatch(kind, clearance, nominal, linear)?
+        }
+        "parallel" | "perpendicular" => {
+            let (Some(a), Some(b)) = (a.geometry.direction(), b.geometry.direction()) else {
+                return Err("angular mate requires two directed features".to_owned());
+            };
+            let angle = axis_angle(a, b, true);
+            let expected = if kind == "parallel" { 0.0 } else { 90.0 };
+            ((angle - expected).abs() > angular).then(|| {
+                format!("angle {angle:.6}° differs from {expected}° by more than {angular}°")
+            })
+        }
+        _ => unreachable!(),
+    };
+    Ok(mismatch)
+}
+
+fn body_distance(
+    kernel: &dyn GeometryKernel,
+    a: &SolidShape,
+    b: &SolidShape,
+) -> Result<(f64, bool), String> {
+    if let (
+        CsgNode::Box {
+            min: a_min,
+            max: a_max,
+        },
+        CsgNode::Box {
+            min: b_min,
+            max: b_max,
+        },
+    ) = (&a.csg, &b.csg)
+        && a.exact_brep
+        && b.exact_brep
+    {
+        let gaps = std::array::from_fn(|i| (a_min[i] - b_max[i]).max(b_min[i] - a_max[i]));
+        return Ok((
+            norm3(gaps.map(|gap| gap.max(0.0))),
+            gaps.iter().all(|&gap| gap < 0.0),
+        ));
+    }
+    let exact = kernel
+        .measure_exact_distance_extrema(a, b)
+        .map_err(|err| format!("exact body distance unavailable: {err}"))?
+        .ok_or("exact body distance unavailable for this kernel and geometry")?;
+    Ok((exact.min_distance_mm, exact.penetration_volume_mm3 > 0.0))
+}
+
+fn distance_mismatch(
+    kind: &str,
+    actual: f64,
+    nominal: f64,
+    tolerance: f64,
+) -> Result<Option<String>, String> {
+    if !actual.is_finite() {
+        return Err(format!("measured {kind} is not finite"));
+    }
+    if kind == "clearance" {
+        let minimum = (nominal - tolerance).max(0.0);
+        Ok((actual < minimum).then(|| {
+            format!("clearance {actual:.6} mm is below the permitted minimum {minimum} mm")
+        }))
+    } else {
+        Ok(((actual - nominal).abs() > tolerance).then(|| {
+            format!("distance {actual:.6} mm differs from {nominal} mm by more than {tolerance} mm")
+        }))
+    }
+}
+
+fn whole_body(
+    geometry: &ContractGeometry<'_, '_>,
+    target: &ContractTarget,
+    interfaces: &BTreeMap<String, Option<usize>>,
+) -> Option<usize> {
+    if matches!(target, ContractTarget::Name(id) if interfaces.contains_key(id.trim())) {
+        return None;
+    }
+    let scope = geometry.scope(Some(target)).ok()?;
+    match scope.as_slice() {
+        [
+            Scope {
+                body,
+                component: None,
+                face: None,
+            },
+        ] => Some(*body),
+        _ => None,
+    }
+}
+
+fn reserve_pair(
+    used: &mut BTreeSet<(String, String, String)>,
+    kind: &str,
+    a: String,
+    b: String,
+) -> Option<String> {
+    if a == b {
+        return Some("both endpoints resolve to the same geometry".to_owned());
+    }
+    let (a, b) = if a < b { (a, b) } else { (b, a) };
+    (!used.insert((kind.to_owned(), a, b)))
+        .then(|| "the same geometry pair is already assigned to another mate".to_owned())
+}
+
+impl DatumGeometry {
+    fn direction(self) -> Option<[f64; 3]> {
+        match self {
+            Self::Axis(support) | Self::Plane(support) => Some(support.direction),
+            Self::Point(_) => None,
+        }
+    }
+}
+
+fn datum_matches(
+    a: DatumGeometry,
+    b: DatumGeometry,
+    nominal: f64,
+    linear: f64,
+    angular: f64,
+) -> bool {
+    match (a, b) {
+        (DatumGeometry::Axis(a), DatumGeometry::Axis(b)) => {
+            axis_angle(a.direction, b.direction, true) <= angular
+                && (axis_offset(a, b) - nominal).abs() <= linear
+        }
+        (DatumGeometry::Plane(a), DatumGeometry::Plane(b)) => {
+            axis_angle(a.direction, b.direction, true) <= angular
+                && (dot3(sub3(a.origin, b.origin), b.direction) - nominal).abs() <= linear
+        }
+        (DatumGeometry::Axis(axis), DatumGeometry::Plane(plane)) => {
+            axis_angle(axis.direction, plane.direction, true) <= angular
+                && (dot3(sub3(axis.origin, plane.origin), plane.direction) - nominal).abs()
+                    <= linear
+        }
+        (a, b) => (support_distance(a, b) - nominal).abs() <= linear,
+    }
+}
+
+fn support_distance(a: DatumGeometry, b: DatumGeometry) -> f64 {
+    use DatumGeometry::{Axis, Plane, Point};
+    match (a, b) {
+        (Point(a), Point(b)) => norm3(sub3(a, b)),
+        (Axis(axis), Point(point)) | (Point(point), Axis(axis)) => {
+            norm3(cross3(sub3(point, axis.origin), axis.direction))
+        }
+        (Plane(plane), Point(point)) | (Point(point), Plane(plane)) => {
+            dot3(sub3(point, plane.origin), plane.direction).abs()
+        }
+        (Plane(a), Plane(b)) => {
+            if norm3(cross3(a.direction, b.direction)) <= 1.0e-12 {
+                dot3(sub3(a.origin, b.origin), b.direction).abs()
+            } else {
+                0.0
+            }
+        }
+        (Axis(axis), Plane(plane)) | (Plane(plane), Axis(axis)) => {
+            if dot3(axis.direction, plane.direction).abs() <= 1.0e-12 {
+                dot3(sub3(axis.origin, plane.origin), plane.direction).abs()
+            } else {
+                0.0
+            }
+        }
+        (Axis(a), Axis(b)) => {
+            let perpendicular = cross3(a.direction, b.direction);
+            let length = norm3(perpendicular);
+            if length <= 1.0e-12 {
+                axis_offset(a, b)
+            } else {
+                dot3(sub3(a.origin, b.origin), perpendicular).abs() / length
+            }
+        }
+    }
+}
+
+fn axis_offset(a: Support, b: Support) -> f64 {
+    let delta = sub3(a.origin, b.origin);
+    norm3(cross3(delta, a.direction)).max(norm3(cross3(delta, b.direction)))
+}
+
+fn axis_angle(a: [f64; 3], b: [f64; 3], unsigned: bool) -> f64 {
+    let dot = dot3(a, b);
+    norm3(cross3(a, b))
+        .atan2(if unsigned { dot.abs() } else { dot })
+        .to_degrees()
+}
+
+fn sub3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    std::array::from_fn(|i| a[i] - b[i])
+}
+
+fn cross3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+
+fn norm3([x, y, z]: [f64; 3]) -> f64 {
+    x.hypot(y).hypot(z)
+}
+
+fn linear_tolerance(
+    tolerance: Option<&ContractTolerance>,
+    fallback: f64,
+) -> Result<f64, &'static str> {
+    tolerance.map_or(Ok(fallback), ContractTolerance::millimetres)
+}
+
+fn angular_tolerance(tolerance: Option<f64>) -> Result<f64, &'static str> {
+    let tolerance = tolerance.unwrap_or(1.0e-3);
+    if (0.0..=180.0).contains(&tolerance) {
+        Ok(tolerance)
+    } else {
+        Err("angular_tolerance_deg must be between 0 and 180")
     }
 }
 
@@ -967,45 +1753,6 @@ fn parse_vec3_json(value: &Value) -> Option<[f64; 3]> {
     let y = arr[1].as_f64()?;
     let z = arr[2].as_f64()?;
     (x.is_finite() && y.is_finite() && z.is_finite()).then_some([x, y, z])
-}
-
-fn parse_optional_positive_f64(value: Option<&Value>) -> Result<Option<f64>, &'static str> {
-    let Some(val) = value else {
-        return Ok(None);
-    };
-    let Some(num) = val.as_f64() else {
-        return Err("numeric dimension must be a number");
-    };
-    if !num.is_finite() || num <= 0.0 {
-        return Err("numeric dimension must be finite and positive");
-    }
-    Ok(Some(num))
-}
-
-fn parse_optional_unit_axis(value: Option<&Value>) -> Result<Option<[f64; 3]>, &'static str> {
-    let Some(val) = value else {
-        return Ok(None);
-    };
-    let raw = if let Some(s) = val.as_str() {
-        match s.trim().to_ascii_uppercase().as_str() {
-            "+X" | "X" | "X_AXIS" => [1.0, 0.0, 0.0],
-            "-X" => [-1.0, 0.0, 0.0],
-            "+Y" | "Y" | "Y_AXIS" => [0.0, 1.0, 0.0],
-            "-Y" => [0.0, -1.0, 0.0],
-            "+Z" | "Z" | "Z_AXIS" => [0.0, 0.0, 1.0],
-            "-Z" => [0.0, 0.0, -1.0],
-            _ => return Err("unrecognized axis token"),
-        }
-    } else if let Some(v) = parse_vec3_json(val) {
-        v
-    } else {
-        return Err("axis must be an axis token or 3D vector");
-    };
-    let len = (raw[0] * raw[0] + raw[1] * raw[1] + raw[2] * raw[2]).sqrt();
-    if !len.is_finite() || len <= 1.0e-12 {
-        return Err("axis vector must be non-zero");
-    }
-    Ok(Some([raw[0] / len, raw[1] / len, raw[2] / len]))
 }
 
 fn dot3(a: [f64; 3], b: [f64; 3]) -> f64 {
@@ -1363,23 +2110,29 @@ fn mate_check(view: &VerifyView<'_>) -> Option<VerificationCheck> {
         && view.eval_facts.conflicting_mates.is_empty()
         && view.eval_facts.unsatisfied_mates == 0
     {
-        Some(VerificationCheck::new(
-            "L2_MATES",
-            VerificationLayer::L2InterfacesConstraints,
-            TriVerdict::Pass,
-            "assembly mates converged",
-        ))
+        Some(
+            VerificationCheck::new(
+                "L2_MATES",
+                VerificationLayer::L2InterfacesConstraints,
+                TriVerdict::Pass,
+                "assembly mates converged",
+            )
+            .with_evidence("total_mates", view.eval_facts.total_mates as u64),
+        )
     } else {
-        Some(VerificationCheck::new(
-            "L2_MATES",
-            VerificationLayer::L2InterfacesConstraints,
-            TriVerdict::Fail,
-            format!(
-                "mates did not converge; conflicts [{}]; unsatisfied {}",
-                view.eval_facts.conflicting_mates.join(", "),
-                view.eval_facts.unsatisfied_mates
-            ),
-        ))
+        Some(
+            VerificationCheck::new(
+                "L2_MATES",
+                VerificationLayer::L2InterfacesConstraints,
+                TriVerdict::Fail,
+                format!(
+                    "mates did not converge; conflicts [{}]; unsatisfied {}",
+                    view.eval_facts.conflicting_mates.join(", "),
+                    view.eval_facts.unsatisfied_mates
+                ),
+            )
+            .with_evidence("total_mates", view.eval_facts.total_mates as u64),
+        )
     }
 }
 

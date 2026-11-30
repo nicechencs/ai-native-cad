@@ -9,28 +9,29 @@
 //!
 //! The session stays on one host thread. `SqliteContainer` owns a SQLite
 //! connection that is not `Sync`, so the session is driven exclusively by the
-//! host thread while UI commands and accepted sockets are sent over a channel.
+//! host thread while mutations and authenticated MCP tool calls are queued.
 //! [`LiveAttachHost`] shares the bearer token.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::fs;
 use std::io::{ErrorKind, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, Sender};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::sync::mpsc::{self, Sender, SyncSender};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, RwLock};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
+use cad_container::{OplogActor, PromotionOptions, SqliteContainer};
 use cad_kernel_occt::GeometryKernel;
-use cad_mcp::{HttpSecurityConfig, McpServer, bind_streamable_http};
+use cad_mcp::{HttpSecurityConfig, McpServer, bind_streamable_http, handle_http_request};
 use cad_runtime::{
     Actor, BranchDiff, BranchPurpose, BranchStatus, BranchTarget, CameraPose, CancelToken,
     DISCOVERY_PROTOCOL_VERSION, DocumentRuntime, LiveAttachApprovalGrant,
-    LiveAttachApprovalRequest, LiveAttachOperation, SemanticCommand, cleanup_runtime_discovery,
-    encode_solid_3mf as runtime_encode_solid_3mf, publish_runtime_discovery,
-    read_runtime_discovery, resolve_in_workspace,
+    LiveAttachApprovalRequest, LiveAttachOperation, SemanticCommand, ViewportContext,
+    cleanup_runtime_discovery, encode_solid_3mf as runtime_encode_solid_3mf,
+    publish_runtime_discovery, read_runtime_discovery, resolve_in_workspace,
 };
 // Runtime-owned CADPACK queries enter through the desktop runtime host seam.
 pub(crate) use cad_runtime::inspect_cadpack_roi_digest;
@@ -49,7 +50,11 @@ const MAX_COMMANDS_JSON_BYTES: usize = 1024 * 1024;
 const MAX_SELECTION_ITEMS: usize = 10_000;
 const MAX_SELECTION_CHARS: usize = 512;
 const MAX_HTTP_QUEUE_CAPACITY: usize = 64;
+const MAX_HTTP_QUEUE_BYTES: usize = 4 * HttpSecurityConfig::MAX_BODY_BYTES;
+const HTTP_READ_TIMEOUT: Duration = Duration::from_secs(5);
+const HTTP_CANCEL_POLL: Duration = Duration::from_millis(25);
 const STOP_WAIT_TIMEOUT: Duration = Duration::from_millis(200);
+const PREVIEW_QUEUE_TIMEOUT: Duration = Duration::from_millis(200);
 const CONTROL_WAIT_TIMEOUT: Duration = Duration::from_secs(30);
 
 const HTTP_503_STOPPING: &[u8] = b"HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\nContent-Length: 27\r\nConnection: close\r\n\r\n{\"error\":\"server_stopping\"}";
@@ -69,53 +74,78 @@ struct ActiveStopHandle {
     project_path: PathBuf,
     token_file: PathBuf,
     listener: Mutex<Option<JoinHandle<()>>>,
-    cleaned: AtomicBool,
+    cleanup: OnceLock<Result<(), String>>,
 }
 
 impl ActiveStopHandle {
     fn cleanup_files(&self) -> Result<(), String> {
-        if self.cleaned.swap(true, Ordering::SeqCst) {
-            return Ok(());
-        }
-        let discovery_result = cleanup_runtime_discovery(&self.workspace_root).map_err(error_text);
-        let token_result = remove_token_file(&self.token_file);
-        match (discovery_result, token_result) {
-            (Ok(()), Ok(())) => Ok(()),
-            (Err(err), Ok(())) | (Ok(()), Err(err)) => Err(err),
-            (Err(discovery), Err(token)) => Err(format!("{discovery}; {token}")),
-        }
+        self.cleanup
+            .get_or_init(|| {
+                let discovery_result =
+                    cleanup_runtime_discovery(&self.workspace_root).map_err(error_text);
+                let token_result = remove_token_file(&self.token_file);
+                match (discovery_result, token_result) {
+                    (Ok(()), Ok(())) => Ok(()),
+                    (Err(err), Ok(())) | (Ok(()), Err(err)) => Err(err),
+                    (Err(discovery), Err(token)) => Err(format!("{discovery}; {token}")),
+                }
+            })
+            .clone()
     }
 }
 
 struct MailboxState {
     control_queue: VecDeque<ControlJob>,
-    http_queue: VecDeque<(u64, TcpStream)>,
+    http_queue: VecDeque<(u64, HttpRequest)>,
     active_generation: Option<u64>,
     exit: bool,
+}
+
+struct HttpRequest {
+    stream: TcpStream,
+    raw: String,
 }
 
 struct WorkerMailbox {
     state: Mutex<MailboxState>,
     condvar: Condvar,
+    fast_path: Arc<RwLock<FastPathState>>,
 }
 
 #[derive(Default)]
 struct SelectedDocumentState {
     document: Option<String>,
     epoch: u64,
+    revisions: HashMap<PathBuf, (String, i64)>,
+    preview_revisions: HashMap<PathBuf, HashMap<String, PreviewRevisions>>,
 }
 
 pub type McpMetricsSink = Arc<dyn Fn(cad_mcp::McpToolCountsSnapshot) + Send + Sync>;
 
 /// Desktop owner of the host thread and [`LiveAttachHost`].
+#[derive(Clone)]
 pub struct LiveAttachState {
     pub host: Arc<Mutex<LiveAttachHost>>,
+    inner: Arc<LiveAttachWorker>,
+}
+
+struct LiveAttachWorker {
+    host: Arc<Mutex<LiveAttachHost>>,
     mailbox: Arc<WorkerMailbox>,
     active_handle: Arc<Mutex<Option<Arc<ActiveStopHandle>>>>,
     worker: Mutex<Option<JoinHandle<()>>>,
     notify: Arc<PreviewNotify>,
     selected_document: Mutex<SelectedDocumentState>,
     mcp_metrics_sink: Arc<Mutex<Option<McpMetricsSink>>>,
+}
+
+#[derive(Default)]
+struct FastPathState {
+    // The worker retains this identity until its session has been dropped.
+    active_project: Option<(u64, Arc<Path>)>,
+    status: Option<Result<Arc<LiveAttachStatus>, String>>,
+    viewport: Arc<ViewportContext>,
+    selection_dirty: bool,
 }
 
 /// What `live_attach_start` returns to Studio UI.
@@ -147,6 +177,8 @@ pub struct PendingReview {
     pub project_path: String,
     pub branch: String,
     pub revision: u64,
+    pub branch_revision: u64,
+    pub main_revision: u64,
     pub diff: BranchDiff,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub candidate_kcl: Option<String>,
@@ -181,7 +213,6 @@ struct ActiveAttach {
     server: McpServer,
     security: HttpSecurityConfig,
     workspace_root: PathBuf,
-    addr: SocketAddr,
     pending_review: Option<PendingReview>,
     mcp_metrics_sink: Arc<Mutex<Option<McpMetricsSink>>>,
 }
@@ -228,26 +259,24 @@ enum ControlJob {
         workspace_root: PathBuf,
         project_path: PathBuf,
         allow_create: bool,
-        reply: Sender<Result<LiveAttachStarted, String>>,
-    },
-    UpdateSelection {
-        selected_topo_refs: Vec<String>,
-        selected_node_ids: Vec<String>,
-        reply: Sender<Result<(), String>>,
-    },
-    Status {
-        reply: Sender<Result<LiveAttachStatus, String>>,
+        reply: Sender<Result<(LiveAttachStarted, u64), String>>,
     },
     Apply {
+        generation: u64,
+        deadline: Instant,
+        accepted: SyncSender<()>,
         expected_revision: u64,
         commands_json: String,
         reply: Sender<Result<LiveAttachUiResult, String>>,
     },
     PreviewBranchAction {
-        project_path: PathBuf,
+        generation: u64,
         action: String,
         branch_name: String,
-        reply: Sender<Option<Result<PreviewBranchActionOutcome, String>>>,
+        expected: PreviewRevisions,
+        accepted: SyncSender<()>,
+        commit: Arc<PreviewCommit>,
+        reply: Sender<LiveAttachDispatchResult>,
     },
     IssueApproval {
         project_path: Option<String>,
@@ -262,16 +291,39 @@ enum ControlJob {
         reply: Sender<Result<(), String>>,
     },
     SyncSavedDocument {
+        generation: u64,
+        deadline: Instant,
         disk_path: PathBuf,
         reply: Sender<Result<bool, String>>,
     },
+    RefreshBranchStatus {
+        generation: u64,
+    },
+}
+
+// The deadline and commit admission share a lock. After the final SQLite
+// cancellation check, the caller waits for the definitive result.
+struct PreviewCommit {
+    deadline: Instant,
+    admitted: Mutex<bool>,
+}
+
+impl PreviewCommit {
+    fn admit(&self, stop: &ActiveStopHandle) -> bool {
+        let mut admitted = lock_mutex(&self.admitted);
+        if Instant::now() >= self.deadline || stop.cancelled.load(Ordering::SeqCst) {
+            return false;
+        }
+        *admitted = true;
+        true
+    }
 }
 
 enum NextWork {
     Exit,
     TeardownCancelled,
     Control(ControlJob),
-    Http(u64, TcpStream),
+    Http(u64, HttpRequest),
 }
 
 impl LiveAttachState {
@@ -279,7 +331,8 @@ impl LiveAttachState {
         Self::spawn(None, None)
     }
 
-    pub(crate) fn with_workspace(workspace: crate::DesktopWorkspace) -> Self {
+    /// Start a Live Attach host using the kernel and cache of the desktop workspace.
+    pub fn with_workspace(workspace: crate::DesktopWorkspace) -> Self {
         Self::spawn(Some(workspace), None)
     }
 
@@ -288,7 +341,7 @@ impl LiveAttachState {
     }
 
     pub fn with_mcp_metrics_sink(self, sink: McpMetricsSink) -> Self {
-        *lock_mutex(&self.mcp_metrics_sink) = Some(sink);
+        *lock_mutex(&self.inner.mcp_metrics_sink) = Some(sink);
         self
     }
 
@@ -305,6 +358,7 @@ impl LiveAttachState {
                 exit: false,
             }),
             condvar: Condvar::new(),
+            fast_path: Arc::new(RwLock::new(FastPathState::default())),
         });
         let active_handle = Arc::new(Mutex::new(None));
         let notify = Arc::new(PreviewNotify {
@@ -332,22 +386,25 @@ impl LiveAttachState {
             })
             .expect("spawn live attach host thread");
         Self {
-            host,
-            mailbox,
-            active_handle,
-            worker: Mutex::new(Some(worker)),
-            notify,
-            selected_document: Mutex::new(SelectedDocumentState::default()),
-            mcp_metrics_sink,
+            host: Arc::clone(&host),
+            inner: Arc::new(LiveAttachWorker {
+                host,
+                mailbox,
+                active_handle,
+                worker: Mutex::new(Some(worker)),
+                notify,
+                selected_document: Mutex::new(SelectedDocumentState::default()),
+                mcp_metrics_sink,
+            }),
         }
     }
 
     pub(crate) fn select_document(&self, project_path: String) -> Result<(), String> {
-        if let Some(handle) = lock_mutex(&self.active_handle).as_ref() {
+        if let Some(handle) = lock_mutex(&self.inner.active_handle).as_ref() {
             crate::commands::cancel_workspace_exports(&handle.workspace_root);
         }
         let needs_stop = {
-            let mut state = lock_mutex(&self.selected_document);
+            let mut state = lock_mutex(&self.inner.selected_document);
             if same_selected_document(state.document.as_deref(), &project_path) {
                 false
             } else {
@@ -366,18 +423,18 @@ impl LiveAttachState {
         &self,
         replace: impl FnOnce(&dyn Fn() -> Result<(), String>) -> Result<(String, T), String>,
     ) -> Result<T, String> {
-        if let Some(handle) = lock_mutex(&self.active_handle).as_ref() {
+        if let Some(handle) = lock_mutex(&self.inner.active_handle).as_ref() {
             crate::commands::cancel_workspace_exports(&handle.workspace_root);
         }
         let stop_and_bump = || -> Result<(), String> {
             {
-                let mut state = lock_mutex(&self.selected_document);
+                let mut state = lock_mutex(&self.inner.selected_document);
                 state.epoch = state.epoch.wrapping_add(1);
             }
             self.stop()
         };
         let (project_path, result) = replace(&stop_and_bump)?;
-        let mut state = lock_mutex(&self.selected_document);
+        let mut state = lock_mutex(&self.inner.selected_document);
         state.document = Some(project_path);
         state.epoch = state.epoch.wrapping_add(1);
         Ok(result)
@@ -388,13 +445,14 @@ impl LiveAttachState {
         disk_path: &Path,
         project_label: &str,
     ) -> Result<(), String> {
-        let start_epoch = lock_mutex(&self.selected_document).epoch;
-        let active_same = lock_mutex(&self.active_handle)
+        let start_epoch = lock_mutex(&self.inner.selected_document).epoch;
+        let handle = lock_mutex(&self.inner.active_handle).clone();
+        match handle
             .as_ref()
-            .map(|handle| same_project_path(&handle.project_path, disk_path));
-        match active_same {
+            .map(|handle| same_project_path(&handle.project_path, disk_path))
+        {
             None => {
-                let mut state = lock_mutex(&self.selected_document);
+                let mut state = lock_mutex(&self.inner.selected_document);
                 if state.epoch == start_epoch {
                     let changed = !same_selected_document(state.document.as_deref(), project_label);
                     state.document = Some(project_label.to_owned());
@@ -406,15 +464,16 @@ impl LiveAttachState {
             }
             Some(false) => {
                 let my_epoch = {
-                    let mut state = lock_mutex(&self.selected_document);
+                    let mut state = lock_mutex(&self.inner.selected_document);
                     if state.epoch != start_epoch {
                         return Ok(());
                     }
                     state.epoch = state.epoch.wrapping_add(1);
                     state.epoch
                 };
-                self.stop()?;
-                let mut state = lock_mutex(&self.selected_document);
+                self.inner
+                    .stop(handle.as_ref().map(|handle| handle.generation))?;
+                let mut state = lock_mutex(&self.inner.selected_document);
                 if state.epoch == my_epoch {
                     state.document = Some(project_label.to_owned());
                     state.epoch = state.epoch.wrapping_add(1);
@@ -423,12 +482,10 @@ impl LiveAttachState {
             }
             Some(true) => {}
         }
-        let refreshed = self.roundtrip(|reply| ControlJob::SyncSavedDocument {
-            disk_path: disk_path.to_path_buf(),
-            reply,
-        })?;
+        let generation = handle.expect("matching attachment").generation;
+        let refreshed = self.refresh_generation_after_write(disk_path, generation)?;
         let epoch_unchanged = {
-            let mut state = lock_mutex(&self.selected_document);
+            let mut state = lock_mutex(&self.inner.selected_document);
             if state.epoch != start_epoch {
                 false
             } else if refreshed {
@@ -445,10 +502,8 @@ impl LiveAttachState {
         if !epoch_unchanged {
             return Ok(());
         }
-        if self.is_running() {
-            self.stop()?;
-        }
-        let mut state = lock_mutex(&self.selected_document);
+        self.inner.stop(Some(generation))?;
+        let mut state = lock_mutex(&self.inner.selected_document);
         if state.epoch == start_epoch {
             let changed = !same_selected_document(state.document.as_deref(), project_label);
             state.document = Some(project_label.to_owned());
@@ -459,30 +514,120 @@ impl LiveAttachState {
         Ok(())
     }
 
-    pub fn refresh_if_attached(&self, disk_path: &Path) -> Result<(), String> {
-        let active_same = lock_mutex(&self.active_handle)
+    fn attached_generation(&self, path: &Path) -> Option<u64> {
+        lock_mutex(&self.inner.active_handle)
             .as_ref()
-            .is_some_and(|handle| same_project_path(&handle.project_path, disk_path));
-        if !active_same {
-            return Ok(());
+            .filter(|handle| same_project_path(&handle.project_path, path))
+            .map(|handle| handle.generation)
+    }
+
+    pub(crate) fn invalidate_document(&self, path: &Path) -> Result<(), String> {
+        lock_mutex(&self.inner.selected_document)
+            .revisions
+            .remove(path);
+        if let Some(generation) = self.attached_generation(path) {
+            self.inner.stop(Some(generation))?;
         }
-        let _ = self.roundtrip(|reply| ControlJob::SyncSavedDocument {
+        Ok(())
+    }
+
+    pub(crate) fn remember_document_revision(&self, path: &Path, branch: &str, seq: i64) {
+        lock_mutex(&self.inner.selected_document)
+            .revisions
+            .insert(path.to_path_buf(), (branch.to_owned(), seq));
+    }
+
+    pub(crate) fn document_revision(&self, path: &Path) -> Option<(String, i64)> {
+        lock_mutex(&self.inner.selected_document)
+            .revisions
+            .get(path)
+            .cloned()
+    }
+
+    pub(crate) fn remember_preview_revision(
+        &self,
+        path: &Path,
+        branch: &str,
+        revisions: PreviewRevisions,
+    ) {
+        let mut state = lock_mutex(&self.inner.selected_document);
+        if revisions == PreviewRevisions::default() {
+            if let Some(entries) = state.preview_revisions.get_mut(path) {
+                entries.remove(branch);
+            }
+        } else {
+            state
+                .preview_revisions
+                .entry(path.to_path_buf())
+                .or_default()
+                .insert(branch.to_owned(), revisions);
+        }
+    }
+
+    pub(crate) fn preview_revision(&self, path: &Path, branch: &str) -> Option<PreviewRevisions> {
+        lock_mutex(&self.inner.selected_document)
+            .preview_revisions
+            .get(path)?
+            .get(branch)
+            .copied()
+    }
+
+    pub fn refresh_if_attached(&self, disk_path: &Path) -> Result<(), String> {
+        if let Some(generation) = self.attached_generation(disk_path) {
+            self.refresh_generation_after_write(disk_path, generation)?;
+        }
+        Ok(())
+    }
+
+    fn refresh_generation_after_write(
+        &self,
+        disk_path: &Path,
+        generation: u64,
+    ) -> Result<bool, String> {
+        let deadline = Instant::now() + CONTROL_WAIT_TIMEOUT;
+        self.roundtrip(|reply| ControlJob::SyncSavedDocument {
+            generation,
+            deadline,
             disk_path: disk_path.to_path_buf(),
             reply,
-        })?;
-        Ok(())
+        }).map_err(|err| {
+            lock_mutex(&self.inner.selected_document).revisions.remove(disk_path);
+            let message = format!("E500_PERSIST_MISMATCH: SQLite write committed, but Live Attach refresh failed: {err}");
+            match self.inner.stop(Some(generation)) {
+                Ok(()) => message,
+                Err(cleanup) => format!("{message} (Live Attach cleanup failed: {cleanup})"),
+            }
+        })
+    }
+
+    pub(crate) fn refresh_branch_status_if_attached(&self, path: &Path) {
+        let mailbox = &self.inner.mailbox;
+        let handle = lock_mutex(&self.inner.active_handle).clone();
+        let Some(handle) = handle.filter(|handle| same_project_path(&handle.project_path, path))
+        else {
+            return;
+        };
+        let mut state = lock_mutex(&mailbox.state);
+        if !state.exit && state.active_generation == Some(handle.generation) {
+            state
+                .control_queue
+                .push_back(ControlJob::RefreshBranchStatus {
+                    generation: handle.generation,
+                });
+            mailbox.condvar.notify_one();
+        }
     }
 
     /// Deliver `live-attach://preview-ready` to the Studio UI webview.
     pub fn attach_app(&self, app: AppHandle) {
-        *lock_mutex(&self.notify.app) = Some(app);
+        *lock_mutex(&self.inner.notify.app) = Some(app);
     }
 
     /// Test hook for the same payload the Tauri event carries.
     ///
     /// The hook runs on the host thread. It must not call back into this state.
     pub fn set_preview_ready_hook(&self, hook: impl Fn(&PendingReview) + Send + Sync + 'static) {
-        *lock_mutex(&self.notify.hook) = Some(Arc::new(hook));
+        *lock_mutex(&self.inner.notify.hook) = Some(Arc::new(hook));
     }
 
     /// Open or create `project_path` inside `workspace_root` and publish the host.
@@ -492,6 +637,7 @@ impl LiveAttachState {
         project_path: &Path,
     ) -> Result<LiveAttachStarted, String> {
         self.start_inner(workspace_root, project_path, true)
+            .map(|(started, _)| started)
     }
 
     fn start_inner(
@@ -499,9 +645,9 @@ impl LiveAttachState {
         workspace_root: &Path,
         project_path: &Path,
         allow_create: bool,
-    ) -> Result<LiveAttachStarted, String> {
+    ) -> Result<(LiveAttachStarted, u64), String> {
         if let Ok(resolved) = resolve_in_workspace(workspace_root, project_path) {
-            let needs_stop = lock_mutex(&self.active_handle)
+            let needs_stop = lock_mutex(&self.inner.active_handle)
                 .as_ref()
                 .is_some_and(|handle| !same_project_path(&handle.project_path, &resolved));
             if needs_stop {
@@ -518,39 +664,7 @@ impl LiveAttachState {
 
     /// Stop the listener and delete `.aicad-runtime.json` without blocking on slow evaluations.
     pub fn stop(&self) -> Result<(), String> {
-        let Some(handle) = lock_mutex(&self.active_handle).take() else {
-            return Ok(());
-        };
-        handle.cancelled.store(true, Ordering::SeqCst);
-        lock_mutex(&handle.session_cancel).cancel();
-        lock_mutex(&self.host).token = None;
-
-        let drained = drain_http_queue_for_gen(&self.mailbox, Some(handle.generation));
-        for mut stream in drained {
-            write_503_and_close(&mut stream, HTTP_503_STOPPING);
-        }
-
-        let _ = TcpStream::connect_timeout(&handle.addr, Duration::from_millis(100));
-        let listener_thread = lock_mutex(&handle.listener).take();
-        if let Some(listener) = listener_thread {
-            let _ = listener.join();
-        }
-
-        let cleanup_result = handle.cleanup_files();
-
-        {
-            let state = lock_mutex(&self.mailbox.state);
-            self.mailbox.condvar.notify_all();
-            let (guard, _) = self
-                .mailbox
-                .condvar
-                .wait_timeout_while(state, STOP_WAIT_TIMEOUT, |s| {
-                    s.active_generation == Some(handle.generation)
-                })
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            drop(guard);
-        }
-        cleanup_result
+        self.inner.stop(None)
     }
 
     pub fn bearer_token(&self) -> Result<String, String> {
@@ -565,7 +679,7 @@ impl LiveAttachState {
     }
 
     pub fn selected_document_path(&self) -> Option<String> {
-        lock_mutex(&self.selected_document).document.clone()
+        lock_mutex(&self.inner.selected_document).document.clone()
     }
 
     pub fn issue_approval(
@@ -601,27 +715,81 @@ impl LiveAttachState {
         path: &Path,
         action: &str,
         branch_name: &str,
-    ) -> Option<Result<PreviewBranchActionOutcome, String>> {
+    ) -> LiveAttachDispatchResult {
+        self.try_preview_branch_action_checked(
+            path,
+            action,
+            branch_name,
+            PreviewRevisions::default(),
+        )
+    }
+
+    pub fn try_preview_branch_action_checked(
+        &self,
+        path: &Path,
+        action: &str,
+        branch_name: &str,
+        expected: PreviewRevisions,
+    ) -> LiveAttachDispatchResult {
+        use LiveAttachDispatchResult::{BusyOrTimedOut, NotAttached};
+
+        let mailbox = &self.inner.mailbox;
+        let active_project = mailbox
+            .fast_path
+            .read()
+            .unwrap_or_else(|err| err.into_inner())
+            .active_project
+            .clone();
+        let Some((generation, active_path)) = active_project else {
+            return NotAttached;
+        };
+        if !same_project_path(&active_path, path) {
+            return NotAttached;
+        }
+
+        let (accepted_tx, accepted_rx) = mpsc::sync_channel(0);
         let (reply_tx, reply_rx) = mpsc::channel();
+        let commit = Arc::new(PreviewCommit {
+            deadline: Instant::now() + CONTROL_WAIT_TIMEOUT,
+            admitted: Mutex::new(false),
+        });
         {
-            let mut state = lock_mutex(&self.mailbox.state);
+            let mut state = lock_mutex(&mailbox.state);
             if state.exit {
-                return None;
+                return BusyOrTimedOut("live attach worker has stopped".into());
+            }
+            if state.active_generation != Some(generation) {
+                return BusyOrTimedOut("live attach worker is busy".into());
             }
             state
                 .control_queue
                 .push_back(ControlJob::PreviewBranchAction {
-                    project_path: path.to_path_buf(),
+                    generation,
                     action: action.to_owned(),
                     branch_name: branch_name.to_owned(),
+                    expected,
+                    accepted: accepted_tx,
+                    commit: Arc::clone(&commit),
                     reply: reply_tx,
                 });
-            self.mailbox.condvar.notify_all();
+            mailbox.condvar.notify_one();
         }
-        reply_rx
-            .recv_timeout(CONTROL_WAIT_TIMEOUT)
-            .ok()
-            .flatten()
+        // A queued action can only start after the caller accepts this handoff.
+        match accepted_rx.recv_timeout(PREVIEW_QUEUE_TIMEOUT) {
+            Ok(()) => match reply_rx.recv_timeout(commit.deadline.saturating_duration_since(Instant::now())) {
+                Ok(reply) => reply,
+                Err(mpsc::RecvTimeoutError::Timeout) if *lock_mutex(&commit.admitted) => {
+                    reply_rx.recv().unwrap_or_else(|_| BusyOrTimedOut(
+                        "live attach worker stopped while completing the write. Reopen the project.".into(),
+                    ))
+                }
+                Err(err) => BusyOrTimedOut(control_wait_error(err)),
+            },
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                BusyOrTimedOut("live attach worker is busy".into())
+            }
+            Err(err) => BusyOrTimedOut(control_wait_error(err)),
+        }
     }
 
     pub fn update_selection(
@@ -631,15 +799,44 @@ impl LiveAttachState {
     ) -> Result<(), String> {
         let selected_topo_refs = bounded_ids(selected_topo_refs, "selected_topo_refs")?;
         let selected_node_ids = bounded_ids(selected_node_ids, "selected_node_ids")?;
-        self.roundtrip(|reply| ControlJob::UpdateSelection {
+        let mut fast_path = self
+            .inner
+            .mailbox
+            .fast_path
+            .write()
+            .unwrap_or_else(|err| err.into_inner());
+        if fast_path.status.is_none() {
+            return Err("live attach is not running".into());
+        }
+        let viewport = Arc::new(ViewportContext {
             selected_topo_refs,
             selected_node_ids,
-            reply,
-        })
+            camera_pose: fast_path.viewport.camera_pose.clone(),
+        });
+        let previous = std::mem::replace(&mut fast_path.viewport, viewport);
+        fast_path.selection_dirty = true;
+        drop(fast_path);
+        drop(previous);
+        Ok(())
     }
 
     pub fn status(&self) -> Result<LiveAttachStatus, String> {
-        self.roundtrip(|reply| ControlJob::Status { reply })
+        let (status, viewport) = {
+            let fast_path = self
+                .inner
+                .mailbox
+                .fast_path
+                .read()
+                .unwrap_or_else(|err| err.into_inner());
+            (fast_path.status.clone(), Arc::clone(&fast_path.viewport))
+        };
+        let status = status.ok_or_else(|| "live attach is not running".to_owned())??;
+        Ok(LiveAttachStatus {
+            selected_topo_refs: viewport.selected_topo_refs.clone(),
+            selected_node_ids: viewport.selected_node_ids.clone(),
+            camera_pose: viewport.camera_pose.clone(),
+            ..status.as_ref().clone()
+        })
     }
 
     /// Apply human UI commands on the active branch if `expected_revision` matches.
@@ -651,11 +848,36 @@ impl LiveAttachState {
         if commands_json.len() > MAX_COMMANDS_JSON_BYTES {
             return Err("E400_INVALID_COMMAND: commands_json must be at most 1 MiB".into());
         }
-        self.roundtrip(|reply| ControlJob::Apply {
-            expected_revision,
-            commands_json: commands_json.to_owned(),
-            reply,
-        })
+        let handle = lock_mutex(&self.inner.active_handle)
+            .clone()
+            .ok_or_else(|| "live attach is not running".to_owned())?;
+        let mailbox = &self.inner.mailbox;
+        let deadline = Instant::now() + CONTROL_WAIT_TIMEOUT;
+        let (accepted, started) = mpsc::sync_channel(0);
+        let (reply, result) = mpsc::channel();
+        {
+            let mut state = lock_mutex(&mailbox.state);
+            if state.exit || state.active_generation != Some(handle.generation) {
+                return Err("live attach worker has stopped".to_owned());
+            }
+            state.control_queue.push_back(ControlJob::Apply {
+                generation: handle.generation,
+                deadline,
+                accepted,
+                expected_revision,
+                commands_json: commands_json.to_owned(),
+                reply,
+            });
+            mailbox.condvar.notify_one();
+        }
+        started
+            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            .map_err(control_wait_error)?;
+        // The runtime checks its stop token through commit. Wait for the actual
+        // result after accepting the handoff so a late timeout cannot hide it.
+        result
+            .recv()
+            .map_err(|_| "live attach worker stopped while applying commands".to_owned())?
     }
 
     fn roundtrip<T>(
@@ -664,19 +886,16 @@ impl LiveAttachState {
     ) -> Result<T, String> {
         let (reply_tx, reply_rx) = mpsc::channel();
         {
-            let mut state = lock_mutex(&self.mailbox.state);
+            let mut state = lock_mutex(&self.inner.mailbox.state);
             if state.exit {
                 return Err("live attach worker has stopped".to_owned());
             }
             state.control_queue.push_back(job(reply_tx));
-            self.mailbox.condvar.notify_all();
+            self.inner.mailbox.condvar.notify_all();
         }
         reply_rx
             .recv_timeout(CONTROL_WAIT_TIMEOUT)
-            .map_err(|err| match err {
-                mpsc::RecvTimeoutError::Timeout => "live attach worker timed out".to_owned(),
-                mpsc::RecvTimeoutError::Disconnected => "live attach worker has stopped".to_owned(),
-            })?
+            .map_err(control_wait_error)?
     }
 }
 
@@ -686,9 +905,66 @@ impl Default for LiveAttachState {
     }
 }
 
-impl Drop for LiveAttachState {
+impl LiveAttachWorker {
+    /// Stop the listener and delete `.aicad-runtime.json` without blocking on slow evaluations.
+    fn stop(&self, generation: Option<u64>) -> Result<(), String> {
+        let handle = {
+            let mut slot = lock_mutex(&self.active_handle);
+            if generation.is_some_and(|id| {
+                slot.as_ref().is_none_or(|handle| handle.generation != id)
+            }) {
+                return Ok(());
+            }
+            let Some(handle) = slot.take() else {
+                return Ok(());
+            };
+            handle.cancelled.store(true, Ordering::SeqCst);
+            lock_mutex(&handle.session_cancel).cancel();
+            let status = self
+                .mailbox
+                .fast_path
+                .write()
+                .unwrap_or_else(|err| err.into_inner())
+                .status
+                .take();
+            lock_mutex(&self.host).token = None;
+            drop(slot);
+            drop(status);
+            handle
+        };
+
+        let drained = drain_http_queue_for_gen(&self.mailbox, Some(handle.generation));
+        for mut stream in drained {
+            write_503_and_close(&mut stream, HTTP_503_STOPPING);
+        }
+
+        let _ = TcpStream::connect_timeout(&handle.addr, Duration::from_millis(100));
+        let listener_thread = lock_mutex(&handle.listener).take();
+        if let Some(listener) = listener_thread {
+            let _ = listener.join();
+        }
+
+        let cleanup_result = handle.cleanup_files();
+
+        {
+            let state = lock_mutex(&self.mailbox.state);
+            self.mailbox.condvar.notify_all();
+            let (guard, _) = self
+                .mailbox
+                .condvar
+                .wait_timeout_while(state, STOP_WAIT_TIMEOUT, |s| {
+                    s.active_generation == Some(handle.generation)
+                })
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            drop(guard);
+        }
+        cleanup_result
+    }
+}
+
+impl Drop for LiveAttachWorker {
     fn drop(&mut self) {
-        let _ = self.stop();
+        let _ = self.stop(None);
         {
             let mut state = lock_mutex(&self.mailbox.state);
             state.exit = true;
@@ -700,15 +976,22 @@ impl Drop for LiveAttachState {
     }
 }
 
+fn control_wait_error(err: mpsc::RecvTimeoutError) -> String {
+    match err {
+        mpsc::RecvTimeoutError::Timeout => "live attach worker timed out".into(),
+        mpsc::RecvTimeoutError::Disconnected => "live attach worker has stopped".into(),
+    }
+}
+
 fn drain_http_queue_for_gen(mailbox: &WorkerMailbox, target_gen: Option<u64>) -> Vec<TcpStream> {
     let mut state = lock_mutex(&mailbox.state);
     let mut drained = Vec::new();
     let mut remaining = VecDeque::with_capacity(state.http_queue.len());
-    while let Some((generation, stream)) = state.http_queue.pop_front() {
+    while let Some((generation, request)) = state.http_queue.pop_front() {
         if target_gen.is_none_or(|g| g == generation) {
-            drained.push(stream);
+            drained.push(request.stream);
         } else {
-            remaining.push_back((generation, stream));
+            remaining.push_back((generation, request));
         }
     }
     state.http_queue = remaining;
@@ -716,10 +999,14 @@ fn drain_http_queue_for_gen(mailbox: &WorkerMailbox, target_gen: Option<u64>) ->
 }
 
 fn write_503_and_close(stream: &mut TcpStream, response: &[u8]) {
-    let _ = stream.set_write_timeout(Some(Duration::from_millis(25)));
-    let _ = stream.write_all(response);
-    let _ = stream.flush();
-    let _ = stream.shutdown(std::net::Shutdown::Write);
+    write_http_and_close_inner(stream, response, None);
+}
+
+fn write_http_and_linger(stream: &mut TcpStream, response: &[u8], cancelled: &AtomicBool) {
+    write_http_and_close_inner(stream, response, Some(cancelled));
+}
+
+fn drain_nonblocking_request_bytes(stream: &mut TcpStream) {
     // Drain any buffered request bytes non-blockingly before closing so Winsock
     // does not emit WSAECONNRESET (10054) while the client reads the 503 response.
     if stream.set_nonblocking(true).is_ok() {
@@ -732,6 +1019,47 @@ fn write_503_and_close(stream: &mut TcpStream, response: &[u8]) {
             }
         }
     }
+}
+
+fn write_http_and_close_inner(
+    stream: &mut TcpStream,
+    response: &[u8],
+    linger_cancel: Option<&AtomicBool>,
+) {
+    let _ = stream.set_nodelay(true);
+    let _ = stream.set_write_timeout(Some(Duration::from_millis(25)));
+    let _ = stream.write_all(response);
+    let _ = stream.flush();
+    let _ = stream.shutdown(std::net::Shutdown::Write);
+    if let Some(cancelled) = linger_cancel {
+        // RFC 9112 section 9.6 bounded lingering close: wait briefly for a client's
+        // split write / FIN after shutdown(Write) so Winsock doesn't reset mid-read.
+        if stream.set_read_timeout(Some(Duration::from_millis(10))).is_ok() {
+            let deadline = Instant::now() + Duration::from_millis(50);
+            let mut scratch = [0_u8; 2048];
+            let mut drained = 0usize;
+            while drained < 64 * 1024
+                && !cancelled.load(Ordering::SeqCst)
+                && Instant::now() < deadline
+            {
+                match stream.read(&mut scratch) {
+                    Ok(0) => break,
+                    Ok(n) => drained += n,
+                    Err(err)
+                        if matches!(
+                            err.kind(),
+                            ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted
+                        ) =>
+                    {
+                        continue;
+                    }
+                    Err(_) => break,
+                }
+            }
+            return;
+        }
+    }
+    drain_nonblocking_request_bytes(stream);
 }
 
 fn worker_loop(
@@ -770,13 +1098,13 @@ fn worker_loop(
                 if let Some(job) = state.control_queue.pop_front() {
                     break NextWork::Control(job);
                 }
-                if let Some((generation, stream)) = state.http_queue.pop_front() {
+                if let Some((generation, request)) = state.http_queue.pop_front() {
                     let current_gen = active_stop.as_ref().map(|h| h.generation);
                     if Some(generation) == current_gen {
-                        break NextWork::Http(generation, stream);
+                        break NextWork::Http(generation, request);
                     } else {
                         drop(state);
-                        let mut s = stream;
+                        let mut s = request.stream;
                         write_503_and_close(&mut s, HTTP_503_STOPPING);
                         state = lock_mutex(&mailbox.state);
                         continue;
@@ -789,7 +1117,9 @@ fn worker_loop(
             }
         };
 
-        let before = active.as_ref().map(session_cache_version);
+        if let (Some(attach), Some(stop)) = (&mut active, &active_stop) {
+            sync_selection(attach, stop, &mailbox.fast_path);
+        }
         match next {
             NextWork::Exit => {
                 let _ = teardown_active_attach(
@@ -838,53 +1168,116 @@ fn worker_loop(
                             Ok((started, session, stop_handle)) => {
                                 lock_mutex(&host).token =
                                     Some(session.security.bearer_token.clone());
-                                *lock_mutex(&active_handle) = Some(Arc::clone(&stop_handle));
-                                {
-                                    let mut state = lock_mutex(&mailbox.state);
-                                    state.active_generation = Some(stop_handle.generation);
-                                    mailbox.condvar.notify_all();
-                                }
+                                let status = snapshot_status(&session);
+                                let viewport =
+                                    Arc::new(session.server.session().viewport().clone());
+                                let mut handle_slot = lock_mutex(&active_handle);
+                                *handle_slot = Some(Arc::clone(&stop_handle));
+                                lock_mutex(&mailbox.state).active_generation =
+                                    Some(stop_handle.generation);
+                                *mailbox
+                                    .fast_path
+                                    .write()
+                                    .unwrap_or_else(|err| err.into_inner()) = FastPathState {
+                                    active_project: Some((
+                                        stop_handle.generation,
+                                        Arc::from(stop_handle.project_path.as_path()),
+                                    )),
+                                    status: Some(status),
+                                    viewport,
+                                    selection_dirty: false,
+                                };
                                 active = Some(session);
                                 active_stop = Some(stop_handle);
-                                Ok(started)
+                                Ok((started, next_generation))
                             }
-                            Err(err) => Err(err),
+                            Err(err) => {
+                                clear_fast_path(&mailbox.fast_path);
+                                Err(err)
+                            }
                         }
                     };
                     let _ = reply.send(result);
                 }
-                ControlJob::UpdateSelection {
-                    selected_topo_refs,
-                    selected_node_ids,
-                    reply,
-                } => {
-                    let result =
-                        update_selection(&mut active, selected_topo_refs, selected_node_ids);
-                    let _ = reply.send(result);
-                }
-                ControlJob::Status { reply } => {
-                    let _ = reply.send(read_status(&active));
-                }
                 ControlJob::Apply {
+                    generation,
+                    deadline,
+                    accepted,
                     expected_revision,
                     commands_json,
                     reply,
                 } => {
-                    let result = apply_ui(&mut active, expected_revision, &commands_json);
+                    if accepted.send(()).is_err() {
+                        continue;
+                    }
+                    let result = if Instant::now() >= deadline
+                        || active_stop.as_ref().is_none_or(|stop| {
+                            stop.generation != generation || stop.cancelled.load(Ordering::SeqCst)
+                        }) {
+                        Err(
+                            "live attach worker stopped or timed out before applying commands"
+                                .into(),
+                        )
+                    } else {
+                        apply_ui(&mut active, expected_revision, &commands_json)
+                    };
+                    publish_status(&active, &active_stop, &mailbox.fast_path);
                     let _ = reply.send(result);
                 }
                 ControlJob::PreviewBranchAction {
-                    project_path,
+                    generation,
                     action,
                     branch_name,
+                    expected,
+                    accepted,
+                    commit,
                     reply,
                 } => {
-                    let result = run_live_preview_branch_action(
-                        &mut active,
-                        &project_path,
-                        &action,
-                        &branch_name,
-                    );
+                    if accepted.send(()).is_err() {
+                        continue;
+                    }
+                    let result = match (&mut active, &active_stop) {
+                        (Some(attach), Some(stop))
+                            if stop.generation == generation
+                                && !stop.cancelled.load(Ordering::SeqCst)
+                                && Instant::now() < commit.deadline =>
+                        {
+                            let result = run_live_preview_branch_action(
+                                attach,
+                                stop,
+                                workspace.as_ref(),
+                                &action,
+                                &branch_name,
+                                expected,
+                                &commit,
+                            );
+                            if result
+                                .as_ref()
+                                .is_err_and(|err| err.starts_with("E500_PERSIST_MISMATCH:"))
+                            {
+                                let cleanup = teardown_active_attach(
+                                    &mut active,
+                                    &mut active_stop,
+                                    &active_handle,
+                                    &host,
+                                    &mailbox,
+                                );
+                                let result = result.map_err(|err| match cleanup {
+                                    Ok(()) => err,
+                                    Err(cleanup) => {
+                                        format!("{err} (Live Attach cleanup failed: {cleanup})")
+                                    }
+                                });
+                                LiveAttachDispatchResult::Handled(result)
+                            } else {
+                                publish_active_status(attach, stop, &mailbox.fast_path);
+                                LiveAttachDispatchResult::Handled(result)
+                            }
+                        }
+                        _ => LiveAttachDispatchResult::BusyOrTimedOut(
+                            "live attach worker stopped or timed out".into(),
+                        ),
+                    };
                     let _ = reply.send(result);
                 }
                 ControlJob::IssueApproval {
@@ -910,43 +1303,76 @@ fn worker_loop(
                     }
                     let _ = reply.send(Ok(()));
                 }
-                ControlJob::SyncSavedDocument { disk_path, reply } => {
-                    let result = sync_saved_document(
-                        &mut active,
-                        &mut active_stop,
-                        &active_handle,
-                        &host,
-                        &mailbox,
-                        workspace.as_ref(),
-                        &disk_path,
-                    );
-                    let _ = reply.send(result);
+                ControlJob::SyncSavedDocument {
+                    generation,
+                    deadline,
+                    disk_path,
+                    reply,
+                } => {
+                    let result = if active_stop.as_ref().is_none_or(|stop| {
+                        stop.generation != generation || stop.cancelled.load(Ordering::SeqCst)
+                    }) {
+                        Ok(false)
+                    } else if Instant::now() >= deadline {
+                        Err("Live Attach refresh deadline elapsed".into())
+                    } else {
+                        sync_saved_document(
+                            &mut active,
+                            &active_stop,
+                            workspace.as_ref(),
+                            &disk_path,
+                        )
+                    };
+                    if let Err(err) = result {
+                        let cleanup = teardown_active_attach(
+                            &mut active,
+                            &mut active_stop,
+                            &active_handle,
+                            &host,
+                            &mailbox,
+                        );
+                        let _ = reply.send(Err(match cleanup {
+                            Ok(()) => err,
+                            Err(cleanup) => {
+                                format!("{err} (Live Attach cleanup failed: {cleanup})")
+                            }
+                        }));
+                    } else {
+                        publish_status(&active, &active_stop, &mailbox.fast_path);
+                        let _ = reply.send(result);
+                    }
+                }
+                ControlJob::RefreshBranchStatus { generation } => {
+                    if let (Some(attach), Some(stop)) = (&active, &active_stop)
+                        && stop.generation == generation
+                    {
+                        publish_active_status(attach, stop, &mailbox.fast_path);
+                    }
                 }
             },
-            NextWork::Http(generation, mut stream) => {
-                if active_stop
-                    .as_ref()
-                    .is_some_and(|h| {
-                        h.generation == generation && !h.cancelled.load(Ordering::SeqCst)
-                    })
-                    && let (Some(attach), Some(stop_handle)) =
-                        (active.as_mut(), active_stop.as_ref())
-                    && stream.local_addr().ok() == Some(attach.addr)
+            NextWork::Http(generation, mut request) => {
+                if active_stop.as_ref().is_some_and(|h| {
+                    h.generation == generation && !h.cancelled.load(Ordering::SeqCst)
+                }) && let (Some(attach), Some(stop_handle)) =
+                    (active.as_mut(), active_stop.as_ref())
                 {
-                    let _ = serve_attach_http(attach, stream, &notify, stop_handle);
+                    if serve_attach_http(attach, request, &notify, stop_handle, &mailbox.fast_path)
+                    {
+                        crate::commands::cancel_workspace_exports(&attach.workspace_root);
+                        if let Err(err) = teardown_active_attach(
+                            &mut active,
+                            &mut active_stop,
+                            &active_handle,
+                            &host,
+                            &mailbox,
+                        ) {
+                            cad_observe::tracing::warn!(error = %cad_observe::sanitize_message(&err), "Live Attach cleanup failed");
+                        }
+                    }
                 } else {
-                    write_503_and_close(&mut stream, HTTP_503_STOPPING);
+                    write_503_and_close(&mut request.stream, HTTP_503_STOPPING);
                 }
             }
-        }
-
-        if let (Some(workspace), Some(attach), Some(stop_handle)) =
-            (&workspace, &active, &active_stop)
-            && !stop_handle.cancelled.load(Ordering::SeqCst)
-            && same_project_path(&workspace.root, &attach.workspace_root)
-            && before.as_ref() != Some(&session_cache_version(attach))
-        {
-            publish_session_cache(workspace, attach.server.session());
         }
     }
 }
@@ -954,7 +1380,7 @@ fn worker_loop(
 fn issue_attach_approval(
     active: &mut Option<ActiveAttach>,
     project_path: Option<&str>,
-    request: LiveAttachApprovalRequest,
+    mut request: LiveAttachApprovalRequest,
 ) -> Result<LiveAttachApprovalGrant, String> {
     let attach = active
         .as_mut()
@@ -968,6 +1394,15 @@ fn issue_attach_approval(
             return Err("live attach is not running for the requested project".to_owned());
         }
     }
+    if request.operation == LiveAttachOperation::DiscardPreview && request.main_revision.is_none() {
+        let branches = attach
+            .server
+            .session()
+            .list_branches()
+            .map_err(error_text)?;
+        request.main_revision = branch_revisions(&branches, &request.branch)
+            .and_then(|revisions| revisions.main_revision);
+    }
     attach
         .server
         .session_mut()
@@ -977,10 +1412,7 @@ fn issue_attach_approval(
 
 fn sync_saved_document(
     active: &mut Option<ActiveAttach>,
-    active_stop: &mut Option<Arc<ActiveStopHandle>>,
-    active_handle: &Mutex<Option<Arc<ActiveStopHandle>>>,
-    host: &Mutex<LiveAttachHost>,
-    mailbox: &WorkerMailbox,
+    active_stop: &Option<Arc<ActiveStopHandle>>,
     workspace: Option<&crate::DesktopWorkspace>,
     disk_path: &Path,
 ) -> Result<bool, String> {
@@ -994,84 +1426,51 @@ fn sync_saved_document(
         cad_container::detect_storage_kind(disk_path),
         Ok(cad_container::StorageKind::SqliteContainer)
     ) {
-        teardown_active_attach(active, active_stop, active_handle, host, mailbox)?;
-        return Ok(false);
+        return Err("Saved project is no longer a readable SQLite container".into());
     }
+    reload_attached_session(attach, active_stop.as_deref(), workspace)?;
+    Ok(true)
+}
+
+fn reload_attached_session(
+    attach: &mut ActiveAttach,
+    active_stop: Option<&ActiveStopHandle>,
+    workspace: Option<&crate::DesktopWorkspace>,
+) -> Result<(), String> {
+    let disk_path = attach.server.session().path().to_path_buf();
     let old_rev = attach.server.session().revision();
     let old_branch = attach.server.session().active_branch().to_owned();
     let old_viewport = attach.server.session().viewport().clone();
-    let desktop_ws = workspace.filter(|ws| same_project_path(&ws.root, &attach.workspace_root));
-    let kernel = desktop_ws
-        .map(|ws| Arc::clone(&ws.kernel))
-        .unwrap_or_else(|| Arc::clone(attach.server.session().kernel()));
-    let cache = desktop_ws
-        .map(|ws| lock_mutex(&ws.merkle_cache).clone())
-        .unwrap_or_else(|| attach.server.session().merkle_cache().clone());
+    let kernel = workspace.map_or_else(
+        || Arc::clone(attach.server.session().kernel()),
+        |ws| Arc::clone(&ws.kernel),
+    );
+    let cache = workspace.map_or_else(
+        || attach.server.session().shared_merkle_cache(),
+        |ws| Arc::clone(&ws.merkle_cache),
+    );
     attach.server.session_mut().clear_live_attach_approvals();
     let runtime = DocumentRuntime::live_attached(&attach.workspace_root)
         .map_err(error_text)?
         .with_kernel(kernel);
     let mut new_session = runtime
-        .open_session_with_cache(disk_path, cache)
+        .open_session_with_shared_cache(&disk_path, cache)
         .map_err(error_text)?;
     new_session.set_viewport(old_viewport);
-    if let Some(handle) = active_stop.as_ref() {
+    if let Some(handle) = active_stop {
         let new_cancel = new_session.cancel_token();
+        let mut cancel = lock_mutex(&handle.session_cancel);
         if handle.cancelled.load(Ordering::SeqCst) {
             new_cancel.cancel();
         }
-        *lock_mutex(&handle.session_cancel) = new_cancel;
+        *cancel = new_cancel;
     }
     if new_session.revision() != old_rev || new_session.active_branch() != old_branch {
         attach.pending_review = None;
     }
     attach.flush_mcp_metrics();
     attach.server = McpServer::from_session(new_session);
-    if let Some(ws) = desktop_ws {
-        publish_session_cache(ws, attach.server.session());
-    }
-    Ok(true)
-}
-
-fn session_cache_version(active: &ActiveAttach) -> (u64, String) {
-    let session = active.server.session();
-    (session.revision(), session.active_branch().to_owned())
-}
-
-// Return newly evaluated geometry to the UI without replacing entries from its
-// concurrent compiles. Runtime sessions and UI evaluators share the solid Arcs.
-fn publish_session_cache(
-    workspace: &crate::DesktopWorkspace,
-    session: &cad_runtime::DocumentSession,
-) {
-    let mut graph = session.graph().clone();
-    if !graph.external_refs.is_empty()
-        || graph
-            .nodes
-            .values()
-            .any(|node| node.kind == cad_ir::NodeKind::ImportAsset)
-        || graph.evaluate_formulas().is_err()
-    {
-        return;
-    }
-    let Ok(hashes) = cad_ir::compute_node_merkle_hashes(&graph) else {
-        return;
-    };
-    let kernel = session.kernel_fingerprint();
-    let cache = lock_mutex(&workspace.merkle_cache);
-    for (node, hash) in hashes {
-        if !cache.contains(&hash, &kernel)
-            && session.merkle_cache().contains(&hash, &kernel)
-            && let Some((solid, topo)) = session.merkle_cache().get_arc(
-                &hash,
-                &kernel,
-                &node,
-                graph.nodes[&node.0].kind == cad_ir::NodeKind::TagFaces,
-            )
-        {
-            cache.insert_arc(hash, &kernel, &node, solid, topo);
-        }
-    }
+    Ok(())
 }
 
 pub(crate) fn encode_solid_3mf(
@@ -1094,19 +1493,24 @@ fn open_attach(
     let mut runtime = DocumentRuntime::live_attached(workspace_root).map_err(error_text)?;
     let cache = if let Some(workspace) = desktop_workspace {
         runtime = runtime.with_kernel(Arc::clone(&workspace.kernel));
-        // DocumentSession owns its cache. Clone the index while sharing its solid snapshots.
-        lock_mutex(&workspace.merkle_cache).clone()
+        Arc::clone(&workspace.merkle_cache)
     } else {
         if let Some(kernel) = custom_kernel {
             runtime = runtime.with_kernel(Arc::clone(kernel));
         }
-        cad_evaluator::MerkleEvalCache::new()
+        Arc::new(cad_evaluator::MerkleEvalCache::new())
     };
     let project =
         resolve_in_workspace(runtime.workspace_root(), project_path).map_err(error_text)?;
+    // The project owns this worker while opening, even before its initial snapshot exists.
+    mailbox
+        .fast_path
+        .write()
+        .unwrap_or_else(|err| err.into_inner())
+        .active_project = Some((generation, Arc::from(project.as_path())));
     let session = if project.is_file() {
         runtime
-            .open_session_with_cache(&project, cache)
+            .open_session_with_shared_cache(&project, cache)
             .map_err(error_text)?
     } else if allow_create {
         if let Some(parent) = project.parent() {
@@ -1118,7 +1522,7 @@ fn open_attach(
             .filter(|stem| !stem.is_empty())
             .ok_or("E400_INVALID_ARGUMENT: project path needs a file name")?;
         runtime
-            .create_session_with_cache(&project, name, cache)
+            .create_session_with_shared_cache(&project, name, cache)
             .map_err(error_text)?
     } else {
         return Err("找不到当前 .aicad 工程。".into());
@@ -1166,7 +1570,6 @@ fn open_attach(
             bearer_token: token,
         },
         workspace_root: workspace.clone(),
-        addr,
         pending_review: None,
         mcp_metrics_sink: Arc::clone(mcp_metrics_sink),
     };
@@ -1179,13 +1582,14 @@ fn open_attach(
         project_path: session_path,
         token_file,
         listener: Mutex::new(None),
-        cleaned: AtomicBool::new(false),
+        cleanup: OnceLock::new(),
     });
     let accept_handle = Arc::clone(&stop_handle);
     let accept_mailbox = Arc::clone(mailbox);
+    let security = attach.security.clone();
     let accept_thread = match thread::Builder::new()
         .name("aicad-live-attach-http".into())
-        .spawn(move || accept_loop(tcp, generation, accept_handle, accept_mailbox))
+        .spawn(move || accept_loop(tcp, accept_handle, accept_mailbox, security))
     {
         Ok(handle) => handle,
         Err(err) => return Err(format!("E_IO: {err}")),
@@ -1229,6 +1633,7 @@ fn teardown_active_attach(
     if let Some(mut finished) = active.take() {
         finished.server.session_mut().clear_live_attach_approvals();
     }
+    clear_fast_path(&mailbox.fast_path);
     lock_mutex(host).token = None;
     {
         let mut state = lock_mutex(&mailbox.state);
@@ -1238,36 +1643,67 @@ fn teardown_active_attach(
     cleanup_result
 }
 
-fn update_selection(
-    active: &mut Option<ActiveAttach>,
-    selected_topo_refs: Vec<String>,
-    selected_node_ids: Vec<String>,
-) -> Result<(), String> {
-    let active = active
-        .as_mut()
-        .ok_or_else(|| "live attach is not running".to_owned())?;
-    let mut viewport = active.server.session().viewport().clone();
-    viewport.selected_topo_refs = selected_topo_refs;
-    viewport.selected_node_ids = selected_node_ids;
-    active.server.session_mut().set_viewport(viewport);
-    Ok(())
+fn clear_fast_path(fast_path: &RwLock<FastPathState>) {
+    let previous = std::mem::take(&mut *fast_path.write().unwrap_or_else(|err| err.into_inner()));
+    drop(previous);
 }
 
-fn read_status(active: &Option<ActiveAttach>) -> Result<LiveAttachStatus, String> {
-    let active = active
-        .as_ref()
-        .ok_or_else(|| "live attach is not running".to_owned())?;
+fn sync_selection(
+    active: &mut ActiveAttach,
+    stop: &ActiveStopHandle,
+    fast_path: &RwLock<FastPathState>,
+) {
+    let viewport = {
+        let mut state = fast_path.write().unwrap_or_else(|err| err.into_inner());
+        if stop.cancelled.load(Ordering::SeqCst) || !std::mem::take(&mut state.selection_dirty) {
+            return;
+        }
+        Arc::clone(&state.viewport)
+    };
+    active
+        .server
+        .session_mut()
+        .set_viewport(viewport.as_ref().clone());
+}
+
+fn snapshot_status(active: &ActiveAttach) -> Result<Arc<LiveAttachStatus>, String> {
     let session = active.server.session();
-    let viewport = session.viewport().clone();
-    Ok(LiveAttachStatus {
+    Ok(Arc::new(LiveAttachStatus {
         revision: session.revision(),
         active_branch: session.active_branch().to_owned(),
         pending_preview_branches: pending_previews(session)?,
-        selected_topo_refs: viewport.selected_topo_refs,
-        selected_node_ids: viewport.selected_node_ids,
-        camera_pose: viewport.camera_pose,
+        selected_topo_refs: Vec::new(),
+        selected_node_ids: Vec::new(),
+        camera_pose: None,
         pending_review: active.pending_review.clone(),
-    })
+    }))
+}
+
+fn publish_status(
+    active: &Option<ActiveAttach>,
+    stop: &Option<Arc<ActiveStopHandle>>,
+    fast_path: &RwLock<FastPathState>,
+) {
+    if let (Some(active), Some(stop)) = (active, stop) {
+        publish_active_status(active, stop, fast_path);
+    }
+}
+
+fn publish_active_status(
+    active: &ActiveAttach,
+    stop: &ActiveStopHandle,
+    fast_path: &RwLock<FastPathState>,
+) {
+    if stop.cancelled.load(Ordering::SeqCst) {
+        return;
+    }
+    let status = snapshot_status(active);
+    let mut state = fast_path.write().unwrap_or_else(|err| err.into_inner());
+    if !stop.cancelled.load(Ordering::SeqCst) {
+        let previous = state.status.replace(status);
+        drop(state);
+        drop(previous);
+    }
 }
 
 fn apply_ui(
@@ -1304,46 +1740,158 @@ fn apply_ui(
 
 fn accept_loop(
     listener: TcpListener,
-    generation: u64,
     stop_handle: Arc<ActiveStopHandle>,
     mailbox: Arc<WorkerMailbox>,
+    security: HttpSecurityConfig,
 ) {
-    loop {
-        if stop_handle.cancelled.load(Ordering::SeqCst) {
-            break;
-        }
+    while !stop_handle.cancelled.load(Ordering::SeqCst) {
         match listener.accept() {
-            Ok((mut stream, _)) => {
-                if stop_handle.cancelled.load(Ordering::SeqCst) {
-                    write_503_and_close(&mut stream, HTTP_503_STOPPING);
-                    break;
-                }
-                let mut rejected: Option<TcpStream> = None;
-                {
-                    let mut state = lock_mutex(&mailbox.state);
-                    if state.exit || stop_handle.cancelled.load(Ordering::SeqCst) {
-                        rejected = Some(stream);
-                    } else if state.http_queue.len() >= MAX_HTTP_QUEUE_CAPACITY {
-                        rejected = Some(stream);
-                    } else {
-                        state.http_queue.push_back((generation, stream));
-                        mailbox.condvar.notify_one();
-                    }
-                }
-                if let Some(mut stream) = rejected {
-                    let payload = if stop_handle.cancelled.load(Ordering::SeqCst) {
-                        HTTP_503_STOPPING
-                    } else {
-                        HTTP_503_BUSY
-                    };
-                    write_503_and_close(&mut stream, payload);
-                    if stop_handle.cancelled.load(Ordering::SeqCst) {
-                        break;
-                    }
-                }
+            Ok((stream, _)) => {
+                let _ = receive_attach_http(stream, &stop_handle, &mailbox, &security);
             }
             Err(err) if err.kind() == ErrorKind::Interrupted => continue,
             Err(_) => break,
+        }
+    }
+}
+
+// Keep the authenticated wire request for the shared MCP dispatcher, including
+// its optional approval header. Timeouts bound reads and let stop join the listener.
+struct HttpRequestReader<'a> {
+    stream: &'a mut TcpStream,
+    cancelled: &'a AtomicBool,
+    deadline: Instant,
+    raw: Vec<u8>,
+}
+
+impl Read for HttpRequestReader<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        loop {
+            if self.cancelled.load(Ordering::SeqCst) || Instant::now() >= self.deadline {
+                return Err(ErrorKind::TimedOut.into());
+            }
+            match self.stream.read(buf) {
+                Ok(n) => {
+                    self.raw.extend_from_slice(&buf[..n]);
+                    return Ok(n);
+                }
+                Err(err) if matches!(err.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
+                    continue;
+                }
+                Err(err) => return Err(err),
+            }
+        }
+    }
+}
+
+fn receive_attach_http(
+    mut stream: TcpStream,
+    stop: &ActiveStopHandle,
+    mailbox: &WorkerMailbox,
+    security: &HttpSecurityConfig,
+) -> std::io::Result<()> {
+    if stop.cancelled.load(Ordering::SeqCst) {
+        write_503_and_close(&mut stream, HTTP_503_STOPPING);
+        return Ok(());
+    }
+    stream.set_nodelay(true)?;
+    stream.set_read_timeout(Some(HTTP_CANCEL_POLL))?;
+    stream.set_write_timeout(Some(HTTP_READ_TIMEOUT))?;
+    let mut reader = HttpRequestReader {
+        stream: &mut stream,
+        cancelled: &stop.cancelled,
+        deadline: Instant::now() + HTTP_READ_TIMEOUT,
+        raw: Vec::new(),
+    };
+    let parsed = security.read_authorized_http_body(&mut reader);
+    let wire = reader.raw;
+    if stop.cancelled.load(Ordering::SeqCst) {
+        write_503_and_close(&mut stream, HTTP_503_STOPPING);
+        return Ok(());
+    }
+    let body = match parsed? {
+        Ok(body) => body,
+        Err(response) => {
+            write_http_and_linger(&mut stream, response.as_bytes(), &stop.cancelled);
+            return Ok(());
+        }
+    };
+    if let Some(response) = ping_response(&body) {
+        write_http_and_close_inner(&mut stream, response.as_bytes(), None);
+        return Ok(());
+    }
+
+    let raw = request_for_dispatch(wire, &body);
+    let mut state = lock_mutex(&mailbox.state);
+    if state.exit || stop.cancelled.load(Ordering::SeqCst) {
+        drop(state);
+        write_503_and_close(&mut stream, HTTP_503_STOPPING);
+    } else if state.http_queue.len() >= MAX_HTTP_QUEUE_CAPACITY
+        || raw.len()
+            + state
+                .http_queue
+                .iter()
+                .map(|(_, req)| req.raw.len())
+                .sum::<usize>()
+            > MAX_HTTP_QUEUE_BYTES
+    {
+        drop(state);
+        write_http_and_linger(&mut stream, HTTP_503_BUSY, &stop.cancelled);
+    } else {
+        state
+            .http_queue
+            .push_back((stop.generation, HttpRequest { stream, raw }));
+        mailbox.condvar.notify_one();
+    }
+    Ok(())
+}
+
+fn ping_response(body: &str) -> Option<String> {
+    let request: Value = serde_json::from_str(body).ok()?;
+    if request.get("jsonrpc")?.as_str()? != "2.0" || request.get("method")?.as_str()? != "ping" {
+        return None;
+    }
+    let Some(id) = request.get("id") else {
+        return Some("HTTP/1.1 202 Accepted\r\nContent-Type: application/json\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".into());
+    };
+    let body = serde_json::json!({ "jsonrpc": "2.0", "id": id, "result": {} }).to_string();
+    Some(http_ok_json(&body))
+}
+
+fn http_ok_json(body: &str) -> String {
+    format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    )
+}
+
+fn request_for_dispatch(wire: Vec<u8>, body: &str) -> String {
+    match String::from_utf8(wire) {
+        Ok(mut raw) => {
+            let body_start =
+                http_body_start(&raw).expect("authenticated request has complete headers");
+            raw.truncate(body_start + body.len());
+            raw
+        }
+        Err(err) => {
+            // The shared reader decodes invalid UTF-8 lossily. Match its framing
+            // when that conversion changes the length of the body in bytes.
+            let raw = String::from_utf8_lossy(err.as_bytes());
+            let body_start =
+                http_body_start(&raw).expect("authenticated request has complete headers");
+            let mut lines = raw[..body_start].lines();
+            let mut rebuilt = format!("{}\r\n", lines.next().unwrap_or_default());
+            for line in lines.filter(|line| !line.is_empty()) {
+                if !line
+                    .split_once(':')
+                    .is_some_and(|(name, _)| name.trim().eq_ignore_ascii_case("content-length"))
+                {
+                    rebuilt.push_str(line);
+                    rebuilt.push_str("\r\n");
+                }
+            }
+            rebuilt.push_str(&format!("Content-Length: {}\r\n\r\n{body}", body.len()));
+            rebuilt
         }
     }
 }
@@ -1378,94 +1926,160 @@ fn response_succeeded(response: &str) -> bool {
 
 fn serve_attach_http(
     active: &mut ActiveAttach,
-    mut stream: TcpStream,
+    mut request: HttpRequest,
     notify: &PreviewNotify,
     stop_handle: &ActiveStopHandle,
-) -> std::io::Result<()> {
+    fast_path: &RwLock<FastPathState>,
+) -> bool {
     if stop_handle.cancelled.load(Ordering::SeqCst) {
-        write_503_and_close(&mut stream, HTTP_503_STOPPING);
-        return Ok(());
+        write_503_and_close(&mut request.stream, HTTP_503_STOPPING);
+        return false;
     }
-    stream.set_nodelay(true)?;
+    let tool = http_body(&request.raw).and_then(tool_call_of_body);
+    let review_revisions = match &tool {
+        Some(ToolHookKind::RequestReview { branch }) => {
+            let session = active.server.session();
+            let branch = branch.as_deref().unwrap_or_else(|| session.active_branch());
+            branch_revisions(&session.list_branches().unwrap_or_default(), branch)
+        }
+        _ => None,
+    };
+    let mut response = handle_http_request(&mut active.server, &active.security, &request.raw);
+    let stale = tool.is_some()
+        && tool_response_error_code(&response).as_deref() == Some("E500_PERSIST_MISMATCH");
+    if stale {
+        fast_path
+            .write()
+            .unwrap_or_else(|err| err.into_inner())
+            .status = None;
+    }
+    let update_status = tool.is_some() && !stale;
+    let server = &mut active.server;
     let mut review_to_emit = None;
     let mut cleared_preview_branch: Option<String> = None;
     let mut mutated_model = false;
     let has_listeners = notify.has_listeners();
-    let http_res = active.security.serve_one_http_connection_with_hook(
-        &mut stream,
-        &mut active.server,
-        |server, body, response| match tool_call_of_body(body) {
-            Some(ToolHookKind::RequestReview { branch }) => {
-                review_to_emit = review_after_request(server, branch.as_deref(), response);
+    match tool {
+        Some(ToolHookKind::RequestReview { .. }) => {
+            review_to_emit = review_revisions
+                .and_then(|revisions| review_after_request(server, &response, revisions));
+            if response_succeeded(&response)
+                && let Some(review_response) =
+                    bind_review_response(&response, review_to_emit.as_ref())
+            {
+                response = review_response;
             }
-            Some(ToolHookKind::ApplyCommands | ToolHookKind::SyncKclView) => {
-                if response_succeeded(response) {
-                    mutated_model = true;
-                }
-                if has_listeners {
-                    review_to_emit = live_sync_after_mutation(server, response);
-                }
+        }
+        Some(ToolHookKind::ApplyCommands | ToolHookKind::SyncKclView) => {
+            if response_succeeded(&response) {
+                mutated_model = true;
             }
-            Some(ToolHookKind::CommitPreview { branch }) => {
-                if response_succeeded(response) {
-                    mutated_model = true;
-                    cleared_preview_branch = branch;
-                }
+            if has_listeners {
+                review_to_emit = live_sync_after_mutation(server, &response);
             }
-            Some(ToolHookKind::DiscardPreview { branch }) => {
-                if let ToolPayloadParse::Ok(payload) = parse_tool_payload_if_200(response) {
-                    cleared_preview_branch = branch.or_else(|| {
-                        payload
-                            .get("branch")
-                            .and_then(Value::as_str)
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
-                            .map(str::to_owned)
-                    });
-                }
+        }
+        Some(ToolHookKind::CommitPreview { branch }) => {
+            if response_succeeded(&response) {
+                mutated_model = true;
+                cleared_preview_branch = branch;
             }
-            Some(ToolHookKind::BranchHistoryMutation) => {
-                if response_succeeded(response) {
-                    mutated_model = true;
-                }
+        }
+        Some(ToolHookKind::DiscardPreview { branch }) => {
+            if let ToolPayloadParse::Ok(payload) = parse_tool_payload_if_200(&response) {
+                cleared_preview_branch = branch.or_else(|| {
+                    payload
+                        .get("branch")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned)
+                });
             }
-            None => {}
-        },
-    );
+        }
+        Some(ToolHookKind::BranchHistoryMutation) => {
+            if response_succeeded(&response) {
+                mutated_model = true;
+            }
+        }
+        None => {}
+    }
     active.flush_mcp_metrics();
-    http_res?;
     if mutated_model {
         crate::commands::cancel_workspace_exports(&active.workspace_root);
     }
-    if stop_handle.cancelled.load(Ordering::SeqCst) {
-        return Ok(());
-    }
-    if let Some(branch) = cleared_preview_branch {
-        active
-            .server
-            .session_mut()
-            .revoke_live_attach_approvals_for_branch(&branch);
-        if active
-            .pending_review
-            .as_ref()
-            .is_some_and(|review| review.branch == branch)
-        {
-            active.pending_review = None;
-        }
-    }
-    if let Some(review) = review_to_emit {
-        if let Some(old) = active.pending_review.as_ref()
-            && old.branch != review.branch
-        {
+    if !stop_handle.cancelled.load(Ordering::SeqCst) {
+        if let Some(branch) = cleared_preview_branch {
             active
                 .server
                 .session_mut()
-                .revoke_live_attach_approvals_for_branch(&old.branch);
+                .revoke_live_attach_approvals_for_branch(&branch);
+            if active
+                .pending_review
+                .as_ref()
+                .is_some_and(|review| review.branch == branch)
+            {
+                active.pending_review = None;
+            }
         }
-        active.pending_review = Some(review.clone());
+        if let Some(review) = &review_to_emit {
+            if let Some(old) = active.pending_review.as_ref()
+                && old.branch != review.branch
+            {
+                active
+                    .server
+                    .session_mut()
+                    .revoke_live_attach_approvals_for_branch(&old.branch);
+            }
+            active.pending_review = Some(review.clone());
+        }
+        if update_status {
+            publish_active_status(active, stop_handle, fast_path);
+        }
+    }
+    let written = request
+        .stream
+        .write_all(response.as_bytes())
+        .and_then(|()| request.stream.flush());
+    if written.is_ok()
+        && let Some(review) = review_to_emit
+        && !stop_handle.cancelled.load(Ordering::SeqCst)
+    {
         notify.emit(&review);
     }
-    Ok(())
+    stale
+}
+
+fn tool_response_error_code(response: &str) -> Option<String> {
+    let body: Value = serde_json::from_str(http_body(response)?).ok()?;
+    let result = body.get("result")?;
+    if result.get("isError")?.as_bool()? {
+        let error: Value =
+            serde_json::from_str(result.pointer("/content/0/text")?.as_str()?).ok()?;
+        return Some(error.get("code")?.as_str()?.to_owned());
+    }
+    None
+}
+
+fn bind_review_response(response: &str, review: Option<&PendingReview>) -> Option<String> {
+    let mut envelope: Value = serde_json::from_str(http_body(response)?).ok()?;
+    let result = envelope.get_mut("result")?;
+    let text = result.pointer_mut("/content/0/text")?;
+    if let Some(review) = review {
+        let mut payload: Value = serde_json::from_str(text.as_str()?).ok()?;
+        payload["branch_revision"] = Value::from(review.branch_revision);
+        payload["main_revision"] = Value::from(review.main_revision);
+        *text = Value::from(payload.to_string());
+    } else {
+        *text = Value::from(
+            serde_json::json!({
+                "code": "E409_REVISION_CONFLICT",
+                "message": "The branches changed during review. Request a fresh review.",
+            })
+            .to_string(),
+        );
+        result["isError"] = Value::Bool(true);
+    }
+    Some(http_ok_json(&envelope.to_string()))
 }
 
 fn relative_project_path(session: &cad_runtime::DocumentSession) -> Option<String> {
@@ -1479,19 +2093,18 @@ fn relative_project_path(session: &cad_runtime::DocumentSession) -> Option<Strin
     )
 }
 
-fn emit_branch_kcl(session: &cad_runtime::DocumentSession, branch: &str) -> Option<String> {
-    let graph = if branch == session.active_branch() {
-        session.graph().clone()
-    } else {
-        let container = cad_container::SqliteContainer::open(session.path()).ok()?;
-        container.load_branch_graph(branch).ok()?
-    };
-    let kcl = cad_kcl_bridge::emit_kcl(&graph).ok()?;
-    if kcl.trim().is_empty() {
-        None
-    } else {
-        Some(kcl)
+fn emit_branch_kcl(
+    session: &cad_runtime::DocumentSession,
+    branch: &str,
+    revision: u64,
+) -> Option<String> {
+    let container = SqliteContainer::open(session.path()).ok()?;
+    let (graph, seq) = container.load_branch_graph_with_seq(branch).ok()?;
+    if u64::try_from(seq).ok()? != revision {
+        return None;
     }
+    let kcl = cad_kcl_bridge::emit_kcl(&graph).ok()?;
+    (!kcl.trim().is_empty()).then_some(kcl)
 }
 
 fn live_sync_plan_summary(branch: &str, diff: &BranchDiff) -> String {
@@ -1512,43 +2125,36 @@ fn review_plan_summary(branch: &str, diff: &BranchDiff) -> String {
 }
 
 fn review_after_request(
-    server: &mut McpServer,
-    requested_branch: Option<&str>,
+    server: &McpServer,
     response: &str,
+    revisions: PreviewRevisions,
 ) -> Option<PendingReview> {
-    if !response.starts_with("HTTP/1.1 200") {
+    let ToolPayloadParse::Ok(payload) = parse_tool_payload_if_200(response) else {
+        return None;
+    };
+    if payload.get("action").and_then(Value::as_str) != Some("request_review") {
         return None;
     }
+    let branch = payload.get("branch")?.as_str()?.to_owned();
+    let diff = serde_json::from_value::<BranchDiff>(payload.get("diff")?.clone()).ok()?;
     let session = server.session();
-    let project_path = relative_project_path(session)?;
-    let revision = session.revision();
-    match review_from_response(response, revision, &project_path) {
-        ReviewParse::Ready(mut review) => {
-            review.candidate_kcl = emit_branch_kcl(server.session(), &review.branch);
-            review.plan_summary = Some(review_plan_summary(&review.branch, &review.diff));
-            review.live_sync = Some(false);
-            Some(review)
-        }
-        ReviewParse::Failed => None,
-        ReviewParse::Unparsed => {
-            let branch = requested_branch
-                .map(str::to_owned)
-                .unwrap_or_else(|| server.session().active_branch().to_owned());
-            let diff = server.session_mut().diff_branch(&branch).ok()?;
-            let revision = server.session().revision();
-            let candidate_kcl = emit_branch_kcl(server.session(), &branch);
-            let plan_summary = Some(review_plan_summary(&branch, &diff));
-            Some(PendingReview {
-                project_path,
-                branch,
-                revision,
-                diff,
-                candidate_kcl,
-                plan_summary,
-                live_sync: Some(false),
-            })
-        }
+    let branch_revision = revisions.branch_revision?;
+    let main_revision = revisions.main_revision?;
+    let candidate_kcl = emit_branch_kcl(session, &branch, branch_revision);
+    if branch_revisions(&session.list_branches().ok()?, &branch) != Some(revisions) {
+        return None;
     }
+    Some(PendingReview {
+        project_path: relative_project_path(session)?,
+        plan_summary: Some(review_plan_summary(&branch, &diff)),
+        branch,
+        revision: session.revision(),
+        branch_revision,
+        main_revision,
+        diff,
+        candidate_kcl,
+        live_sync: Some(false),
+    })
 }
 
 fn live_sync_after_mutation(server: &mut McpServer, response: &str) -> Option<PendingReview> {
@@ -1570,13 +2176,24 @@ fn live_sync_after_mutation(server: &mut McpServer, response: &str) -> Option<Pe
         .get("revision")
         .and_then(Value::as_u64)
         .unwrap_or_else(|| server.session().revision());
+    let revisions = branch_revisions(&server.session().list_branches().ok()?, &branch)?;
+    let branch_revision = revisions.branch_revision?;
+    let main_revision = revisions.main_revision?;
+    if revision != branch_revision {
+        return None;
+    }
     let diff = server.session_mut().diff_branch(&branch).ok()?;
-    let candidate_kcl = emit_branch_kcl(server.session(), &branch);
+    let candidate_kcl = emit_branch_kcl(server.session(), &branch, branch_revision);
+    if branch_revisions(&server.session().list_branches().ok()?, &branch) != Some(revisions) {
+        return None;
+    }
     let plan_summary = Some(live_sync_plan_summary(&branch, &diff));
     Some(PendingReview {
         project_path,
         branch,
         revision,
+        branch_revision,
+        main_revision,
         diff,
         candidate_kcl,
         plan_summary,
@@ -1628,47 +2245,6 @@ fn parse_tool_payload(response: &str) -> ToolPayloadParse {
     }
 }
 
-enum ReviewParse {
-    Ready(PendingReview),
-    Failed,
-    Unparsed,
-}
-
-fn review_from_response(response: &str, revision: u64, project_path: &str) -> ReviewParse {
-    let payload = match parse_tool_payload(response) {
-        ToolPayloadParse::Ok(payload) => payload,
-        ToolPayloadParse::Failed => return ReviewParse::Failed,
-        ToolPayloadParse::Unparsed => return ReviewParse::Unparsed,
-    };
-    if payload.get("action").and_then(Value::as_str) != Some("request_review") {
-        return ReviewParse::Failed;
-    }
-    let Some(branch) = payload
-        .get("branch")
-        .and_then(Value::as_str)
-        .map(str::to_owned)
-        .filter(|branch| !branch.is_empty())
-    else {
-        return ReviewParse::Unparsed;
-    };
-    let Some(diff) = payload
-        .get("diff")
-        .cloned()
-        .and_then(|value| serde_json::from_value::<BranchDiff>(value).ok())
-    else {
-        return ReviewParse::Unparsed;
-    };
-    ReviewParse::Ready(PendingReview {
-        project_path: project_path.to_owned(),
-        branch,
-        revision,
-        diff,
-        candidate_kcl: None,
-        plan_summary: None,
-        live_sync: None,
-    })
-}
-
 fn tool_call_of_body(body: &str) -> Option<ToolHookKind> {
     let body = body.trim();
     if body.is_empty() {
@@ -1711,10 +2287,16 @@ fn tool_call_of_body(body: &str) -> Option<ToolHookKind> {
     }
 }
 
-fn http_body(raw: &str) -> Option<&str> {
+fn http_body_start(raw: &str) -> Option<usize> {
     raw.find("\r\n\r\n")
-        .map(|index| &raw[index + 4..])
-        .or_else(|| raw.find("\n\n").map(|index| &raw[index + 2..]))
+        .map(|index| index + 4)
+        .into_iter()
+        .chain(raw.find("\n\n").map(|index| index + 2))
+        .min()
+}
+
+fn http_body(raw: &str) -> Option<&str> {
+    http_body_start(raw).map(|start| &raw[start..])
 }
 
 impl PreviewNotify {
@@ -2005,124 +2587,174 @@ fn same_selected_document(selected: Option<&str>, candidate: &str) -> bool {
 }
 
 #[tauri::command]
-pub fn live_attach_start(
+pub async fn live_attach_start(
     workspace_root: Option<String>,
     project_path: String,
     workspace: State<'_, crate::DesktopWorkspace>,
     host: State<'_, LiveAttachState>,
 ) -> Result<LiveAttachStarted, String> {
-    let root = workspace.authorized_root(workspace_root.as_deref())?;
-    let start_epoch = {
-        let state = lock_mutex(&host.selected_document);
-        if !same_selected_document(state.document.as_deref(), &project_path) {
-            return Err("请先打开或保存要连接的 .aicad 工程。".into());
+    let workspace = workspace.inner().clone();
+    let host = host.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let root = workspace.authorized_root(workspace_root.as_deref())?;
+        let start_epoch = {
+            let state = lock_mutex(&host.inner.selected_document);
+            if !same_selected_document(state.document.as_deref(), &project_path) {
+                return Err("请先打开或保存要连接的 .aicad 工程。".into());
+            }
+            state.epoch
+        };
+        let path = crate::project_commands::resolve_project_path(root, &project_path)?;
+        let (started, generation) = host.start_inner(root, &path, false)?;
+        let invalidated = {
+            let state = lock_mutex(&host.inner.selected_document);
+            state.epoch != start_epoch
+                || !same_selected_document(state.document.as_deref(), &project_path)
+        };
+        if invalidated {
+            let _ = host.inner.stop(Some(generation));
+            return Err("文档已切换或关闭，已取消启动实时连接。".into());
         }
-        state.epoch
-    };
-    let path = crate::project_commands::resolve_project_path(root, &project_path)?;
-    let started = host.start_inner(root, &path, false)?;
-    let invalidated = {
-        let state = lock_mutex(&host.selected_document);
-        state.epoch != start_epoch
-            || !same_selected_document(state.document.as_deref(), &project_path)
-    };
-    if invalidated {
-        let _ = host.stop();
-        return Err("文档已切换或关闭，已取消启动实时连接。".into());
-    }
-    Ok(started)
+        Ok(started)
+    })
+    .await
+    .map_err(|err| err.to_string())?
 }
 
 #[tauri::command]
-pub fn live_attach_stop(
+pub async fn live_attach_stop(
     project_path: Option<String>,
     host: State<'_, LiveAttachState>,
 ) -> Result<(), String> {
-    let should_stop = match project_path.as_deref() {
-        None => true,
-        Some(path) => {
-            let state = lock_mutex(&host.selected_document);
-            same_selected_document(state.document.as_deref(), path)
+    let host = host.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let should_stop = {
+            let mut state = lock_mutex(&host.inner.selected_document);
+            let matches = project_path
+                .as_deref()
+                .is_none_or(|path| same_selected_document(state.document.as_deref(), path));
+            if matches {
+                state.epoch = state.epoch.wrapping_add(1);
+            }
+            matches
+        };
+        if should_stop {
+            host.stop()?;
         }
-    };
-    if should_stop {
-        host.stop()?;
-    }
-    Ok(())
+        Ok(())
+    })
+    .await
+    .map_err(|err| err.to_string())?
 }
 
 #[tauri::command]
-pub fn live_attach_close_document(
+pub async fn live_attach_close_document(
     project_path: String,
     host: State<'_, LiveAttachState>,
 ) -> Result<(), String> {
-    let should_stop = {
-        let mut state = lock_mutex(&host.selected_document);
-        if same_selected_document(state.document.as_deref(), &project_path) {
-            state.document = None;
-            state.epoch = state.epoch.wrapping_add(1);
-            true
-        } else {
-            false
+    let host = host.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let should_stop = {
+            let mut state = lock_mutex(&host.inner.selected_document);
+            if same_selected_document(state.document.as_deref(), &project_path) {
+                state.document = None;
+                state.epoch = state.epoch.wrapping_add(1);
+                true
+            } else {
+                false
+            }
+        };
+        if should_stop {
+            host.stop()?;
         }
-    };
-    if should_stop {
-        host.stop()?;
-    }
-    Ok(())
+        Ok(())
+    })
+    .await
+    .map_err(|err| err.to_string())?
 }
 
 #[tauri::command]
-pub fn live_attach_active_project(host: State<'_, LiveAttachState>) -> Option<String> {
-    let document = lock_mutex(&host.selected_document).document.clone();
-    lock_mutex(&host.host).token.as_ref()?;
-    document
+pub async fn live_attach_active_project(
+    host: State<'_, LiveAttachState>,
+) -> Result<Option<String>, String> {
+    let host = host.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = host
+            .inner
+            .mailbox
+            .fast_path
+            .read()
+            .unwrap_or_else(|err| err.into_inner());
+        state.status.as_ref()?;
+        lock_mutex(&host.inner.selected_document).document.clone()
+    })
+    .await
+    .map_err(|err| err.to_string())
 }
 
 #[tauri::command]
-pub fn live_attach_update_selection(
+pub async fn live_attach_update_selection(
     selected_topo_refs: Vec<String>,
     selected_node_ids: Vec<String>,
     host: State<'_, LiveAttachState>,
 ) -> Result<(), String> {
-    host.update_selection(selected_topo_refs, selected_node_ids)
+    let host = host.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        host.update_selection(selected_topo_refs, selected_node_ids)
+    })
+    .await
+    .map_err(|err| err.to_string())?
 }
 
 #[tauri::command]
-pub fn live_attach_get_status(
+pub async fn live_attach_get_status(
     host: State<'_, LiveAttachState>,
 ) -> Result<LiveAttachStatus, String> {
-    host.status()
+    let host = host.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || host.status())
+        .await
+        .map_err(|err| err.to_string())?
 }
 
 #[tauri::command]
-pub fn live_attach_issue_approval(
+pub async fn live_attach_issue_approval(
     request: IssueLiveAttachApprovalRequest,
     host: State<'_, LiveAttachState>,
 ) -> Result<LiveAttachApprovalGrant, String> {
-    let project_path = request.project_path.clone();
-    host.issue_approval_for_project(
-        project_path,
-        LiveAttachApprovalRequest {
-            operation: request.operation,
-            branch: request.branch,
-            revision: request.revision,
-            main_revision: request.main_revision,
-        },
-    )
+    let host = host.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let project_path = request.project_path.clone();
+        host.issue_approval_for_project(
+            project_path,
+            LiveAttachApprovalRequest {
+                operation: request.operation,
+                branch: request.branch,
+                revision: request.revision,
+                main_revision: request.main_revision,
+            },
+        )
+    })
+    .await
+    .map_err(|err| err.to_string())?
 }
 
 #[tauri::command]
-pub fn live_attach_revoke_branch_approvals(
+pub async fn live_attach_revoke_branch_approvals(
     branch: String,
     host: State<'_, LiveAttachState>,
 ) -> Result<(), String> {
-    host.revoke_approvals_for_branch(&branch)
+    let host = host.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || host.revoke_approvals_for_branch(&branch))
+        .await
+        .map_err(|err| err.to_string())?
 }
 
 #[tauri::command]
-pub fn live_attach_clear_approvals(host: State<'_, LiveAttachState>) -> Result<(), String> {
-    host.clear_approvals()
+pub async fn live_attach_clear_approvals(host: State<'_, LiveAttachState>) -> Result<(), String> {
+    let host = host.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || host.clear_approvals())
+        .await
+        .map_err(|err| err.to_string())?
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -2130,6 +2762,14 @@ pub struct PreviewBranchActionOutcome {
     pub active_branch: String,
     pub diff: Option<serde_json::Value>,
     pub revision: u64,
+    pub revisions: PreviewRevisions,
+}
+
+#[derive(Debug, PartialEq)]
+pub enum LiveAttachDispatchResult {
+    Handled(Result<PreviewBranchActionOutcome, String>),
+    NotAttached,
+    BusyOrTimedOut(String),
 }
 
 fn same_project_path(left: &Path, right: &Path) -> bool {
@@ -2162,83 +2802,240 @@ fn same_project_path(left: &Path, right: &Path) -> bool {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PreviewRevisions {
+    pub branch_revision: Option<u64>,
+    pub main_revision: Option<u64>,
+}
+
+impl PreviewRevisions {
+    fn new(branch_revision: u64, main_revision: u64) -> Self {
+        Self {
+            branch_revision: Some(branch_revision),
+            main_revision: Some(main_revision),
+        }
+    }
+
+    pub(crate) fn with_fallback(self, fallback: Self) -> Self {
+        Self {
+            branch_revision: self.branch_revision.or(fallback.branch_revision),
+            main_revision: self.main_revision.or(fallback.main_revision),
+        }
+    }
+}
+
+fn seq_revision(seq: i64) -> u64 {
+    u64::try_from(seq).unwrap_or(0)
+}
+
+fn branch_revisions(
+    branches: &[cad_container::BranchInfo],
+    branch: &str,
+) -> Option<PreviewRevisions> {
+    let revision = |name| {
+        branches
+            .iter()
+            .find(|info| info.branch_name == name)
+            .and_then(|info| u64::try_from(info.head_seq).ok())
+    };
+    Some(PreviewRevisions::new(revision(branch)?, revision("main")?))
+}
+
 fn session_preview_branch_action(
     session: &mut cad_runtime::DocumentSession,
     action: &str,
     branch_name: &str,
+    expected: PreviewRevisions,
+    cancel_check: &dyn Fn() -> bool,
 ) -> Result<PreviewBranchActionOutcome, String> {
-    match action {
-        "diff" => {
-            let diff = session
-                .diff_branch(branch_name)
-                .map_err(|err| format!("cannot diff branch `{branch_name}`: {err}"))?;
-            let diff_value = serde_json::to_value(&diff)
-                .map_err(|err| format!("cannot serialize branch diff: {err}"))?;
-            Ok(PreviewBranchActionOutcome {
-                active_branch: session.active_branch().to_owned(),
-                diff: Some(diff_value),
-                revision: session.revision(),
-            })
-        }
-        "commit_preview" => {
-            let outcome = session
-                .commit_preview(branch_name)
-                .map_err(|err| format!("cannot commit preview `{branch_name}`: {err}"))?;
-            if session.active_branch() != "main" {
-                let mut container = cad_container::SqliteContainer::open(session.path())
-                    .map_err(|err| format!("cannot open SQLite project: {err}"))?;
-                container
-                    .checkout_branch("main")
-                    .map_err(|err| format!("cannot checkout main after commit_preview: {err}"))?;
-            }
-            Ok(PreviewBranchActionOutcome {
-                active_branch: "main".to_owned(),
-                diff: None,
-                revision: outcome.revision,
-            })
-        }
-        "discard_preview" => {
-            session
-                .discard_preview(branch_name)
-                .map_err(|err| format!("cannot discard preview `{branch_name}`: {err}"))?;
-            Ok(PreviewBranchActionOutcome {
-                active_branch: session.active_branch().to_owned(),
-                diff: None,
-                revision: session.revision(),
-            })
-        }
-        other => Err(format!("Unsupported preview branch action `{other}`")),
+    if action != "diff" && branch_name == "main" {
+        return Err("E403_PROTECTED_BRANCH: cannot modify the protected main branch".into());
     }
+    let mut container = SqliteContainer::open(session.path()).map_err(|err| err.to_string())?;
+    let branches = container.list_branches().map_err(|err| err.to_string())?;
+    let revisions = branch_revisions(&branches, branch_name)
+        .ok_or_else(|| format!("Unknown preview branch: {branch_name}"))?;
+    if action == "diff" {
+        let diff = session
+            .diff_branch(branch_name)
+            .map_err(|err| err.to_string())?;
+        if branch_revisions(
+            &container.list_branches().map_err(|err| err.to_string())?,
+            branch_name,
+        ) != Some(revisions)
+        {
+            return Err("E409_REVISION_CONFLICT: branches changed during preview diff".into());
+        }
+        return Ok(PreviewBranchActionOutcome {
+            active_branch: session.active_branch().to_owned(),
+            diff: Some(serde_json::to_value(&diff).map_err(|err| err.to_string())?),
+            revision: session.revision(),
+            revisions,
+        });
+    }
+    if expected.with_fallback(revisions) != revisions {
+        return Err(format!(
+            "E409_REVISION_CONFLICT: stale preview review (expected {expected:?}, actual {revisions:?})"
+        ));
+    }
+    let preview = branches
+        .iter()
+        .find(|branch| branch.branch_name == branch_name)
+        .expect("preview revision was found");
+    let main_seq = branches
+        .iter()
+        .find(|branch| branch.branch_name == "main")
+        .expect("main revision was found")
+        .head_seq;
+    let committing = action == "commit_preview";
+    if committing && main_seq != preview.base_seq.unwrap_or(0) {
+        return Err(format!(
+            "E409_PREVIEW_DIVERGED: main revision {main_seq} moved past preview base {}",
+            preview.base_seq.unwrap_or(0)
+        ));
+    }
+    let patch_id = format!("preview-merge-{}", branch_name.replace('/', "-"));
+    let (patch, actor) = if committing {
+        let (main, seen_main) = container
+            .load_branch_graph_with_seq("main")
+            .map_err(|err| err.to_string())?;
+        let (candidate, seen_branch) = container
+            .load_branch_graph_with_seq(branch_name)
+            .map_err(|err| err.to_string())?;
+        if seen_main != main_seq || seen_branch != preview.head_seq {
+            return Err("E409_REVISION_CONFLICT: branches changed before preview commit".into());
+        }
+        // Evaluate with the same runtime kernel before publishing the candidate.
+        session
+            .diff_branch(branch_name)
+            .map_err(|err| err.to_string())?;
+        let mut patch = cad_kcl_bridge::diff_graphs(&main, &candidate, &patch_id);
+        patch.description = format!("commit preview {branch_name}");
+        let actor = container
+            .oplog_entries(Some(branch_name))
+            .map_err(|err| err.to_string())?
+            .last()
+            .map(|entry| entry.actor)
+            .unwrap_or(OplogActor::HumanGui);
+        (patch, actor)
+    } else if action == "discard_preview" {
+        // A promotion with an empty patch checks both heads without editing main.
+        (
+            cad_ir::GraphPatch {
+                patch_id,
+                description: format!("discard preview {branch_name}"),
+                ops: Vec::new(),
+            },
+            OplogActor::HumanGui,
+        )
+    } else {
+        return Err(format!("Unsupported preview branch action {action}"));
+    };
+    let entry = container
+        .promote_branch_patch_with_options(
+            branch_name,
+            "main",
+            &patch,
+            actor,
+            main_seq,
+            preview.head_seq,
+            PromotionOptions {
+                checkout_main: committing,
+                cancel_check: Some(cancel_check),
+            },
+        )
+        .map_err(|err| match err {
+            cad_container::ContainerError::BranchRevisionConflict { .. } => {
+                format!("E409_REVISION_CONFLICT: {err}")
+            }
+            cad_container::ContainerError::Cancelled => {
+                "E_CANCELLED: preview action cancelled before commit".into()
+            }
+            _ => err.to_string(),
+        })?;
+    let (active_branch, revision) = if committing {
+        (
+            "main".to_owned(),
+            seq_revision(entry.map_or(main_seq, |entry| entry.seq)),
+        )
+    } else {
+        let branch = container
+            .active_branch()
+            .map_err(|err| committed_refresh_error(&err.to_string()))?;
+        let head = container
+            .branch_undo_history(&branch)
+            .map_err(|err| committed_refresh_error(&err.to_string()))?;
+        (branch, seq_revision(head.head_seq))
+    };
+    Ok(PreviewBranchActionOutcome {
+        active_branch,
+        diff: None,
+        revision,
+        revisions: PreviewRevisions::default(),
+    })
 }
 
 fn run_live_preview_branch_action(
-    active: &mut Option<ActiveAttach>,
-    project_path: &Path,
+    active: &mut ActiveAttach,
+    stop: &ActiveStopHandle,
+    workspace: Option<&crate::DesktopWorkspace>,
     action: &str,
     branch_name: &str,
-) -> Option<Result<PreviewBranchActionOutcome, String>> {
-    let active = active.as_mut()?;
-    if !same_project_path(active.server.session().path(), project_path) {
-        return None;
+    expected: PreviewRevisions,
+    commit: &PreviewCommit,
+) -> Result<PreviewBranchActionOutcome, String> {
+    let fallback = active
+        .pending_review
+        .as_ref()
+        .filter(|review| review.branch == branch_name)
+        .map(|review| PreviewRevisions::new(review.branch_revision, review.main_revision))
+        .unwrap_or_default();
+    let result = session_preview_branch_action(
+        active.server.session_mut(),
+        action,
+        branch_name,
+        expected.with_fallback(fallback),
+        &|| !commit.admit(stop),
+    )?;
+    if action == "diff" {
+        return Ok(result);
     }
-    let result = session_preview_branch_action(active.server.session_mut(), action, branch_name);
-    if result.is_ok() && matches!(action, "commit_preview" | "discard_preview") {
-        if action == "commit_preview" {
-            crate::commands::cancel_workspace_exports(&active.workspace_root);
-        }
-        active
-            .server
-            .session_mut()
-            .revoke_live_attach_approvals_for_branch(branch_name);
-        if active
-            .pending_review
-            .as_ref()
-            .is_some_and(|review| review.branch == branch_name)
+    if action == "commit_preview" {
+        crate::commands::cancel_workspace_exports(&active.workspace_root);
+    }
+    active
+        .server
+        .session_mut()
+        .revoke_live_attach_approvals_for_branch(branch_name);
+    if active
+        .pending_review
+        .as_ref()
+        .is_some_and(|review| review.branch == branch_name)
+    {
+        active.pending_review = None;
+    }
+    if !stop.cancelled.load(Ordering::SeqCst)
+        && (action == "commit_preview"
+            || active.server.session().active_branch() != result.active_branch
+            || active.server.session().revision() != result.revision)
+    {
+        reload_attached_session(active, Some(stop), workspace)
+            .map_err(|err| committed_refresh_error(&err))?;
+        let refreshed = active.server.session();
+        if refreshed.active_branch() != result.active_branch
+            || refreshed.revision() != result.revision
         {
-            active.pending_review = None;
+            return Err(committed_refresh_error(
+                "project changed again before refresh completed",
+            ));
         }
     }
-    Some(result)
+    Ok(result)
+}
+
+fn committed_refresh_error(err: &str) -> String {
+    let err = cad_observe::sanitize_message(err);
+    format!("E500_PERSIST_MISMATCH: SQLite write committed, but Live Attach refresh failed: {err}")
 }
 
 pub(crate) fn preview_branch_action(
@@ -2246,19 +3043,34 @@ pub(crate) fn preview_branch_action(
     workspace_root: &Path,
     action: &str,
     branch_name: &str,
+    expected: PreviewRevisions,
+    workspace: Option<&crate::DesktopWorkspace>,
 ) -> Result<PreviewBranchActionOutcome, String> {
-    let mut session = cad_runtime::DocumentSession::open(path, workspace_root)
-        .map_err(|err| format!("cannot open runtime session: {err}"))?;
-    session_preview_branch_action(&mut session, action, branch_name)
+    let mut session = if let Some(workspace) = workspace {
+        DocumentRuntime::headless(workspace_root).and_then(|runtime| {
+            runtime
+                .with_kernel(Arc::clone(&workspace.kernel))
+                .open_session_with_shared_cache(path, Arc::clone(&workspace.merkle_cache))
+        })
+    } else {
+        cad_runtime::DocumentSession::open(path, workspace_root)
+    }
+    .map_err(|err| format!("cannot open runtime session: {err}"))?;
+    session_preview_branch_action(&mut session, action, branch_name, expected, &|| false)
 }
 
 #[tauri::command]
-pub fn live_attach_apply_ui_commands(
+pub async fn live_attach_apply_ui_commands(
     expected_revision: u64,
     commands_json: String,
     host: State<'_, LiveAttachState>,
 ) -> Result<LiveAttachUiResult, String> {
-    host.apply_ui_commands(expected_revision, &commands_json)
+    let host = host.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        host.apply_ui_commands(expected_revision, &commands_json)
+    })
+    .await
+    .map_err(|err| err.to_string())?
 }
 
 // Drop the runtime's SQLite connection before removing its scratch directory.
@@ -2286,18 +3098,22 @@ impl Drop for VerificationScratch {
     }
 }
 
-pub(crate) fn verify_kcl_source_with_kernel(
+pub(crate) fn verify_kcl_source(
     root: &Path,
     source: &str,
-    kernel: &Arc<dyn cad_kernel_occt::GeometryKernel + Send + Sync>,
+    workspace: &crate::DesktopWorkspace,
 ) -> Result<Value, String> {
     let sanitize = |err: cad_runtime::RuntimeError| cad_observe::sanitize_message(&err.to_string());
     let runtime = DocumentRuntime::headless(root)
         .map_err(sanitize)?
-        .with_kernel(kernel.clone());
+        .with_kernel(Arc::clone(&workspace.kernel));
     let scratch = VerificationScratch::create(root)?;
     let mut session = runtime
-        .create_session(scratch.0.join("session.aicad"), "Verification")
+        .create_session_with_shared_cache(
+            scratch.0.join("session.aicad"),
+            "Verification",
+            Arc::clone(&workspace.merkle_cache),
+        )
         .map_err(sanitize)?;
     session
         .sync_kcl_view(Some(0), Actor::KclView, source)

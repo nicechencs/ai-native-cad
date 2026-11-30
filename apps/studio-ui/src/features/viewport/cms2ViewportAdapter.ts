@@ -33,7 +33,7 @@ import {
 } from "../../utils/viewportMeasurement.ts";
 import { SHADE, stageFog } from "../../ui/theme/viewportPalette.ts";
 
-export type ViewportRenderBackend = "webgpu-cms2" | "webgl2-fallback";
+export type ViewportRenderBackend = "webgpu-cms2" | "webgl2-fallback" | "canvas2d-fallback";
 
 export interface ViewportRenderBackendStatus {
   readonly backend: ViewportRenderBackend;
@@ -54,13 +54,14 @@ export interface SelectViewportRenderBackendInput {
   readonly webgpuDeviceLost?: boolean;
   readonly deviceLostReason?: string;
   readonly webgpuInitPending?: boolean;
+  readonly cadWebglUnavailable?: boolean;
   readonly displayState?: ViewportDisplayState;
   readonly lastFrameStats?: Cms2RenderPlan["stats"] | null;
 }
 
 /**
- * Selects between `"webgpu-cms2"` and `"webgl2-fallback"` based on runtime WebGPU
- * availability, active `DecodedCompactScene`, device health, and visual style.
+ * Selects between `"webgpu-cms2"`, `"webgl2-fallback"`, and `"canvas2d-fallback"`
+ * based on runtime WebGPU/WebGL2 availability, active `DecodedCompactScene`, device health, and visual style.
  */
 export function selectViewportRenderBackend(
   input: SelectViewportRenderBackendInput,
@@ -71,70 +72,123 @@ export function selectViewportRenderBackend(
       input.compactScene.instances.length > 0,
   );
   const webgpuAvailable = Boolean(input.webgpuCapability?.available) && !input.webgpuDeviceLost;
+  const cadWebglUnavailable = Boolean(input.cadWebglUnavailable);
 
   if (!hasCompactScene) {
-    return {
-      backend: "webgl2-fallback",
-      label: "WebGL2 Fallback",
-      reason: "No active CMS2 compact scene",
-      webgpuAvailable,
-      hasCompactScene: false,
-      shouldUseCadWebgl: true,
-      lastFrameStats: null,
-    };
+    return cadWebglUnavailable
+      ? {
+          backend: "canvas2d-fallback",
+          label: "Canvas 2D Fallback",
+          reason: "No active CMS2 compact scene and WebGL2 unavailable; using Canvas 2D fallback",
+          webgpuAvailable,
+          hasCompactScene: false,
+          shouldUseCadWebgl: false,
+          lastFrameStats: null,
+        }
+      : {
+          backend: "webgl2-fallback",
+          label: "WebGL2 Fallback",
+          reason: "No active CMS2 compact scene",
+          webgpuAvailable,
+          hasCompactScene: false,
+          shouldUseCadWebgl: true,
+          lastFrameStats: null,
+        };
   }
 
   if (input.webgpuDeviceLost) {
-    return {
-      backend: "webgl2-fallback",
-      label: "WebGL2 Fallback",
-      reason: "WebGPU device lost; degraded to WebGL2",
-      webgpuAvailable: false,
-      hasCompactScene: true,
-      webgpuDeviceLost: true,
-      ...(input.deviceLostReason ? { deviceLostReason: input.deviceLostReason } : {}),
-      shouldUseCadWebgl: true,
-      lastFrameStats: null,
-    };
+    return cadWebglUnavailable
+      ? {
+          backend: "canvas2d-fallback",
+          label: "Canvas 2D Fallback",
+          reason: "WebGPU device lost and WebGL2 unavailable; degraded to Canvas 2D",
+          webgpuAvailable: false,
+          hasCompactScene: true,
+          webgpuDeviceLost: true,
+          ...(input.deviceLostReason ? { deviceLostReason: input.deviceLostReason } : {}),
+          shouldUseCadWebgl: false,
+          lastFrameStats: null,
+        }
+      : {
+          backend: "webgl2-fallback",
+          label: "WebGL2 Fallback",
+          reason: "WebGPU device lost; degraded to WebGL2",
+          webgpuAvailable: false,
+          hasCompactScene: true,
+          webgpuDeviceLost: true,
+          ...(input.deviceLostReason ? { deviceLostReason: input.deviceLostReason } : {}),
+          shouldUseCadWebgl: true,
+          lastFrameStats: null,
+        };
   }
 
   if (!input.webgpuCapability?.available) {
-    return {
-      backend: "webgl2-fallback",
-      label: "WebGL2 Fallback",
-      reason: input.webgpuCapability?.reason ?? "WebGPU unavailable in this runtime",
-      webgpuAvailable: false,
-      hasCompactScene: true,
-      shouldUseCadWebgl: true,
-      lastFrameStats: null,
-    };
+    return cadWebglUnavailable
+      ? {
+          backend: "canvas2d-fallback",
+          label: "Canvas 2D Fallback",
+          reason: "WebGPU and WebGL2 unavailable in this runtime; using Canvas 2D fallback",
+          webgpuAvailable: false,
+          hasCompactScene: true,
+          shouldUseCadWebgl: false,
+          lastFrameStats: null,
+        }
+      : {
+          backend: "webgl2-fallback",
+          label: "WebGL2 Fallback",
+          reason: input.webgpuCapability?.reason ?? "WebGPU unavailable in this runtime",
+          webgpuAvailable: false,
+          hasCompactScene: true,
+          shouldUseCadWebgl: true,
+          lastFrameStats: null,
+        };
   }
 
   if (
     input.displayState &&
     (input.displayState.visualStyle === "wireframe" || input.displayState.visualStyle === "hlr")
   ) {
-    return {
-      backend: "webgl2-fallback",
-      label: "WebGL2 Fallback",
-      reason: `Visual style "${input.displayState.visualStyle}" uses WebGL2 fallback`,
-      webgpuAvailable: true,
-      hasCompactScene: true,
-      shouldUseCadWebgl: true,
-      lastFrameStats: null,
-    };
+    return cadWebglUnavailable
+      ? {
+          backend: "canvas2d-fallback",
+          label: "Canvas 2D Fallback",
+          reason: `Visual style "${input.displayState.visualStyle}" degraded to Canvas 2D (WebGL2 unavailable)`,
+          webgpuAvailable: true,
+          hasCompactScene: true,
+          shouldUseCadWebgl: false,
+          lastFrameStats: null,
+        }
+      : {
+          backend: "webgl2-fallback",
+          label: "WebGL2 Fallback",
+          reason: `Visual style "${input.displayState.visualStyle}" uses WebGL2 fallback`,
+          webgpuAvailable: true,
+          hasCompactScene: true,
+          shouldUseCadWebgl: true,
+          lastFrameStats: null,
+        };
   }
 
   if (!input.webgpuRendererReady) {
-    return {
-      backend: "webgl2-fallback",
-      label: "WebGL2 Fallback",
-      reason: "WebGPU CMS2 pipeline initializing",
-      webgpuAvailable: true,
-      hasCompactScene: true,
-      shouldUseCadWebgl: !input.webgpuInitPending,
-      lastFrameStats: null,
-    };
+    return cadWebglUnavailable
+      ? {
+          backend: "canvas2d-fallback",
+          label: "Canvas 2D Fallback",
+          reason: "WebGPU CMS2 initializing and WebGL2 unavailable; using Canvas 2D fallback",
+          webgpuAvailable: true,
+          hasCompactScene: true,
+          shouldUseCadWebgl: false,
+          lastFrameStats: null,
+        }
+      : {
+          backend: "webgl2-fallback",
+          label: "WebGL2 Fallback",
+          reason: "WebGPU CMS2 pipeline initializing",
+          webgpuAvailable: true,
+          hasCompactScene: true,
+          shouldUseCadWebgl: !input.webgpuInitPending,
+          lastFrameStats: null,
+        };
   }
 
   return {
@@ -149,7 +203,7 @@ export function selectViewportRenderBackend(
 }
 
 export interface RenderBackendTelemetryDecision {
-  readonly gpuBackend: "webgpu" | "gl";
+  readonly gpuBackend: "webgpu" | "gl" | "cpu";
   readonly nextFallbackKey: string | null;
   readonly emitFallback: boolean;
   readonly logRecord?: {
@@ -165,7 +219,12 @@ export function evaluateRenderBackendTelemetry(
   status: ViewportRenderBackendStatus,
   lastGpuFallbackKey: string | null,
 ): RenderBackendTelemetryDecision {
-  const gpuBackend = status.backend === "webgpu-cms2" ? "webgpu" : "gl";
+  const gpuBackend =
+    status.backend === "webgpu-cms2"
+      ? "webgpu"
+      : status.backend === "canvas2d-fallback"
+        ? "cpu"
+        : "gl";
   if (status.webgpuAvailable) {
     return {
       gpuBackend,

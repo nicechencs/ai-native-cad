@@ -1036,9 +1036,9 @@ fn normalize3_f64(a: [f64; 3]) -> [f64; 3] {
     }
 }
 
-/// Hardware-accelerated WebGPU compute raymarcher for large implicit TPMS lattices.
 #[cfg(feature = "wgpu-renderer")]
-pub struct GpuTpmsRaymarcher {
+#[derive(Clone)]
+struct SharedTpmsGpuCore {
     adapter_name: String,
     device: wgpu::Device,
     queue: wgpu::Queue,
@@ -1046,27 +1046,13 @@ pub struct GpuTpmsRaymarcher {
     bind_group_layout: wgpu::BindGroupLayout,
 }
 
-#[cfg(feature = "wgpu-renderer")]
-impl GpuTpmsRaymarcher {
-    /// Initializes a WebGPU compute pipeline using the best available GPU adapter
-    /// (falling back to a software adapter only if no hardware adapter is present).
-    pub fn try_new() -> Option<Self> {
-        #[cfg(target_arch = "wasm32")]
-        {
-            None
-        }
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            pollster::block_on(Self::try_new_async())
-        }
-    }
+#[cfg(all(feature = "wgpu-renderer", not(target_arch = "wasm32")))]
+static TPMS_CORE: std::sync::OnceLock<Option<SharedTpmsGpuCore>> = std::sync::OnceLock::new();
 
-    #[cfg(not(target_arch = "wasm32"))]
-    async fn try_new_async() -> Option<Self> {
-        let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
-            backends: wgpu::Backends::all(),
-            ..Default::default()
-        });
+#[cfg(all(feature = "wgpu-renderer", not(target_arch = "wasm32")))]
+impl SharedTpmsGpuCore {
+    async fn init_async() -> Option<Self> {
+        let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor::from_env_or_default());
         let adapter = match instance
             .request_adapter(&wgpu::RequestAdapterOptions {
                 power_preference: wgpu::PowerPreference::HighPerformance,
@@ -1157,10 +1143,39 @@ impl GpuTpmsRaymarcher {
             bind_group_layout,
         })
     }
+}
+
+/// Hardware-accelerated WebGPU compute raymarcher for large implicit TPMS lattices.
+#[cfg(feature = "wgpu-renderer")]
+pub struct GpuTpmsRaymarcher {
+    core: SharedTpmsGpuCore,
+}
+
+#[cfg(feature = "wgpu-renderer")]
+impl GpuTpmsRaymarcher {
+    /// Reuses a WebGPU compute pipeline using the best available GPU adapter
+    /// (falling back to a software adapter only if no hardware adapter is present).
+    pub fn try_new() -> Option<Self> {
+        #[cfg(target_arch = "wasm32")]
+        {
+            None
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let core = TPMS_CORE
+                .get_or_init(|| {
+                    cad_observe::with_gpu_driver_init_lock(|| {
+                        pollster::block_on(SharedTpmsGpuCore::init_async())
+                    })
+                })
+                .clone()?;
+            Some(Self { core })
+        }
+    }
 
     /// Returns the human-readable name, type, and backend of the active WebGPU adapter.
     pub fn adapter_name(&self) -> &str {
-        &self.adapter_name
+        &self.core.adapter_name
     }
 
     /// Dispatches the WebGPU compute shader and reads back the RGBA8 image.
@@ -1181,6 +1196,14 @@ impl GpuTpmsRaymarcher {
             use std::sync::mpsc;
             use wgpu::util::DeviceExt;
 
+            let SharedTpmsGpuCore {
+                device,
+                queue,
+                pipeline,
+                bind_group_layout,
+                ..
+            } = &self.core;
+
             if width == 0 || height == 0 {
                 return Err("render dimensions must be non-zero".into());
             }
@@ -1192,31 +1215,29 @@ impl GpuTpmsRaymarcher {
                 .ok_or_else(|| "image byte size overflow".to_string())?;
 
             let uniforms = TpmsUniforms::from_inputs(spec, camera, width, height);
-            let uniform_buf = self
-                .device
-                .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                    label: Some("tpms-uniforms"),
-                    contents: bytemuck::bytes_of(&uniforms),
-                    usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-                });
+            let uniform_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("tpms-uniforms"),
+                contents: bytemuck::bytes_of(&uniforms),
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            });
 
-            let output_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
+            let output_buf = device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("tpms-output"),
                 size: byte_len,
                 usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
                 mapped_at_creation: false,
             });
 
-            let readback_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
+            let readback_buf = device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("tpms-readback"),
                 size: byte_len,
                 usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
                 mapped_at_creation: false,
             });
 
-            let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("tpms-bind-group"),
-                layout: &self.bind_group_layout,
+                layout: bind_group_layout,
                 entries: &[
                     wgpu::BindGroupEntry {
                         binding: 0,
@@ -1229,29 +1250,27 @@ impl GpuTpmsRaymarcher {
                 ],
             });
 
-            let mut encoder = self
-                .device
-                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                    label: Some("tpms-encoder"),
-                });
+            let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("tpms-encoder"),
+            });
             {
                 let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                     label: Some("tpms-compute-pass"),
                     timestamp_writes: None,
                 });
-                pass.set_pipeline(&self.pipeline);
+                pass.set_pipeline(pipeline);
                 pass.set_bind_group(0, &bind_group, &[]);
                 pass.dispatch_workgroups(width.div_ceil(8), height.div_ceil(8), 1);
             }
             encoder.copy_buffer_to_buffer(&output_buf, 0, &readback_buf, 0, byte_len);
-            self.queue.submit(Some(encoder.finish()));
+            let submission = queue.submit(Some(encoder.finish()));
 
             let slice = readback_buf.slice(..);
             let (tx, rx) = mpsc::channel();
             slice.map_async(wgpu::MapMode::Read, move |res| {
                 let _ = tx.send(res);
             });
-            self.device.poll(wgpu::Maintain::Wait);
+            let _ = device.poll(wgpu::Maintain::wait_for(submission));
             rx.recv()
                 .map_err(|_| "GPU readback channel closed".to_string())?
                 .map_err(|err| format!("GPU buffer map failed: {err}"))?;

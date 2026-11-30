@@ -1,9 +1,7 @@
 use std::time::Instant;
 
 use cad_api::{CanonicalGraph, ChangeSummary, NodeId};
-use cad_container::{
-    BranchInfo, BranchPurpose, BranchStatus, ContainerError, SqliteContainer,
-};
+use cad_container::{BranchInfo, BranchPurpose, ContainerError, PromotionOptions, SqliteContainer};
 
 use crate::error::{RuntimeError, log_runtime_error};
 use crate::session::{DocumentSession, to_oplog};
@@ -86,7 +84,8 @@ impl DocumentSession {
             .undo_latest(Some(&branch), expected_seq)
             .map_err(|err| self.map_container_err(&branch, err))?;
         let parent = seq_to_rev(undone.parent_seq.unwrap_or(0));
-        self.install_active(graph, parent)?;
+        self.install_active(graph, parent)
+            .map_err(|err| err.after_commit(&branch, Some(parent)))?;
         Ok(HistoryOutcome {
             revision: self.revision,
             branch,
@@ -166,7 +165,9 @@ impl DocumentSession {
             .container
             .redo_latest(Some(&branch), expected_seq)
             .map_err(|err| self.map_container_err(&branch, err))?;
-        self.install_active(graph, seq_to_rev(entry.seq))?;
+        let revision = seq_to_rev(entry.seq);
+        self.install_active(graph, revision)
+            .map_err(|err| err.after_commit(&branch, Some(revision)))?;
         Ok(HistoryOutcome {
             revision: self.revision,
             branch,
@@ -265,7 +266,7 @@ impl DocumentSession {
 
     /// Fast-forward `main` with the preview when `main` has not moved since the fork.
     pub fn commit_preview(&mut self, branch_name: &str) -> Result<ExecOutcome, RuntimeError> {
-        self.commit_preview_inner(branch_name, None, None)
+        self.commit_preview_inner(branch_name, None, None, None, None, false)
     }
 
     /// Fast-forward `main` with an explicit actor recorded on the merge oplog entry.
@@ -274,7 +275,7 @@ impl DocumentSession {
         branch_name: &str,
         actor: Actor,
     ) -> Result<ExecOutcome, RuntimeError> {
-        self.commit_preview_inner(branch_name, Some(actor), None)
+        self.commit_preview_inner(branch_name, Some(actor), None, None, None, false)
     }
 
     pub fn commit_preview_cancellable(
@@ -282,7 +283,15 @@ impl DocumentSession {
         branch_name: &str,
         extra: Option<&CancelToken>,
     ) -> Result<ExecOutcome, RuntimeError> {
-        self.commit_preview_inner(branch_name, None, extra)
+        self.commit_preview_inner(branch_name, None, extra, None, None, false)
+    }
+
+    /// Promote the candidate and check out `main` in the same SQLite transaction.
+    pub fn commit_candidate_switching_to_main(
+        &mut self,
+        branch_name: &str,
+    ) -> Result<ExecOutcome, RuntimeError> {
+        self.commit_preview_inner(branch_name, None, None, None, None, true)
     }
 
     /// Fast-forward `main` with a preview branch after verifying optional host-issued approval.
@@ -294,23 +303,28 @@ impl DocumentSession {
         approval_token: Option<&str>,
     ) -> Result<ExecOutcome, RuntimeError> {
         ensure_running(&self.cancel, None)?;
-        if self.mode == RuntimeMode::LiveAttached
+        let auth = if self.mode == RuntimeMode::LiveAttached
             && (matches!(actor, Actor::ExternalAgent { .. }) || approval_token.is_some())
         {
-            self.authorize_live_attach_mutation(
+            Some(self.authorize_live_attach_mutation(
                 LiveAttachOperation::CommitPreview,
                 branch_name,
                 expected_revision,
                 approval_token,
-            )?;
-        }
-        if let Some(exp) = expected_revision {
-            let preview_head = head_of(&self.container, branch_name)?;
-            if preview_head != exp {
-                return Err(self.conflict(exp, preview_head, branch_name)?);
-            }
-        }
-        self.commit_preview_inner(branch_name, Some(actor), None)
+            )?)
+        } else {
+            None
+        };
+        let bound_preview_rev = expected_revision.or_else(|| auth.as_ref().map(|a| a.revision));
+        let bound_main_rev = auth.as_ref().and_then(|a| a.main_revision);
+        self.commit_preview_inner(
+            branch_name,
+            Some(actor),
+            None,
+            bound_preview_rev,
+            bound_main_rev,
+            false,
+        )
     }
 
     pub(crate) fn commit_preview_inner(
@@ -318,9 +332,19 @@ impl DocumentSession {
         branch_name: &str,
         explicit_actor: Option<Actor>,
         extra: Option<&CancelToken>,
+        bound_preview_rev: Option<u64>,
+        bound_main_rev: Option<u64>,
+        checkout_main: bool,
     ) -> Result<ExecOutcome, RuntimeError> {
         let started = Instant::now();
-        let res = self.commit_preview_impl(branch_name, explicit_actor, extra);
+        let res = self.commit_preview_impl(
+            branch_name,
+            explicit_actor,
+            extra,
+            bound_preview_rev,
+            bound_main_rev,
+            checkout_main,
+        );
         let duration_ms = started.elapsed().as_millis() as u64;
         match &res {
             Ok(outcome) => cad_observe::tracing::info!(
@@ -346,6 +370,9 @@ impl DocumentSession {
         branch_name: &str,
         explicit_actor: Option<Actor>,
         extra: Option<&CancelToken>,
+        bound_preview_rev: Option<u64>,
+        bound_main_rev: Option<u64>,
+        checkout_main: bool,
     ) -> Result<ExecOutcome, RuntimeError> {
         ensure_running(&self.cancel, extra)?;
         if branch_name == "main" || branch_name.trim().is_empty() {
@@ -355,8 +382,11 @@ impl DocumentSession {
             .branch_info(branch_name)?
             .ok_or_else(|| RuntimeError::UnknownBranch(branch_name.to_owned()))?;
         let base_revision = seq_to_rev(preview.base_seq.unwrap_or(0));
-        let (main_revision, main_graph) = self.load_snapshot_for("main")?;
-        if main_revision != base_revision {
+        let (main_graph, main_seq) = self.container.load_branch_graph_with_seq("main")?;
+        let main_revision = seq_to_rev(main_seq);
+        if main_revision != base_revision
+            || bound_main_rev.is_some_and(|exp_main| main_revision != exp_main)
+        {
             return Err(RuntimeError::PreviewDiverged {
                 main_revision,
                 base_revision,
@@ -373,81 +403,90 @@ impl DocumentSession {
                 .unwrap_or_else(|| to_oplog(&self.actor)),
         };
 
-        let (_, preview_graph) = self.load_snapshot_for(branch_name)?;
+        let (preview_graph, preview_seq) = self.container.load_branch_graph_with_seq(branch_name)?;
+        let preview_revision = seq_to_rev(preview_seq);
+        if let Some(exp_preview) = bound_preview_rev
+            && preview_revision != exp_preview
+        {
+            return Err(self.conflict(exp_preview, preview_revision, branch_name)?);
+        }
+
         let patch_id = format!("preview-merge-{}", branch_name.replace('/', "-"));
         let mut patch = cad_kcl_bridge::diff_graphs(&main_graph, &preview_graph, &patch_id);
-        if patch.ops.is_empty() {
-            let main_now = head_of(&self.container, "main")?;
-            if main_now != main_revision {
-                return Err(RuntimeError::PreviewDiverged {
-                    main_revision: main_now,
-                    base_revision,
-                });
-            }
-            self.release_merged_preview_branch(branch_name, main_revision)?;
-            let evaluated = self.evaluate_graph(&main_graph)?;
-            let solids = evaluated.digest;
-            let recovery_hints = evaluated.facts.recovery_hints;
-            self.refresh_live_solids()?;
-            return Ok(ExecOutcome {
-                revision: main_revision,
-                branch: "main".to_owned(),
-                summary: ChangeSummary {
+        let (staged, summary, delta) = if patch.ops.is_empty() {
+            (
+                main_graph,
+                ChangeSummary {
                     title: "No semantic changes".to_owned(),
                     lines: vec![format!("`{branch_name}` already matches main.")],
                     changes: Vec::new(),
                 },
-                created_nodes: Vec::new(),
-                modified_nodes: Vec::new(),
-                deleted_nodes: Vec::new(),
-                solids,
-                recovery_hints,
-            });
-        }
-
-        patch.description = format!("commit preview {branch_name}");
+                (Vec::new(), Vec::new(), Vec::new()),
+            )
+        } else {
+            patch.description = format!("commit preview {branch_name}");
+            let mut staged = main_graph.clone();
+            staged
+                .apply_patch(&patch)
+                .map_err(|err| RuntimeError::Eval(err.to_string()))?;
+            let delta = node_delta(&main_graph, &staged);
+            (
+                staged,
+                ChangeSummary {
+                    title: patch.description.clone(),
+                    lines: vec![format!("Merged `{branch_name}` into main.")],
+                    changes: Vec::new(),
+                },
+                delta,
+            )
+        };
         ensure_running(&self.cancel, extra)?;
-        let mut staged = main_graph.clone();
-        staged
-            .apply_patch(&patch)
-            .map_err(|err| RuntimeError::Eval(err.to_string()))?;
         let preflight = self.evaluate_graph(&staged)?;
         ensure_running(&self.cancel, extra)?;
-
+        let cancel_check = || self.cancel.is_cancelled_with(extra);
         let entry = self
             .container
-            .apply_patch_with_expected_seq(
+            .promote_branch_patch_with_options(
+                branch_name,
+                "main",
                 &patch,
-                Some("main"),
                 merge_oplog_actor,
-                Some(main_revision),
+                main_seq,
+                preview_seq,
+                PromotionOptions {
+                    checkout_main,
+                    cancel_check: Some(&cancel_check),
+                },
             )
             .map_err(|err| match err {
-                ContainerError::RevisionConflict { actual, .. } => RuntimeError::PreviewDiverged {
-                    main_revision: actual,
-                    base_revision,
-                },
+                ContainerError::BranchRevisionConflict { branch, actual, .. }
+                    if branch == "main" =>
+                {
+                    RuntimeError::PreviewDiverged {
+                        main_revision: actual,
+                        base_revision,
+                    }
+                }
+                ContainerError::BranchRevisionConflict {
+                    branch,
+                    expected,
+                    actual,
+                } => self
+                    .conflict(expected, actual, &branch)
+                    .unwrap_or_else(|err| err),
                 other => self.map_container_err("main", other),
             })?;
-        let revision = seq_to_rev(entry.seq);
-        self.release_merged_preview_branch(branch_name, revision)?;
-        let persisted = self.container.load_branch_graph("main")?;
-        let (created_nodes, modified_nodes, deleted_nodes) = node_delta(&main_graph, &persisted);
-        let (solids, mut recovery_hints) = self.remember_branch("main", persisted, revision)?;
-        if recovery_hints.is_empty() && !preflight.facts.recovery_hints.is_empty() {
-            recovery_hints = preflight.facts.recovery_hints;
-            if self.active_branch == "main" {
-                self.eval_facts.recovery_hints = recovery_hints.clone();
-            }
+        let revision = entry.map_or(main_revision, |entry| seq_to_rev(entry.seq));
+        if checkout_main || self.active_branch == branch_name {
+            self.active_branch = "main".to_owned();
         }
+        self.revoke_live_attach_approvals_for_branch(branch_name);
+        let (solids, recovery_hints) = self.adopt_committed("main", staged, revision, preflight)?;
+        let (created_nodes, modified_nodes, deleted_nodes) = delta;
         Ok(ExecOutcome {
             revision,
             branch: "main".to_owned(),
-            summary: ChangeSummary {
-                title: format!("commit preview {branch_name}"),
-                lines: vec![format!("Merged `{branch_name}` into main.")],
-                changes: Vec::new(),
-            },
+            summary,
             created_nodes,
             modified_nodes,
             deleted_nodes,
@@ -456,41 +495,63 @@ impl DocumentSession {
         })
     }
 
-    fn release_merged_preview_branch(
-        &mut self,
-        branch_name: &str,
-        main_revision: u64,
-    ) -> Result<(), RuntimeError> {
-        if self.active_branch == branch_name {
-            let graph = self.container.checkout_branch("main")?;
-            self.active_branch = "main".to_owned();
-            self.install_active(graph, main_revision)?;
-        }
-        self.container
-            .set_branch_status(branch_name, BranchStatus::Promoted, None)?;
-        self.container.delete_branch(branch_name)?;
-        self.revoke_live_attach_approvals_for_branch(branch_name);
-        Ok(())
-    }
-
     /// Drop a preview branch. `main` is left as it was.
     pub fn discard_preview(&mut self, branch_name: &str) -> Result<(), RuntimeError> {
+        self.discard_preview_inner(branch_name, None)
+    }
+
+    /// Drop a preview branch after verifying optional host-issued approval.
+    pub fn discard_preview_with_approval(
+        &mut self,
+        branch_name: &str,
+        actor: Actor,
+        expected_revision: Option<u64>,
+        approval_token: Option<&str>,
+    ) -> Result<(), RuntimeError> {
+        ensure_running(&self.cancel, None)?;
+        let auth = if self.mode == RuntimeMode::LiveAttached
+            && (matches!(actor, Actor::ExternalAgent { .. }) || approval_token.is_some())
+        {
+            Some(self.authorize_live_attach_mutation(
+                LiveAttachOperation::DiscardPreview,
+                branch_name,
+                expected_revision,
+                approval_token,
+            )?)
+        } else {
+            None
+        };
+        let bound_expected = expected_revision.or_else(|| auth.as_ref().map(|a| a.revision));
+        self.discard_preview_inner(branch_name, bound_expected)
+    }
+
+    fn discard_preview_inner(
+        &mut self,
+        branch_name: &str,
+        expected_revision: Option<u64>,
+    ) -> Result<(), RuntimeError> {
         let started = Instant::now();
         let res = (|| -> Result<(), RuntimeError> {
             if branch_name == "main" || branch_name.trim().is_empty() {
                 return Err(RuntimeError::ProtectedBranch(branch_name.to_owned()));
             }
-            self.require_branch(branch_name)?;
-            if self.active_branch == branch_name {
-                let graph = self.container.checkout_branch("main")?;
-                let revision = head_of(&self.container, "main")?;
-                self.active_branch = "main".to_owned();
-                self.install_active(graph, revision)?;
-            }
             self.container
-                .set_branch_status(branch_name, BranchStatus::Discarded, None)?;
-            self.container.delete_branch(branch_name)?;
+                .discard_branch_atomically(
+                    branch_name,
+                    "main",
+                    expected_revision.map(|rev| i64::try_from(rev).unwrap_or(i64::MAX)),
+                )
+                .map_err(|err| match err {
+                    ContainerError::RevisionConflict { expected, actual } => self
+                        .conflict(expected, actual, branch_name)
+                        .unwrap_or_else(|e| e),
+                    other => self.map_container_err(branch_name, other),
+                })?;
             self.revoke_live_attach_approvals_for_branch(branch_name);
+            if self.active_branch == branch_name {
+                self.refresh_checkout()
+                    .map_err(|err| err.after_commit(branch_name, None))?;
+            }
             Ok(())
         })();
         let duration_ms = started.elapsed().as_millis() as u64;
@@ -510,34 +571,6 @@ impl DocumentSession {
             ),
         }
         res
-    }
-
-    /// Drop a preview branch after verifying optional host-issued approval.
-    pub fn discard_preview_with_approval(
-        &mut self,
-        branch_name: &str,
-        actor: Actor,
-        expected_revision: Option<u64>,
-        approval_token: Option<&str>,
-    ) -> Result<(), RuntimeError> {
-        ensure_running(&self.cancel, None)?;
-        if self.mode == RuntimeMode::LiveAttached
-            && (matches!(actor, Actor::ExternalAgent { .. }) || approval_token.is_some())
-        {
-            self.authorize_live_attach_mutation(
-                LiveAttachOperation::DiscardPreview,
-                branch_name,
-                expected_revision,
-                approval_token,
-            )?;
-        }
-        if let Some(exp) = expected_revision {
-            let preview_head = head_of(&self.container, branch_name)?;
-            if preview_head != exp {
-                return Err(self.conflict(exp, preview_head, branch_name)?);
-            }
-        }
-        self.discard_preview(branch_name)
     }
 }
 

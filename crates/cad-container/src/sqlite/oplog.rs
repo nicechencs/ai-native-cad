@@ -1,15 +1,41 @@
-use rusqlite::params;
+use rusqlite::{OptionalExtension, params};
 
 use crate::ContainerError;
 
 use super::{
-    OplogActor, OplogEntry, RedoEntry, SqliteContainer, branches::ensure_branch_exists,
-    project_io::redo_stack_table_exists,
+    BranchUndoHistory, OplogActor, OplogEntry, RedoEntry, SqliteContainer,
+    branches::ensure_branch_exists, project_io::redo_stack_table_exists,
 };
 
 impl SqliteContainer {
+    /// Read the head and its available undo target together, including the baseline at sequence 0.
+    pub fn branch_undo_history(&self, branch: &str) -> Result<BranchUndoHistory, ContainerError> {
+        self.conn.query_row(
+            "SELECT b.head_seq,
+                    CASE WHEN tip.inverse_patch_json IS NOT NULL
+                          AND COALESCE(tip.parent_seq, 0) < b.head_seq
+                          AND (COALESCE(tip.parent_seq, 0) = COALESCE(b.base_seq, 0)
+                               OR (tip.parent_seq > COALESCE(b.base_seq, 0) AND parent.seq IS NOT NULL))
+                         THEN COALESCE(tip.parent_seq, 0) END
+             FROM branches b
+             LEFT JOIN oplog tip ON tip.branch_name = b.branch_name AND tip.seq = b.head_seq
+             LEFT JOIN oplog parent ON parent.branch_name = b.branch_name AND parent.seq = tip.parent_seq
+             WHERE b.branch_name = ?1",
+            [branch],
+            |row| {
+                let target_seq: Option<i64> = row.get(1)?;
+                Ok(BranchUndoHistory { head_seq: row.get(0)?, can_undo: target_seq.is_some(), target_seq })
+            },
+        )
+        .optional()?
+        .ok_or_else(|| ContainerError::UnknownBranch(branch.to_owned()))
+    }
+
     /// Return ordered `oplog` entries for `branch_opt` (or all container oplog entries if `None`).
-    pub fn oplog_entries(&self, branch_opt: Option<&str>) -> Result<Vec<OplogEntry>, ContainerError> {
+    pub fn oplog_entries(
+        &self,
+        branch_opt: Option<&str>,
+    ) -> Result<Vec<OplogEntry>, ContainerError> {
         if let Some(branch) = branch_opt {
             ensure_branch_exists(&self.conn, branch)?;
             let mut stmt = self.conn.prepare(

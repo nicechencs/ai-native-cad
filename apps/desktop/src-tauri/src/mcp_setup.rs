@@ -126,6 +126,11 @@ pub(crate) fn write_workspace_mcp_config_in(
         }
     };
 
+    // Each write merges against the latest on-disk configuration.
+    static CONFIG_WRITE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _guard = CONFIG_WRITE_LOCK
+        .lock()
+        .unwrap_or_else(|err| err.into_inner());
     let dest_path = clean_workspace.join(relative_path);
     if let Some(parent) = dest_path.parent()
         && parent != clean_workspace
@@ -408,38 +413,49 @@ fn render_quickstart_prompt(active_project_path: Option<&str>) -> String {
 }
 
 #[tauri::command]
-pub fn get_mcp_setup_info(
+pub async fn get_mcp_setup_info(
     workspace: State<'_, DesktopWorkspace>,
     host: State<'_, LiveAttachState>,
 ) -> Result<McpSetupInfo, String> {
-    let root = workspace.authorized_root(None)?;
-    let exe = std::env::current_exe().ok();
-    let exe_dir = exe.as_deref().and_then(Path::parent);
-    let resource_dir = bundled_resource_dir();
-    let repo = repo_root();
-    let cad_cli_path = resolve_cad_cli_bin().ok();
-    let python_status = detect_python_runtime_status();
+    let workspace = workspace.inner().clone();
+    let host = host.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let root = workspace.authorized_root(None)?;
+        let exe = std::env::current_exe().ok();
+        let exe_dir = exe.as_deref().and_then(Path::parent);
+        let resource_dir = bundled_resource_dir();
+        let repo = repo_root();
+        let cad_cli_path = resolve_cad_cli_bin().ok();
+        let python_status = detect_python_runtime_status();
 
-    Ok(build_mcp_setup_info(McpSetupPaths {
-        workspace_root: root,
-        exe_dir,
-        resource_dir: resource_dir.as_deref(),
-        repo_root: Some(repo.as_path()),
-        cad_cli_path,
-        active_project_path: host.selected_document_path(),
-        live_attach_running: host.is_running(),
-        python_status,
-    }))
+        Ok(build_mcp_setup_info(McpSetupPaths {
+            workspace_root: root,
+            exe_dir,
+            resource_dir: resource_dir.as_deref(),
+            repo_root: Some(repo.as_path()),
+            cad_cli_path,
+            active_project_path: host.selected_document_path(),
+            live_attach_running: host.is_running(),
+            python_status,
+        }))
+    })
+    .await
+    .map_err(|err| err.to_string())?
 }
 
 #[tauri::command]
-pub fn write_workspace_mcp_config(
+pub async fn write_workspace_mcp_config(
     request: WriteMcpConfigRequest,
     workspace: State<'_, DesktopWorkspace>,
 ) -> Result<WriteMcpConfigResult, String> {
-    let root = workspace.authorized_root(None)?;
-    let cad_cli_cmd = ai_bridge::resolve_cad_cli_bin()
-        .map(|path| strip_verbatim_prefix(&path).to_string_lossy().into_owned())
-        .unwrap_or_else(|_| "cad-cli".to_string());
-    write_workspace_mcp_config_in(root, &request.target, &cad_cli_cmd)
+    let workspace = workspace.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let root = workspace.authorized_root(None)?;
+        let cad_cli_cmd = ai_bridge::resolve_cad_cli_bin()
+            .map(|path| strip_verbatim_prefix(&path).to_string_lossy().into_owned())
+            .unwrap_or_else(|_| "cad-cli".to_string());
+        write_workspace_mcp_config_in(root, &request.target, &cad_cli_cmd)
+    })
+    .await
+    .map_err(|err| err.to_string())?
 }

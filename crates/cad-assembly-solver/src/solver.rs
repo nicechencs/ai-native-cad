@@ -7,9 +7,10 @@
 //! `continuation_steps` walks scalar mate targets from the measured initial
 //! value to the requested value, warm-starting each stage from the last one.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+use cad_math::Mat3;
 use serde::{Deserialize, Serialize};
 
 use crate::mates::{
@@ -436,10 +437,18 @@ fn levenberg_marquardt(
                 continue;
             };
             limit_step(&mut step);
-            if l2(&step) < 1e-14 {
+            if step.iter().all(|&value| value == 0.0) {
                 break;
             }
-            if accept_step(model, state, poses, &step, residual_norm, t) {
+            if accept_step(
+                model,
+                state,
+                poses,
+                &step,
+                residual_norm,
+                t,
+                config.residual_tol,
+            ) {
                 lambda = (lambda * 0.3).max(LAMBDA_MIN);
                 accepted = true;
                 break;
@@ -450,7 +459,7 @@ fn levenberg_marquardt(
             }
         }
         if !accepted {
-            if try_break_symmetry(model, state, poses, residual_norm, t, config.residual_tol) {
+            if try_break_symmetry(model, state, poses, &residual, t, config.residual_tol) {
                 lambda = config.initial_lambda;
                 continue;
             }
@@ -461,222 +470,438 @@ fn levenberg_marquardt(
     iterations
 }
 
+enum SymmetryMotion {
+    Separate { distance: f64, target: f64 },
+    Rotate { angle: f64 },
+}
+
+#[derive(Clone, Copy)]
+struct SymmetryEndpoint {
+    component: usize,
+    point: [f64; 3],
+    axis: [f64; 3],
+}
+
+struct SymmetrySeed {
+    mate_idx: usize,
+    ends: [SymmetryEndpoint; 2],
+    motion: SymmetryMotion,
+}
+
+impl SymmetrySeed {
+    fn detect(mate_idx: usize, kind: &ResidualKind, poses: &[RigidPose]) -> Option<Self> {
+        let (a, b) = mate_anchors(kind);
+        if a.component_index == b.component_index {
+            return None;
+        }
+        let (pa, na) = world_anchor(&poses[a.component_index], &a);
+        let (pb, nb) = world_anchor(&poses[b.component_index], &b);
+        let motion = match *kind {
+            ResidualKind::Distance { target_mm, .. } => {
+                let distance = pose::length(pose::sub(pb, pa));
+                if distance > 1e-5 || target_mm < 0.0 || distance == target_mm {
+                    return None;
+                }
+                SymmetryMotion::Separate {
+                    distance,
+                    target: target_mm,
+                }
+            }
+            ResidualKind::Angle { target_deg, .. } => {
+                let sin = pose::length(pose::cross(na, nb));
+                if sin > 1e-5 || !(0.0..=180.0).contains(&target_deg) {
+                    return None;
+                }
+                let angle = (target_deg.to_radians() - sin.atan2(pose::dot(na, nb))).abs();
+                SymmetryMotion::Rotate { angle }
+            }
+            ResidualKind::Coincident { anti_aligned, .. } => {
+                let sign = if anti_aligned { -1.0 } else { 1.0 };
+                if sign * pose::dot(na, nb) > -1.0 + 1e-5 {
+                    return None;
+                }
+                let sin = pose::length(pose::cross(na, nb));
+                SymmetryMotion::Rotate {
+                    angle: sin.atan2(sign * pose::dot(na, nb)),
+                }
+            }
+            ResidualKind::Coaxial { .. } | ResidualKind::Parallel { .. } => return None,
+        };
+        Some(Self {
+            mate_idx,
+            ends: [
+                SymmetryEndpoint {
+                    component: a.component_index,
+                    point: pa,
+                    axis: na,
+                },
+                SymmetryEndpoint {
+                    component: b.component_index,
+                    point: pb,
+                    axis: nb,
+                },
+            ],
+            motion,
+        })
+    }
+}
+
 fn try_break_symmetry(
     model: &Model,
     state: &mut [PoseState],
     poses: &mut [RigidPose],
-    residual_norm: f64,
+    residual: &[f64],
     t: f64,
     residual_tol: f64,
 ) -> bool {
-    if state.is_empty() || model.mates.is_empty() || residual_norm <= residual_tol {
+    if state.is_empty() {
+        return false;
+    }
+    let kinds: Vec<_> = model
+        .mates
+        .iter()
+        .map(|mate| blend_target(mate.kind, mate.initial_scalar, t))
+        .collect();
+    let mate_norms: Vec<_> = kinds
+        .iter()
+        .zip(&model.mate_row_offsets)
+        .map(|(kind, &row)| l2(&residual[row..row + mate_residual_len(kind)]))
+        .collect();
+    // Several small mate blocks can exceed the requested norm together.
+    let mate_tol = residual_tol / (kinds.len() as f64).sqrt();
+    let mut seeds: Vec<_> = kinds
+        .iter()
+        .enumerate()
+        .filter(|&(i, _)| mate_norms[i] > mate_tol)
+        .filter_map(|(i, kind)| SymmetrySeed::detect(i, kind, poses))
+        .collect();
+    seeds.sort_by(|a, b| mate_norms[b.mate_idx].total_cmp(&mate_norms[a.mate_idx]));
+    if seeds.is_empty() {
         return false;
     }
 
-    let mut best_norm = residual_norm;
-    let mut best_candidate: Option<(usize, usize, PoseState, RigidPose)> = None;
-    let mut trial_poses = poses.to_vec();
-    let mut mate_block = Vec::with_capacity(6);
+    let initial_norm = l2(residual);
+    let mut search = SymmetrySearch {
+        model,
+        kinds: &kinds,
+        poses,
+        state,
+        trial_poses: poses.to_vec(),
+        trial_residual: Vec::with_capacity(model.total_rows),
+        best: Vec::new(),
+        best_norm: initial_norm,
+        initial_norm,
+        residual_tol,
+    };
+    for seed in &seeds {
+        for side in [1, 0] {
+            let comp = seed.ends[side].component;
+            if model.free_slot_of[comp].is_some() {
+                search.try_seed(seed, side, &[comp]);
+            }
+        }
+    }
 
-    let mut try_candidate =
-        |slot: usize, comp_idx: usize, new_state: PoseState, trial_pose: RigidPose| {
-            trial_poses[comp_idx] = trial_pose;
-            let next_norm = l2(&model.residuals(&trial_poses, t));
-            trial_poses[comp_idx] = poses[comp_idx];
-            if next_norm.is_finite() && next_norm + 1e-12 < best_norm {
-                best_norm = next_norm;
-                best_candidate = Some((slot, comp_idx, new_state, trial_pose));
+    if search.best_norm > residual_tol && state.len() > 1 {
+        for seed in &seeds {
+            for side in [1, 0] {
+                let moving = seed.ends[side].component;
+                let fixed = seed.ends[1 - side].component;
+                if model.free_slot_of[moving].is_none() {
+                    continue;
+                }
+                let active = |i: usize| model.mates[i].weight != 0.0;
+                let downstream = free_mate_distances(model, moving, fixed, active);
+                let upstream = free_mate_distances(model, fixed, moving, active);
+                let coupled = free_mate_distances(model, moving, fixed, |i| {
+                    active(i) && mate_norms[i] <= mate_tol
+                });
+                let groups: [Vec<_>; 4] = [
+                    // Keep the whole downstream branch when the mate separates a chain.
+                    (0..poses.len())
+                        .filter(|&i| downstream[i] != usize::MAX)
+                        .collect(),
+                    // Try both assignments for vertices equally far from the ends of a loop.
+                    (0..poses.len())
+                        .filter(|&i| downstream[i] < upstream[i])
+                        .collect(),
+                    (0..poses.len())
+                        .filter(|&i| downstream[i] != usize::MAX && downstream[i] <= upstream[i])
+                        .collect(),
+                    // A satisfied rigid cluster can be smaller than either free branch.
+                    (0..poses.len())
+                        .filter(|&i| coupled[i] != usize::MAX)
+                        .collect(),
+                ];
+                for (i, group) in groups.iter().enumerate() {
+                    if group.len() > 1 && !groups[..i].contains(group) {
+                        search.try_seed(seed, side, group);
+                    }
+                }
+            }
+        }
+    }
+
+    let best = search.best;
+    if best.is_empty() {
+        return false;
+    }
+    for (comp, new_pose) in best {
+        poses[comp] = new_pose;
+        state[model.free_slot_of[comp].unwrap()] = PoseState {
+            translation_mm: new_pose.translation_mm,
+            rot_mat: new_pose.rotation_matrix(),
+        };
+    }
+    true
+}
+
+fn free_mate_distances(
+    model: &Model,
+    start: usize,
+    blocked: usize,
+    follows: impl Fn(usize) -> bool,
+) -> Vec<usize> {
+    let mut distances = vec![usize::MAX; model.template.len()];
+    if model.free_slot_of[start].is_none() {
+        return distances;
+    }
+    distances[start] = 0;
+    let mut queue = VecDeque::from([start]);
+    while let Some(comp) = queue.pop_front() {
+        for &mate_idx in &model.incident_mates[model.free_slot_of[comp].unwrap()] {
+            let (a, b) = mate_components(&model.mates[mate_idx].kind);
+            let next = if a == comp { b } else { a };
+            if next != blocked
+                && distances[next] == usize::MAX
+                && model.free_slot_of[next].is_some()
+                && follows(mate_idx)
+            {
+                distances[next] = distances[comp] + 1;
+                queue.push_back(next);
+            }
+        }
+    }
+    distances
+}
+
+#[derive(Clone, Copy)]
+enum SymmetryKick {
+    Translation([f64; 3]),
+    Rotation { pivot: [f64; 3], rotation: Mat3 },
+}
+
+struct SymmetrySearch<'a> {
+    model: &'a Model,
+    kinds: &'a [ResidualKind],
+    poses: &'a [RigidPose],
+    state: &'a [PoseState],
+    trial_poses: Vec<RigidPose>,
+    trial_residual: Vec<f64>,
+    best: Vec<(usize, RigidPose)>,
+    best_norm: f64,
+    initial_norm: f64,
+    residual_tol: f64,
+}
+
+const XYZ_AXES: [[f64; 3]; 3] = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+
+impl SymmetrySearch<'_> {
+    fn try_seed(&mut self, seed: &SymmetrySeed, side: usize, group: &[usize]) {
+        let SymmetryEndpoint {
+            point: pivot, axis, ..
+        } = seed.ends[side];
+        let SymmetryEndpoint {
+            point: other_pivot,
+            axis: other_axis,
+            ..
+        } = seed.ends[1 - side];
+        let (u, v) = ortho_perp_basis(axis);
+        let (angle, distances) = match seed.motion {
+            SymmetryMotion::Separate { distance, target } => {
+                let separation_axis = pose::unit(pose::sub(pivot, other_pivot));
+                let distances = [(0.05 * target).min(1.0), (target - distance).abs()];
+                self.try_translations(
+                    group,
+                    [axis, other_axis, u, v, separation_axis]
+                        .into_iter()
+                        .chain(XYZ_AXES),
+                    distances,
+                );
+                (std::f64::consts::FRAC_PI_2, Some(distances))
+            }
+            SymmetryMotion::Rotate { angle } => {
+                let plane_axis = pose::unit(pose::cross(axis, other_axis));
+                self.try_rotations(group, pivot, [u, v, plane_axis], angle);
+                (angle, None)
             }
         };
-
-    for mate in &model.mates {
-        let kind = blend_target(mate.kind, mate.initial_scalar, t);
-        mate_block.clear();
-        push_residuals(&kind, poses, mate.weight, &mut mate_block);
-        if l2(&mate_block) <= residual_tol {
-            continue;
+        if group.len() == 1 || self.best_norm == 0.0 {
+            return;
         }
 
-        match kind {
-            ResidualKind::Distance { a, b, target_mm } => {
-                if a.component_index == b.component_index {
+        let inv_size = 1.0 / group.len() as f64;
+        let centroid = group.iter().fold([0.0; 3], |sum, &comp| {
+            pose::add(sum, pose::scale(self.poses[comp].translation_mm, inv_size))
+        });
+        let long_axis = group
+            .iter()
+            .map(|&comp| pose::sub(self.poses[comp].translation_mm, centroid))
+            .max_by(|&a, &b| pose::dot(a, a).total_cmp(&pose::dot(b, b)))
+            .map(pose::unit)
+            .unwrap_or([0.0; 3]);
+        self.try_rotations(
+            group,
+            centroid,
+            XYZ_AXES.into_iter().chain([long_axis, u, v]),
+            angle,
+        );
+        self.try_rotations(
+            group,
+            pivot,
+            XYZ_AXES.into_iter().chain([axis, other_axis]),
+            angle,
+        );
+        if other_pivot != pivot {
+            self.try_rotations(group, other_pivot, [u, v, axis, other_axis], angle);
+        }
+
+        // A boundary mate can supply the hinge axis and the point it passes through.
+        for &comp in group {
+            for &mate_idx in &self.model.incident_mates[self.model.free_slot_of[comp].unwrap()] {
+                let kind = &self.kinds[mate_idx];
+                if mate_idx == seed.mate_idx
+                    || self.model.mates[mate_idx].weight == 0.0
+                    || matches!(kind, ResidualKind::Distance { .. })
+                {
                     continue;
                 }
-                let (pa, na) = world_anchor(&poses[a.component_index], &a);
-                let (pb, nb) = world_anchor(&poses[b.component_index], &b);
-                if pose::length(pose::sub(pb, pa)) > 1e-5 || target_mm <= 1e-6 {
-                    continue;
-                }
-                let delta = (0.05 * target_mm).clamp(1e-3, 1.0);
-                let (u_perp, v_perp) = ortho_perp_basis(na);
-                let dirs = [
-                    na,
-                    nb,
-                    u_perp,
-                    v_perp,
-                    [1.0, 0.0, 0.0],
-                    [0.0, 1.0, 0.0],
-                    [0.0, 0.0, 1.0],
-                ];
-                for comp_idx in [b.component_index, a.component_index] {
-                    let Some(slot) = model.free_slot_of[comp_idx] else {
-                        continue;
-                    };
-                    let base_state = state[slot];
-                    for dir in dirs {
-                        let unit_dir = pose::unit(dir);
-                        if unit_dir == [0.0; 3] {
-                            continue;
-                        }
-                        for sign in [1.0, -1.0] {
-                            let new_translation =
-                                pose::add(base_state.translation_mm, pose::scale(unit_dir, sign * delta));
-                            if !pose::finite3(new_translation) {
-                                continue;
-                            }
-                            let trial_pose = RigidPose {
-                                translation_mm: new_translation,
-                                ..poses[comp_idx]
-                            };
-                            try_candidate(
-                                slot,
-                                comp_idx,
-                                PoseState {
-                                    translation_mm: new_translation,
-                                    rot_mat: base_state.rot_mat,
-                                },
-                                trial_pose,
-                            );
-                        }
+                let (a, b) = mate_anchors(kind);
+                let outside = if a.component_index == comp { b } else { a };
+                if group.binary_search(&outside.component_index).is_err() {
+                    let (point, axis) =
+                        world_anchor(&self.poses[outside.component_index], &outside);
+                    if let Some(distances) = distances
+                        && matches!(kind, ResidualKind::Coaxial { .. })
+                    {
+                        self.try_translations(group, [axis], distances);
                     }
+                    let pivot = if matches!(kind, ResidualKind::Parallel { .. }) {
+                        centroid
+                    } else {
+                        point
+                    };
+                    self.try_rotations(group, pivot, [axis], angle);
                 }
             }
-            ResidualKind::Angle { a, b, target_deg } => {
-                if a.component_index == b.component_index {
-                    continue;
-                }
-                let (pa, na) = world_anchor(&poses[a.component_index], &a);
-                let (pb, nb) = world_anchor(&poses[b.component_index], &b);
-                if pose::length(pose::cross(na, nb)) > 1e-5 {
-                    continue;
-                }
-                let dot_ab = pose::dot(na, nb);
-                let feasible_non_extremal =
-                    (dot_ab >= 0.0 && (1e-6 < target_deg && target_deg <= 180.0 + 1e-6))
-                        || (dot_ab < 0.0 && (-1e-6..180.0 - 1e-6).contains(&target_deg));
-                if !feasible_non_extremal {
-                    continue;
-                }
-                for (anchor, anchor_world, anchor_axis) in [(b, pb, nb), (a, pa, na)] {
-                    let comp_idx = anchor.component_index;
-                    let Some(slot) = model.free_slot_of[comp_idx] else {
-                        continue;
-                    };
-                    let base_state = state[slot];
-                    let (u, v) = ortho_perp_basis(anchor_axis);
-                    for rot_axis in [u, v] {
-                        for angle in [
-                            0.1,
-                            -0.1,
-                            0.5,
-                            -0.5,
-                            std::f64::consts::FRAC_PI_2,
-                            -std::f64::consts::FRAC_PI_2,
-                            std::f64::consts::PI,
-                        ] {
-                            let omega = pose::scale(rot_axis, angle);
-                            let rot_mat = pose::orthonormalize_mat3(pose::mat3_mul(
-                                pose::so3_exp(omega),
-                                base_state.rot_mat,
-                            ));
-                            let rotated_local = RigidPose::from_matrix([0.0; 3], rot_mat)
-                                .transform_point(anchor.origin_local_mm);
-                            let new_translation = pose::sub(anchor_world, rotated_local);
-                            if !pose::finite3(new_translation) {
-                                continue;
-                            }
-                            let trial_pose = RigidPose::from_matrix(new_translation, rot_mat);
-                            try_candidate(
-                                slot,
-                                comp_idx,
-                                PoseState {
-                                    translation_mm: new_translation,
-                                    rot_mat,
-                                },
-                                trial_pose,
-                            );
-                        }
-                    }
-                }
-            }
-            ResidualKind::Coincident {
-                a,
-                b,
-                anti_aligned,
-                ..
-            } => {
-                if a.component_index == b.component_index {
-                    continue;
-                }
-                let (pa, na) = world_anchor(&poses[a.component_index], &a);
-                let (pb, nb) = world_anchor(&poses[b.component_index], &b);
-                let sign = if anti_aligned { -1.0 } else { 1.0 };
-                if pose::dot(nb, pose::scale(na, sign)) > -1.0 + 1e-5 {
-                    continue;
-                }
-                for (anchor, anchor_world, anchor_axis) in [(b, pb, nb), (a, pa, na)] {
-                    let comp_idx = anchor.component_index;
-                    let Some(slot) = model.free_slot_of[comp_idx] else {
-                        continue;
-                    };
-                    let base_state = state[slot];
-                    let (u, v) = ortho_perp_basis(anchor_axis);
-                    for rot_axis in [u, v] {
-                        for angle in [
-                            0.1,
-                            -0.1,
-                            0.5,
-                            -0.5,
-                            std::f64::consts::FRAC_PI_2,
-                            -std::f64::consts::FRAC_PI_2,
-                            std::f64::consts::PI,
-                        ] {
-                            let omega = pose::scale(rot_axis, angle);
-                            let rot_mat = pose::orthonormalize_mat3(pose::mat3_mul(
-                                pose::so3_exp(omega),
-                                base_state.rot_mat,
-                            ));
-                            let rotated_local = RigidPose::from_matrix([0.0; 3], rot_mat)
-                                .transform_point(anchor.origin_local_mm);
-                            let new_translation = pose::sub(anchor_world, rotated_local);
-                            if !pose::finite3(new_translation) {
-                                continue;
-                            }
-                            let trial_pose = RigidPose::from_matrix(new_translation, rot_mat);
-                            try_candidate(
-                                slot,
-                                comp_idx,
-                                PoseState {
-                                    translation_mm: new_translation,
-                                    rot_mat,
-                                },
-                                trial_pose,
-                            );
-                        }
-                    }
-                }
-            }
-            ResidualKind::Coaxial { .. } | ResidualKind::Parallel { .. } => {}
         }
     }
 
-    if let Some((slot, comp_idx, new_state, new_pose)) = best_candidate {
-        state[slot] = new_state;
-        poses[comp_idx] = new_pose;
-        true
-    } else {
-        false
+    fn try_translations(
+        &mut self,
+        group: &[usize],
+        axes: impl IntoIterator<Item = [f64; 3]>,
+        distances: [f64; 2],
+    ) {
+        for axis in axes {
+            if axis == [0.0; 3] || !pose::finite3(axis) {
+                continue;
+            }
+            for distance in distances.into_iter().filter(|&d| d > 0.0) {
+                for delta in [distance, -distance] {
+                    self.consider(group, SymmetryKick::Translation(pose::scale(axis, delta)));
+                }
+            }
+        }
     }
+
+    fn try_rotations(
+        &mut self,
+        group: &[usize],
+        pivot: [f64; 3],
+        axes: impl IntoIterator<Item = [f64; 3]>,
+        target_angle: f64,
+    ) {
+        use std::f64::consts::{FRAC_PI_2, PI};
+        let angles = [
+            target_angle,
+            -target_angle,
+            0.1,
+            -0.1,
+            0.5,
+            -0.5,
+            FRAC_PI_2,
+            -FRAC_PI_2,
+            PI,
+        ];
+        for axis in axes {
+            if axis == [0.0; 3] || !pose::finite3(axis) {
+                continue;
+            }
+            for (i, &angle) in angles.iter().enumerate() {
+                if angle != 0.0 && !angles[..i].contains(&angle) {
+                    let rotation = Mat3::so3_exp(pose::scale(axis, angle));
+                    self.consider(group, SymmetryKick::Rotation { pivot, rotation });
+                }
+            }
+        }
+    }
+
+    fn consider(&mut self, group: &[usize], kick: SymmetryKick) {
+        if self.best_norm == 0.0 {
+            return;
+        }
+        for &comp in group {
+            let base = self.state[self.model.free_slot_of[comp].unwrap()];
+            self.trial_poses[comp] = match kick {
+                SymmetryKick::Translation(delta) => RigidPose {
+                    translation_mm: pose::add(base.translation_mm, delta),
+                    ..self.poses[comp]
+                },
+                SymmetryKick::Rotation { pivot, rotation } => {
+                    let translated = pose::add(
+                        pivot,
+                        rotation.mul_vec(pose::sub(base.translation_mm, pivot)),
+                    );
+                    let rotated =
+                        pose::orthonormalize_mat3(pose::mat3_mul(rotation.m, base.rot_mat));
+                    RigidPose::from_matrix(translated, rotated)
+                }
+            };
+        }
+        if group
+            .iter()
+            .all(|&comp| pose_is_finite(&self.trial_poses[comp]))
+        {
+            self.trial_residual.clear();
+            for (kind, mate) in self.kinds.iter().zip(&self.model.mates) {
+                push_residuals(
+                    kind,
+                    &self.trial_poses,
+                    mate.weight,
+                    &mut self.trial_residual,
+                );
+            }
+            let norm = l2(&self.trial_residual);
+            // Stream the residual ranking. Equal scores keep the first candidate in seed order.
+            if norm < self.best_norm
+                && residual_improved(norm, self.initial_norm, self.residual_tol)
+            {
+                self.best_norm = norm;
+                self.best.clear();
+                self.best
+                    .extend(group.iter().map(|&comp| (comp, self.trial_poses[comp])));
+            }
+        }
+        for &comp in group {
+            self.trial_poses[comp] = self.poses[comp];
+        }
+    }
+}
+
+fn residual_improved(next: f64, current: f64, tol: f64) -> bool {
+    // Ignore roundoff-sized progress above tolerance without an absolute cutoff.
+    next.is_finite() && (next <= tol || current - next > 8.0 * f64::EPSILON * current)
 }
 
 fn ortho_perp_basis(axis: [f64; 3]) -> ([f64; 3], [f64; 3]) {
@@ -701,6 +926,7 @@ fn accept_step(
     step: &[f64],
     residual_norm: f64,
     t: f64,
+    residual_tol: f64,
 ) -> bool {
     if !step.iter().all(|v| v.is_finite()) {
         return false;
@@ -741,7 +967,7 @@ fn accept_step(
             .all(|pose| pose::finite3(pose.translation_mm))
         {
             let next_norm = l2(&model.residuals(&trial_poses, t));
-            if next_norm.is_finite() && next_norm < residual_norm {
+            if residual_improved(next_norm, residual_norm, residual_tol) {
                 state.copy_from_slice(&candidate);
                 poses.copy_from_slice(&trial_poses);
                 return true;
@@ -815,12 +1041,17 @@ fn mate_residual_len(kind: &ResidualKind) -> usize {
 }
 
 fn mate_components(kind: &ResidualKind) -> (usize, usize) {
-    match kind {
+    let (a, b) = mate_anchors(kind);
+    (a.component_index, b.component_index)
+}
+
+fn mate_anchors(kind: &ResidualKind) -> (AnchorRef, AnchorRef) {
+    match *kind {
         ResidualKind::Coaxial { a, b }
         | ResidualKind::Coincident { a, b, .. }
         | ResidualKind::Distance { a, b, .. }
         | ResidualKind::Parallel { a, b }
-        | ResidualKind::Angle { a, b, .. } => (a.component_index, b.component_index),
+        | ResidualKind::Angle { a, b, .. } => (a, b),
     }
 }
 

@@ -2,24 +2,27 @@
 //! lookup, hit/miss telemetry, and optional persistent storage.
 
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashMap},
     fmt,
     mem::size_of,
     sync::{
-        Arc, RwLock,
+        Arc, Condvar, Mutex, RwLock,
         atomic::{AtomicUsize, Ordering},
     },
 };
 
 #[cfg(feature = "container")]
 use cad_container::{ContainerError, SqliteContainer};
-use cad_ir::{CanonicalGraph, IrError, KernelFingerprint, NodeId, compute_node_merkle_hashes};
+use cad_ir::{
+    CanonicalGraph, IrError, KernelFingerprint, NodeErrorDetail, NodeId, compute_node_merkle_hashes,
+};
 use cad_kernel_occt::{
     BBox3, BRepEdge, BRepFace, ComponentMeta, CsgNode, GeometryKernel, KernelPayload, Mat4,
     MateRecord, PmiRecord, SketchPlane, SolidShape,
 };
 use cad_topo::{
-    CandidateEntity, EvolutionRecord, GeometricFingerprint, TopoEntityId, TopoSnapshot,
+    CandidateEntity, EvolutionRecord, GeometricFingerprint, RecoveryHint, TopoEntityId,
+    TopoSnapshot,
 };
 use serde::{Deserialize, Serialize};
 
@@ -89,7 +92,9 @@ const CACHE_CODEC_VERSION: u32 = 1;
 /// so persistent `cad-cli daemon` processes remain memory-bounded across edits.
 pub const DEFAULT_MAX_CACHE_ENTRIES: usize = 8192;
 
-#[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
+const MAX_FAILURE_ENTRIES: usize = 512;
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 struct MerkleCacheKey {
     merkle_hash: String,
     kernel_id: String,
@@ -106,11 +111,102 @@ impl MerkleCacheKey {
     }
 }
 
-struct CachedNodeEntry {
+pub(crate) struct CachedNodeEntry {
     origin_node_id: String,
     solid: Arc<SolidShape>,
     topo_snapshot: TopoSnapshot,
     estimated_bytes: usize,
+}
+
+impl CachedNodeEntry {
+    pub(crate) fn geometry_for(
+        &self,
+        target: &NodeId,
+        preserve_creator: bool,
+    ) -> (Arc<SolidShape>, TopoSnapshot) {
+        (
+            Arc::clone(&self.solid),
+            adapt_topo_snapshot(
+                &self.topo_snapshot,
+                &self.origin_node_id,
+                &target.0,
+                preserve_creator,
+            ),
+        )
+    }
+}
+
+/// Rollback geometry and failed topology references are rebuilt from the caller's graph.
+#[derive(Clone)]
+pub(crate) struct CachedNodeFailure {
+    pub(crate) reason: String,
+    pub(crate) detail: Option<NodeErrorDetail>,
+    pub(crate) recovery_hint: Option<RecoveryHint>,
+}
+
+#[derive(Clone)]
+pub(crate) enum MerkleNodeOutcome {
+    Success(Arc<CachedNodeEntry>),
+    Failure(Arc<CachedNodeFailure>),
+}
+
+pub(crate) enum MerkleNodeLookup<'a> {
+    Hit(MerkleNodeOutcome),
+    Leader(InFlightLeader<'a>),
+}
+
+#[derive(Default)]
+enum FlightState {
+    #[default]
+    Running,
+    Complete(Option<MerkleNodeOutcome>),
+}
+
+#[derive(Default)]
+struct InFlightSlot {
+    state: Mutex<FlightState>,
+    ready: Condvar,
+}
+
+pub(crate) struct InFlightLeader<'a> {
+    cache: &'a MerkleEvalCache,
+    key: MerkleCacheKey,
+    slot: Arc<InFlightSlot>,
+    outcome: Option<MerkleNodeOutcome>,
+}
+
+impl InFlightLeader<'_> {
+    pub(crate) fn complete_success(
+        mut self,
+        origin: &NodeId,
+        solid: Arc<SolidShape>,
+        topo: TopoSnapshot,
+    ) {
+        let entry = self.cache.snapshot_entry(origin, solid, topo);
+        self.cache
+            .insert_entry(self.key.clone(), Arc::clone(&entry));
+        self.outcome = Some(MerkleNodeOutcome::Success(entry));
+    }
+
+    pub(crate) fn complete_failure(mut self, failure: CachedNodeFailure) {
+        let failure = Arc::new(failure);
+        self.cache.insert_failure(&self.key, Arc::clone(&failure));
+        self.outcome = Some(MerkleNodeOutcome::Failure(failure));
+    }
+}
+
+impl Drop for InFlightLeader<'_> {
+    fn drop(&mut self) {
+        let mut in_flight = self
+            .cache
+            .in_flight
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        *self.slot.state.lock().unwrap_or_else(|e| e.into_inner()) =
+            FlightState::Complete(self.outcome.take());
+        in_flight.remove(&self.key);
+        self.slot.ready.notify_all();
+    }
 }
 
 #[derive(Clone)]
@@ -124,6 +220,7 @@ struct CacheState {
     entries: BTreeMap<Arc<MerkleCacheKey>, IndexedEntry>,
     // Each resident key has exactly one slot, ordered from oldest to newest.
     recency: BTreeMap<u128, Arc<MerkleCacheKey>>,
+    failures: BTreeMap<MerkleCacheKey, (u128, Arc<CachedNodeFailure>)>,
     access_seq: u128,
     estimated_bytes: usize,
 }
@@ -158,6 +255,7 @@ impl CacheState {
 /// Cross-evaluation and cross-branch node-level geometry cache keyed by `(merkle_hash, KernelFingerprint)`.
 pub struct MerkleEvalCache {
     state: RwLock<CacheState>,
+    in_flight: Mutex<HashMap<MerkleCacheKey, Arc<InFlightSlot>>>,
     max_entries: usize,
     max_bytes: Option<usize>,
     cache_hits: AtomicUsize,
@@ -192,6 +290,7 @@ impl Clone for MerkleEvalCache {
         let state = self.state.read().unwrap_or_else(|e| e.into_inner()).clone();
         Self {
             state: RwLock::new(state),
+            in_flight: Mutex::default(),
             max_entries: self.max_entries,
             max_bytes: self.max_bytes,
             cache_hits: AtomicUsize::new(self.cache_hits()),
@@ -217,6 +316,7 @@ impl MerkleEvalCache {
     pub fn with_limits(max_entries: usize, max_bytes: Option<usize>) -> Self {
         Self {
             state: RwLock::new(CacheState::default()),
+            in_flight: Mutex::default(),
             max_entries,
             max_bytes,
             cache_hits: AtomicUsize::new(0),
@@ -288,19 +388,100 @@ impl MerkleEvalCache {
         target_node_id: &NodeId,
         preserve_creator: bool,
     ) -> Option<(Arc<SolidShape>, TopoSnapshot)> {
+        let entry = self.peek_entry(merkle_hash, kernel)?;
+        Some(entry.geometry_for(target_node_id, preserve_creator))
+    }
+
+    /// Look up resident geometry without joining a flight or updating statistics.
+    pub(crate) fn peek_entry(
+        &self,
+        merkle_hash: &str,
+        kernel: &KernelFingerprint,
+    ) -> Option<Arc<CachedNodeEntry>> {
         let key = MerkleCacheKey::new(merkle_hash, kernel);
-        let entry = self
-            .state
+        self.state
             .write()
             .unwrap_or_else(|e| e.into_inner())
-            .touch(&key)?;
-        let topo = adapt_topo_snapshot(
-            &entry.topo_snapshot,
-            &entry.origin_node_id,
-            &target_node_id.0,
-            preserve_creator,
-        );
-        Some((Arc::clone(&entry.solid), topo))
+            .touch(&key)
+    }
+
+    pub(crate) fn lookup_or_reserve(
+        &self,
+        merkle_hash: &str,
+        kernel: &KernelFingerprint,
+    ) -> MerkleNodeLookup<'_> {
+        let key = MerkleCacheKey::new(merkle_hash, kernel);
+        loop {
+            let slot = {
+                let mut in_flight = self.in_flight.lock().unwrap_or_else(|e| e.into_inner());
+                // Recheck under the same lock used to retire a flight.
+                if let Some(outcome) = self.resident_outcome(&key) {
+                    self.record_hit_shared();
+                    return MerkleNodeLookup::Hit(outcome);
+                }
+                if let Some(slot) = in_flight.get(&key) {
+                    Arc::clone(slot)
+                } else {
+                    let slot = Arc::new(InFlightSlot::default());
+                    in_flight.insert(key.clone(), Arc::clone(&slot));
+                    self.cache_misses.fetch_add(1, Ordering::Relaxed);
+                    return MerkleNodeLookup::Leader(InFlightLeader {
+                        cache: self,
+                        key,
+                        slot,
+                        outcome: None,
+                    });
+                }
+            };
+            let state = slot.state.lock().unwrap_or_else(|e| e.into_inner());
+            let state = slot
+                .ready
+                .wait_while(state, |state| matches!(state, FlightState::Running))
+                .unwrap_or_else(|e| e.into_inner());
+            if let FlightState::Complete(Some(result)) = &*state {
+                self.record_hit_shared();
+                return MerkleNodeLookup::Hit(result.clone());
+            }
+            // A panic or retryable failure leaves the key available for another leader.
+        }
+    }
+
+    fn resident_outcome(&self, key: &MerkleCacheKey) -> Option<MerkleNodeOutcome> {
+        let mut state = self.state.write().unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = state.touch(key) {
+            return Some(MerkleNodeOutcome::Success(entry));
+        }
+        let CacheState {
+            failures,
+            access_seq,
+            ..
+        } = &mut *state;
+        let entry = failures.get_mut(key)?;
+        *access_seq += 1;
+        entry.0 = *access_seq;
+        Some(MerkleNodeOutcome::Failure(Arc::clone(&entry.1)))
+    }
+
+    fn insert_failure(&self, key: &MerkleCacheKey, failure: Arc<CachedNodeFailure>) {
+        if self.max_entries == 0 || self.max_bytes == Some(0) {
+            return;
+        }
+        let mut state = self.state.write().unwrap_or_else(|e| e.into_inner());
+        if state.entries.contains_key(key) {
+            return;
+        }
+        if state.failures.len() == MAX_FAILURE_ENTRIES && !state.failures.contains_key(key) {
+            let oldest = state
+                .failures
+                .iter()
+                .min_by_key(|(_, (last_used, _))| *last_used)
+                .map(|(key, _)| key.clone())
+                .expect("failure cache is full");
+            state.failures.remove(&oldest);
+        }
+        state.access_seq += 1;
+        let last_used = state.access_seq;
+        state.failures.insert(key.clone(), (last_used, failure));
     }
 
     /// Look up `(merkle_hash, kernel)` concurrently, updating `cache_hits` or `cache_misses`.
@@ -375,11 +556,37 @@ impl MerkleEvalCache {
             return;
         }
         let key = MerkleCacheKey::new(&merkle_hash, kernel);
+        self.insert_entry(
+            key,
+            self.snapshot_entry(origin_node_id, solid, topo_snapshot),
+        );
+    }
+
+    fn snapshot_entry(
+        &self,
+        origin: &NodeId,
+        solid: Arc<SolidShape>,
+        topo_snapshot: TopoSnapshot,
+    ) -> Arc<CachedNodeEntry> {
         let estimated_bytes = self.max_bytes.map_or(0, |_| {
-            estimate_snapshot_bytes(origin_node_id, &solid, &topo_snapshot)
+            estimate_snapshot_bytes(origin, &solid, &topo_snapshot)
         });
+        Arc::new(CachedNodeEntry {
+            origin_node_id: origin.0.clone(),
+            solid,
+            topo_snapshot,
+            estimated_bytes,
+        })
+    }
+
+    fn insert_entry(&self, key: MerkleCacheKey, snapshot: Arc<CachedNodeEntry>) {
+        if self.max_entries == 0 {
+            return;
+        }
+        let estimated_bytes = snapshot.estimated_bytes;
         let max_bytes = self.max_bytes.unwrap_or(usize::MAX);
         let mut state = self.state.write().unwrap_or_else(|e| e.into_inner());
+        state.failures.remove(&key);
         state.remove(&key);
         if estimated_bytes > max_bytes {
             return;
@@ -399,12 +606,7 @@ impl MerkleEvalCache {
             key,
             IndexedEntry {
                 last_used,
-                snapshot: Arc::new(CachedNodeEntry {
-                    origin_node_id: origin_node_id.0.clone(),
-                    solid,
-                    topo_snapshot,
-                    estimated_bytes,
-                }),
+                snapshot,
             },
         );
     }
@@ -570,6 +772,15 @@ impl MerkleEvalCache {
         hashes: &BTreeMap<NodeId, String>,
         kernel: &KernelFingerprint,
     ) -> Result<usize, S::Error> {
+        self.load_hashes_from_persistent_cache_shared(storage, hashes, kernel)
+    }
+
+    pub(crate) fn load_hashes_from_persistent_cache_shared<S: PersistentBrepCache + ?Sized>(
+        &self,
+        storage: &S,
+        hashes: &BTreeMap<NodeId, String>,
+        kernel: &KernelFingerprint,
+    ) -> Result<usize, S::Error> {
         self.load_hashes_from_persistent_cache_with_kernel(
             storage,
             hashes,
@@ -579,7 +790,7 @@ impl MerkleEvalCache {
     }
 
     fn load_hashes_from_persistent_cache_with_kernel<S: PersistentBrepCache + ?Sized>(
-        &mut self,
+        &self,
         storage: &S,
         hashes: &BTreeMap<NodeId, String>,
         kernel: &KernelFingerprint,
@@ -595,7 +806,7 @@ impl MerkleEvalCache {
                 && let Ok((origin_node_id, solid, topo_snapshot)) =
                     Self::decode_snapshot_bytes_with_kernel(&bytes, codec)
             {
-                self.insert(
+                self.insert_shared(
                     merkle_hash.clone(),
                     kernel,
                     &NodeId(origin_node_id),

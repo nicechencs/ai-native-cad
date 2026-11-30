@@ -20,7 +20,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::error::GatewayError;
-use crate::protocol::{estimate_tokens, tool_result, tool_result_with_images};
+use crate::protocol::{ReviewRevisions, estimate_tokens, tool_result, tool_result_with_images};
 use crate::sanitize::sanitize_untrusted_label;
 use crate::verify::parse_profile;
 
@@ -146,13 +146,18 @@ pub fn tool_definitions() -> Value {
         ),
         tool(
             "cad_branch_control",
-            "list, diff, request_review, commit_preview, discard_preview, undo, or redo.",
-            object(json!({
-                "action": {"type": "string"},
-                "branch": {"type": "string"},
-                "expected_revision": {"type": "integer"},
-                "approval_token": {"type": "string"}
-            }), &["action"]),
+            "List, diff, request_review (returns branch and main revisions), commit_preview, discard_preview, undo, or redo.",
+            object(
+                json!({
+                    "action": {"type": "string"},
+                    "branch": {"type": "string"},
+                    "expected_revision": {"type": "integer", "description": "Candidate revision for a review transition, or active revision for undo/redo."},
+                    "expected_branch_revision": {"type": "integer", "description": "Reviewed branch_revision."},
+                    "expected_main_revision": {"type": "integer", "description": "Reviewed main_revision."},
+                    "approval_token": {"type": "string"}
+                }),
+                &["action"]
+            ),
         ),
         tool(
             "cad_export_artifacts",
@@ -316,6 +321,10 @@ struct BranchControlArgs {
     #[serde(default)]
     expected_revision: Option<u64>,
     #[serde(default)]
+    expected_branch_revision: Option<u64>,
+    #[serde(default)]
+    expected_main_revision: Option<u64>,
+    #[serde(default)]
     approval_token: Option<String>,
 }
 
@@ -343,14 +352,16 @@ fn attach_recovery_hints(body: &mut Value, hints: &[NodeRecoveryHint]) {
 struct TransportContext<'a> {
     is_http: bool,
     approval_token: Option<&'a str>,
+    actor: Option<&'a Actor>,
 }
 
-pub fn call_tool_with_context(
+pub(crate) fn call_tool_with_context(
     session: &mut DocumentSession,
     name: &str,
     arguments: &Value,
     is_http: bool,
     http_approval_token: Option<&str>,
+    http_actor: Option<&Actor>,
 ) -> Result<Value, GatewayError> {
     if !TOOL_NAMES.contains(&name) {
         return Err(GatewayError::invalid(format!("unknown tool `{name}`")));
@@ -358,9 +369,10 @@ pub fn call_tool_with_context(
     let ctx = TransportContext {
         is_http,
         approval_token: http_approval_token,
+        actor: http_actor,
     };
     let payload = match name {
-        "cad_session_context" => session_context(session, arguments)?,
+        "cad_session_context" => session_context(session, arguments, ctx)?,
         "cad_inspect_and_slice" => inspect(session, arguments)?,
         "cad_query_geometry" => query(session, arguments)?,
         "cad_apply_commands" => apply(session, arguments, ctx)?,
@@ -388,16 +400,21 @@ fn display_clean_path(path: &Path) -> String {
     }
 }
 
-fn session_context(session: &DocumentSession, args: &Value) -> Result<Value, GatewayError> {
+fn session_context(
+    session: &DocumentSession,
+    args: &Value,
+    ctx: TransportContext<'_>,
+) -> Result<Value, GatewayError> {
     let _parsed: SessionContextArgs = parse_args(args)?;
     let context = session.context();
+    let actor = if ctx.is_http { ctx.actor } else { Some(&context.actor) };
     Ok(json!({
         "mode": context.mode,
         "project_path": display_clean_path(session.path()),
         "project_name": context.project_name,
         "revision": context.revision,
         "active_branch": context.active_branch,
-        "actor": context.actor,
+        "actor": actor,
         "viewport": context.viewport,
         "design_contract": read_design_contract(session.graph()),
     }))
@@ -796,7 +813,7 @@ fn apply(
         ),
         "commit_if_pass" => commit_if_pass(session, expected, actor, commands),
         name if name.starts_with("named:") => {
-            let branch = name.trim_start_matches("named:").trim();
+            let branch = named_branch_policy(name).expect("matched named policy");
             if branch.is_empty() {
                 return Err(GatewayError::invalid("named branch is empty"));
             }
@@ -1031,10 +1048,10 @@ fn branch(
             .filter(|value| !value.is_empty())
             .ok_or_else(|| GatewayError::invalid("branch is required"))
     };
-    let external_actor = Actor::ExternalAgent {
+    let external_actor = ctx.actor.cloned().unwrap_or_else(|| Actor::ExternalAgent {
         client: "mcp".to_owned(),
         session_id: "branch_control".to_owned(),
-    };
+    });
     let effective_token = parsed.approval_token.as_deref().or(ctx.approval_token);
     match parsed.action.as_str() {
         "list" => Ok(json!({ "action": "list", "branches": session.list_branches()? })),
@@ -1047,21 +1064,32 @@ fn branch(
                 Some(name) if !name.is_empty() => name,
                 _ => session.active_branch().to_owned(),
             };
+            let revisions = review_revisions(session, &name)?;
             let diff = session.diff_branch(&name)?;
+            let current = review_revisions(session, &name)?;
+            check_review_revision(
+                &name,
+                Some(revisions.branch_revision),
+                current.branch_revision,
+            )?;
+            check_review_revision("main", Some(revisions.main_revision), current.main_revision)?;
             Ok(json!({
                 "action": "request_review",
                 "branch": name,
+                "branch_revision": revisions.branch_revision,
+                "main_revision": revisions.main_revision,
                 "diff": diff,
                 "desktop_delivery": "UNKNOWN",
                 "message": "No desktop Change Preview host is attached. Use the diff as the review payload.",
             }))
         }
         "commit_preview" => {
-            let name = require_branch_name(parsed.branch)?;
+            let name = require_branch_name(parsed.branch.clone())?;
+            let expected = expected_review_revision(session, &name, &parsed)?;
             let outcome = session.commit_preview_with_approval(
                 &name,
                 external_actor,
-                parsed.expected_revision,
+                expected,
                 effective_token,
             )?;
             let mut body = json!({
@@ -1075,11 +1103,12 @@ fn branch(
             Ok(body)
         }
         "discard_preview" => {
-            let name = require_branch_name(parsed.branch)?;
+            let name = require_branch_name(parsed.branch.clone())?;
+            let expected = expected_review_revision(session, &name, &parsed)?;
             session.discard_preview_with_approval(
                 &name,
                 external_actor,
-                parsed.expected_revision,
+                expected,
                 effective_token,
             )?;
             Ok(json!({ "action": "discard_preview", "branch": name, "revision": session.revision() }))
@@ -1104,6 +1133,77 @@ fn branch(
             "action must be list, diff, request_review, commit_preview, discard_preview, undo, or redo",
         )),
     }
+}
+
+fn review_revisions(
+    session: &DocumentSession,
+    branch: &str,
+) -> Result<ReviewRevisions, GatewayError> {
+    let branches = session.list_branches()?;
+    let head = |name: &str| {
+        branches
+            .iter()
+            .find(|info| info.branch_name == name)
+            .map(|info| u64::try_from(info.head_seq).unwrap_or_default())
+            .ok_or_else(|| RuntimeError::UnknownBranch(name.to_owned()))
+    };
+    Ok(ReviewRevisions {
+        branch_revision: head(branch)?,
+        main_revision: head("main")?,
+    })
+}
+
+fn check_review_revision(
+    branch: &str,
+    expected: Option<u64>,
+    actual: u64,
+) -> Result<(), GatewayError> {
+    if let Some(expected) = expected.filter(|expected| *expected != actual) {
+        return Err(RuntimeError::RevisionConflict {
+            expected,
+            actual,
+            latest_summary: format!("{branch} revision {actual}"),
+        }
+        .into());
+    }
+    Ok(())
+}
+
+fn expected_review_revision(
+    session: &DocumentSession,
+    branch: &str,
+    args: &BranchControlArgs,
+) -> Result<Option<u64>, GatewayError> {
+    if matches!((args.expected_revision, args.expected_branch_revision), (Some(a), Some(b)) if a != b)
+    {
+        return Err(GatewayError::invalid(
+            "expected_revision and expected_branch_revision disagree",
+        ));
+    }
+    let expected = args.expected_branch_revision.or(args.expected_revision);
+    if let Some(main) = args.expected_main_revision {
+        let revisions = review_revisions(session, branch)?;
+        check_review_revision("main", Some(main), revisions.main_revision)?;
+        // Promotion independently checks that main still equals the fork base in its write transaction.
+        if args.action == "commit_preview" && branch != "main" {
+            let base = session
+                .list_branches()?
+                .into_iter()
+                .find(|info| info.branch_name == branch)
+                .and_then(|info| info.base_seq)
+                .unwrap_or_default();
+            let base_revision = u64::try_from(base).unwrap_or_default();
+            if main != base_revision {
+                return Err(RuntimeError::PreviewDiverged {
+                    main_revision: main,
+                    base_revision,
+                }
+                .into());
+            }
+        }
+        return Ok(Some(expected.unwrap_or(revisions.branch_revision)));
+    }
+    Ok(expected)
 }
 
 fn export(session: &DocumentSession, args: &Value) -> Result<Value, GatewayError> {
@@ -1149,7 +1249,11 @@ fn ensure_preview(
     }
 }
 
-fn preview_branch(actor: &Actor) -> String {
+pub(crate) fn named_branch_policy(policy: &str) -> Option<&str> {
+    policy.strip_prefix("named:").map(str::trim)
+}
+
+pub(crate) fn preview_branch(actor: &Actor) -> String {
     let (client, session_id) = match actor {
         Actor::ExternalAgent { client, session_id } => (client.as_str(), session_id.as_str()),
         _ => ("mcp", "default"),

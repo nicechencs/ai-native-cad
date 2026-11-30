@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 import os
+import re
 import shlex
 import shutil
 import subprocess
@@ -133,6 +134,25 @@ def build_parser() -> argparse.ArgumentParser:
         "--all",
         action="store_true",
         help="Also remove artifacts/, dist/, and build/ directories.",
+    )
+    clean_parser.add_argument(
+        "--test-bins",
+        action="store_true",
+        help="Prune hashed test executables and matching PDBs under target/**/deps without deleting .rlib caches.",
+    )
+    clean_parser.add_argument(
+        "--cargo-cache",
+        action="store_true",
+        help=(
+            "Prune Cargo incremental/ dirs, hashed test/bin executables, orphan deps files, "
+            "and superseded .rlib/.rmeta/.dll generations across target dirs."
+        ),
+    )
+    clean_parser.add_argument(
+        "--keep-generations",
+        type=int,
+        default=2,
+        help="Number of newest build-hash generations to keep per crate/role under --cargo-cache (default: 2).",
     )
     _add_dry_run_option(clean_parser)
 
@@ -313,25 +333,302 @@ def plan_clean_targets(repo_root: Path, *, include_all: bool = False) -> list[Pa
     return planned
 
 
+CARGO_PROFILE_DIR_CANDIDATES: tuple[tuple[str, ...], ...] = (
+    ("target", "debug"),
+    ("target", "release"),
+    ("target", "occt-ffi", "debug"),
+    ("target", "occt-ffi", "release"),
+    ("target", "desktop", "debug"),
+    ("target", "desktop", "release"),
+    ("apps", "desktop", "src-tauri", "target", "debug"),
+    ("apps", "desktop", "src-tauri", "target", "release"),
+)
+CARGO_DEPS_DIR_CANDIDATES: tuple[tuple[str, ...], ...] = tuple(
+    (*parts, "deps") for parts in CARGO_PROFILE_DIR_CANDIDATES
+)
+
+_CARGO_HASHED_ARTIFACT_RE = re.compile(
+    r"^(?P<stem>.+)-(?P<hash>[0-9a-f]{16})(?P<tail>(?:\.[A-Za-z0-9_-]+)*)$"
+)
+_CARGO_FINGERPRINT_HASH_RE = re.compile(r"^.+-(?P<hash>[0-9a-f]{16})$")
+_LIB_PREFIX_TAILS: frozenset[str] = frozenset({".rlib", ".rmeta", ".so", ".dylib", ".a"})
+_DLL_TAILS: frozenset[str] = frozenset({".dll", ".so", ".dylib"})
+
+
+def _remove_dir_tree_counting(dir_path: Path, *, dry_run: bool) -> tuple[int, int]:
+    """Count (and optionally delete) files inside `dir_path`, tolerating locked files."""
+    removed_count = 0
+    reclaimed_bytes = 0
+    for root, dirs, files in os.walk(dir_path, topdown=False, followlinks=False):
+        root_path = Path(root)
+        for name in files:
+            file_path = root_path / name
+            try:
+                size = file_path.lstat().st_size
+            except OSError:
+                size = 0
+            if not dry_run:
+                try:
+                    file_path.unlink()
+                except OSError:
+                    continue
+            removed_count += 1
+            reclaimed_bytes += size
+        if not dry_run:
+            for dname in dirs:
+                try:
+                    (root_path / dname).rmdir()
+                except OSError:
+                    pass
+    if not dry_run:
+        try:
+            dir_path.rmdir()
+        except OSError:
+            pass
+    return removed_count, reclaimed_bytes
+
+
+def _classify_hashed_group_role(tails: set[str]) -> str:
+    if ".exe" in tails or "" in tails:
+        return "exe"
+    if tails & _DLL_TAILS:
+        return "dll"
+    if ".rlib" in tails:
+        return "rlib"
+    if ".rmeta" in tails:
+        return "rmeta"
+    return "orphan"
+
+
+def prune_cargo_cache(
+    repo_root: Path,
+    *,
+    keep_generations: int = 2,
+    dry_run: bool = False,
+) -> tuple[int, int]:
+    """Prune Cargo `incremental/` dirs, hashed executables, orphan files, and old crate generations.
+
+    Preserves `build/`, top-level `target/<profile>/*.exe`, non-hashed files in `deps/`,
+    and the newest `keep_generations` build-hash generations per `(role, crate_key)` for
+    `rlib`, `rmeta`, and `dll` groups.
+    """
+    if keep_generations < 1:
+        raise PlanError("--keep-generations must be >= 1", exit_code=2)
+
+    removed_count = 0
+    reclaimed_bytes = 0
+
+    for rel_parts in CARGO_PROFILE_DIR_CANDIDATES:
+        profile_dir = repo_root.joinpath(*rel_parts)
+        if not profile_dir.is_dir():
+            continue
+
+        inc_dir = profile_dir / "incremental"
+        if inc_dir.is_dir() and not inc_dir.is_symlink():
+            inc_count, inc_bytes = _remove_dir_tree_counting(inc_dir, dry_run=dry_run)
+            if dry_run:
+                rel_inc = inc_dir.relative_to(repo_root).as_posix()
+                print(
+                    f"[dry-run] prune {rel_inc} "
+                    f"({inc_count} file(s), {inc_bytes / (1024 * 1024):.1f} MiB)"
+                )
+            removed_count += inc_count
+            reclaimed_bytes += inc_bytes
+
+        kept_hashes: set[str] = set()
+        pruned_hashes: set[str] = set()
+
+        deps_dir = profile_dir / "deps"
+        if deps_dir.is_dir():
+            groups: dict[tuple[str, str], list[tuple[Path, str, int, int]]] = {}
+            for entry in deps_dir.iterdir():
+                if entry.is_symlink() or not entry.is_file():
+                    continue
+                match = _CARGO_HASHED_ARTIFACT_RE.match(entry.name)
+                if not match:
+                    continue
+                stem = match.group("stem")
+                hash_hex = match.group("hash")
+                tail_lower = match.group("tail").lower()
+                if tail_lower in _LIB_PREFIX_TAILS and stem.lower().startswith("lib") and len(stem) > 3:
+                    norm_stem = stem[3:]
+                else:
+                    norm_stem = stem
+                crate_key = norm_stem.replace("-", "_").lower()
+                try:
+                    st = entry.stat()
+                    mtime_ns = st.st_mtime_ns
+                    size = st.st_size
+                except OSError:
+                    mtime_ns = 0
+                    size = 0
+                groups.setdefault((crate_key, hash_hex), []).append((entry, tail_lower, mtime_ns, size))
+
+            retained_buckets: dict[tuple[str, str], list[tuple[int, str, list[tuple[Path, int]]]]] = {}
+            files_to_prune: list[tuple[Path, int]] = []
+
+            for (crate_key, hash_hex), items in groups.items():
+                role = _classify_hashed_group_role({item[1] for item in items})
+                file_entries = [(item[0], item[3]) for item in items]
+                if role in ("exe", "orphan"):
+                    pruned_hashes.add(hash_hex)
+                    files_to_prune.extend(file_entries)
+                else:
+                    max_mtime_ns = max(item[2] for item in items)
+                    retained_buckets.setdefault((role, crate_key), []).append(
+                        (max_mtime_ns, hash_hex, file_entries)
+                    )
+
+            for bucket_entries in retained_buckets.values():
+                bucket_entries.sort(key=lambda row: (row[0], row[1]), reverse=True)
+                for _, hash_hex, _ in bucket_entries[:keep_generations]:
+                    kept_hashes.add(hash_hex)
+                for _, hash_hex, file_entries in bucket_entries[keep_generations:]:
+                    pruned_hashes.add(hash_hex)
+                    files_to_prune.extend(file_entries)
+
+            files_to_prune.sort(key=lambda row: row[0].as_posix())
+            for file_path, size in files_to_prune:
+                if dry_run:
+                    print(f"[dry-run] prune {file_path.relative_to(repo_root).as_posix()}")
+                else:
+                    try:
+                        file_path.unlink()
+                    except OSError:
+                        continue
+                removed_count += 1
+                reclaimed_bytes += size
+
+        dead_hashes = pruned_hashes - kept_hashes
+        fp_dir = profile_dir / ".fingerprint"
+        if dead_hashes and fp_dir.is_dir():
+            for entry in sorted(fp_dir.iterdir(), key=lambda p: p.name):
+                if entry.is_symlink() or not entry.is_dir():
+                    continue
+                fp_match = _CARGO_FINGERPRINT_HASH_RE.match(entry.name)
+                if not fp_match or fp_match.group("hash") not in dead_hashes:
+                    continue
+                fp_count, fp_bytes = _remove_dir_tree_counting(entry, dry_run=dry_run)
+                if dry_run:
+                    rel_fp = entry.relative_to(repo_root).as_posix()
+                    print(
+                        f"[dry-run] prune {rel_fp} "
+                        f"({fp_count} file(s), {fp_bytes / (1024 * 1024):.1f} MiB)"
+                    )
+                removed_count += fp_count
+                reclaimed_bytes += fp_bytes
+
+    return removed_count, reclaimed_bytes
+
+
+def prune_cargo_test_binaries(
+    repo_root: Path,
+    *,
+    dry_run: bool = False,
+) -> tuple[int, int]:
+    """Prune hashed executables and matching PDBs under `target/**/deps`."""
+    removed_count = 0
+    reclaimed_bytes = 0
+
+    for rel_parts in CARGO_DEPS_DIR_CANDIDATES:
+        deps_dir = repo_root.joinpath(*rel_parts)
+        if not deps_dir.is_dir():
+            continue
+
+        dll_stems: set[str] = set()
+        for dll in deps_dir.glob("*.dll"):
+            dll_stems.add(dll.stem.lower())
+            dll_stems.add(dll.stem.replace("-", "_").lower())
+
+        targets: list[Path] = []
+        seen_paths: set[Path] = set()
+        for exe in sorted(deps_dir.glob("*.exe")):
+            if exe not in seen_paths:
+                seen_paths.add(exe)
+                targets.append(exe)
+            for pdb_stem in (exe.stem, exe.stem.replace("-", "_")):
+                if pdb_stem.lower() in dll_stems:
+                    continue
+                pdb = deps_dir / f"{pdb_stem}.pdb"
+                if pdb.is_file() and pdb not in seen_paths:
+                    seen_paths.add(pdb)
+                    targets.append(pdb)
+
+        for path in targets:
+            try:
+                size = path.stat().st_size
+            except OSError:
+                size = 0
+            if dry_run:
+                print(f"[dry-run] prune {path.relative_to(repo_root).as_posix()}")
+            else:
+                try:
+                    path.unlink()
+                except OSError:
+                    continue
+            removed_count += 1
+            reclaimed_bytes += size
+
+    return removed_count, reclaimed_bytes
+
+
 def execute_clean(
     repo_root: Path,
     *,
     include_all: bool = False,
+    prune_test_bins: bool = False,
+    cargo_cache: bool = False,
+    keep_generations: int = 2,
     dry_run: bool = False,
 ) -> list[Path]:
     """Remove planned clean targets unless `dry_run` is enabled."""
+    if cargo_cache and keep_generations < 1:
+        raise PlanError("--keep-generations must be >= 1", exit_code=2)
+
     targets = plan_clean_targets(repo_root, include_all=include_all)
     if dry_run:
-        if not targets:
+        if not targets and not prune_test_bins and not cargo_cache:
             print("[dry-run] nothing to clean")
         for target in targets:
             print(f"[dry-run] remove {target.relative_to(repo_root).as_posix()}")
+        if cargo_cache:
+            count, total_bytes = prune_cargo_cache(
+                repo_root,
+                keep_generations=keep_generations,
+                dry_run=True,
+            )
+            print(
+                f"[dry-run] prune {count} Cargo cache file(s) "
+                f"({total_bytes / (1024 * 1024):.1f} MiB)"
+            )
+        elif prune_test_bins:
+            count, total_bytes = prune_cargo_test_binaries(repo_root, dry_run=True)
+            print(
+                f"[dry-run] prune {count} test binary/PDB file(s) "
+                f"({total_bytes / (1024 * 1024):.1f} MiB)"
+            )
         return targets
 
     for target in targets:
         _remove_path(target)
         print(f"[clean] removed {target.relative_to(repo_root).as_posix()}")
-    if not targets:
+    if cargo_cache:
+        count, total_bytes = prune_cargo_cache(
+            repo_root,
+            keep_generations=keep_generations,
+            dry_run=False,
+        )
+        print(
+            f"[clean] pruned {count} Cargo cache file(s) "
+            f"({total_bytes / (1024 * 1024):.1f} MiB)"
+        )
+    elif prune_test_bins:
+        count, total_bytes = prune_cargo_test_binaries(repo_root, dry_run=False)
+        print(
+            f"[clean] pruned {count} test binary/PDB file(s) "
+            f"({total_bytes / (1024 * 1024):.1f} MiB)"
+        )
+    elif not targets:
         print("[clean] workspace already clean")
     return targets
 
@@ -364,7 +661,18 @@ def main(
         return 0
 
     if args.command == "clean":
-        execute_clean(repo_root, include_all=bool(args.all), dry_run=dry_run)
+        try:
+            execute_clean(
+                repo_root,
+                include_all=bool(args.all),
+                prune_test_bins=bool(args.test_bins),
+                cargo_cache=bool(args.cargo_cache),
+                keep_generations=int(args.keep_generations),
+                dry_run=dry_run,
+            )
+        except PlanError as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            return exc.exit_code
         return 0
 
     try:

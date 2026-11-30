@@ -1071,7 +1071,10 @@ async function readJsonBody(req, maxBytes = MAX_JSON_BYTES) {
 }
 
 function sendJson(res, statusCode, payload) {
-  const body = JSON.stringify(payload);
+  const exitCode = payload?.exit_code ?? payload?.exitCode;
+  const body = JSON.stringify(statusCode >= 400 && Number.isInteger(exitCode)
+    ? { ...payload, exit_code: exitCode, exitCode }
+    : payload);
   res.writeHead(statusCode, {
     "Content-Type": "application/json; charset=utf-8",
     "Cache-Control": "no-store",
@@ -1221,6 +1224,7 @@ async function runProjectCli(args, json, { acceptVerificationFailure = false, si
     }
     const stdout = textFromStdio(err?.stdout);
     const stderr = textFromStdio(err?.stderr);
+    const exitCode = typeof err?.code === "number" ? err.code : 1;
     if (json) {
       const parsed = tryParseProjectJson(stdout);
       if (parsed) {
@@ -1228,12 +1232,13 @@ async function runProjectCli(args, json, { acceptVerificationFailure = false, si
         if (acceptVerificationFailure && err.code === 1 && parsed.report?.overall_status === "FAIL") {
           return parsed;
         }
-        throw Object.assign(httpError(422, "cad-cli project command failed"), { payload: parsed });
+        throw Object.assign(httpError(422, "cad-cli project command failed"), {
+          payload: { ...parsed, exit_code: exitCode },
+        });
       }
     }
     const rawMessage = stderr.trim() || stdout.trim() || err?.message || "cad-cli project command failed";
     const safeMessage = String(rawMessage).slice(0, 2000);
-    const exitCode = typeof err?.code === "number" ? err.code : 1;
     throw Object.assign(httpError(502, safeMessage), {
       code: "R011_IPC_FAILED",
       payload: {
@@ -1254,6 +1259,44 @@ const PROJECT_INIT_FORMAT_TO_CLI = new Map([
   ["sqlite", "sqlite"],
   ["archive", "archive"],
 ]);
+const projectWriteLocks = new Map();
+
+function normalizeProjectLockKey(absPath) {
+  const resolved = path.resolve(absPath);
+  return process.platform === "win32" ? resolved.toLowerCase() : resolved;
+}
+
+async function withProjectWriteLock(absPath, task) {
+  const key = normalizeProjectLockKey(absPath);
+  const previous = projectWriteLocks.get(key) ?? Promise.resolve();
+  let releaseCurrent;
+  const current = new Promise((resolve) => {
+    releaseCurrent = resolve;
+  });
+  const tail = previous.then(() => current, () => current);
+  projectWriteLocks.set(key, tail);
+  await previous.catch(() => {});
+  try {
+    return await task();
+  } finally {
+    releaseCurrent();
+    if (projectWriteLocks.get(key) === tail) {
+      projectWriteLocks.delete(key);
+    }
+  }
+}
+
+async function runProjectCasCli(cliRunner, args) {
+  try {
+    return await cliRunner(args, true);
+  } catch (err) {
+    const msg = err?.payload?.message ?? err?.payload?.error ?? (err instanceof Error ? err.message : String(err));
+    if (typeof msg === "string" && (msg.includes("E409_REVISION_CONFLICT") || /revision conflict/i.test(msg))) {
+      throw Object.assign(httpError(409, msg), { payload: err?.payload });
+    }
+    throw err;
+  }
+}
 const VALID_BRANCH_ACTIONS = new Set([
   "list",
   "create",
@@ -1335,19 +1378,30 @@ async function runProjectApplyPatch(root, body, cliRunner = runProjectCli) {
   const branch = body?.branch !== undefined
     ? requireSafeBranchName(body.branch, "branch")
     : undefined;
-  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "cad-studio-project-patch-"));
-  try {
-    const patchFile = path.join(tmpDir, "patch.json");
-    await fs.writeFile(patchFile, JSON.stringify(patch), "utf8");
-    const args = ["project", "apply-patch", absPath, "--patch", patchFile];
-    if (branch !== undefined) {
-      args.push("--branch", branch);
+  const expectedSeq = optionalNonNegativeInt(
+    body?.expected_seq ?? body?.expectedSeq,
+    "expected_seq",
+    undefined,
+    Number.MAX_SAFE_INTEGER,
+  );
+  return withProjectWriteLock(absPath, async () => {
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "cad-studio-project-patch-"));
+    try {
+      const patchFile = path.join(tmpDir, "patch.json");
+      await fs.writeFile(patchFile, JSON.stringify(patch), "utf8");
+      const args = ["project", "apply-patch", absPath, "--patch", patchFile];
+      if (branch !== undefined) {
+        args.push("--branch", branch);
+      }
+      if (expectedSeq !== undefined) {
+        args.push("--expected-seq", String(expectedSeq));
+      }
+      args.push("--json");
+      return await runProjectCasCli(cliRunner, args);
+    } finally {
+      await fs.rm(tmpDir, { recursive: true, force: true });
     }
-    args.push("--json");
-    return await cliRunner(args, true);
-  } finally {
-    await fs.rm(tmpDir, { recursive: true, force: true });
-  }
+  });
 }
 
 async function runProjectEmitKcl(root, body, cliRunner = runProjectCli) {
@@ -1367,6 +1421,7 @@ async function runProjectPreviewBranchOp(root, body, action, mcpToolRunner = nul
   if ((action === "commit_preview" || action === "discard_preview") && branchName === "main") {
     throw httpError(400, `Cannot run '${action}' on protected branch 'main'`);
   }
+  const expectedRevision = optionalNonNegativeInt(body?.expected_revision, "expected_revision", undefined, Number.MAX_SAFE_INTEGER);
   const [result] = await aiRoutes.runMcpToolCalls({
     workspaceRoot: root,
     projectPath: absPath,
@@ -1377,6 +1432,7 @@ async function runProjectPreviewBranchOp(root, body, action, mcpToolRunner = nul
         arguments: {
           action,
           branch: branchName,
+          ...(expectedRevision !== undefined ? { expected_revision: expectedRevision } : {}),
         },
       },
     ],
@@ -1529,23 +1585,34 @@ async function runProjectImportAicad(root, body, cliRunner = runProjectCli) {
   }
   const relativeTarget = `imports/${leaf}`;
   const absTarget = await canonicalProjectPath(root, relativeTarget, "file_name");
-  await fs.mkdir(path.dirname(absTarget), { recursive: true });
+  return withProjectWriteLock(absTarget, async () => {
+    await fs.mkdir(path.dirname(absTarget), { recursive: true });
 
-  const stagingName = `.import-staging-${process.pid}-${Date.now()}-${Math.random().toString(16).slice(2)}-${leaf}`;
-  const stagingPath = path.join(path.dirname(absTarget), stagingName);
-  try {
-    await fs.writeFile(stagingPath, bytes);
-    const opened = await cliRunner(["project", "open-document", stagingPath, "--json"], true);
-    await fs.rename(stagingPath, absTarget);
-    return {
-      ...opened,
-      project_path: relativeTarget,
-      document_id: relativeTarget,
-    };
-  } catch (err) {
-    await fs.rm(stagingPath, { force: true }).catch(() => {});
-    throw err;
-  }
+    const stagingName = `.import-staging-${process.pid}-${Date.now()}-${Math.random().toString(16).slice(2)}-${leaf}`;
+    const stagingPath = path.join(path.dirname(absTarget), stagingName);
+    try {
+      await fs.writeFile(stagingPath, bytes);
+      const opened = await cliRunner(["project", "open-document", stagingPath, "--json"], true);
+      await fs.rm(`${absTarget}-wal`, { force: true }).catch(() => {});
+      await fs.rm(`${absTarget}-shm`, { force: true }).catch(() => {});
+      await fs.rename(stagingPath, absTarget);
+      return {
+        ...opened,
+        project_path: relativeTarget,
+        document_id: relativeTarget,
+      };
+    } catch (err) {
+      await fs.rm(stagingPath, { force: true }).catch(() => {});
+      throw err;
+    }
+  });
+}
+
+function projectDocumentHistory(history) {
+  // SQLite stores the initial graph at sequence zero without an oplog row.
+  return history?.head_seq === 1 && history.oplog_len === 1 && history.previous_seq == null
+    ? { ...history, previous_seq: 0, can_rollback: true }
+    : history;
 }
 
 async function runProjectOpenAicad(root, body, cliRunner = runProjectCli, { undo = false } = {}) {
@@ -1556,24 +1623,42 @@ async function runProjectOpenAicad(root, body, cliRunner = runProjectCli, { undo
   }
   const absPath = await canonicalProjectPath(root, rawPath, "project_path");
   const openArgs = ["project", "open-document", absPath, "--json"];
-  let opened = await cliRunner(openArgs, true);
-  let restoredRevision;
-  if (undo) {
-    restoredRevision = opened.history?.previous_seq;
-    if (!Number.isSafeInteger(restoredRevision) || restoredRevision < 0) {
-      throw httpError(422, "No container modeling history to undo");
+  const execute = async () => {
+    let opened = await cliRunner(openArgs, true);
+    let restoredRevision;
+    if (undo) {
+      restoredRevision = projectDocumentHistory(opened.history)?.previous_seq;
+      if (!Number.isSafeInteger(restoredRevision) || restoredRevision < 0) {
+        throw httpError(422, "No container modeling history to undo");
+      }
+      const rollbackArgs = [
+        "project",
+        "branch",
+        absPath,
+        "rollback",
+        "--to-seq",
+        String(restoredRevision),
+      ];
+      const expectedSeq = optionalNonNegativeInt(
+        body?.expected_seq ?? body?.expectedSeq,
+        "expected_seq", opened.history?.head_seq ?? undefined, Number.MAX_SAFE_INTEGER,
+      );
+      if (expectedSeq !== undefined) rollbackArgs.push("--expected-seq", String(expectedSeq));
+      rollbackArgs.push("--json");
+      await runProjectCasCli(cliRunner, rollbackArgs);
+      opened = await cliRunner(openArgs, true);
     }
-    await cliRunner(["project", "branch", absPath, "rollback", "--to-seq", String(restoredRevision), "--json"], true);
-    opened = await cliRunner(openArgs, true);
-  }
-  const displayPath = path.relative(root, absPath).split(path.sep).join("/");
-  const normalizedProjectPath = displayPath || rawPath;
-  return {
-    ...opened,
-    project_path: normalizedProjectPath,
-    document_id: normalizedProjectPath,
-    ...(undo ? { restored_revision: restoredRevision, kcl: opened.source } : {}),
+    const displayPath = path.relative(root, absPath).split(path.sep).join("/");
+    const normalizedProjectPath = displayPath || rawPath;
+    return {
+      ...opened,
+      ...(opened.history ? { history: projectDocumentHistory(opened.history) } : {}),
+      project_path: normalizedProjectPath,
+      document_id: normalizedProjectPath,
+      ...(undo ? { restored_revision: restoredRevision, kcl: opened.source } : {}),
+    };
   };
+  return undo ? withProjectWriteLock(absPath, execute) : execute();
 }
 
 async function runProjectSaveAicad(workspaceRoot, body, cliRunner, supportsProjectSaveGraph) {
@@ -1597,55 +1682,70 @@ async function runProjectSaveAicad(workspaceRoot, body, cliRunner, supportsProje
     typeof rawClientRevision === "number" && Number.isSafeInteger(rawClientRevision) && rawClientRevision >= 0
       ? rawClientRevision
       : undefined;
+  const expectedSeq = optionalNonNegativeInt(
+    body?.expected_seq ?? body?.expectedSeq,
+    "expected_seq",
+    undefined,
+    Number.MAX_SAFE_INTEGER,
+  );
   const traceId = (typeof body?.trace_id === "string" && body.trace_id.trim()) || currentTraceId() || undefined;
   if (hasGraph && !await supportsProjectSaveGraph()) {
     throw httpError(501, "The configured cad-cli does not support atomic `project save-document --graph`. Upgrade or rebuild cad-cli before saving graph edits.");
   }
   const root = await workspaceRoot();
   const absPath = await canonicalProjectPath(root, rawProjectPath, "project_path");
-  await fs.mkdir(path.dirname(absPath), { recursive: true });
-
-  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "cad-studio-save-aicad-"));
-  try {
-    const kclFile = path.join(tmpDir, "document.kcl");
-    await fs.writeFile(kclFile, body.source, "utf8");
-    const args = ["project", "save-document", absPath, "--name", projectName, "--kcl", kclFile];
-    if (hasGraph) {
-      const graphFile = path.join(tmpDir, "graph.json");
-      await fs.writeFile(graphFile, JSON.stringify(body.graph), "utf8");
-      args.push("--graph", graphFile);
-    }
-    if (documentKind) {
-      args.push("--document-kind", documentKind);
-    }
-    args.push("--json");
-    const saved = await cliRunner(args, true);
-
-    let contentsBase64;
-    try {
-      const stat = await fs.stat(absPath);
-      if (stat.isFile() && stat.size <= MAX_WEB_AICAD_IMPORT_BYTES) {
-        contentsBase64 = (await fs.readFile(absPath)).toString("base64");
-      }
-    } catch {
-      // Directory-backed projects omit inline single-file download bytes.
-    }
-    const relPath = path.relative(root, absPath).split(path.sep).join("/");
-    const normalizedProjectPath = relPath || rawProjectPath;
-    return {
-      ...saved,
-      project_path: normalizedProjectPath,
-      document_id: normalizedProjectPath,
-      ...(requestId ? { request_id: requestId } : {}),
-      ...(traceId ? { trace_id: traceId } : {}),
-      ...(clientRevision !== undefined ? { client_revision: clientRevision } : {}),
-      ...(typeof saved?.source === "string" ? { source: saved.source } : {}),
-      ...(saved?.graph && typeof saved.graph === "object" ? { graph: saved.graph } : {}),
-      ...(contentsBase64 ? { contents_base64: contentsBase64 } : {}),
-    };
-  } finally {
-    await fs.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
+  const normalizedProjectPath = path.relative(root, absPath).split(path.sep).join("/") || rawProjectPath;
+  const documentId = body?.document_id ?? body?.documentId;
+  if (documentId !== undefined && documentId !== normalizedProjectPath) {
+    throw httpError(409, "Save does not target the requested document");
   }
+  return withProjectWriteLock(absPath, async () => {
+    await fs.mkdir(path.dirname(absPath), { recursive: true });
+
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "cad-studio-save-aicad-"));
+    try {
+      const kclFile = path.join(tmpDir, "document.kcl");
+      await fs.writeFile(kclFile, body.source, "utf8");
+      const args = ["project", "save-document", absPath, "--name", projectName, "--kcl", kclFile];
+      if (hasGraph) {
+        const graphFile = path.join(tmpDir, "graph.json");
+        await fs.writeFile(graphFile, JSON.stringify(body.graph), "utf8");
+        args.push("--graph", graphFile);
+      }
+      if (documentKind) {
+        args.push("--document-kind", documentKind);
+      }
+      if (expectedSeq !== undefined) {
+        args.push("--expected-seq", String(expectedSeq));
+      }
+      args.push("--json");
+      const saved = await runProjectCasCli(cliRunner, args);
+
+      let contentsBase64;
+      try {
+        const stat = await fs.stat(absPath);
+        if (stat.isFile() && stat.size <= MAX_WEB_AICAD_IMPORT_BYTES) {
+          contentsBase64 = (await fs.readFile(absPath)).toString("base64");
+        }
+      } catch {
+        // Directory-backed projects omit inline single-file download bytes.
+      }
+      return {
+        ...saved,
+        ...(saved?.history ? { history: projectDocumentHistory(saved.history) } : {}),
+        project_path: normalizedProjectPath,
+        document_id: normalizedProjectPath,
+        ...(requestId ? { request_id: requestId } : {}),
+        ...(traceId ? { trace_id: traceId } : {}),
+        ...(clientRevision !== undefined ? { client_revision: clientRevision } : {}),
+        ...(typeof saved?.source === "string" ? { source: saved.source } : {}),
+        ...(saved?.graph && typeof saved.graph === "object" ? { graph: saved.graph } : {}),
+        ...(contentsBase64 ? { contents_base64: contentsBase64 } : {}),
+      };
+    } finally {
+      await fs.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
+    }
+  });
 }
 
 async function runProjectRenderDrawing(root, body, cliRunner = runProjectCli) {

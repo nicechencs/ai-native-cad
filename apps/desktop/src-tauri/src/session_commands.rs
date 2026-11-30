@@ -708,6 +708,13 @@ fn read_stamp(path: &Path) -> Result<CadpackFileStamp, String> {
 }
 
 fn resolve_session_path(root: &Path, session_id: &str) -> Result<PathBuf, String> {
+    if Path::new(session_id)
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("cadpack"))
+    {
+        return resolve_project_path(root, session_id);
+    }
     if session_id.is_empty()
         || session_id == "."
         || session_id.contains("..")

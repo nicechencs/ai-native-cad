@@ -187,6 +187,8 @@ struct BranchOpParams {
     purpose: Option<String>,
     #[serde(default)]
     to_seq: Option<i64>,
+    #[serde(default)]
+    expected_seq: Option<i64>,
 }
 
 #[derive(Deserialize)]
@@ -753,6 +755,7 @@ impl DaemonState {
                             .to_seq
                             .ok_or_else(|| RpcError::invalid_params("to_seq is required"))?,
                         branch: params.branch_name,
+                        expected_seq: params.expected_seq,
                     },
                     _ => unreachable!(),
                 };

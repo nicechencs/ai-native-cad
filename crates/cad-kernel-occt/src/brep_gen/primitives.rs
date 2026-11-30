@@ -105,6 +105,17 @@ pub fn make_box_shape(size: [f64; 3], origin: [f64; 3], span: Span) -> SolidShap
     }
 }
 
+pub(super) fn cylinder_segments(radius: f64) -> usize {
+    const CHORD_TOLERANCE_MM: f64 = 0.02;
+    // sin(half_angle / 2)^2 = sagitta / (2 * radius). This form also
+    // preserves precision when the sagitta is tiny compared with the radius.
+    let half_angle = 2.0 * (CHORD_TOLERANCE_MM / (2.0 * radius)).sqrt().min(1.0).asin();
+    let segments = (std::f64::consts::PI / half_angle)
+        .ceil()
+        .clamp(32.0, 512.0) as usize;
+    segments.next_multiple_of(4)
+}
+
 pub fn make_cylinder_shape(
     diameter: f64,
     height: f64,
@@ -120,7 +131,7 @@ pub fn make_cylinder_shape(
     let ax = [axis[0] / len, axis[1] / len, axis[2] / len];
     let (u_dir, v_dir) = ortho_basis(ax);
 
-    let segs = 32usize;
+    let segs = cylinder_segments(radius);
     let top_center = [
         origin[0] + ax[0] * height,
         origin[1] + ax[1] * height,

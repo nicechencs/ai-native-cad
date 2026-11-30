@@ -6,7 +6,7 @@ license.workspace = true
 description = "Stateful CAD document runtime: sessions, optimistic concurrency, undo/redo, and branch preview."
 
 [features]
-default = ["wgpu-compute", "wgpu-renderer"]
+default = []
 occt-ffi = ["cad-kernel-occt/occt-ffi", "cad-evaluator/occt-ffi"]
 wgpu-compute = ["cad-gpu-compute/wgpu-compute"]
 wgpu-renderer = ["cad-render/wgpu-renderer"]
@@ -15,7 +15,7 @@ wgpu-renderer = ["cad-render/wgpu-renderer"]
 cad-api.workspace = true
 cad-cadpack.workspace = true
 cad-container.workspace = true
-cad-evaluator.workspace = true
+cad-evaluator = { workspace = true, default-features = false, features = ["container"] }
 cad-gpu-compute.workspace = true
 cad-ir.workspace = true
 cad-kcl-bridge.workspace = true

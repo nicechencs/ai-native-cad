@@ -246,8 +246,6 @@ export function RibbonBar({
         commandMap={commandMap}
         context={context}
         onExecute={onExecute}
-        onOpenFileBackstage={onOpenFileBackstage}
-        fileMenuOpen={fileMenuOpen}
         hasAppUpdate={hasAppUpdate}
         liveAttachControl={liveAttachControl}
         documentName={documentName}
@@ -273,17 +271,31 @@ export function RibbonBar({
           }
         }}
       >
-        <WorkbenchTabs
-          prefix="ribbon"
-          label="功能区标签页"
-          tabs={visibleTabs}
-          active={activeTab}
-          onSelect={selectRibbonTab}
-          className="ribbon-tabs"
-          tabClassName={(tab, active) =>
-            `ribbon-tab${active && expanded ? " is-active" : ""}${tab.id === "ai" ? " is-ai" : ""}${tab.contextual === "sketch" ? " is-contextual-sketch" : ""}${tab.contextual === "drawing" ? " is-contextual-drawing" : ""}`
-          }
-        />
+        <div className="ribbon-tab-nav">
+          <button
+            type="button"
+            className={`ribbon-file-btn${fileMenuOpen ? " is-open" : ""}`}
+            aria-haspopup="dialog"
+            aria-expanded={fileMenuOpen}
+            title="打开文件菜单（新建、打开、保存、导出与偏好设置）"
+            onClick={onOpenFileBackstage}
+          >
+            <CadIcon name="fileMenu" size={13} />
+            <span>文件</span>
+          </button>
+
+          <WorkbenchTabs
+            prefix="ribbon"
+            label="功能区标签页"
+            tabs={visibleTabs}
+            active={activeTab}
+            onSelect={selectRibbonTab}
+            className="ribbon-tabs"
+            tabClassName={(tab, active) =>
+              `ribbon-tab${active && expanded ? " is-active" : ""}${tab.id === "ai" ? " is-ai" : ""}${tab.contextual === "sketch" ? " is-contextual-sketch" : ""}${tab.contextual === "drawing" ? " is-contextual-drawing" : ""}`
+            }
+          />
+        </div>
 
         <button
           type="button"

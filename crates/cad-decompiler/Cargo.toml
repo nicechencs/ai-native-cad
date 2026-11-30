@@ -12,7 +12,7 @@ occt-ffi = ["cad-kernel-occt/occt-ffi"]
 cad-math.workspace = true
 cad-gcs.workspace = true
 cad-container.workspace = true
-cad-evaluator.workspace = true
+cad-evaluator = { workspace = true, default-features = false }
 cad-ir.workspace = true
 cad-kcl-bridge.workspace = true
 cad-kernel-occt.workspace = true

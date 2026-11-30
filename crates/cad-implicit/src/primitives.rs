@@ -76,6 +76,56 @@ impl ScalarField for CylinderSdf {
     }
 }
 
+/// Signed distance to a finite cylinder aligned with an arbitrary unit axis.
+#[derive(Debug, Clone, Copy)]
+pub struct OrientedCylinderSdf {
+    pub center_mm: [f64; 3],
+    pub axis_dir: [f64; 3],
+    pub radius_mm: f64,
+    pub half_height_mm: f64,
+}
+
+impl OrientedCylinderSdf {
+    #[must_use]
+    pub fn new(
+        center_mm: [f64; 3],
+        axis_dir: [f64; 3],
+        radius_mm: f64,
+        half_height_mm: f64,
+    ) -> Self {
+        let len = (axis_dir[0] * axis_dir[0] + axis_dir[1] * axis_dir[1] + axis_dir[2] * axis_dir[2]).sqrt();
+        let unit = if len > 1e-12 {
+            [axis_dir[0] / len, axis_dir[1] / len, axis_dir[2] / len]
+        } else {
+            [0.0, 0.0, 1.0]
+        };
+        Self {
+            center_mm,
+            axis_dir: unit,
+            radius_mm,
+            half_height_mm,
+        }
+    }
+}
+
+impl ScalarField for OrientedCylinderSdf {
+    fn eval(&self, p: [f64; 3]) -> f64 {
+        let rel = [
+            p[0] - self.center_mm[0],
+            p[1] - self.center_mm[1],
+            p[2] - self.center_mm[2],
+        ];
+        let axial = rel[0] * self.axis_dir[0] + rel[1] * self.axis_dir[1] + rel[2] * self.axis_dir[2];
+        let radial_sq = (rel[0] * rel[0] + rel[1] * rel[1] + rel[2] * rel[2] - axial * axial).max(0.0);
+        let q = [
+            radial_sq.sqrt() - self.radius_mm.max(0.0),
+            axial.abs() - self.half_height_mm.max(0.0),
+        ];
+        let outside_distance = q[0].max(0.0).hypot(q[1].max(0.0));
+        outside_distance + q[0].max(q[1]).min(0.0)
+    }
+}
+
 /// Signed distance to a sphere.
 #[derive(Debug, Clone, Copy)]
 pub struct SphereSdf {

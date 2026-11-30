@@ -450,7 +450,7 @@ uint64_t occt_bridge_sweep_polygon(const double* profile_xy, int32_t profile_cou
         BRepOffsetAPI_MakePipeShell pipe(spine.Wire());
         pipe.SetTransitionMode(BRepBuilderAPI_RightCorner);
         pipe.Add(section, Standard_False, Standard_False);
-        pipe.Build();
+        build_with_bridge_progress(pipe, "sweep");
         if (!pipe.IsDone()) return error.no_handle(-3, "OCCT pipe-shell sweep did not complete");
         if (!pipe.MakeSolid()) return error.no_handle(-3, "OCCT could not close the sweep into a solid");
         return error.handle_result(store_valid_solid(pipe.Shape(), MeshOptions{}),
@@ -645,8 +645,9 @@ uint64_t occt_bridge_extrude_profile(
 
         TopoDS_Shape result = bodies[0];
         for (std::size_t bi = 1; bi < bodies.size(); ++bi) {
-            BRepAlgoAPI_Fuse fuse(result, bodies[bi]);
-            fuse.Build();
+            BRepAlgoAPI_Fuse fuse;
+            set_binary_shape_arguments(fuse, result, bodies[bi]);
+            build_with_bridge_progress(fuse, "boolean_fuse");
             if (!fuse.IsDone() || fuse.Shape().IsNull()) {
                 return error.no_handle(-3, "OCCT failed to union outer profile regions");
             }
@@ -657,8 +658,9 @@ uint64_t occt_bridge_extrude_profile(
             cw.Reverse();
             TopoDS_Shape tool = extrude_face_wire(cw, nullptr);
             if (tool.IsNull()) continue;
-            BRepAlgoAPI_Cut cut(result, tool);
-            cut.Build();
+            BRepAlgoAPI_Cut cut;
+            set_binary_shape_arguments(cut, result, tool);
+            build_with_bridge_progress(cut, "boolean_cut");
             if (!cut.IsDone() || cut.Shape().IsNull()) {
                 return error.no_handle(-3, "OCCT failed to subtract nested profile cavity");
             }

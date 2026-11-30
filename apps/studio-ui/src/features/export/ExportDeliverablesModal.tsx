@@ -94,7 +94,7 @@ export function ExportDeliverablesModal({
     showingLastAccepted,
   });
   const exportLog = busyFormat
-    ? (cancelling ? "正在取消导出…" : "正在导出模型…")
+    ? (cancelling ? "已请求取消，已写出的文件会保留。" : "正在导出模型…")
     : exportMessage ??
       (!canExport
         ? (blockedDetail ?? "当前源码没有可导出的网格。")

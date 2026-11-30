@@ -5,7 +5,7 @@
 //! and validated before any request body is read; bodies are capped at 16 MiB
 //! and sliced strictly by `Content-Length`.
 
-use std::io::{Read, Write};
+use std::io::{Error, ErrorKind, Read, Write};
 use std::net::{Ipv4Addr, TcpListener, TcpStream};
 use std::time::Duration;
 
@@ -61,8 +61,7 @@ impl HttpSecurityConfig {
             stream.set_write_timeout(Some(Duration::from_secs(5)))?;
             match read_authorized_http_request(stream, self)? {
                 Ok(req) => {
-                    let response =
-                        dispatch_authorized_body(server, &req.body, req.approval_token.as_deref());
+                    let response = dispatch_authorized_body(server, &req);
                     stream.write_all(response.as_bytes())?;
                     stream.flush()?;
                     on_response(server, &req.body, &response);
@@ -78,6 +77,21 @@ impl HttpSecurityConfig {
             }
         })();
         if let Err(err) = &res {
+            if matches!(
+                err.kind(),
+                ErrorKind::ConnectionAborted
+                    | ErrorKind::ConnectionReset
+                    | ErrorKind::BrokenPipe
+                    | ErrorKind::UnexpectedEof
+            ) {
+                cad_observe::tracing::debug!(
+                    component = "cad-mcp.http",
+                    operation = "serve_http_connection",
+                    kind = ?err.kind(),
+                    "client disconnected"
+                );
+                return Ok(());
+            }
             cad_observe::tracing::error!(
                 component = "cad-mcp.http",
                 operation = "serve_http_connection",
@@ -189,7 +203,6 @@ pub fn handle_http_request(
         }
     };
     let head = String::from_utf8_lossy(head_bytes);
-    let approval_token = header_value(&head, "x-aicad-approval-token");
     let expected_len = match validate_headers(config, &head) {
         Ok(len) => len,
         Err(response) => return response,
@@ -208,21 +221,24 @@ pub fn handle_http_request(
             body_bytes
         }
     };
-    let body = String::from_utf8_lossy(sliced);
-    dispatch_authorized_body(server, &body, approval_token.as_deref())
+    dispatch_authorized_body(server, &AuthorizedHttpRequest::new(config, &head, sliced))
 }
 
-fn dispatch_authorized_body(
-    server: &mut McpServer,
-    body: &str,
-    approval_token: Option<&str>,
-) -> String {
-    let payload = body.trim();
+fn dispatch_authorized_body(server: &mut McpServer, request: &AuthorizedHttpRequest) -> String {
+    let payload = request.body.trim();
     if payload.is_empty() {
         return http_response(400, "{\"error\":\"empty_body\"}");
     }
-    match server.handle_http_message(payload, approval_token) {
-        Some(json) => http_response(200, &json),
+    let (body, session_id) = match server.handle_http_message(
+        payload,
+        &request.client,
+        request.approval_token.as_deref(),
+    ) {
+        Ok(result) => result,
+        Err(()) => return http_response(404, "{\"error\":\"unknown_http_session\"}"),
+    };
+    match body {
+        Some(json) => http_response_with_session(200, &json, session_id.as_deref()),
         None => http_response(202, ""),
     }
 }
@@ -253,9 +269,33 @@ fn validate_headers(config: &HttpSecurityConfig, head: &str) -> Result<Option<us
     }
 }
 
+/// Transport credentials established by the HTTP guard. Actor labels are bound
+/// separately by the server and never grant a privileged role.
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct HttpClient {
+    pub credential: String,
+    pub origin: String,
+    pub session_id: Option<String>,
+}
+
 struct AuthorizedHttpRequest {
     body: String,
+    client: HttpClient,
     approval_token: Option<String>,
+}
+
+impl AuthorizedHttpRequest {
+    fn new(config: &HttpSecurityConfig, head: &str, body: &[u8]) -> Self {
+        Self {
+            body: String::from_utf8_lossy(body).into_owned(),
+            client: HttpClient {
+                credential: cad_runtime::sha256_hex(config.bearer_token.as_bytes()),
+                origin: header_value(head, "origin").unwrap_or_default(),
+                session_id: header_value(head, "mcp-session-id"),
+            },
+            approval_token: header_value(head, "x-aicad-approval-token"),
+        }
+    }
 }
 
 fn read_authorized_http_body<R: Read>(
@@ -294,6 +334,12 @@ fn read_authorized_http_request<R: Read>(
             Err(err) => return Err(err),
         };
         if n == 0 {
+            if buf.is_empty() {
+                return Err(Error::new(
+                    ErrorKind::UnexpectedEof,
+                    "client closed before sending a request",
+                ));
+            }
             let head = String::from_utf8_lossy(&buf);
             if let Err(response) = validate_headers(config, &head) {
                 return Ok(Err(response));
@@ -303,8 +349,7 @@ fn read_authorized_http_request<R: Read>(
         buf.extend_from_slice(&tmp[..n]);
     };
 
-    let head = String::from_utf8_lossy(&buf[..header_end]);
-    let approval_token = header_value(&head, "x-aicad-approval-token");
+    let head = String::from_utf8_lossy(&buf[..header_end]).into_owned();
     let expected_len = match validate_headers(config, &head) {
         Ok(Some(len)) => len,
         Ok(None) => {
@@ -330,11 +375,11 @@ fn read_authorized_http_request<R: Read>(
         buf.extend_from_slice(&tmp[..n]);
     }
 
-    let body = String::from_utf8_lossy(&buf[header_end..target_total]).into_owned();
-    Ok(Ok(AuthorizedHttpRequest {
-        body,
-        approval_token,
-    }))
+    Ok(Ok(AuthorizedHttpRequest::new(
+        config,
+        &head,
+        &buf[header_end..target_total],
+    )))
 }
 
 fn bearer_matches(config: &HttpSecurityConfig, authorization: Option<&str>) -> bool {
@@ -413,12 +458,17 @@ fn parse_content_length(head: &str) -> ContentLength {
 }
 
 fn http_response(status: u16, body: &str) -> String {
+    http_response_with_session(status, body, None)
+}
+
+fn http_response_with_session(status: u16, body: &str, session_id: Option<&str>) -> String {
     let reason = match status {
         200 => "OK",
         202 => "Accepted",
         400 => "Bad Request",
         401 => "Unauthorized",
         403 => "Forbidden",
+        404 => "Not Found",
         405 => "Method Not Allowed",
         411 => "Length Required",
         413 => "Payload Too Large",
@@ -443,8 +493,9 @@ fn http_response(status: u16, body: &str) -> String {
             "rejected MCP HTTP request ({status} {reason})"
         );
     }
+    let session = session_id.map_or_else(String::new, |id| format!("Mcp-Session-Id: {id}\r\n"));
     format!(
-        "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n{session}\r\n{body}",
         body.len()
     )
 }

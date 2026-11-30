@@ -18,7 +18,8 @@ use crate::{
 use super::{
     OplogActor, OplogEntry, SqliteContainer,
     blobs::blob_kind_str,
-    branches::ensure_branch_exists,
+    branches::{active_branch_from_conn, ensure_branch_exists},
+    commit_with_cancel,
     project_io::{
         ensure_redo_stack_table, load_branch_graph_from_conn, load_stored_branch_graph,
         redo_stack_table_exists, upsert_external_ref_row, upsert_node_row, upsert_parameter_row,
@@ -91,8 +92,26 @@ impl SqliteContainer {
         actor: OplogActor,
         expected_seq: Option<u64>,
     ) -> Result<OplogEntry, ContainerError> {
+        self.apply_patch_with_cancel(patch, branch_opt, actor, expected_seq, None)
+    }
+
+    /// Apply a patch with a cancellation check after staging changes under the write lock.
+    pub fn apply_patch_with_cancel(
+        &mut self,
+        patch: &GraphPatch,
+        branch_opt: Option<&str>,
+        actor: OplogActor,
+        expected_seq: Option<u64>,
+        cancel_check: Option<&dyn Fn() -> bool>,
+    ) -> Result<OplogEntry, ContainerError> {
         let started = Instant::now();
-        let res = self.apply_patch_with_expected_seq_inner(patch, branch_opt, actor, expected_seq);
+        let res = self.apply_patch_with_expected_seq_inner(
+            patch,
+            branch_opt,
+            actor,
+            expected_seq,
+            cancel_check,
+        );
         if let Err(err) = &res {
             crate::log_container_error(
                 "cad-container.sqlite",
@@ -111,6 +130,7 @@ impl SqliteContainer {
         branch_opt: Option<&str>,
         actor: OplogActor,
         expected_seq: Option<u64>,
+        cancel_check: Option<&dyn Fn() -> bool>,
     ) -> Result<OplogEntry, ContainerError> {
         let tx = self
             .conn
@@ -140,7 +160,7 @@ impl SqliteContainer {
             params![branch_name],
         )?;
 
-        tx.commit()?;
+        commit_with_cancel(tx, cancel_check)?;
         Ok(entry)
     }
 
@@ -323,7 +343,10 @@ impl SqliteContainer {
         let patch: GraphPatch = serde_json::from_str(&patch_json)?;
         let actor = OplogActor::parse(&actor_str);
         let entry = apply_patch_in_tx(&tx, &branch_name, old_head_seq, &patch, actor)?;
-        tx.execute("DELETE FROM redo_stack WHERE redo_id = ?1", params![redo_id])?;
+        tx.execute(
+            "DELETE FROM redo_stack WHERE redo_id = ?1",
+            params![redo_id],
+        )?;
         let graph = load_branch_graph_from_conn(&tx, &branch_name)?;
         tx.commit()?;
         Ok((entry, graph))
@@ -331,8 +354,31 @@ impl SqliteContainer {
 
     /// Roll the active branch back to `target_seq` by applying stored inverse patches atomically.
     pub fn rollback_to_seq(&mut self, target_seq: i64) -> Result<CanonicalGraph, ContainerError> {
-        let active = self.active_branch()?;
-        self.rollback_branch_to_seq(&active, target_seq)
+        self.rollback_to_seq_with_expected_seq(target_seq, None)
+    }
+
+    /// Roll the active branch back to `target_seq` atomically after verifying `expected_head_seq`.
+    pub fn rollback_to_seq_with_expected_seq(
+        &mut self,
+        target_seq: i64,
+        expected_head_seq: Option<i64>,
+    ) -> Result<CanonicalGraph, ContainerError> {
+        self.rollback_branch_to_seq_inner(None, None, target_seq, expected_head_seq)
+    }
+
+    /// Roll back the active branch only if both its name and exact head still match.
+    pub fn undo_to_seq_checked(
+        &mut self,
+        expected_branch: &str,
+        expected_seq: i64,
+        target_seq: i64,
+    ) -> Result<CanonicalGraph, ContainerError> {
+        self.rollback_branch_to_seq_inner(
+            None,
+            Some(expected_branch),
+            target_seq,
+            Some(expected_seq),
+        )
     }
 
     /// Roll `branch_name` back to `target_seq` by applying stored inverse patches atomically.
@@ -341,8 +387,23 @@ impl SqliteContainer {
         branch_name: &str,
         target_seq: i64,
     ) -> Result<CanonicalGraph, ContainerError> {
+        self.rollback_branch_to_seq_with_expected_seq(branch_name, target_seq, None)
+    }
+
+    /// Roll `branch_name` back to `target_seq` atomically after verifying `expected_head_seq`.
+    pub fn rollback_branch_to_seq_with_expected_seq(
+        &mut self,
+        branch_name: &str,
+        target_seq: i64,
+        expected_head_seq: Option<i64>,
+    ) -> Result<CanonicalGraph, ContainerError> {
         let started = Instant::now();
-        let res = self.rollback_branch_to_seq_inner(branch_name, target_seq);
+        let res = self.rollback_branch_to_seq_inner(
+            Some(branch_name),
+            None,
+            target_seq,
+            expected_head_seq,
+        );
         if let Err(err) = &res {
             crate::log_container_error(
                 "cad-container.sqlite",
@@ -357,13 +418,40 @@ impl SqliteContainer {
 
     fn rollback_branch_to_seq_inner(
         &mut self,
-        branch_name: &str,
+        branch_opt: Option<&str>,
+        expected_active_branch: Option<&str>,
         target_seq: i64,
+        expected_head_seq: Option<i64>,
     ) -> Result<CanonicalGraph, ContainerError> {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let graph = rollback_branch_to_seq_in_tx(&tx, branch_name, target_seq)?;
+        let branch_name = resolve_branch_in_tx(&tx, branch_opt)?;
+        if let Some(expected) = expected_active_branch
+            && expected != branch_name
+        {
+            return Err(ContainerError::ActiveBranchConflict {
+                expected: expected.to_owned(),
+                actual: branch_name,
+            });
+        }
+        if let Some(expected) = expected_head_seq {
+            let head_seq: i64 = tx
+                .query_row(
+                    "SELECT head_seq FROM branches WHERE branch_name = ?1",
+                    params![branch_name],
+                    |row| row.get(0),
+                )
+                .optional()?
+                .ok_or_else(|| ContainerError::UnknownBranch(branch_name.to_owned()))?;
+            if head_seq != expected {
+                return Err(ContainerError::RevisionConflict {
+                    expected: u64::try_from(expected).unwrap_or(0),
+                    actual: u64::try_from(head_seq).unwrap_or(0),
+                });
+            }
+        }
+        let graph = rollback_branch_to_seq_in_tx(&tx, &branch_name, target_seq)?;
         tx.commit()?;
         Ok(graph)
     }
@@ -378,17 +466,11 @@ fn resolve_branch_in_tx(
             ensure_branch_exists(tx, name)?;
             Ok(name.to_owned())
         }
-        None => tx
-            .query_row(
-                "SELECT active_branch FROM container_meta WHERE singleton_id = 1",
-                [],
-                |row| row.get::<_, String>(0),
-            )
-            .map_err(Into::into),
+        None => active_branch_from_conn(tx),
     }
 }
 
-fn apply_patch_in_tx(
+pub(super) fn apply_patch_in_tx(
     tx: &Connection,
     branch_name: &str,
     old_head_seq: i64,

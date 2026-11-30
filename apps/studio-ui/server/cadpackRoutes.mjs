@@ -308,7 +308,7 @@ export function createCadpackRoutes({ httpError, readJsonBody, sendJson, isInsid
       prototypeChunks,
       async readChunk(chunkId) {
         const bytes = chunks.get(chunkId);
-        if (!bytes) throw httpError(404, "HLOD chunk not found");
+        if (!bytes) throw httpError(404, `HLOD chunk ${chunkId} not found (HTTP 404)`);
         return bytes;
       },
     };
@@ -477,8 +477,8 @@ export function createCadpackRoutes({ httpError, readJsonBody, sendJson, isInsid
     return resolved;
   }
 
-  async function openSessionsDirectory(root) {
-    const dir = path.join(root, "sessions");
+  async function openWorkspaceDirectory(root, name) {
+    const dir = path.join(root, name);
     let info;
     try {
       info = await fs.lstat(dir);
@@ -487,11 +487,11 @@ export function createCadpackRoutes({ httpError, readJsonBody, sendJson, isInsid
       throw err;
     }
     if (!info.isDirectory() || info.isSymbolicLink()) {
-      throw httpError(403, "The workspace sessions directory must be a real directory inside the workspace");
+      throw httpError(403, `The workspace ${name} directory must be a real directory inside the workspace`);
     }
     const real = await fs.realpath(dir);
     if (!isInsideWorkspace(root, real)) {
-      throw httpError(403, "The workspace sessions directory must be a real directory inside the workspace");
+      throw httpError(403, `The workspace ${name} directory must be a real directory inside the workspace`);
     }
     return real;
   }
@@ -561,7 +561,7 @@ export function createCadpackRoutes({ httpError, readJsonBody, sendJson, isInsid
       prototypeChunks,
       async readChunk(chunkId) {
         const entry = byId.get(chunkId);
-        if (!entry) throw httpError(404, "HLOD chunk not found");
+        if (!entry) throw httpError(404, `HLOD chunk ${chunkId} not found (HTTP 404)`);
         if (entry.length > MAX_HLOD_CHUNK_BYTES) throw httpError(413, "HLOD chunk is larger than 16 MiB");
         if (entry.length === 0) return Buffer.alloc(0);
         const bytes = await readExact(located.filePath, entry.offset, entry.length);
@@ -599,12 +599,16 @@ export function createCadpackRoutes({ httpError, readJsonBody, sendJson, isInsid
         const seeded = memory.get(id);
         if (seeded) return seeded;
         const root = await workspaceRoot();
-        const sessionsDir = await openSessionsDirectory(root);
+        const sessionsDir = await openWorkspaceDirectory(root, "sessions");
         const hasExtension = id.toLowerCase().endsWith(".cadpack");
         const fileName = hasExtension ? id : `${id}.cadpack`;
         const sessionPaths = hasExtension ? [fileName] : [fileName, path.join(id, "scene.cadpack")];
-        const located = (sessionsDir && await locateSessionCadpack(sessionsDir, sessionPaths))
+        let located = (sessionsDir && await locateSessionCadpack(sessionsDir, sessionPaths))
           ?? await locateSessionCadpack(root, [fileName]);
+        if (!located) {
+          const assetsDir = await openWorkspaceDirectory(root, "assets");
+          located = assetsDir && await locateSessionCadpack(assetsDir, [fileName]);
+        }
         if (!located) throw httpError(404, "Session not found");
         const cacheKey = `${located.filePath}\0${located.mtimeMs}\0${located.size}`;
         const cached = fileCache.get(cacheKey);

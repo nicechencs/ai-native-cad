@@ -1,13 +1,15 @@
-use super::face_loops::{circle_strictly_inside_face, make_circle_ring, retriangulate_face_in_place};
-use super::primitives::{make_cyl_wall_face, make_disk_face};
+use super::face_loops::{
+    circle_strictly_inside_face, make_circle_ring, retriangulate_face_in_place,
+};
+use super::primitives::{cylinder_segments, make_cyl_wall_face, make_disk_face};
 use super::{
     BRepEdge, BRepFace, CsgNode, CurveType, KernelPayload, Mat4, SketchPlane, SolidShape, Span,
-    SurfaceType, cross_norm, extrude_polygon_shape, make_quad_face, norm, ortho_basis, planar_cut,
-    point_in_polygon_2d, project_to_2d, signed_area_2d, sub, transform_solid, triangulate_polygon_2d,
+    SurfaceType, cross, cross_norm, dot3, extrude_polygon_shape, make_quad_face, norm, ortho_basis,
+    planar_cut, point_in_polygon_2d, project_to_2d, scale3, signed_area_2d, sub, transform_solid,
+    triangulate_polygon_2d,
 };
 
-/// R02: Real Boolean subtraction with tool interval clipping against base.csg,
-/// protruding cap removal, and perforated planar face re-triangulation with inner hole loops!
+/// Subtract each overlapping cutter and update the boundary before applying the next one.
 pub fn subtract_solids(mut base: SolidShape, tools: Vec<SolidShape>) -> SolidShape {
     if std::iter::once(&base)
         .chain(&tools)
@@ -17,21 +19,22 @@ pub fn subtract_solids(mut base: SolidShape, tools: Vec<SolidShape>) -> SolidSha
         return crate::try_boolean_subtract(base, tools)
             .unwrap_or_else(|_| SolidShape::empty(name));
     }
-    let mut tool_csgs = Vec::new();
+    let input_csg = base.csg.clone();
+    let mut applied_tools = Vec::new();
     let mut pmi = base.pmi.clone();
+    let mut exact_brep = base.exact_brep;
     let mut atomic_tools: Vec<AtomicTool> = Vec::new();
 
     for tool in tools {
-        base.exact_brep &= tool.exact_brep;
-        tool_csgs.push(tool.csg.clone());
+        exact_brep &= tool.exact_brep;
         pmi.extend(tool.pmi.clone());
         collect_atomic_tools(&tool, &mut atomic_tools);
     }
 
     let mut cavity_faces: Vec<BRepFace> = Vec::new();
     let mut cavity_edges: Vec<BRepEdge> = Vec::new();
-    let mut original_csg = None;
     let mut unsupported_edge_cut = false;
+    let mut failed_cutter = None;
 
     let mut merged_tools: Vec<AtomicTool> = Vec::with_capacity(atomic_tools.len());
     let mut used = vec![false; atomic_tools.len()];
@@ -61,6 +64,8 @@ pub fn subtract_solids(mut base: SolidShape, tools: Vec<SolidShape>) -> SolidSha
     }
 
     for (t_idx, tool) in merged_tools.into_iter().enumerate() {
+        let cutter_csg = tool.csg();
+        failed_cutter = Some(cutter_csg.clone());
         match tool {
             AtomicTool::Cylinder {
                 origin,
@@ -71,125 +76,19 @@ pub fn subtract_solids(mut base: SolidShape, tools: Vec<SolidShape>) -> SolidSha
                 span,
                 exact_brep,
             } => {
-                // Clip centerline interval [0, height] against base.csg
-                let intervals = clip_axis_intervals(&base.csg, origin, axis, height);
-                if intervals.is_empty() {
-                    if cylinder_intersects_csg(&base.csg, origin, axis, radius, height) {
-                        unsupported_edge_cut = true;
-                        break;
-                    }
+                let cylinder = Cylinder {
+                    origin,
+                    axis,
+                    radius,
+                    height,
+                };
+                let Some(hits) = cylinder.overlap(&base) else {
                     continue;
-                }
-                let (u_dir, v_dir) = ortho_basis(axis);
-                let mut had_interval = false;
-                for (iv_idx, (t0, t1)) in intervals.into_iter().enumerate() {
-                    if t1 - t0 < 1e-4 {
-                        continue;
-                    }
-                    had_interval = true;
-                    let p0 = [
-                        origin[0] + axis[0] * t0,
-                        origin[1] + axis[1] * t0,
-                        origin[2] + axis[2] * t0,
-                    ];
-                    let p1 = [
-                        origin[0] + axis[0] * t1,
-                        origin[1] + axis[1] * t1,
-                        origin[2] + axis[2] * t1,
-                    ];
-                    let ring0 = make_circle_ring(p0, u_dir, v_dir, radius, 32);
-                    let ring1 = make_circle_ring(p1, u_dir, v_dir, radius, 32);
-
-                    let punched0 = try_punch_loop_on_base(&mut base.faces, p0, axis, &ring0, false);
-                    let punched1 = try_punch_loop_on_base(&mut base.faces, p1, axis, &ring1, true);
-                    let boundary_crossed = (!punched0
-                        && (t0 > 1e-4 || !circle_rim_inside_csg(&base.csg, p0, u_dir, v_dir, radius)))
-                        || (!punched1
-                            && (t1 < height - 1e-4
-                                || !circle_rim_inside_csg(&base.csg, p1, u_dir, v_dir, radius)))
-                        || cylinder_boundary_escapes_csg(&base.csg, origin, axis, radius, t0, t1);
-                    if boundary_crossed {
-                        unsupported_edge_cut = true;
-                        break;
-                    }
-
-                    let mut wall = make_cyl_wall_face(
-                        &format!("cut{t_idx}_{iv_idx}_cyl_wall"),
-                        p0,
-                        p1,
-                        u_dir,
-                        radius,
-                        t1 - t0,
-                        &ring0,
-                        &ring1,
-                        true,
-                        exact_brep,
-                        span,
-                    );
-                    wall.provenance_tags = tags.clone();
-                    cavity_faces.push(wall);
-
-                    // Emit inner blind cap only when the cap sits strictly inside base.csg.
-                    if !punched0 {
-                        let mut cap0 = make_disk_face(
-                            &format!("cut{t_idx}_{iv_idx}_cap0"),
-                            p0,
-                            axis,
-                            &ring0,
-                            false,
-                            radius,
-                            exact_brep,
-                            span,
-                        );
-                        cap0.provenance_tags = tags.clone();
-                        cavity_faces.push(cap0);
-                    }
-
-                    if !punched1 {
-                        let mut cap1 = make_disk_face(
-                            &format!("cut{t_idx}_{iv_idx}_cap1"),
-                            p1,
-                            [-axis[0], -axis[1], -axis[2]],
-                            &ring1,
-                            true,
-                            radius,
-                            exact_brep,
-                            span,
-                        );
-                        cap1.provenance_tags = tags.clone();
-                        cavity_faces.push(cap1);
-                    }
-
-                    let mut poly0 = Vec::with_capacity(33 * 3);
-                    let mut poly1 = Vec::with_capacity(33 * 3);
-                    for k in 0..=32 {
-                        poly0.extend_from_slice(&ring0[k % 32]);
-                        poly1.extend_from_slice(&ring1[k % 32]);
-                    }
-                    cavity_edges.push(BRepEdge {
-                        edge_id: format!("cut{t_idx}_{iv_idx}_rim0"),
-                        curve_type: CurveType::Circle,
-                        polyline: poly0,
-                        provenance_tags: tags.clone(),
-                        component_id: None,
-                        ast_span: span,
-                    });
-                    cavity_edges.push(BRepEdge {
-                        edge_id: format!("cut{t_idx}_{iv_idx}_rim1"),
-                        curve_type: CurveType::Circle,
-                        polyline: poly1,
-                        provenance_tags: tags.clone(),
-                        component_id: None,
-                        ast_span: span,
-                    });
-                }
-                if !unsupported_edge_cut
-                    && !had_interval
-                    && cylinder_intersects_csg(&base.csg, origin, axis, radius, height)
+                };
+                if !cut_round_hole(&mut base, &cylinder, &hits, t_idx, &tags, span, exact_brep)
+                    && !cut_cylinder_boundary(&mut base, &cylinder, &hits, t_idx, &tags, span)
                 {
                     unsupported_edge_cut = true;
-                }
-                if unsupported_edge_cut {
                     break;
                 }
             }
@@ -211,10 +110,10 @@ pub fn subtract_solids(mut base: SolidShape, tools: Vec<SolidShape>) -> SolidSha
                     let lower_h = t_shelf.clamp(0.0, total_h);
                     let upper_h = (total_h - lower_h).max(0.0);
                     let lower_hit = lower_h > 1e-6
-                        && cylinder_intersects_csg(&base.csg, clip_origin, axis, r_through, lower_h);
+                        && cylinder_intersects_csg(&base, clip_origin, axis, r_through, lower_h);
                     let upper_hit = upper_h > 1e-6
                         && cylinder_intersects_csg(
-                            &base.csg,
+                            &base,
                             [
                                 clip_origin[0] + axis[0] * lower_h,
                                 clip_origin[1] + axis[1] * lower_h,
@@ -438,10 +337,10 @@ pub fn subtract_solids(mut base: SolidShape, tools: Vec<SolidShape>) -> SolidSha
                     let lower_h = t_shelf.clamp(0.0, total_h);
                     let upper_h = (total_h - lower_h).max(0.0);
                     let lower_hit = lower_h > 1e-6
-                        && cylinder_intersects_csg(&base.csg, clip_origin, axis, r_through, lower_h);
+                        && cylinder_intersects_csg(&base, clip_origin, axis, r_through, lower_h);
                     let upper_hit = upper_h > 1e-6
                         && cylinder_intersects_csg(
-                            &base.csg,
+                            &base,
                             [
                                 clip_origin[0] + axis[0] * lower_h,
                                 clip_origin[1] + axis[1] * lower_h,
@@ -463,225 +362,25 @@ pub fn subtract_solids(mut base: SolidShape, tools: Vec<SolidShape>) -> SolidSha
                 u_dir,
                 v_dir,
                 axis,
-                polygon_2d,
+                mut polygon_2d,
                 offset_min,
                 offset_max,
-                allow_planar_cut,
                 csg,
                 tags,
                 span,
             } => {
-                if allow_planar_cut
-                    && cavity_faces.is_empty()
-                    && base.components.is_empty()
-                    && matches!(original_csg.as_ref().unwrap_or(&base.csg), CsgNode::Union(_))
-                    && try_planar_cut_prism(
-                        &mut base,
-                        &mut original_csg,
-                        t_idx,
-                        u_dir,
-                        v_dir,
-                        axis,
-                        &polygon_2d,
-                        offset_min,
-                        offset_max,
-                        &csg,
-                        &tags,
-                        span,
-                    )
-                {
-                    continue;
+                if signed_area_2d(&polygon_2d) < 0.0 {
+                    polygon_2d.reverse();
                 }
-
-                let frame_pt = |u: f64, v: f64, w: f64| -> [f64; 3] {
-                    [
-                        u_dir[0] * u + v_dir[0] * v + axis[0] * w,
-                        u_dir[1] * u + v_dir[1] * v + axis[1] * w,
-                        u_dir[2] * u + v_dir[2] * v + axis[2] * w,
-                    ]
+                let prism =
+                    PrismClip::new([u_dir, v_dir, axis], &polygon_2d, offset_min, offset_max);
+                let Some(hits) = prism.overlap(&base, &csg) else {
+                    continue;
                 };
-                // Compute interior centroid of polygon_2d to clip extrusion height against base.csg
-                let (cu, cv) = polygon_centroid_2d(&polygon_2d);
-                let origin = frame_pt(cu, cv, offset_min);
-                let height = (offset_max - offset_min).max(0.0);
-                let intervals = clip_axis_intervals(&base.csg, origin, axis, height);
-                if intervals.is_empty() {
-                    if prism_intersects_csg(
-                        &base.csg,
-                        u_dir,
-                        v_dir,
-                        axis,
-                        &polygon_2d,
-                        offset_min,
-                        offset_max,
-                        &csg,
-                    ) {
-                        if allow_planar_cut
-                            && cavity_faces.is_empty()
-                            && base.components.is_empty()
-                            && try_planar_cut_prism(
-                                &mut base,
-                                &mut original_csg,
-                                t_idx,
-                                u_dir,
-                                v_dir,
-                                axis,
-                                &polygon_2d,
-                                offset_min,
-                                offset_max,
-                                &csg,
-                                &tags,
-                                span,
-                            )
-                        {
-                            continue;
-                        }
-                        unsupported_edge_cut = true;
-                        break;
-                    }
-                    continue;
-                }
-                let mut had_interval = false;
-                let mut trimmed_by_planar_cut = false;
-                for (iv_idx, (t0, t1)) in intervals.into_iter().enumerate() {
-                    if t1 - t0 < 1e-4 {
-                        continue;
-                    }
-                    had_interval = true;
-                    let z0 = offset_min + t0;
-                    let z1 = offset_min + t1;
-                    let mut poly = polygon_2d.clone();
-                    if signed_area_2d(&poly) < 0.0 {
-                        poly.reverse();
-                    }
-                    let ring0_3d: Vec<[f64; 3]> =
-                        poly.iter().map(|&[u, v]| frame_pt(u, v, z0)).collect();
-                    let ring1_3d: Vec<[f64; 3]> =
-                        poly.iter().map(|&[u, v]| frame_pt(u, v, z1)).collect();
-
-                    let can0 = can_punch_poly_on_base(&base.faces, axis, &ring0_3d, false);
-                    let can1 = can_punch_poly_on_base(&base.faces, axis, &ring1_3d, true);
-                    const BOUNDARY_CLEARANCE: f64 = 1e-5;
-                    let is_strictly_inside = |p: [f64; 3]| -> bool {
-                        [
-                            [BOUNDARY_CLEARANCE, 0.0, 0.0],
-                            [-BOUNDARY_CLEARANCE, 0.0, 0.0],
-                            [0.0, BOUNDARY_CLEARANCE, 0.0],
-                            [0.0, -BOUNDARY_CLEARANCE, 0.0],
-                            [0.0, 0.0, BOUNDARY_CLEARANCE],
-                            [0.0, 0.0, -BOUNDARY_CLEARANCE],
-                        ]
-                        .iter()
-                        .all(|&[dx, dy, dz]| {
-                            base.csg.contains([p[0] + dx, p[1] + dy, p[2] + dz])
-                        })
-                    };
-                    let ring_strictly_inside = |ring: &[[f64; 3]]| -> bool {
-                        ring.iter().enumerate().all(|(i, &a)| {
-                            let b = ring[(i + 1) % ring.len()];
-                            let mid = [0.5 * (a[0] + b[0]), 0.5 * (a[1] + b[1]), 0.5 * (a[2] + b[2])];
-                            is_strictly_inside(a) && is_strictly_inside(mid)
-                        })
-                    };
-                    let interior0 = !can0 && t0 <= 1e-4 && ring_strictly_inside(&ring0_3d);
-                    let interior1 = !can1 && t1 >= height - 1e-4 && ring_strictly_inside(&ring1_3d);
-
-                    if (can0 || interior0)
-                        && (can1 || interior1)
-                        && !prism_boundary_escapes_csg(&base.csg, u_dir, v_dir, axis, &poly, z0, z1)
-                    {
-                        let punched0 = if can0 {
-                            try_punch_poly_on_base(&mut base.faces, axis, &ring0_3d, false)
-                        } else {
-                            false
-                        };
-                        let punched1 = if can1 {
-                            try_punch_poly_on_base(&mut base.faces, axis, &ring1_3d, true)
-                        } else {
-                            false
-                        };
-                        if (can0 && !punched0) || (can1 && !punched1) {
-                            if iv_idx == 0
-                                && allow_planar_cut
-                                && cavity_faces.is_empty()
-                                && base.components.is_empty()
-                                && try_planar_cut_prism(
-                                    &mut base,
-                                    &mut original_csg,
-                                    t_idx,
-                                    u_dir,
-                                    v_dir,
-                                    axis,
-                                    &polygon_2d,
-                                    offset_min,
-                                    offset_max,
-                                    &csg,
-                                    &tags,
-                                    span,
-                                )
-                            {
-                                trimmed_by_planar_cut = true;
-                                break;
-                            }
-                            unsupported_edge_cut = true;
-                            break;
-                        }
-                        // Build clipped inverted cavity walls
-                        let n = poly.len();
-                        for i in 0..n {
-                            let j = (i + 1) % n;
-                            let pb0 = ring0_3d[i];
-                            let pb1 = ring0_3d[j];
-                            let pt0 = ring1_3d[i];
-                            let pt1 = ring1_3d[j];
-                            // Inverted winding so normal points inward into pocket/slot
-                            let nrm = cross_norm(sub(pb0, pb1), sub(pt0, pb0));
-                            let mut wf = make_quad_face(
-                                &format!("cut{t_idx}_{iv_idx}_side_{i}"),
-                                [pb1, pb0, pt0, pt1],
-                                nrm,
-                                span,
-                            );
-                            wf.provenance_tags = tags.clone();
-                            cavity_faces.push(wf);
-                        }
-                        if !punched0 {
-                            let mut floor = extrude_polygon_cap(
-                                &format!("cut{t_idx}_{iv_idx}_floor"),
-                                u_dir,
-                                v_dir,
-                                axis,
-                                &poly,
-                                z0,
-                                axis,
-                                false,
-                                span,
-                            );
-                            floor.provenance_tags = tags.clone();
-                            cavity_faces.push(floor);
-                        }
-                        if !punched1 {
-                            let mut ceil = extrude_polygon_cap(
-                                &format!("cut{t_idx}_{iv_idx}_ceil"),
-                                u_dir,
-                                v_dir,
-                                axis,
-                                &poly,
-                                z1,
-                                [-axis[0], -axis[1], -axis[2]],
-                                true,
-                                span,
-                            );
-                            ceil.provenance_tags = tags.clone();
-                            cavity_faces.push(ceil);
-                        }
-                    } else if iv_idx == 0
-                        && allow_planar_cut
-                        && cavity_faces.is_empty()
-                        && base.components.is_empty()
+                if !cut_prism_hole(&mut base, &prism, &polygon_2d, &hits, t_idx, &tags, span)
+                    && !(base.components.is_empty()
                         && try_planar_cut_prism(
                             &mut base,
-                            &mut original_csg,
                             t_idx,
                             u_dir,
                             v_dir,
@@ -692,55 +391,10 @@ pub fn subtract_solids(mut base: SolidShape, tools: Vec<SolidShape>) -> SolidSha
                             &csg,
                             &tags,
                             span,
-                        )
-                    {
-                        trimmed_by_planar_cut = true;
-                        break;
-                    } else {
-                        // Tool crosses an open/side boundary without planar trimming; fail closed.
-                        unsupported_edge_cut = true;
-                        break;
-                    }
-                }
-                if trimmed_by_planar_cut {
-                    continue;
-                }
-                if !unsupported_edge_cut
-                    && !had_interval
-                    && prism_intersects_csg(
-                        &base.csg,
-                        u_dir,
-                        v_dir,
-                        axis,
-                        &polygon_2d,
-                        offset_min,
-                        offset_max,
-                        &csg,
-                    )
+                            true,
+                        ))
                 {
-                    if allow_planar_cut
-                        && cavity_faces.is_empty()
-                        && base.components.is_empty()
-                        && try_planar_cut_prism(
-                            &mut base,
-                            &mut original_csg,
-                            t_idx,
-                            u_dir,
-                            v_dir,
-                            axis,
-                            &polygon_2d,
-                            offset_min,
-                            offset_max,
-                            &csg,
-                            &tags,
-                            span,
-                        )
-                    {
-                        continue;
-                    }
                     unsupported_edge_cut = true;
-                }
-                if unsupported_edge_cut {
                     break;
                 }
             }
@@ -818,49 +472,39 @@ pub fn subtract_solids(mut base: SolidShape, tools: Vec<SolidShape>) -> SolidSha
                 cavity_edges.extend(solid.edges);
             }
         }
-    }
-
-    if unsupported_edge_cut {
-        return SolidShape {
-            payload: KernelPayload::Analytic,
-            part_name: base.part_name,
-            csg: CsgNode::Subtract {
-                base: Box::new(original_csg.unwrap_or(base.csg)),
-                tools: tool_csgs,
-            },
-            faces: Vec::new(),
-            edges: Vec::new(),
-            pmi,
-            exact_brep: false,
-            components: base.components,
-            mates: base.mates,
+        // Update the stitched stock before classifying the next cutter.
+        base.faces.append(&mut cavity_faces);
+        base.edges.append(&mut cavity_edges);
+        if base.faces.is_empty() {
+            base.csg = CsgNode::Empty;
+            base.pmi = pmi;
+            return base;
+        }
+        applied_tools.push(cutter_csg);
+        base.csg = CsgNode::Subtract {
+            base: Box::new(input_csg.clone()),
+            tools: applied_tools.clone(),
         };
     }
 
-    // Re-triangulate every planar base face that gained inner hole loops
-    for f in &mut base.faces {
-        if f.surface_type == SurfaceType::Plane && !f.inner_loops.is_empty() {
-            retriangulate_face_in_place(f);
+    if unsupported_edge_cut {
+        if let Some(cutter) = failed_cutter {
+            applied_tools.push(cutter);
         }
+        base.csg = CsgNode::Subtract {
+            base: Box::new(input_csg),
+            tools: applied_tools,
+        };
+        base.faces.clear();
+        base.edges.clear();
+        base.exact_brep = false;
+        return base;
     }
-
-    base.faces.extend(cavity_faces);
-    base.edges.extend(cavity_edges);
-
-    SolidShape {
-        payload: KernelPayload::Analytic,
-        part_name: base.part_name,
-        csg: CsgNode::Subtract {
-            base: Box::new(original_csg.unwrap_or(base.csg)),
-            tools: tool_csgs,
-        },
-        faces: base.faces,
-        edges: base.edges,
-        pmi,
-        exact_brep: true,
-        components: base.components,
-        mates: base.mates,
+    if !applied_tools.is_empty() {
+        base.pmi = pmi;
+        base.exact_brep = exact_brep;
     }
+    base
 }
 
 enum AtomicTool {
@@ -891,12 +535,706 @@ enum AtomicTool {
         polygon_2d: Vec<[f64; 2]>,
         offset_min: f64,
         offset_max: f64,
-        allow_planar_cut: bool,
-        csg: CsgNode,
+            csg: CsgNode,
         tags: Vec<String>,
         span: Span,
     },
     Generic(SolidShape),
+}
+
+impl AtomicTool {
+    fn csg(&self) -> CsgNode {
+        match self {
+            Self::Cylinder {
+                origin,
+                axis,
+                radius,
+                height,
+                ..
+            } => Cylinder {
+                origin: *origin,
+                axis: *axis,
+                radius: *radius,
+                height: *height,
+            }
+            .csg(),
+            Self::Counterbore {
+                origin,
+                axis,
+                height,
+                t_shelf,
+                r_through,
+                r_cbore,
+                ..
+            } => {
+                let shelf = t_shelf.clamp(0.0, *height);
+                CsgNode::Union(vec![
+                    Cylinder {
+                        origin: *origin,
+                        axis: *axis,
+                        radius: *r_through,
+                        height: shelf,
+                    }
+                    .csg(),
+                    Cylinder {
+                        origin: point_along(*origin, *axis, shelf),
+                        axis: *axis,
+                        radius: *r_cbore,
+                        height: height - shelf,
+                    }
+                    .csg(),
+                ])
+            }
+            Self::Prism { csg, .. } => csg.clone(),
+            Self::Generic(solid) => solid.csg.clone(),
+        }
+    }
+}
+
+const CUT_EPS: f64 = 1e-8;
+type Point = [f64; 3];
+type FaceHit = (usize, Point);
+
+fn point_along(p: Point, axis: Point, t: f64) -> Point {
+    std::array::from_fn(|i| p[i] + t * axis[i])
+}
+
+fn face_triangles(face: &BRepFace) -> impl Iterator<Item = [Point; 3]> + '_ {
+    let verts = face.vertices.as_chunks::<3>().0;
+    face.indices
+        .as_chunks::<3>()
+        .0
+        .iter()
+        .filter_map(|&[a, b, c]| {
+            Some([
+                *verts.get(a as usize)?,
+                *verts.get(b as usize)?,
+                *verts.get(c as usize)?,
+            ])
+        })
+}
+
+fn boundary_hits(
+    faces: &[BRepFace],
+    (lo, hi): (Point, Point),
+    witness: impl Fn([Point; 3], f64) -> Option<Point>,
+) -> Vec<FaceHit> {
+    faces
+        .iter()
+        .enumerate()
+        .flat_map(|(index, face)| {
+            let witness = &witness;
+            face_triangles(face).filter_map(move |tri| {
+                if (0..3).any(|i| {
+                    tri.iter().all(|p| p[i] < lo[i] - CUT_EPS)
+                        || tri.iter().all(|p| p[i] > hi[i] + CUT_EPS)
+                }) {
+                    return None;
+                }
+                // Test both the boundary and its interior side. Require extra radial/edge
+                // margin on the shifted copy so exact exterior tangency is never flagged.
+                let hit = witness(tri, CUT_EPS).or_else(|| {
+                    let n = cross_norm(sub(tri[1], tri[0]), sub(tri[2], tri[0]));
+                    witness(tri.map(|p| point_along(p, n, -2.0 * CUT_EPS)), 3.0 * CUT_EPS)
+                })?;
+                Some((index, hit))
+            })
+        })
+        .collect()
+}
+
+#[derive(Clone, Copy)]
+struct Cylinder {
+    origin: Point,
+    axis: Point,
+    radius: f64,
+    height: f64,
+}
+
+impl Cylinder {
+    fn csg(self) -> CsgNode {
+        CsgNode::Cylinder {
+            origin: self.origin,
+            axis: self.axis,
+            radius: self.radius,
+            height: self.height,
+        }
+    }
+
+    fn overlap(self, base: &SolidShape) -> Option<Vec<FaceHit>> {
+        if self.radius <= CUT_EPS || self.height <= 2.0 * CUT_EPS || self.already_removed(&base.csg) {
+            return None;
+        }
+        let bounds = bbox_overlap(&base.csg.bbox(), &self.csg().bbox(), CUT_EPS)?;
+        let (u, v) = ortho_basis(self.axis);
+        let hits = boundary_hits(&base.faces, bounds, |tri, margin| {
+            let local = tri.map(|p| {
+                let p = sub(p, self.origin);
+                [dot3(p, u), dot3(p, v), dot3(p, self.axis)]
+            });
+            let slab = clip_polygon(&local, |p| p[2] - CUT_EPS);
+            let slab = clip_polygon(&slab, |p| self.height - CUT_EPS - p[2]);
+            let p = closest_to_cylinder_axis(&slab)?;
+            (p[0].hypot(p[1]) < self.radius - margin).then(|| {
+                point_along(
+                    point_along(point_along(self.origin, self.axis, p[2]), u, p[0]),
+                    v,
+                    p[1],
+                )
+            })
+        });
+        let interior = point_along(self.origin, self.axis, 0.5 * self.height);
+        (!hits.is_empty() || base.csg.contains(interior)).then_some(hits)
+    }
+
+    fn already_removed(self, stock: &CsgNode) -> bool {
+        let CsgNode::Subtract { base, tools } = stock else {
+            return false;
+        };
+        // Inscribed hole facets lie slightly inside their exact cylinder. A
+        // repeat cut can hit those facets even though the CSG volume is empty.
+        tools.iter().any(|tool| self.inside_cylinder(tool)) || self.already_removed(base)
+    }
+
+    fn inside_cylinder(self, cutter: &CsgNode) -> bool {
+        match cutter {
+            CsgNode::Cylinder { origin, axis, radius, height }
+                if norm(cross(*axis, self.axis)) <= f64::EPSILON =>
+            {
+                [self.origin, point_along(self.origin, self.axis, self.height)]
+                    .into_iter().all(|p| {
+                        let d = sub(p, *origin);
+                        let t = dot3(d, *axis);
+                        t >= -CUT_EPS && t <= height + CUT_EPS
+                            && norm(sub(d, scale3(*axis, t))) + self.radius <= radius + CUT_EPS
+                    })
+            }
+            CsgNode::Union(children) => children.iter().any(|child| self.inside_cylinder(child)),
+            _ => false,
+        }
+    }
+}
+
+fn cylinder_intersects_csg(
+    base: &SolidShape,
+    origin: Point,
+    axis: Point,
+    radius: f64,
+    height: f64,
+) -> bool {
+    Cylinder {
+        origin,
+        axis,
+        radius,
+        height,
+    }
+    .overlap(base)
+    .is_some()
+}
+
+// Intersect a convex polygon with a half-space. The same clipping handles
+// segments on the cylinder caps and triangles cutting through a prism corner.
+fn clip_polygon(poly: &[Point], distance: impl Fn(Point) -> f64) -> Vec<Point> {
+    let mut clipped = Vec::new();
+    for (&a, &b) in poly.iter().zip(poly.iter().cycle().skip(1)) {
+        let da = distance(a);
+        let db = distance(b);
+        if da >= 0.0 {
+            clipped.push(a);
+        }
+        if (da > 0.0 && db < 0.0) || (da < 0.0 && db > 0.0) {
+            clipped.push(point_along(a, sub(b, a), da / (da - db)));
+        }
+    }
+    clipped
+}
+
+fn closest_to_cylinder_axis(poly: &[Point]) -> Option<Point> {
+    // Check the polygon interior as well as its edges, including degenerate
+    // projections. The closest projected point is a disk-overlap witness.
+    for i in 1..poly.len().saturating_sub(1) {
+        let [a, b, c] = [poly[0], poly[i], poly[i + 1]];
+        let ab = sub(b, a);
+        let ac = sub(c, a);
+        let det = ab[0] * ac[1] - ab[1] * ac[0];
+        if det.abs() > 1e-24 {
+            let u = (a[1] * ac[0] - a[0] * ac[1]) / det;
+            let v = (ab[1] * a[0] - ab[0] * a[1]) / det;
+            if u >= 0.0 && v >= 0.0 && u + v <= 1.0 {
+                return Some([0.0, 0.0, a[2] + u * ab[2] + v * ac[2]]);
+            }
+        }
+    }
+    poly.iter()
+        .zip(poly.iter().cycle().skip(1))
+        .map(|(&a, &b)| {
+            let d = sub(b, a);
+            let len2 = d[0] * d[0] + d[1] * d[1];
+            let t = if len2 > 0.0 {
+                (-(a[0] * d[0] + a[1] * d[1]) / len2).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            point_along(a, d, t)
+        })
+        .min_by(|a, b| a[0].hypot(a[1]).total_cmp(&b[0].hypot(b[1])))
+}
+
+struct PrismClip {
+    basis: [Point; 3],
+    min: f64,
+    max: f64,
+    profile_triangles: Vec<[[f64; 2]; 3]>,
+}
+
+impl PrismClip {
+    fn new(basis: [Point; 3], profile: &[[f64; 2]], min: f64, max: f64) -> Self {
+        let profile_triangles = triangulate_polygon_2d(profile)
+            .into_iter()
+            .map(|tri| tri.map(|i| profile[i]))
+            .collect();
+        Self {
+            basis,
+            min,
+            max,
+            profile_triangles,
+        }
+    }
+
+    fn world(&self, local: Point) -> Point {
+        let [u, v, w] = self.basis;
+        std::array::from_fn(|i| local[0] * u[i] + local[1] * v[i] + local[2] * w[i])
+    }
+
+    fn overlap(&self, base: &SolidShape, csg: &CsgNode) -> Option<Vec<FaceHit>> {
+        let bounds = bbox_overlap(&base.csg.bbox(), &csg.bbox(), CUT_EPS)?;
+        let hits = boundary_hits(&base.faces, bounds, |tri, margin| {
+            let local = tri.map(|p| self.basis.map(|dir| dot3(dir, p)));
+            let slab = clip_polygon(&local, |p| p[2] - self.min - CUT_EPS);
+            let slab = clip_polygon(&slab, |p| self.max - CUT_EPS - p[2]);
+            // A concave profile is the union of its triangular prisms.
+            self.profile_triangles.iter().find_map(|profile| {
+                let mut piece = slab.clone();
+                for (&a, &b) in profile.iter().zip(profile.iter().cycle().skip(1)) {
+                    let [dx, dy] = [b[0] - a[0], b[1] - a[1]];
+                    let edge_margin = margin * dx.hypot(dy);
+                    piece =
+                        clip_polygon(&piece, |p| dx * (p[1] - a[1]) - dy * (p[0] - a[0]) - edge_margin);
+                }
+                piece.first().map(|&p| self.world(p))
+            })
+        });
+        let inside = || {
+            self.profile_triangles.iter().any(|tri| {
+                base.csg
+                    .contains(self.profile_point(*tri, (self.min + self.max) * 0.5))
+            })
+        };
+        (!hits.is_empty() || inside()).then_some(hits)
+    }
+
+    fn profile_point(&self, [a, b, c]: [[f64; 2]; 3], z: f64) -> Point {
+        self.world([(a[0] + b[0] + c[0]) / 3.0, (a[1] + b[1] + c[1]) / 3.0, z])
+    }
+}
+
+fn hole_axis_intervals(
+    base: &SolidShape,
+    origin: Point,
+    axis: Point,
+    height: f64,
+) -> Vec<(f64, f64)> {
+    let (u, v) = ortho_basis(axis);
+    let mut knots = vec![0.0, height];
+    for tri in base.faces.iter().flat_map(face_triangles) {
+        let n = cross(sub(tri[1], tri[0]), sub(tri[2], tri[0]));
+        let denom = dot3(n, axis);
+        if denom.abs() <= 1e-20 {
+            continue;
+        }
+        let t = dot3(n, sub(tri[0], origin)) / denom;
+        if t <= CUT_EPS || t >= height - CUT_EPS {
+            continue;
+        }
+        let mut proj = tri.map(|p| project_to_2d(p, origin, u, v));
+        if denom < 0.0 {
+            proj.swap(1, 2);
+        }
+        if super::point_in_tri_2d([0.0, 0.0], proj[0], proj[1], proj[2]) {
+            knots.push(t);
+        }
+    }
+    knots.sort_by(f64::total_cmp);
+    knots.dedup_by(|a, b| (*a - *b).abs() <= CUT_EPS);
+    let mut intervals: Vec<(f64, f64)> = Vec::new();
+    for &[start, end] in knots.array_windows() {
+        if base
+            .csg
+            .contains(point_along(origin, axis, 0.5 * (start + end)))
+        {
+            if let Some(last) = intervals.last_mut().filter(|last| last.1 == start) {
+                last.1 = end;
+            } else {
+                intervals.push((start, end));
+            }
+        }
+    }
+    intervals
+}
+
+struct HoleInterval {
+    range: (f64, f64),
+    rings: [Vec<Point>; 2],
+    openings: [Option<usize>; 2],
+}
+
+fn csg_contains_union(node: &CsgNode) -> bool {
+    match node {
+        CsgNode::Union(children) => children.len() > 1 || children.iter().any(csg_contains_union),
+        CsgNode::Subtract { base, .. }
+        | CsgNode::Transform { child: base, .. }
+        | CsgNode::Reflect { child: base, .. } => csg_contains_union(base),
+        _ => false,
+    }
+}
+
+fn is_buried_or_coplanar_union_hit(
+    base: &SolidShape,
+    intervals: &[HoleInterval],
+    face_idx: usize,
+    hit_pt: Point,
+) -> bool {
+    let face = &base.faces[face_idx];
+    // 1. Face is buried inside another union branch at the hit point.
+    let outside_probe = point_along(hit_pt, face.normal_hint, 1e-3);
+    if base.csg.contains(outside_probe) {
+        return true;
+    }
+    // 2. Coplanar, same-normal face from a sibling union branch on an already-punched cap plane.
+    if face.surface_type == SurfaceType::Plane && face.outer_loop.len() >= 3 {
+        for iv in intervals {
+            for opening in iv.openings.into_iter().flatten() {
+                let cap = &base.faces[opening];
+                if cap.surface_type == SurfaceType::Plane
+                    && !cap.outer_loop.is_empty()
+                    && dot3(face.normal_hint, cap.normal_hint) > 1.0 - 1e-10
+                    && dot3(sub(hit_pt, cap.outer_loop[0]), cap.normal_hint).abs() <= 8.0 * CUT_EPS
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn hole_intervals(
+    base: &SolidShape,
+    hits: &[FaceHit],
+    origin: Point,
+    axis: Point,
+    height: f64,
+    rings_at: impl Fn(f64) -> Vec<Point>,
+    fits: impl Fn(&BRepFace, f64, &[Point]) -> bool,
+) -> Option<Vec<HoleInterval>> {
+    let mut intervals = Vec::new();
+    for (start, end) in hole_axis_intervals(base, origin, axis, height) {
+        let rings = [rings_at(start), rings_at(end)];
+        let openings = std::array::from_fn(|side| {
+            let normal = if side == 0 { scale3(axis, -1.0) } else { axis };
+            let t = if side == 0 { start } else { end };
+            base.faces.iter().position(|face| {
+                face.surface_type == SurfaceType::Plane
+                    && face.outer_loop.len() >= 3
+                    && dot3(face.normal_hint, normal) > 1.0 - 1e-10
+                    && rings[side].iter().all(|&p| {
+                        dot3(sub(p, face.outer_loop[0]), face.normal_hint).abs() <= 8.0 * CUT_EPS
+                    })
+                    && fits(face, t, &rings[side])
+            })
+        });
+        if (start > CUT_EPS && openings[0].is_none())
+            || (end < height - CUT_EPS && openings[1].is_none())
+        {
+            return None;
+        }
+        intervals.push(HoleInterval {
+            range: (start, end),
+            rings,
+            openings,
+        });
+    }
+    let has_union = csg_contains_union(&base.csg);
+    // Any boundary hit beyond the punched caps requires real face trimming.
+    if intervals.is_empty()
+        || hits.iter().any(|&(face, hit_pt)| {
+            !intervals
+                .iter()
+                .any(|iv| iv.openings.contains(&Some(face)))
+                && !(has_union && is_buried_or_coplanar_union_hit(base, &intervals, face, hit_pt))
+        })
+    {
+        return None;
+    }
+    Some(intervals)
+}
+
+fn punch_openings(faces: &mut [BRepFace], interval: &HoleInterval) {
+    for (side, opening) in interval.openings.iter().enumerate() {
+        if let Some(face) = opening {
+            let mut ring = interval.rings[side].clone();
+            if side == 1 {
+                ring.reverse();
+            }
+            faces[*face].inner_loops.push(ring);
+            retriangulate_face_in_place(&mut faces[*face]);
+        }
+    }
+}
+
+fn circle_fits_face(face: &BRepFace, center: Point, radius: f64) -> bool {
+    let (u, v) = ortho_basis(face.normal_hint);
+    let project = |ring: &[Point]| {
+        ring.iter().map(|&p| project_to_2d(p, center, u, v)).collect::<Vec<_>>()
+    };
+    let distance_sq = |ring: &[[f64; 2]]| {
+        ring.iter().zip(ring.iter().cycle().skip(1)).map(|(&a, &b)| {
+            cad_math::distance::point_segment_dist_sq_2d([0.0; 2], a, b)
+        }).fold(f64::INFINITY, f64::min)
+    };
+    let outer = project(&face.outer_loop);
+    point_in_polygon_2d(0.0, 0.0, &outer)
+        && distance_sq(&outer) >= (radius - CUT_EPS).powi(2)
+        && face.inner_loops.iter().all(|ring| {
+            let hole = project(ring);
+            !point_in_polygon_2d(0.0, 0.0, &hole)
+                && distance_sq(&hole) > (radius + CUT_EPS).powi(2)
+        })
+}
+
+fn cut_round_hole(
+    base: &mut SolidShape,
+    cylinder: &Cylinder,
+    hits: &[FaceHit],
+    tool_index: usize,
+    tags: &[String],
+    span: Span,
+    exact_brep: bool,
+) -> bool {
+    let Cylinder {
+        origin,
+        axis,
+        radius,
+        height,
+    } = *cylinder;
+    let (u, v) = ortho_basis(axis);
+    let segs = 32;
+    let point = |t| point_along(origin, axis, t);
+    let intervals = hole_intervals(
+        base,
+        hits,
+        origin,
+        axis,
+        height,
+        |t| make_circle_ring(point(t), u, v, radius, segs),
+        |face, t, _| circle_fits_face(face, point(t), radius),
+    );
+    let Some(intervals) = intervals else {
+        return false;
+    };
+    for (i, interval) in intervals.iter().enumerate() {
+        let id = format!("cut{tool_index}_{i}");
+        let (start, end) = interval.range;
+        let [bot, top] = &interval.rings;
+        punch_openings(&mut base.faces, interval);
+        let mut wall = make_cyl_wall_face(
+            &format!("{id}_cyl_wall"),
+            point(start),
+            point(end),
+            u,
+            radius,
+            end - start,
+            bot,
+            top,
+            true,
+            exact_brep,
+            span,
+        );
+        wall.provenance_tags = tags.to_vec();
+        base.faces.push(wall);
+        for (side, (t, ring)) in [(start, bot), (end, top)].into_iter().enumerate() {
+            if interval.openings[side].is_none() {
+                let normal = if side == 0 { axis } else { scale3(axis, -1.0) };
+                let mut cap = make_disk_face(
+                    &format!("{id}_cap{side}"),
+                    point(t),
+                    normal,
+                    ring,
+                    side == 1,
+                    radius,
+                    exact_brep,
+                    span,
+                );
+                cap.provenance_tags = tags.to_vec();
+                base.faces.push(cap);
+            }
+            base.edges.push(BRepEdge {
+                edge_id: format!("{id}_rim{side}"),
+                curve_type: CurveType::Circle,
+                polyline: ring.iter().chain(&ring[..1]).flatten().copied().collect(),
+                provenance_tags: tags.to_vec(),
+                component_id: None,
+                ast_span: span,
+            });
+        }
+    }
+    true
+}
+
+fn cut_cylinder_boundary(
+    base: &mut SolidShape,
+    cylinder: &Cylinder,
+    hits: &[FaceHit],
+    tool_index: usize,
+    tags: &[String],
+    span: Span,
+) -> bool {
+    let Cylinder {
+        origin,
+        axis,
+        radius,
+        height,
+    } = *cylinder;
+    let (u, v) = ortho_basis(axis);
+    let segs = cylinder_segments(radius);
+    let mut angles: Vec<f64> = (0..segs)
+        .map(|i| std::f64::consts::TAU * i as f64 / segs as f64)
+        .collect();
+    // Include the radial directions of the overlap witnesses so a shallow
+    // penetration cannot disappear between two chords of the preview mesh.
+    for &(_, point) in hits {
+        let d = sub(point, origin);
+        let (x, y) = (dot3(d, u), dot3(d, v));
+        if x.hypot(y) > CUT_EPS {
+            angles.push(y.atan2(x).rem_euclid(std::f64::consts::TAU));
+        }
+    }
+    angles.sort_by(f64::total_cmp);
+    angles.dedup_by(|a, b| (*a - *b).abs() * radius < 1e-6);
+    if (angles[0] + std::f64::consts::TAU - angles[angles.len() - 1]) * radius < 1e-6 {
+        angles.pop();
+    }
+    let (ox, oy, z) = (dot3(origin, u), dot3(origin, v), dot3(origin, axis));
+    let polygon: Vec<_> = angles
+        .iter()
+        .map(|&angle| {
+            let (sin, cos) = angle.sin_cos();
+            [ox + radius * cos, oy + radius * sin]
+        })
+        .collect();
+    // Classify preview fragments against the same polygon used for their
+    // boundary. The caller records the exact cylindrical tool for STEP.
+    let frame = Mat4 {
+        m: [
+            [u[0], v[0], axis[0], 0.0],
+            [u[1], v[1], axis[1], 0.0],
+            [u[2], v[2], axis[2], 0.0],
+            [0.0, 0.0, 0.0, 1.0],
+        ],
+    };
+    let proxy = CsgNode::Prism {
+        plane: SketchPlane::Xy,
+        polygon_2d: polygon.clone(),
+        offset_min: z,
+        offset_max: z + height,
+    }
+    .transformed(frame);
+    try_planar_cut_prism(
+        base,
+        tool_index,
+        u,
+        v,
+        axis,
+        &polygon,
+        z,
+        z + height,
+        &proxy,
+        tags,
+        span,
+        false,
+    )
+}
+
+fn cut_prism_hole(
+    base: &mut SolidShape,
+    prism: &PrismClip,
+    profile: &[[f64; 2]],
+    hits: &[FaceHit],
+    tool_index: usize,
+    tags: &[String],
+    span: Span,
+) -> bool {
+    let [u, v, axis] = prism.basis;
+    let Some(triangle) = prism.profile_triangles.first().copied() else {
+        return false;
+    };
+    let origin = prism.profile_point(triangle, prism.min);
+    let intervals = hole_intervals(
+        base,
+        hits,
+        origin,
+        axis,
+        prism.max - prism.min,
+        |t| {
+            profile
+                .iter()
+                .map(|&[x, y]| prism.world([x, y, prism.min + t]))
+                .collect()
+        },
+        |face, _, ring| poly_ring_fits_face_plane(face, ring),
+    );
+    let Some(intervals) = intervals else {
+        return false;
+    };
+    for (i, interval) in intervals.iter().enumerate() {
+        let id = format!("cut{tool_index}_{i}");
+        let [bot, top] = &interval.rings;
+        punch_openings(&mut base.faces, interval);
+        for j in 0..bot.len() {
+            let k = (j + 1) % bot.len();
+            let normal = cross_norm(sub(bot[j], bot[k]), sub(top[k], bot[k]));
+            let mut wall = make_quad_face(
+                &format!("{id}_side_{j}"),
+                [bot[k], bot[j], top[j], top[k]],
+                normal,
+                span,
+            );
+            wall.provenance_tags = tags.to_vec();
+            base.faces.push(wall);
+        }
+        for (side, (t, name)) in [(interval.range.0, "floor"), (interval.range.1, "ceil")]
+            .into_iter()
+            .enumerate()
+        {
+            if interval.openings[side].is_none() {
+                let normal = if side == 0 { axis } else { scale3(axis, -1.0) };
+                let mut cap = extrude_polygon_cap(
+                    &format!("{id}_{name}"),
+                    u,
+                    v,
+                    axis,
+                    profile,
+                    prism.min + t,
+                    normal,
+                    side == 1,
+                    span,
+                );
+                cap.provenance_tags = tags.to_vec();
+                base.faces.push(cap);
+            }
+        }
+    }
+    true
 }
 
 // Two overlapping coaxial cylinders with distinct radii that widen toward one end form a stepped bore.
@@ -1122,7 +1460,6 @@ fn collect_csg_atomic(
                     polygon_2d: poly,
                     offset_min: min[2] + t[2],
                     offset_max: max[2] + t[2],
-                    allow_planar_cut: true,
                     csg,
                     tags: tags.to_vec(),
                     span,
@@ -1326,27 +1663,6 @@ fn is_z_preserving_isometry(m: &Mat4) -> bool {
     z_dir[0].abs() < 1e-6 && z_dir[1].abs() < 1e-6 && (z_dir[2] - 1.0).abs() < 1e-6
 }
 
-fn is_axis_aligned_orthogonal(m: &Mat4) -> bool {
-    if !is_isometry(m) {
-        return false;
-    }
-    for row in 0..3 {
-        let mut ones = 0usize;
-        for col in 0..3 {
-            let v = m.m[row][col].abs();
-            if (v - 1.0).abs() < 1e-6 {
-                ones += 1;
-            } else if v >= 1e-6 {
-                return false;
-            }
-        }
-        if ones != 1 {
-            return false;
-        }
-    }
-    true
-}
-
 fn prism_from_transform(
     plane: SketchPlane,
     polygon_2d: &[[f64; 2]],
@@ -1397,7 +1713,6 @@ fn prism_from_transform(
         polygon_2d: new_poly,
         offset_min: new_min,
         offset_max: new_max,
-        allow_planar_cut: is_axis_aligned_orthogonal(mat),
         csg,
         tags: tags.to_vec(),
         span,
@@ -1407,7 +1722,6 @@ fn prism_from_transform(
 #[allow(clippy::too_many_arguments)]
 fn try_planar_cut_prism(
     base: &mut SolidShape,
-    original_csg: &mut Option<CsgNode>,
     t_idx: usize,
     u_dir: [f64; 3],
     v_dir: [f64; 3],
@@ -1418,6 +1732,7 @@ fn try_planar_cut_prism(
     cutter_csg: &CsgNode,
     tags: &[String],
     span: Span,
+    exact_walls: bool,
 ) -> bool {
     let mut poly = polygon_2d.to_vec();
     if signed_area_2d(&poly) < 0.0 {
@@ -1475,6 +1790,7 @@ fn try_planar_cut_prism(
             span,
         );
         wf.provenance_tags = tags.to_vec();
+        wf.exact_interface = exact_walls;
         cutter_faces.push(wf);
     }
 
@@ -1487,10 +1803,6 @@ fn try_planar_cut_prism(
     {
         base.faces = faces;
         base.edges = edges;
-        // Later drills must clip against the slotted stock. Keep the
-        // input CSG for the final subtraction, which already includes this tool.
-        let previous = std::mem::replace(&mut base.csg, clipped);
-        original_csg.get_or_insert(previous);
         true
     } else {
         false
@@ -1650,100 +1962,89 @@ fn try_punch_loop_on_base(
                 hole_loop.reverse();
             }
             f.inner_loops.push(hole_loop);
+            retriangulate_face_in_place(f);
             return true;
         }
     }
     false
 }
 
-fn can_punch_poly_on_base(
-    faces: &[BRepFace],
-    axis: [f64; 3],
-    ring_3d: &[[f64; 3]],
-    axis_aligned_positive: bool,
-) -> bool {
-    let probe = ring_3d[0];
-    for f in faces {
-        if f.surface_type != SurfaceType::Plane || f.outer_loop.len() < 3 {
-            continue;
-        }
-        let dot_na = f.normal_hint[0] * axis[0]
-            + f.normal_hint[1] * axis[1]
-            + f.normal_hint[2] * axis[2];
-        let expected_sign = if axis_aligned_positive { 1.0 } else { -1.0 };
-        if dot_na * expected_sign < 0.99 {
-            continue;
-        }
-        let plane_dist = ((probe[0] - f.center_hint[0]) * f.normal_hint[0]
-            + (probe[1] - f.center_hint[1]) * f.normal_hint[1]
-            + (probe[2] - f.center_hint[2]) * f.normal_hint[2])
-            .abs();
-        if plane_dist > 1e-3 {
-            continue;
-        }
-        let (u_ax, v_ax) = ortho_basis(f.normal_hint);
-        let origin = f.center_hint;
-        let outer_2d: Vec<[f64; 2]> = f
-            .outer_loop
-            .iter()
-            .map(|p| project_to_2d(*p, origin, u_ax, v_ax))
-            .collect();
-        if ring_3d.iter().all(|p| {
-            let p2 = project_to_2d(*p, origin, u_ax, v_ax);
-            point_in_polygon_2d(p2[0], p2[1], &outer_2d)
-        }) {
-            return true;
-        }
-    }
-    false
+fn segments_intersect_2d(a: [f64; 2], b: [f64; 2], c: [f64; 2], d: [f64; 2]) -> bool {
+    let orient = |p: [f64; 2], q: [f64; 2], r: [f64; 2]| -> f64 {
+        (q[0] - p[0]) * (r[1] - p[1]) - (q[1] - p[1]) * (r[0] - p[0])
+    };
+    let o1 = orient(a, b, c);
+    let o2 = orient(a, b, d);
+    let o3 = orient(c, d, a);
+    let o4 = orient(c, d, b);
+    const EPS: f64 = 1e-9;
+    ((o1 > EPS && o2 < -EPS) || (o1 < -EPS && o2 > EPS))
+        && ((o3 > EPS && o4 < -EPS) || (o3 < -EPS && o4 > EPS))
 }
 
-fn try_punch_poly_on_base(
-    faces: &mut [BRepFace],
-    axis: [f64; 3],
-    ring_3d: &[[f64; 3]],
-    axis_aligned_positive: bool,
-) -> bool {
-    let probe = ring_3d[0];
-    for f in faces.iter_mut() {
-        if f.surface_type != SurfaceType::Plane || f.outer_loop.len() < 3 {
-            continue;
-        }
-        let dot_na = f.normal_hint[0] * axis[0]
-            + f.normal_hint[1] * axis[1]
-            + f.normal_hint[2] * axis[2];
-        let expected_sign = if axis_aligned_positive { 1.0 } else { -1.0 };
-        if dot_na * expected_sign < 0.99 {
-            continue;
-        }
-        let plane_dist = ((probe[0] - f.center_hint[0]) * f.normal_hint[0]
-            + (probe[1] - f.center_hint[1]) * f.normal_hint[1]
-            + (probe[2] - f.center_hint[2]) * f.normal_hint[2])
-            .abs();
-        if plane_dist > 1e-3 {
-            continue;
-        }
-        // Check all vertices of ring_3d lie strictly inside f.outer_loop
-        let (u_ax, v_ax) = ortho_basis(f.normal_hint);
-        let origin = f.center_hint;
-        let outer_2d: Vec<[f64; 2]> = f
-            .outer_loop
+fn poly_ring_fits_face_plane(f: &BRepFace, ring_3d: &[[f64; 3]]) -> bool {
+    let (u_ax, v_ax) = ortho_basis(f.normal_hint);
+    let origin = f.center_hint;
+    let outer_2d: Vec<[f64; 2]> = f
+        .outer_loop
+        .iter()
+        .map(|p| project_to_2d(*p, origin, u_ax, v_ax))
+        .collect();
+    let poly_2d: Vec<[f64; 2]> = ring_3d
+        .iter()
+        .map(|p| project_to_2d(*p, origin, u_ax, v_ax))
+        .collect();
+    if poly_2d.len() < 3
+        || !poly_2d
             .iter()
-            .map(|p| project_to_2d(*p, origin, u_ax, v_ax))
-            .collect();
-        if ring_3d.iter().all(|p| {
-            let p2 = project_to_2d(*p, origin, u_ax, v_ax);
-            point_in_polygon_2d(p2[0], p2[1], &outer_2d)
-        }) {
-            let mut hole_loop = ring_3d.to_vec();
-            if axis_aligned_positive {
-                hole_loop.reverse();
+            .all(|&p| point_in_polygon_2d(p[0], p[1], &outer_2d))
+    {
+        return false;
+    }
+    let inner_2ds: Vec<Vec<[f64; 2]>> = f
+        .inner_loops
+        .iter()
+        .map(|inner| {
+            inner
+                .iter()
+                .map(|p| project_to_2d(*p, origin, u_ax, v_ax))
+                .collect()
+        })
+        .collect();
+    for inner_2d in &inner_2ds {
+        if poly_2d
+            .iter()
+            .any(|&p| point_in_polygon_2d(p[0], p[1], inner_2d))
+            || inner_2d
+                .iter()
+                .any(|&p| point_in_polygon_2d(p[0], p[1], &poly_2d))
+        {
+            return false;
+        }
+        for i in 0..poly_2d.len() {
+            let pa = poly_2d[i];
+            let pb = poly_2d[(i + 1) % poly_2d.len()];
+            for j in 0..inner_2d.len() {
+                let ia = inner_2d[j];
+                let ib = inner_2d[(j + 1) % inner_2d.len()];
+                if segments_intersect_2d(pa, pb, ia, ib) {
+                    return false;
+                }
             }
-            f.inner_loops.push(hole_loop);
-            return true;
         }
     }
-    false
+    for i in 0..poly_2d.len() {
+        let pa = poly_2d[i];
+        let pb = poly_2d[(i + 1) % poly_2d.len()];
+        for j in 0..outer_2d.len() {
+            let oa = outer_2d[j];
+            let ob = outer_2d[(j + 1) % outer_2d.len()];
+            if segments_intersect_2d(pa, pb, oa, ob) {
+                return false;
+            }
+        }
+    }
+    true
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1805,123 +2106,6 @@ fn extrude_polygon_cap(
         component_id: None,
         ast_span: span,
     }
-}
-
-fn polygon_centroid_2d(poly: &[[f64; 2]]) -> (f64, f64) {
-    if poly.is_empty() {
-        return (0.0, 0.0);
-    }
-    let sx: f64 = poly.iter().map(|p| p[0]).sum();
-    let sy: f64 = poly.iter().map(|p| p[1]).sum();
-    (sx / poly.len() as f64, sy / poly.len() as f64)
-}
-
-/// Detect whether a cylinder whose centerline lies outside `base` still overlaps `base`
-/// with positive volume (an edge-grazing cut unsupported by the analytic fallback).
-fn cylinder_intersects_csg(
-    base: &CsgNode,
-    origin: [f64; 3],
-    axis: [f64; 3],
-    radius: f64,
-    height: f64,
-) -> bool {
-    if radius <= 1e-6 || height <= 1e-6 {
-        return false;
-    }
-    let base_bb = base.bbox();
-    let cyl_bb = CsgNode::Cylinder {
-        origin,
-        axis,
-        radius,
-        height,
-    }
-    .bbox();
-    const OVERLAP_EPS: f64 = 1e-5;
-    for k in 0..3 {
-        if base_bb.min[k].max(cyl_bb.min[k]) + OVERLAP_EPS >= base_bb.max[k].min(cyl_bb.max[k]) {
-            return false;
-        }
-    }
-
-    // Project base_bb's 8 corners onto the cylinder axis to restrict sampling to the
-    // overlapping axial span [t_lo, t_hi] (prevents long cutters from stepping over thin plates).
-    let mut proj_min = f64::INFINITY;
-    let mut proj_max = f64::NEG_INFINITY;
-    for &x in &[base_bb.min[0], base_bb.max[0]] {
-        for &y in &[base_bb.min[1], base_bb.max[1]] {
-            for &z in &[base_bb.min[2], base_bb.max[2]] {
-                let t = (x - origin[0]) * axis[0]
-                    + (y - origin[1]) * axis[1]
-                    + (z - origin[2]) * axis[2];
-                proj_min = proj_min.min(t);
-                proj_max = proj_max.max(t);
-            }
-        }
-    }
-    let t_lo = proj_min.max(0.0);
-    let t_hi = proj_max.min(height);
-    if t_hi <= t_lo + OVERLAP_EPS {
-        return false;
-    }
-
-    let (u_dir, v_dir) = ortho_basis(axis);
-    let axial_steps = 16usize;
-    let radial_angles = 16usize;
-    let radial_fracs = [0.5, 0.98];
-
-    for i in 0..axial_steps {
-        let t = t_lo + ((i as f64) + 0.5) * ((t_hi - t_lo) / axial_steps as f64);
-        let c = [
-            origin[0] + axis[0] * t,
-            origin[1] + axis[1] * t,
-            origin[2] + axis[2] * t,
-        ];
-
-        let closest = [
-            c[0].clamp(base_bb.min[0], base_bb.max[0]),
-            c[1].clamp(base_bb.min[1], base_bb.max[1]),
-            c[2].clamp(base_bb.min[2], base_bb.max[2]),
-        ];
-        let diff = sub(closest, c);
-        let du = diff[0] * u_dir[0] + diff[1] * u_dir[1] + diff[2] * u_dir[2];
-        let dv = diff[0] * v_dir[0] + diff[1] * v_dir[1] + diff[2] * v_dir[2];
-        let d_rad = du.hypot(dv);
-        if d_rad > 1e-9 && d_rad < radius - OVERLAP_EPS {
-            let dir_u = du / d_rad;
-            let dir_v = dv / d_rad;
-            for r_try in [
-                d_rad + 0.5 * (radius - d_rad),
-                (radius - cad_math::tolerance::LINEAR_TOLERANCE_MM).max(0.5 * radius),
-            ] {
-                let p = [
-                    c[0] + (dir_u * u_dir[0] + dir_v * v_dir[0]) * r_try,
-                    c[1] + (dir_u * u_dir[1] + dir_v * v_dir[1]) * r_try,
-                    c[2] + (dir_u * u_dir[2] + dir_v * v_dir[2]) * r_try,
-                ];
-                if base.contains(p) {
-                    return true;
-                }
-            }
-        }
-
-        for &frac in &radial_fracs {
-            let r_try = radius * frac;
-            for a_idx in 0..radial_angles {
-                let ang = std::f64::consts::TAU * (a_idx as f64) / (radial_angles as f64);
-                let ca = ang.cos();
-                let sa = ang.sin();
-                let p = [
-                    c[0] + (ca * u_dir[0] + sa * v_dir[0]) * r_try,
-                    c[1] + (ca * u_dir[1] + sa * v_dir[1]) * r_try,
-                    c[2] + (ca * u_dir[2] + sa * v_dir[2]) * r_try,
-                ];
-                if base.contains(p) {
-                    return true;
-                }
-            }
-        }
-    }
-    false
 }
 
 fn circle_rim_inside_csg(
@@ -2002,127 +2186,6 @@ fn cylinder_boundary_escapes_csg(
         ];
         if !circle_rim_inside_csg(base, c, u_dir, v_dir, radius) {
             return true;
-        }
-    }
-    false
-}
-
-#[allow(clippy::too_many_arguments)]
-fn prism_boundary_escapes_csg(
-    base: &CsgNode,
-    u_dir: [f64; 3],
-    v_dir: [f64; 3],
-    axis: [f64; 3],
-    poly: &[[f64; 2]],
-    z0: f64,
-    z1: f64,
-) -> bool {
-    let span_z = z1 - z0;
-    if span_z <= 1e-4 || poly.len() < 3 {
-        return false;
-    }
-    let (cu, cv) = polygon_centroid_2d(poly);
-    let eps = (span_z * 1e-3).min(1e-3);
-    let z_lo = z0 + eps;
-    let z_hi = z1 - eps;
-    const Z_STEPS: usize = 8;
-    for zi in 0..Z_STEPS {
-        let z = z_lo + (zi as f64 / (Z_STEPS - 1) as f64) * (z_hi - z_lo);
-        for i in 0..poly.len() {
-            let a = poly[i];
-            let b = poly[(i + 1) % poly.len()];
-            for p2 in [a, [0.5 * (a[0] + b[0]), 0.5 * (a[1] + b[1])]] {
-                let dx = cu - p2[0];
-                let dy = cv - p2[1];
-                let d = dx.hypot(dy);
-                let inset = if d > 1e-6 {
-                    let s = cad_math::tolerance::LINEAR_TOLERANCE_MM.min(0.1 * d) / d;
-                    [p2[0] + dx * s, p2[1] + dy * s]
-                } else {
-                    p2
-                };
-                let p = [
-                    u_dir[0] * inset[0] + v_dir[0] * inset[1] + axis[0] * z,
-                    u_dir[1] * inset[0] + v_dir[1] * inset[1] + axis[1] * z,
-                    u_dir[2] * inset[0] + v_dir[2] * inset[1] + axis[2] * z,
-                ];
-                if !base.contains(p) {
-                    return true;
-                }
-            }
-        }
-    }
-    false
-}
-
-#[allow(clippy::too_many_arguments)]
-fn prism_intersects_csg(
-    base: &CsgNode,
-    u_dir: [f64; 3],
-    v_dir: [f64; 3],
-    axis: [f64; 3],
-    poly: &[[f64; 2]],
-    offset_min: f64,
-    offset_max: f64,
-    prism_csg: &CsgNode,
-) -> bool {
-    if poly.len() < 3 || offset_max <= offset_min + 1e-6 {
-        return false;
-    }
-    let base_bb = base.bbox();
-    let prism_bb = prism_csg.bbox();
-    const OVERLAP_EPS: f64 = 1e-5;
-    for k in 0..3 {
-        if base_bb.min[k].max(prism_bb.min[k]) + OVERLAP_EPS >= base_bb.max[k].min(prism_bb.max[k])
-        {
-            return false;
-        }
-    }
-    let (mut proj_min, mut proj_max) = (f64::INFINITY, f64::NEG_INFINITY);
-    for &x in &[base_bb.min[0], base_bb.max[0]] {
-        for &y in &[base_bb.min[1], base_bb.max[1]] {
-            for &z in &[base_bb.min[2], base_bb.max[2]] {
-                let t = x * axis[0] + y * axis[1] + z * axis[2];
-                proj_min = proj_min.min(t);
-                proj_max = proj_max.max(t);
-            }
-        }
-    }
-    let z_lo = proj_min.max(offset_min);
-    let z_hi = proj_max.min(offset_max);
-    if z_hi <= z_lo + OVERLAP_EPS {
-        return false;
-    }
-    let (cu, cv) = polygon_centroid_2d(poly);
-    const Z_STEPS: usize = 8;
-    for zi in 0..Z_STEPS {
-        let z = z_lo + ((zi as f64) + 0.5) * ((z_hi - z_lo) / Z_STEPS as f64);
-        for i in 0..poly.len() {
-            let a = poly[i];
-            let b = poly[(i + 1) % poly.len()];
-            for p2 in [
-                a,
-                [0.5 * (a[0] + b[0]), 0.5 * (a[1] + b[1])],
-                [0.5 * (a[0] + cu), 0.5 * (a[1] + cv)],
-            ] {
-                let dx = cu - p2[0];
-                let dy = cv - p2[1];
-                let d = dx.hypot(dy);
-                let sample = if d > 1e-6 {
-                    let s = cad_math::tolerance::LINEAR_TOLERANCE_MM.min(0.1 * d) / d;
-                    [p2[0] + dx * s, p2[1] + dy * s]
-                } else {
-                    p2
-                };
-                let p = [
-                    u_dir[0] * sample[0] + v_dir[0] * sample[1] + axis[0] * z,
-                    u_dir[1] * sample[0] + v_dir[1] * sample[1] + axis[1] * z,
-                    u_dir[2] * sample[0] + v_dir[2] * sample[1] + axis[2] * z,
-                ];
-                if base.contains(p) {
-                    return true;
-                }
-            }
         }
     }
     false

@@ -3,7 +3,7 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet},
-    fs,
+    fs, io,
     path::{Component, Path, PathBuf},
     time::Instant,
 };
@@ -17,6 +17,236 @@ use crate::{
     blobs::compute_sha256_hex,
     detect::{detect_storage_kind, is_reparse_or_symlink},
 };
+
+/// Filesystem identity obtained from an existing file or directory handle.
+///
+/// An identity can be reused by the filesystem after the original object is deleted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct FileIdentity {
+    volume: u64,
+    file_id: u128,
+}
+
+impl FileIdentity {
+    /// Resolve the target of `path`, following filesystem aliases.
+    pub fn from_path(path: &Path) -> io::Result<Self> {
+        #[cfg(unix)]
+        {
+            Ok(Self::from_metadata(&fs::metadata(path)?))
+        }
+        #[cfg(windows)]
+        {
+            windows_file::identity(path)
+        }
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn from_metadata(metadata: &fs::Metadata) -> Self {
+        use std::os::unix::fs::MetadataExt;
+        Self {
+            volume: metadata.dev(),
+            file_id: u128::from(metadata.ino()),
+        }
+    }
+}
+
+/// Compare existing targets by filesystem identity and missing targets by parent and filename.
+/// Relative paths are resolved against the current directory. Errors other than a missing target
+/// are returned to the caller.
+pub fn same_target_path(a: &Path, b: &Path) -> io::Result<bool> {
+    fn identity(path: &Path) -> io::Result<Option<FileIdentity>> {
+        match FileIdentity::from_path(path) {
+            Ok(id) => Ok(Some(id)),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(err) => Err(err),
+        }
+    }
+
+    let mut a = a;
+    let mut b = b;
+    loop {
+        match (identity(a)?, identity(b)?) {
+            (Some(a), Some(b)) => return Ok(a == b),
+            (None, None) => {}
+            _ => return Ok(false),
+        }
+        let (Some(a_name), Some(b_name)) = (a.file_name(), b.file_name()) else {
+            return Ok(false);
+        };
+        a = a
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        b = b
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        #[cfg(unix)]
+        let same_name = a_name == b_name;
+        #[cfg(windows)]
+        let same_name = windows_file::same_missing_name(a, b, a_name, b_name)?;
+        if !same_name {
+            return Ok(false);
+        }
+    }
+}
+
+#[cfg(windows)]
+#[allow(unsafe_code)]
+mod windows_file {
+    use std::{
+        ffi::{OsStr, c_void},
+        fs::{File, OpenOptions},
+        io,
+        os::windows::{ffi::OsStrExt, fs::OpenOptionsExt, io::AsRawHandle},
+        path::Path,
+    };
+
+    use super::FileIdentity;
+
+    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+    const FILE_ID_INFO_CLASS: i32 = 0x12;
+    const FILE_CASE_SENSITIVE_INFO_CLASS: i32 = 23;
+
+    #[repr(C)]
+    struct FileIdInfo {
+        volume: u64,
+        file_id: [u8; 16],
+    }
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct LegacyFileInfo {
+        attributes: u32,
+        creation_time: [u32; 2],
+        access_time: [u32; 2],
+        write_time: [u32; 2],
+        volume: u32,
+        size_high: u32,
+        size_low: u32,
+        links: u32,
+        id_high: u32,
+        id_low: u32,
+    }
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetFileInformationByHandleEx(
+            handle: *mut c_void,
+            class: i32,
+            data: *mut c_void,
+            size: u32,
+        ) -> i32;
+        fn GetFileInformationByHandle(handle: *mut c_void, info: *mut LegacyFileInfo) -> i32;
+        fn CompareStringOrdinal(
+            a: *const u16,
+            a_len: i32,
+            b: *const u16,
+            b_len: i32,
+            ignore_case: i32,
+        ) -> i32;
+    }
+
+    fn open_attributes(path: &Path) -> io::Result<File> {
+        const FILE_READ_ATTRIBUTES: u32 = 0x80;
+        // Sharing read, write and delete allows comparison while SQLite has a file open.
+        OpenOptions::new()
+            .access_mode(FILE_READ_ATTRIBUTES)
+            .share_mode(7)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+            .open(path)
+    }
+
+    pub(super) fn identity(path: &Path) -> io::Result<FileIdentity> {
+        let handle = open_attributes(path)?;
+        let mut info = FileIdInfo {
+            volume: 0,
+            file_id: [0; 16],
+        };
+        // SAFETY: The handle is live and FileIdInfo is the writable FILE_ID_INFO layout.
+        let ok = unsafe {
+            GetFileInformationByHandleEx(
+                handle.as_raw_handle(),
+                FILE_ID_INFO_CLASS,
+                (&mut info as *mut FileIdInfo).cast(),
+                size_of::<FileIdInfo>() as u32,
+            )
+        };
+        if ok != 0 {
+            return Ok(FileIdentity {
+                volume: info.volume,
+                file_id: u128::from_le_bytes(info.file_id),
+            });
+        }
+        let err = io::Error::last_os_error();
+        if !unsupported_info_class(&err) {
+            return Err(err);
+        }
+        let mut info = LegacyFileInfo::default();
+        // SAFETY: The live handle and writable BY_HANDLE_FILE_INFORMATION layout match the API.
+        if unsafe { GetFileInformationByHandle(handle.as_raw_handle(), &mut info) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(FileIdentity {
+            volume: u64::from(info.volume),
+            file_id: (u128::from(info.id_high) << 32) | u128::from(info.id_low),
+        })
+    }
+
+    pub(super) fn same_missing_name(
+        a: &Path,
+        b: &Path,
+        a_name: &OsStr,
+        b_name: &OsStr,
+    ) -> io::Result<bool> {
+        if a_name == b_name {
+            return Ok(true);
+        }
+        let a_name: Vec<_> = a_name.encode_wide().collect();
+        let b_name: Vec<_> = b_name.encode_wide().collect();
+        let a_len = i32::try_from(a_name.len()).map_err(io::Error::other)?;
+        let b_len = i32::try_from(b_name.len()).map_err(io::Error::other)?;
+        // SAFETY: The UTF-16 buffers remain live for the call and the lengths match.
+        let comparison =
+            unsafe { CompareStringOrdinal(a_name.as_ptr(), a_len, b_name.as_ptr(), b_len, 1) };
+        match comparison {
+            0 => Err(io::Error::last_os_error()),
+            2 => Ok(!case_sensitive(a)? && !case_sensitive(b)?),
+            _ => Ok(false),
+        }
+    }
+
+    fn case_sensitive(path: &Path) -> io::Result<bool> {
+        let handle = match open_attributes(path) {
+            Ok(handle) => handle,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(false),
+            Err(err) => return Err(err),
+        };
+        let mut flags = 0_u32;
+        // SAFETY: The handle is live and FILE_CASE_SENSITIVE_INFO contains one ULONG.
+        let ok = unsafe {
+            GetFileInformationByHandleEx(
+                handle.as_raw_handle(),
+                FILE_CASE_SENSITIVE_INFO_CLASS,
+                (&mut flags as *mut u32).cast(),
+                size_of::<u32>() as u32,
+            )
+        };
+        if ok != 0 {
+            return Ok(flags & 1 != 0);
+        }
+        let err = io::Error::last_os_error();
+        // Older Windows versions and filesystems may lack per-directory case sensitivity.
+        if unsupported_info_class(&err) {
+            return Ok(false);
+        }
+        Err(err)
+    }
+
+    fn unsupported_info_class(err: &io::Error) -> bool {
+        matches!(err.raw_os_error(), Some(1 | 50 | 87 | 120 | 124))
+    }
+}
 
 /// Summary returned by `pack_and_go` after assembling a self-contained `.aicad` SQLite bundle.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -98,6 +328,7 @@ fn pack_and_go_inner(
         return Err(ContainerError::UnsafePath(src_path.display().to_string()));
     }
 
+    reject_output_alias(&canon_src, out_sqlite_path)?;
     let mut root_project = AicadProject::load_any(src_path)?;
 
     let mut visiting = BTreeSet::new();
@@ -110,6 +341,7 @@ fn pack_and_go_inner(
     collect_external_refs_recursive(
         &canon_src,
         &canon_workspace,
+        out_sqlite_path,
         &mut root_project,
         true,
         &mut visiting,
@@ -139,10 +371,18 @@ fn pack_and_go_inner(
     })
 }
 
+fn reject_output_alias(source: &Path, output: &Path) -> Result<(), ContainerError> {
+    if same_target_path(source, output)? {
+        return Err(ContainerError::UnsafePath(output.display().to_string()));
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn collect_external_refs_recursive(
     current_container_canon: &Path,
     canon_workspace: &Path,
+    output: &Path,
     project: &mut AicadProject,
     is_root: bool,
     visiting: &mut BTreeSet<PathBuf>,
@@ -168,6 +408,7 @@ fn collect_external_refs_recursive(
             &container_path_str,
         )?;
 
+        reject_output_alias(&resolved_child, output)?;
         if !visiting.insert(resolved_child.clone()) {
             let mut cycle_desc = chain.join(" -> ");
             cycle_desc.push_str(" -> ");
@@ -183,6 +424,7 @@ fn collect_external_refs_recursive(
         collect_external_refs_recursive(
             &resolved_child,
             canon_workspace,
+            output,
             &mut child_project,
             false,
             visiting,
@@ -227,13 +469,15 @@ fn collect_external_refs_recursive(
             ref_id.clone()
         };
 
-        pending_bundles.entry(bundle_key.clone()).or_insert(PendingBundle {
-            ref_id: bundle_key,
-            original_container_path: container_path_str,
-            container_sha256: actual_sha256,
-            source_format: child_kind.as_str(),
-            raw_bytes,
-        });
+        pending_bundles
+            .entry(bundle_key.clone())
+            .or_insert(PendingBundle {
+                ref_id: bundle_key,
+                original_container_path: container_path_str,
+                container_sha256: actual_sha256,
+                source_format: child_kind.as_str(),
+                raw_bytes,
+            });
 
         chain.pop();
         visiting.remove(&resolved_child);

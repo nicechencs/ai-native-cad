@@ -67,7 +67,7 @@ impl OcctKernel {
         occt_ffi::sweep(profile_2d, path_3d, span)
     }
 
-    /// Native sweep of a closed 2D polygon along a 3D spine curve (`Polyline` or `BSplineInterpolate`).
+    /// Native sweep of a closed 2D polygon along a 3D spine curve.
     pub fn try_sweep_curve_polygon(
         &self,
         profile_2d: &[[f64; 2]],
@@ -205,6 +205,11 @@ impl GeometryKernel for OcctKernel {
     }
 
     fn as_sync_kernel(&self) -> Option<&(dyn GeometryKernel + Sync)> {
+        // Evaluator workers do not inherit thread-local hooks. Keep cancellable node
+        // evaluation on the calling thread; OCCT still parallelizes within an operation.
+        if occt_ffi::has_cancel_context() {
+            return None;
+        }
         Some(self)
     }
 

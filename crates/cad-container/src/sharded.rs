@@ -69,15 +69,16 @@ pub fn split_graph_into_shards(
             .filter(|s| !s.is_empty())
             .unwrap_or(DEFAULT_GRAPH_SHARD);
         let shard_name = checked_shard_name(raw_module)?;
-        let lower = shard_name.to_lowercase();
-        match canonical_lower.entry(lower.clone()) {
+        let key = shard_case_key(&shard_name);
+        match canonical_lower.entry(key) {
             Entry::Vacant(slot) => {
                 slot.insert(shard_name.clone());
             }
             Entry::Occupied(existing) if existing.get() != &shard_name => {
                 return Err(ContainerError::UnsafePath(format!(
-                    "case-insensitive shard collision between `{}` and `{shard_name}` (`graphs/{lower}.ir.json`)",
-                    existing.get()
+                    "case-insensitive shard collision between `{}` and `{shard_name}` (`graphs/{}.ir.json`)",
+                    existing.get(),
+                    existing.key()
                 )));
             }
             Entry::Occupied(_) => {}
@@ -121,7 +122,7 @@ pub fn merge_sharded_graph(
     let mut merged_nodes = BTreeMap::new();
     let mut seen_shard_paths = BTreeSet::new();
     for (shard_path, shard_json) in shard_jsons_in_lexical_order {
-        if !seen_shard_paths.insert(shard_path.to_lowercase()) {
+        if !seen_shard_paths.insert(shard_case_key(shard_path)) {
             return Err(ContainerError::UnsafePath(format!(
                 "duplicate or case-colliding shard path `{shard_path}`"
             )));
@@ -165,6 +166,11 @@ pub fn merge_sharded_graph(
     validate_graph(&graph)?;
     graph.evaluate_formulas()?;
     Ok(graph)
+}
+
+// Fold spelling only for collision checks. Keep the module's spelling on disk and in the IR.
+fn shard_case_key(name: &str) -> String {
+    name.to_lowercase()
 }
 
 pub(crate) fn checked_shard_name(raw: &str) -> Result<String, ContainerError> {

@@ -50,7 +50,7 @@ export function FileBackstage({
 }: FileBackstageProps) {
   const [activeSubmenu, setActiveSubmenu] = useState<SubmenuKey | null>(null);
   const [submenuFlip, setSubmenuFlip] = useState<{ readonly left: boolean; readonly up: boolean }>({ left: false, up: false });
-  const [anchor, setAnchor] = useState({ top: 40, left: 12 });
+  const [anchor, setAnchor] = useState({ top: 68, left: 10 });
   const menuRef = useRef<HTMLDivElement>(null);
   const submenuRef = useRef<HTMLDivElement>(null);
   const submenuTriggerRefs = useRef<Record<SubmenuKey, HTMLButtonElement | null>>({

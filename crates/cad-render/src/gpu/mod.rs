@@ -10,9 +10,9 @@ use cad_kernel_occt::Mat4;
 use cad_syntax::Span;
 use serde::Serialize;
 use std::collections::{BTreeMap, HashMap};
-#[cfg(not(target_arch = "wasm32"))]
-use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
+#[cfg(not(target_arch = "wasm32"))]
+use std::sync::{OnceLock, mpsc};
 use wgpu::util::DeviceExt;
 
 const SAMPLE_COUNT: u32 = 4;
@@ -629,15 +629,13 @@ pub trait CustomRenderPass: Send + Sync {
     fn draw(&self, pass: &mut wgpu::RenderPass<'_>, context: &CustomRenderContext<'_>);
 }
 
-pub struct RenderEngine {
+#[derive(Clone)]
+struct SharedRenderGpuCore {
     device: wgpu::Device,
     queue: wgpu::Queue,
-    width: u32,
-    height: u32,
     sample_count: u32,
     solid: wgpu::RenderPipeline,
     translucent: wgpu::RenderPipeline,
-    custom_passes: Vec<Box<dyn CustomRenderPass>>,
     stencil_mask: wgpu::RenderPipeline,
     section_cap: wgpu::RenderPipeline,
     edge: wgpu::RenderPipeline,
@@ -646,6 +644,19 @@ pub struct RenderEngine {
     pick_edge: wgpu::RenderPipeline,
     frame_layout: wgpu::BindGroupLayout,
     edge_layout: wgpu::BindGroupLayout,
+    adapter_info: wgpu::AdapterInfo,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+static HARDWARE_CORE: OnceLock<Result<SharedRenderGpuCore, String>> = OnceLock::new();
+#[cfg(not(target_arch = "wasm32"))]
+static SOFTWARE_CORE: OnceLock<Result<SharedRenderGpuCore, String>> = OnceLock::new();
+
+pub struct RenderEngine {
+    core: SharedRenderGpuCore,
+    width: u32,
+    height: u32,
+    custom_passes: Vec<Box<dyn CustomRenderPass>>,
     cache: Mutex<RenderCache>,
     pub adapter_name: String,
 }
@@ -737,7 +748,59 @@ impl RenderEngine {
         }
         #[cfg(not(target_arch = "wasm32"))]
         {
-            pollster::block_on(Self::create(width, height, choice))
+            let slot = match choice {
+                AdapterChoice::Hardware => &HARDWARE_CORE,
+                AdapterChoice::Software => &SOFTWARE_CORE,
+            };
+            let core = slot
+                .get_or_init(|| {
+                    cad_observe::with_gpu_driver_init_lock(|| {
+                        pollster::block_on(SharedRenderGpuCore::create(choice))
+                    })
+                })
+                .clone()?;
+            warn_if_fallback_adapter(
+                &core.adapter_info,
+                matches!(choice, AdapterChoice::Software),
+            );
+
+            let device = &core.device;
+            let frame_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("frame"),
+                size: std::mem::size_of::<Frame>() as u64,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            let initial_xform_cap = 16usize;
+            let xform_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("xforms"),
+                size: (initial_xform_cap * std::mem::size_of::<Xform>()) as u64,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            let frame_bind_group =
+                create_frame_bind_group(device, &core.frame_layout, &frame_buffer, &xform_buffer);
+            let cache = Mutex::new(RenderCache {
+                prototypes: PrototypeCache::new(
+                    DEFAULT_PROTOTYPE_CACHE_BYTES,
+                    DEFAULT_PROTOTYPE_CACHE_ENTRIES,
+                ),
+                frame_buffer,
+                xform_buffer,
+                xform_capacity: initial_xform_cap,
+                frame_bind_group,
+                color_targets: None,
+                pick_targets: None,
+            });
+
+            Ok(Self {
+                adapter_name: core.adapter_info.name.clone(),
+                core,
+                width,
+                height,
+                custom_passes: Vec::new(),
+                cache,
+            })
         }
     }
 
@@ -745,11 +808,11 @@ impl RenderEngine {
     pub const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth24PlusStencil8;
 
     pub fn device(&self) -> &wgpu::Device {
-        &self.device
+        &self.core.device
     }
 
     pub fn sample_count(&self) -> u32 {
-        self.sample_count
+        self.core.sample_count
     }
 
     /// Registers an overlay for both color entry points, in registration order.
@@ -811,13 +874,19 @@ impl RenderEngine {
             msg
         })?;
         let prepared = self.prepare_scene(&mut cache, scene, keys, camera, &frame, options);
-        cache.ensure_color_targets(&self.device, self.width, self.height, self.sample_count);
+        cache.ensure_color_targets(
+            &self.core.device,
+            self.width,
+            self.height,
+            self.core.sample_count,
+        );
 
-        let mut encoder = self
-            .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("frame-color-only"),
-            });
+        let mut encoder =
+            self.core
+                .device
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("frame-color-only"),
+                });
         let context = CustomRenderContext {
             scene,
             camera,
@@ -838,9 +907,10 @@ impl RenderEngine {
             padded_bytes(self.width * 4),
             self.height,
         );
-        self.queue.submit(Some(encoder.finish()));
+        let submission = self.core.queue.submit(Some(encoder.finish()));
         let rgba = map_buffer(
-            &self.device,
+            &self.core.device,
+            submission,
             &color_targets.readback,
             padded_bytes(self.width * 4),
             self.width,
@@ -884,14 +954,20 @@ impl RenderEngine {
             msg
         })?;
         let prepared = self.prepare_scene(&mut cache, scene, keys, camera, &frame, options);
-        cache.ensure_color_targets(&self.device, self.width, self.height, self.sample_count);
-        cache.ensure_pick_targets(&self.device, self.width, self.height);
+        cache.ensure_color_targets(
+            &self.core.device,
+            self.width,
+            self.height,
+            self.core.sample_count,
+        );
+        cache.ensure_pick_targets(&self.core.device, self.width, self.height);
 
-        let mut encoder = self
-            .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("frame"),
-            });
+        let mut encoder =
+            self.core
+                .device
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("frame"),
+                });
         let context = CustomRenderContext {
             scene,
             camera,
@@ -956,9 +1032,10 @@ impl RenderEngine {
             padded_bytes(self.width * 16),
             self.height,
         );
-        self.queue.submit(Some(encoder.finish()));
+        let submission = self.core.queue.submit(Some(encoder.finish()));
         let rgba = map_buffer(
-            &self.device,
+            &self.core.device,
+            submission.clone(),
             &color_targets.readback,
             padded_bytes(self.width * 4),
             self.width,
@@ -966,7 +1043,8 @@ impl RenderEngine {
             4,
         )?;
         let pick_raw = map_buffer(
-            &self.device,
+            &self.core.device,
+            submission,
             &pick_targets.readback,
             padded_bytes(self.width * 16),
             self.width,
@@ -1024,13 +1102,14 @@ impl RenderEngine {
             msg
         })?;
         let prepared = self.prepare_scene(&mut cache, scene, keys, camera, &frame, options);
-        cache.ensure_pick_targets(&self.device, self.width, self.height);
+        cache.ensure_pick_targets(&self.core.device, self.width, self.height);
 
-        let mut encoder = self
-            .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("pick-1px"),
-            });
+        let mut encoder =
+            self.core
+                .device
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("pick-1px"),
+                });
         {
             let pick_targets = cache
                 .pick_targets
@@ -1077,9 +1156,10 @@ impl RenderEngine {
             x,
             y,
         );
-        self.queue.submit(Some(encoder.finish()));
+        let submission = self.core.queue.submit(Some(encoder.finish()));
         let bytes = map_buffer(
-            &self.device,
+            &self.core.device,
+            submission,
             &pick_targets.single_pixel_readback,
             256,
             1,
@@ -1160,8 +1240,12 @@ impl RenderEngine {
                 || PrototypeCacheKey::from_prototype(prototype),
                 |keys| keys[proto_index as usize],
             );
-            let proto =
-                cache.get_or_upload_prototype(&self.device, &self.edge_layout, prototype, key);
+            let proto = cache.get_or_upload_prototype(
+                &self.core.device,
+                &self.core.edge_layout,
+                prototype,
+                key,
+            );
             let first_inst = xforms.len() as u32;
             let mut opaque_runs: Vec<std::ops::Range<u32>> = Vec::new();
             for (orig_index, instance) in inst_list {
@@ -1212,26 +1296,28 @@ impl RenderEngine {
             xforms.push(Xform::zeroed());
         }
 
-        self.queue
+        self.core
+            .queue
             .write_buffer(&cache.frame_buffer, 0, bytemuck::bytes_of(frame));
         if xforms.len() > cache.xform_capacity {
             let new_cap = xforms.len().next_power_of_two().max(16);
-            let xform_buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
+            let xform_buffer = self.core.device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("xforms"),
                 size: (new_cap * std::mem::size_of::<Xform>()) as u64,
                 usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
                 mapped_at_creation: false,
             });
             cache.frame_bind_group = create_frame_bind_group(
-                &self.device,
-                &self.frame_layout,
+                &self.core.device,
+                &self.core.frame_layout,
                 &cache.frame_buffer,
                 &xform_buffer,
             );
             cache.xform_buffer = xform_buffer;
             cache.xform_capacity = new_cap;
         }
-        self.queue
+        self.core
+            .queue
             .write_buffer(&cache.xform_buffer, 0, bytemuck::cast_slice(&xforms));
 
         prepared
@@ -1246,7 +1332,7 @@ impl RenderEngine {
     ) {
         let groups = &prepared.groups;
         pass.set_bind_group(0, bind, &[]);
-        pass.set_pipeline(&self.solid);
+        pass.set_pipeline(&self.core.solid);
         draw_opaque_triangles(pass, groups);
 
         // 2. Optional hardware stencil section capping + 45 deg ISO hatch
@@ -1257,15 +1343,15 @@ impl RenderEngine {
         {
             pass.set_stencil_reference(0);
             pass.set_bind_group(0, bind, &[]);
-            pass.set_pipeline(&self.stencil_mask);
+            pass.set_pipeline(&self.core.stencil_mask);
             draw_opaque_triangles(pass, groups);
             pass.set_bind_group(0, bind, &[]);
-            pass.set_pipeline(&self.section_cap);
+            pass.set_pipeline(&self.core.section_cap);
             pass.draw(0..3, 0..1);
         }
 
         if options.show_edges {
-            pass.set_pipeline(&self.edge);
+            pass.set_pipeline(&self.core.edge);
             for group in groups {
                 for run in &group.opaque_runs {
                     draw_edges(pass, group, run.clone());
@@ -1276,10 +1362,10 @@ impl RenderEngine {
         for instance in &prepared.translucent {
             let group = &groups[instance.group];
             let range = instance.xform_index..instance.xform_index + 1;
-            pass.set_pipeline(&self.translucent);
+            pass.set_pipeline(&self.core.translucent);
             draw_triangles(pass, group, range.clone());
             if options.show_edges {
-                pass.set_pipeline(&self.edge);
+                pass.set_pipeline(&self.core.edge);
                 draw_edges(pass, group, range);
             }
         }
@@ -1362,9 +1448,9 @@ impl RenderEngine {
         pass.set_bind_group(0, bind, &[]);
         if draw_faces || pick_edges {
             pass.set_pipeline(if draw_faces {
-                &self.pick_solid
+                &self.core.pick_solid
             } else {
-                &self.pick_face_depth
+                &self.core.pick_face_depth
             });
             for group in groups {
                 draw_triangles(
@@ -1375,7 +1461,7 @@ impl RenderEngine {
             }
         }
         if pick_edges {
-            pass.set_pipeline(&self.pick_edge);
+            pass.set_pipeline(&self.core.pick_edge);
             for group in groups {
                 draw_edges(
                     pass,
@@ -1419,10 +1505,7 @@ fn draw_edges<'a>(
 async fn request_device(
     choice: AdapterChoice,
 ) -> Result<(wgpu::Adapter, wgpu::Device, wgpu::Queue), String> {
-    let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
-        backends: wgpu::Backends::all(),
-        ..Default::default()
-    });
+    let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor::from_env_or_default());
     let adapter = instance
         .request_adapter(&wgpu::RequestAdapterOptions {
             power_preference: wgpu::PowerPreference::HighPerformance,
@@ -1449,11 +1532,10 @@ async fn request_device(
     Ok((adapter, device, queue))
 }
 
-impl RenderEngine {
-    async fn create(width: u32, height: u32, choice: AdapterChoice) -> Result<Self, String> {
+impl SharedRenderGpuCore {
+    async fn create(choice: AdapterChoice) -> Result<Self, String> {
         let (adapter, device, queue) = request_device(choice).await?;
         let adapter_info = adapter.get_info();
-        warn_if_fallback_adapter(&adapter_info, matches!(choice, AdapterChoice::Software));
         device.set_device_lost_callback(|reason, msg| {
             cad_observe::tracing::error!(
                 component = "cad-render",
@@ -1532,7 +1614,7 @@ impl RenderEngine {
             "vs_solid",
             "fs_color",
             sample_count,
-            Self::DEPTH_FORMAT,
+            RenderEngine::DEPTH_FORMAT,
             false,
             false,
             true,
@@ -1605,44 +1687,12 @@ impl RenderEngine {
             return Err(msg);
         }
 
-        let frame_buffer = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("frame"),
-            size: std::mem::size_of::<Frame>() as u64,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        let initial_xform_cap = 16usize;
-        let xform_buffer = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("xforms"),
-            size: (initial_xform_cap * std::mem::size_of::<Xform>()) as u64,
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        let frame_bind_group =
-            create_frame_bind_group(&device, &frame_layout, &frame_buffer, &xform_buffer);
-
-        let cache = Mutex::new(RenderCache {
-            prototypes: PrototypeCache::new(
-                DEFAULT_PROTOTYPE_CACHE_BYTES,
-                DEFAULT_PROTOTYPE_CACHE_ENTRIES,
-            ),
-            frame_buffer,
-            xform_buffer,
-            xform_capacity: initial_xform_cap,
-            frame_bind_group,
-            color_targets: None,
-            pick_targets: None,
-        });
-
         Ok(Self {
             device,
             queue,
-            width,
-            height,
             sample_count,
             solid,
             translucent,
-            custom_passes: Vec::new(),
             stencil_mask,
             section_cap,
             edge,
@@ -1651,8 +1701,7 @@ impl RenderEngine {
             pick_edge,
             frame_layout,
             edge_layout,
-            cache,
-            adapter_name: adapter.get_info().name,
+            adapter_info,
         })
     }
 }
@@ -1997,6 +2046,7 @@ fn copy_single_pixel_into(
 
 fn map_buffer(
     device: &wgpu::Device,
+    submission: wgpu::SubmissionIndex,
     buffer: &wgpu::Buffer,
     padded: u32,
     width: u32,
@@ -2005,7 +2055,15 @@ fn map_buffer(
 ) -> Result<Vec<u8>, String> {
     #[cfg(target_arch = "wasm32")]
     {
-        let _ = (device, buffer, padded, width, height, pixel_bytes);
+        let _ = (
+            device,
+            submission,
+            buffer,
+            padded,
+            width,
+            height,
+            pixel_bytes,
+        );
         return Err("synchronous GPU buffer readback is unsupported on wasm32".to_string());
     }
     #[cfg(not(target_arch = "wasm32"))]
@@ -2015,7 +2073,7 @@ fn map_buffer(
         slice.map_async(wgpu::MapMode::Read, move |result| {
             let _ = send.send(result);
         });
-        device.poll(wgpu::Maintain::Wait);
+        let _ = device.poll(wgpu::Maintain::wait_for(submission));
         recv.recv()
             .map_err(|_| {
                 let msg = "readback closed".to_string();

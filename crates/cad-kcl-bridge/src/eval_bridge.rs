@@ -13,9 +13,9 @@ use std::collections::BTreeSet;
 
 use cad_hir::{Diagnostic, Severity};
 use cad_ir::{
-    CanonicalGraph, ComponentSourceSpec, FEATURE_SPEC_PORT, FeatureSpec, GdtCharacteristic,
-    IrValue, NodeKind,
+    CanonicalGraph, ComponentSourceSpec, FEATURE_SPEC_PORT, FeatureSpec, IrValue, NodeKind,
 };
+pub use cad_ir::PmiOperation;
 use cad_syntax::{Span, TokenKind, tokenize};
 
 use crate::{BridgeError, parse_any_kcl_to_graph};
@@ -186,53 +186,7 @@ pub fn inspect_graph_eval_readiness(source: &str) -> GraphReadinessReport {
     }
 }
 
-/// PMI standard-library calls supported by the graph evaluator.
-#[derive(Debug, Clone, Copy)]
-pub enum PmiOperation {
-    Legacy,
-    Gdt(GdtCharacteristic),
-    Runout,
-    Profile,
-    Roughness,
-    Weld,
-    Note,
-}
-
-impl PmiOperation {
-    pub fn parse(name: &str) -> Option<Self> {
-        use GdtCharacteristic::*;
-        Some(match name {
-            "pmi::datum"
-            | "pmi::flatness"
-            | "pmi::perpendicularity"
-            | "pmi::tolerance"
-            | "pmi::thread" => Self::Legacy,
-            "pmi::concentricity" => Self::Gdt(Concentricity),
-            "pmi::parallelism" => Self::Gdt(Parallelism),
-            "pmi::symmetry" => Self::Gdt(Symmetry),
-            "pmi::position" => Self::Gdt(Position),
-            "pmi::cylindricity" => Self::Gdt(Cylindricity),
-            "pmi::circularity" => Self::Gdt(Circularity),
-            "pmi::runout" => Self::Runout,
-            "pmi::profile" => Self::Profile,
-            "pmi::roughness" => Self::Roughness,
-            "pmi::weld" => Self::Weld,
-            "pmi::note" => Self::Note,
-            _ => return None,
-        })
-    }
-
-    pub(crate) fn positional_ports(self) -> Option<&'static [&'static str]> {
-        Some(match self {
-            Self::Legacy => return None,
-            Self::Gdt(GdtCharacteristic::Cylindricity | GdtCharacteristic::Circularity) => &["tol"],
-            Self::Gdt(_) | Self::Runout | Self::Profile => &["tol", "datum"],
-            Self::Roughness => &["value", "parameter"],
-            Self::Weld => &["weld_type", "leg_size"],
-            Self::Note => &["text"],
-        })
-    }
-}
+// `PmiOperation` is re-exported from `cad_ir` above as the shared SSOT.
 
 fn collect_dsl_graph_gaps(graph: &CanonicalGraph) -> Vec<String> {
     let mut reasons = BTreeSet::new();
