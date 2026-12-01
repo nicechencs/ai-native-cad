@@ -7,7 +7,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use cad_ir::{DrawingViewKind, ExtendedViewKind, SectionPlaneSegment};
-use cad_kernel_occt::hlr::{HlrProjection, SectionHatchLoop, SectionHlrProjection};
+use cad_kernel_occt::hlr::{HlrAnalyticCurve, HlrProjection, SectionHatchLoop, SectionHlrProjection};
 use cad_kernel_occt::{CurveType, GeometryKernel, KernelError, SolidShape};
 use cad_math::tolerance::LINEAR_TOLERANCE_MM;
 use cad_math::{
@@ -86,16 +86,20 @@ impl Config<'_> {
     }
 }
 
-#[derive(Clone, Copy)]
-struct Camera {
-    origin: [f64; 3],
-    normal: [f64; 3],
-    x: [f64; 3],
-    y: [f64; 3],
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Camera {
+    pub(crate) origin: [f64; 3],
+    pub(crate) normal: [f64; 3],
+    pub(crate) x: [f64; 3],
+    pub(crate) y: [f64; 3],
 }
 
 impl Camera {
-    fn new(origin: [f64; 3], normal: [f64; 3], up: [f64; 3]) -> Result<Self, KernelError> {
+    pub(crate) fn new(
+        origin: [f64; 3],
+        normal: [f64; 3],
+        up: [f64; 3],
+    ) -> Result<Self, KernelError> {
         let normal =
             normalize3(normal).map_err(|error| KernelError::OperationFailed(error.to_string()))?;
         if !finite3(origin) || !finite3(up) {
@@ -117,20 +121,283 @@ impl Camera {
         })
     }
 
-    fn vector(self, vector: [f64; 3]) -> Point {
+    pub(crate) fn vector(self, vector: [f64; 3]) -> Point {
         [dot3(vector, self.x), dot3(vector, self.y)]
     }
 
-    fn project(self, point: [f64; 3]) -> Point {
+    pub(crate) fn project(self, point: [f64; 3]) -> Point {
         self.vector(sub3(point, self.origin))
     }
 
-    fn depth(self, point: [f64; 3]) -> f64 {
+    pub(crate) fn depth(self, point: [f64; 3]) -> f64 {
         dot3(sub3(point, self.origin), self.normal)
     }
 
-    fn lift(self, [x, y]: Point) -> [f64; 3] {
+    pub(crate) fn lift(self, [x, y]: Point) -> [f64; 3] {
         add3(self.origin, add3(scale3(self.x, x), scale3(self.y, y)))
+    }
+}
+
+/// Shared projected view geometry and exact camera frame for auto-dimensioning
+/// and associative 3D-to-2D re-projection.
+#[derive(Debug, Clone)]
+pub(crate) struct ProjectedViewContext {
+    pub(crate) view_id: String,
+    pub(crate) is_isometric: bool,
+    pub(crate) is_section: bool,
+    pub(crate) section_plane_origin_mm: Option<[f64; 3]>,
+    pub(crate) section_plane_normal: Option<[f64; 3]>,
+    pub(crate) camera: Camera,
+    pub(crate) placement_mm: Point,
+    pub(crate) scale: f64,
+    pub(crate) projected_min: Point,
+    pub(crate) projected_max: Point,
+    pub(crate) projected_center: Point,
+    pub(crate) visible_paths: Vec<Vec<Point>>,
+    pub(crate) hidden_paths: Vec<Vec<Point>>,
+    pub(crate) hatch_loops: Vec<Vec<Point>>,
+    /// Exact projected circles/arcs `(center_2d, radius_mm, hidden)` supplied by OCCT analytic HLR.
+    pub(crate) exact_circles: Vec<(Point, f64, bool)>,
+}
+
+impl ProjectedViewContext {
+    /// Convert a 3D model point into view-relative paper millimetres (matching
+    /// `ExplicitDimensionSpec` coordinate conventions).
+    pub(crate) fn project_model_to_view_rel(&self, point_3d: [f64; 3]) -> Point {
+        let mut p2 = self.camera.project(point_3d);
+        if self.is_isometric {
+            p2 = [-p2[0], p2[1]];
+        }
+        scale2(sub2(p2, self.projected_center), self.scale)
+    }
+
+    /// Convert a raw projected-model 2D point (from `visible_paths` / `hidden_paths`)
+    /// into lower-left paper millimetres.
+    pub(crate) fn projected_to_paper(&self, point_2d: Point) -> Point {
+        add2(
+            self.placement_mm,
+            scale2(sub2(point_2d, self.projected_center), self.scale),
+        )
+    }
+
+    /// View-relative bounds `[min, max]` in paper millimetres.
+    pub(crate) fn view_rel_bounds(&self) -> (Point, Point) {
+        (
+            scale2(sub2(self.projected_min, self.projected_center), self.scale),
+            scale2(sub2(self.projected_max, self.projected_center), self.scale),
+        )
+    }
+
+    /// Paper-space bounds `[min, max]` in millimetres.
+    pub(crate) fn paper_bounds(&self) -> (Point, Point) {
+        let (min_rel, max_rel) = self.view_rel_bounds();
+        (
+            add2(self.placement_mm, min_rel),
+            add2(self.placement_mm, max_rel),
+        )
+    }
+}
+
+/// Project all base and extended views using the exact same camera, HLR, and
+/// bounds-centering pipeline as [`render_views`].
+pub(crate) fn project_views_for_auto_dim(
+    doc: &GbtDrawingDocument,
+    solid: &SolidShape,
+    kernel: &dyn GeometryKernel,
+) -> Result<Vec<ProjectedViewContext>, KernelError> {
+    let source = ViewSource { solid, kernel };
+    let defaults = ViewRenderOptions::default();
+    let options = |id: &str| {
+        Config(
+            doc.view_options
+                .iter()
+                .find(|options| options.view_id == id)
+                .unwrap_or(&defaults),
+        )
+    };
+    let mut contexts =
+        Vec::with_capacity(doc.sheet.base.views.len() + doc.sheet.extended_views.len());
+    for view in &doc.sheet.base.views {
+        let config = options(&view.view_id);
+        let camera = base_view_camera(&view.kind, config)?;
+        let drawing = source.base_view(&view.kind, config)?;
+        let (is_isometric, is_section, section_origin, section_normal) = match &view.kind {
+            DrawingViewKind::Isometric => (true, false, None, None),
+            DrawingViewKind::Section {
+                plane_origin_mm,
+                plane_normal,
+                ..
+            } => (false, true, Some(*plane_origin_mm), Some(*plane_normal)),
+            _ => (false, false, None, None),
+        };
+        contexts.push(build_projected_context(
+            view.view_id.clone(),
+            camera,
+            view.placement_mm,
+            view.scale,
+            drawing,
+            is_isometric,
+            is_section,
+            section_origin,
+            section_normal,
+        ));
+    }
+    for view in &doc.sheet.extended_views {
+        let config = options(&view.view_id);
+        let camera = extended_view_camera(&view.kind, config)?;
+        let drawing = source.extended_view(&view.kind, config)?;
+        let (is_section, section_origin, section_normal) = match &view.kind {
+            ExtendedViewKind::HalfSection {
+                plane_origin_mm,
+                plane_normal,
+                ..
+            }
+            | ExtendedViewKind::SteppedSection {
+                plane_origin_mm,
+                plane_normal,
+                ..
+            }
+            | ExtendedViewKind::LocalSection {
+                plane_origin_mm,
+                plane_normal,
+                ..
+            }
+            | ExtendedViewKind::RemovedSection {
+                plane_origin_mm,
+                plane_normal,
+                ..
+            } => (true, Some(*plane_origin_mm), Some(*plane_normal)),
+            _ => (false, None, None),
+        };
+        contexts.push(build_projected_context(
+            view.view_id.clone(),
+            camera,
+            view.placement_mm,
+            view.scale,
+            drawing,
+            false,
+            is_section,
+            section_origin,
+            section_normal,
+        ));
+    }
+    Ok(contexts)
+}
+
+fn base_view_camera(kind: &DrawingViewKind, config: Config<'_>) -> Result<Camera, KernelError> {
+    match kind {
+        DrawingViewKind::Front | DrawingViewKind::Detail { .. } => {
+            Camera::new([0.0; 3], FRONT, config.up(UP))
+        }
+        DrawingViewKind::Top => Camera::new([0.0; 3], UP, config.up(TOP_UP)),
+        DrawingViewKind::Right => Camera::new([0.0; 3], [1.0, 0.0, 0.0], config.up(UP)),
+        DrawingViewKind::Isometric => Camera::new([0.0; 3], [1.0, 1.0, 1.0], config.up(UP)),
+        DrawingViewKind::Section {
+            plane_origin_mm,
+            plane_normal,
+            ..
+        } => Camera::new(*plane_origin_mm, *plane_normal, config.up(UP)),
+    }
+}
+
+fn extended_view_camera(kind: &ExtendedViewKind, config: Config<'_>) -> Result<Camera, KernelError> {
+    match kind {
+        ExtendedViewKind::Left => Camera::new([0.0; 3], [-1.0, 0.0, 0.0], config.up(UP)),
+        ExtendedViewKind::Bottom => {
+            Camera::new([0.0; 3], [0.0, 0.0, -1.0], config.up([0.0, -1.0, 0.0]))
+        }
+        ExtendedViewKind::Back => Camera::new([0.0; 3], [0.0, 1.0, 0.0], config.up(UP)),
+        ExtendedViewKind::Auxiliary { direction, up, .. } => {
+            Camera::new([0.0; 3], *direction, config.up(*up))
+        }
+        ExtendedViewKind::HalfSection {
+            plane_origin_mm,
+            plane_normal,
+            ..
+        }
+        | ExtendedViewKind::LocalSection {
+            plane_origin_mm,
+            plane_normal,
+            ..
+        } => Camera::new(*plane_origin_mm, *plane_normal, config.up(UP)),
+        ExtendedViewKind::SteppedSection {
+            plane_origin_mm,
+            plane_normal,
+            view_up,
+            ..
+        }
+        | ExtendedViewKind::RemovedSection {
+            plane_origin_mm,
+            plane_normal,
+            view_up,
+            ..
+        } => Camera::new(*plane_origin_mm, *plane_normal, config.up(*view_up)),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_projected_context(
+    view_id: String,
+    camera: Camera,
+    placement_mm: Point,
+    base_scale: f64,
+    drawing: ViewDrawing,
+    is_isometric: bool,
+    is_section: bool,
+    section_plane_origin_mm: Option<[f64; 3]>,
+    section_plane_normal: Option<[f64; 3]>,
+) -> ProjectedViewContext {
+    let bounds = drawing.bounds();
+    let scale = usable_scale(
+        usable_scale(base_scale)
+            * drawing
+                .detail
+                .as_ref()
+                .map_or(1.0, |detail| usable_scale(detail.scale)),
+    );
+    let projected_center = drawing
+        .detail
+        .as_ref()
+        .map(|detail| detail.center)
+        .or_else(|| bounds.map(Bounds::center))
+        .unwrap_or([0.0; 2]);
+    let (projected_min, projected_max) = bounds.map_or(([0.0; 2], [0.0; 2]), |b| (b.min, b.max));
+    let mut visible_paths = Vec::new();
+    let mut hidden_paths = Vec::new();
+    let mut hatch_loops = Vec::new();
+    let mut exact_circles = Vec::new();
+    for piece in drawing.pieces {
+        for item in &piece.projection.paths.curves {
+            match item.curve {
+                HlrAnalyticCurve::Circle { center, radius }
+                | HlrAnalyticCurve::Arc { center, radius, .. } => {
+                    exact_circles.push((center, radius, item.hidden));
+                }
+                _ => {}
+            }
+        }
+        visible_paths.extend(piece.projection.paths.visible);
+        hidden_paths.extend(piece.projection.paths.hidden);
+        for contour in piece.projection.contours {
+            hatch_loops.push(contour.points);
+        }
+    }
+    ProjectedViewContext {
+        view_id,
+        is_isometric,
+        is_section,
+        section_plane_origin_mm,
+        section_plane_normal,
+        camera,
+        placement_mm,
+        scale,
+        projected_min,
+        projected_max,
+        projected_center,
+        visible_paths,
+        hidden_paths,
+        hatch_loops,
+        exact_circles,
     }
 }
 
@@ -312,11 +579,29 @@ impl ViewSource<'_> {
                 for point in exact.visible.iter_mut().chain(&mut exact.hidden).flatten() {
                     *point = sub2(*point, offset);
                 }
+                for item in &mut exact.curves {
+                    match &mut item.curve {
+                        HlrAnalyticCurve::Line { p0, p1 } => {
+                            *p0 = sub2(*p0, offset);
+                            *p1 = sub2(*p1, offset);
+                        }
+                        HlrAnalyticCurve::Circle { center, .. }
+                        | HlrAnalyticCurve::Arc { center, .. } => {
+                            *center = sub2(*center, offset);
+                        }
+                        HlrAnalyticCurve::Polyline(pts) => {
+                            for p in pts {
+                                *p = sub2(*p, offset);
+                            }
+                        }
+                    }
+                }
                 exact
             }
             None => HlrProjection {
                 visible: wireframe(self.solid, camera, false),
                 hidden: Vec::new(),
+                curves: Vec::new(),
             },
         };
         Ok(Projection {
@@ -338,12 +623,17 @@ impl ViewSource<'_> {
             Some(SectionHlrProjection {
                 visible,
                 hidden,
+                curves,
                 hatch_loops,
             }) => {
                 let paths = if section_only {
                     HlrProjection::default()
                 } else {
-                    HlrProjection { visible, hidden }
+                    HlrProjection {
+                        visible,
+                        hidden,
+                        curves,
+                    }
                 };
                 Projection {
                     paths,
@@ -355,6 +645,7 @@ impl ViewSource<'_> {
                 let mut paths = HlrProjection {
                     visible: open,
                     hidden: Vec::new(),
+                    curves: Vec::new(),
                 };
                 if !section_only {
                     paths.visible.extend(wireframe(self.solid, camera, true));
@@ -456,6 +747,9 @@ impl Projection {
         {
             *point = map(*point);
         }
+        // Reflections (such as isometric X-flip) invalidate analytic arc orientation;
+        // fall back cleanly to the transformed polylines.
+        self.paths.curves.clear();
     }
 }
 
@@ -563,31 +857,100 @@ impl ViewDrawing {
                     }
                 }
             }
-            if show_hidden {
-                for points in projection.paths.hidden {
+            if masks.is_empty() && !projection.paths.curves.is_empty() {
+                for item in &projection.paths.curves {
+                    if item.hidden && !show_hidden {
+                        continue;
+                    }
+                    let layer = if item.hidden {
+                        VectorLayer::Hidden
+                    } else {
+                        VectorLayer::Visible
+                    };
+                    match &item.curve {
+                        HlrAnalyticCurve::Line { p0, p1 } => {
+                            scene.line(layer, place(*p0), place(*p1));
+                        }
+                        HlrAnalyticCurve::Circle { center, radius } => {
+                            scene.circle(layer, place(*center), radius * scale, false);
+                            if !item.hidden && show_center {
+                                emit_center_mark(
+                                    scene,
+                                    *center,
+                                    *radius,
+                                    masks,
+                                    &place,
+                                    &mut circle_marks,
+                                    scale,
+                                );
+                            }
+                        }
+                        HlrAnalyticCurve::Arc {
+                            center,
+                            radius,
+                            start_rad,
+                            end_rad,
+                        } => {
+                            scene.arc(
+                                layer,
+                                place(*center),
+                                radius * scale,
+                                start_rad.to_degrees(),
+                                end_rad.to_degrees(),
+                            );
+                            if !item.hidden && show_center && (end_rad - start_rad) >= 1.5 {
+                                emit_center_mark(
+                                    scene,
+                                    *center,
+                                    *radius,
+                                    masks,
+                                    &place,
+                                    &mut circle_marks,
+                                    scale,
+                                );
+                            }
+                        }
+                        HlrAnalyticCurve::Polyline(points) => {
+                            draw_curve(
+                                scene,
+                                layer,
+                                points,
+                                false,
+                                masks,
+                                &place,
+                                (!item.hidden && show_center).then_some(&mut circle_marks),
+                                scale,
+                            );
+                        }
+                    }
+                }
+            } else {
+                if show_hidden {
+                    for points in projection.paths.hidden {
+                        draw_curve(
+                            scene,
+                            VectorLayer::Hidden,
+                            &points,
+                            false,
+                            masks,
+                            &place,
+                            None,
+                            scale,
+                        );
+                    }
+                }
+                for points in projection.paths.visible {
                     draw_curve(
                         scene,
-                        VectorLayer::Hidden,
+                        VectorLayer::Visible,
                         &points,
                         false,
                         masks,
                         &place,
-                        None,
+                        show_center.then_some(&mut circle_marks),
                         scale,
                     );
                 }
-            }
-            for points in projection.paths.visible {
-                draw_curve(
-                    scene,
-                    VectorLayer::Visible,
-                    &points,
-                    false,
-                    masks,
-                    &place,
-                    show_center.then_some(&mut circle_marks),
-                    scale,
-                );
             }
             for points in bodies.values().flatten() {
                 draw_curve(
@@ -973,18 +1336,33 @@ fn draw_curve(
             masks
                 .iter()
                 .all(|mask| mask.region.contains(point) == mask.inside)
-        }) || marks
-            .iter()
-            .any(|&(other, r)| near(center, other) && (r - radius).abs() <= EPS)
-        {
+        }) {
             return;
         }
-        marks.push((center, radius));
-        let extent = radius + 1.5 / scale;
-        for offset in [[extent, 0.0], [0.0, extent]] {
-            for [a, b] in clip_segment([sub2(center, offset), add2(center, offset)], masks) {
-                scene.line(VectorLayer::Center, place(a), place(b));
-            }
+        emit_center_mark(scene, center, radius, masks, place, marks, scale);
+    }
+}
+
+fn emit_center_mark(
+    scene: &mut VectorSheet,
+    center: Point,
+    radius: f64,
+    masks: &[Mask],
+    place: &impl Fn(Point) -> Point,
+    marks: &mut Vec<(Point, f64)>,
+    scale: f64,
+) {
+    if marks
+        .iter()
+        .any(|&(other, r)| near(center, other) && (r - radius).abs() <= EPS)
+    {
+        return;
+    }
+    marks.push((center, radius));
+    let extent = radius + 1.5 / scale;
+    for offset in [[extent, 0.0], [0.0, extent]] {
+        for [a, b] in clip_segment([sub2(center, offset), add2(center, offset)], masks) {
+            scene.line(VectorLayer::Center, place(a), place(b));
         }
     }
 }

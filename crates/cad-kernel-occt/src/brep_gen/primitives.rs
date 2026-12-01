@@ -376,3 +376,148 @@ pub(super) fn make_cyl_wall_face(
         ast_span: span,
     }
 }
+
+const PREVIEW_DEFLECTION_MM: f64 = 0.01;
+
+fn uv_steps(radius: f64, sweep: f64) -> usize {
+    // Split the interpolation error budget evenly between the two angles.
+    let max_step = (2.0 * PREVIEW_DEFLECTION_MM / radius).sqrt();
+    ((sweep / max_step).ceil().clamp(8.0, 512.0) as usize).next_multiple_of(4)
+}
+
+fn append_vertex(face: &mut BRepFace, point: [f64; 3], normal: [f64; 3]) {
+    face.vertices.extend(point);
+    face.normals.extend(normal);
+}
+
+pub(crate) fn make_sphere_shape(center: [f64; 3], radius: f64, span: Span) -> SolidShape {
+    use std::f64::consts::{PI, TAU};
+    let nu = uv_steps(radius, TAU);
+    let nv = uv_steps(radius, PI);
+    let mut face = BRepFace {
+        surface_type: SurfaceType::Sphere,
+        center_hint: center,
+        radius_hint: Some(radius),
+        ast_span: span,
+        ..Default::default()
+    };
+    append_vertex(
+        &mut face,
+        [center[0], center[1], center[2] - radius],
+        [0.0, 0.0, -1.0],
+    );
+    for j in 1..nv {
+        let (sv, cv) = (PI * (j as f64 / nv as f64 - 0.5)).sin_cos();
+        for i in 0..nu {
+            let (su, cu) = (TAU * i as f64 / nu as f64).sin_cos();
+            let normal = [cu * cv, su * cv, sv];
+            let point = std::array::from_fn(|k| center[k] + radius * normal[k]);
+            if j == nv / 2 {
+                face.outer_loop.push(point);
+            }
+            append_vertex(&mut face, point, normal);
+        }
+    }
+    let north = (1 + nu * (nv - 1)) as u32;
+    append_vertex(
+        &mut face,
+        [center[0], center[1], center[2] + radius],
+        [0.0, 0.0, 1.0],
+    );
+    for i in 0..nu as u32 {
+        let next = (i + 1) % nu as u32;
+        face.indices.extend([0, next + 1, i + 1]);
+        for j in 0..nv as u32 - 2 {
+            let a = 1 + j * nu as u32 + i;
+            let b = 1 + j * nu as u32 + next;
+            face.indices
+                .extend([a, b, a + nu as u32, b, b + nu as u32, a + nu as u32]);
+        }
+        face.indices
+            .extend([north - nu as u32 + i, north - nu as u32 + next, north]);
+    }
+    finish_uv_primitive(
+        "sphere",
+        face,
+        uv_deflection(radius, TAU / nu as f64, radius, PI / nv as f64),
+    )
+}
+
+pub(crate) fn make_torus_shape(
+    center: [f64; 3],
+    axis: [f64; 3],
+    major: f64,
+    minor: f64,
+    span: Span,
+) -> SolidShape {
+    use std::f64::consts::TAU;
+    let nu = uv_steps(major + minor, TAU);
+    let nv = uv_steps(minor, TAU);
+    let (u, v) = ortho_basis(axis);
+    let mut face = BRepFace {
+        surface_type: SurfaceType::Torus,
+        normal_hint: axis,
+        center_hint: center,
+        radius_hint: Some(major),
+        ast_span: span,
+        ..Default::default()
+    };
+    for j in 0..nv {
+        let (sv, cv) = (TAU * j as f64 / nv as f64).sin_cos();
+        for i in 0..nu {
+            let (su, cu) = (TAU * i as f64 / nu as f64).sin_cos();
+            let radial: [f64; 3] = std::array::from_fn(|k| cu * u[k] + su * v[k]);
+            let normal = std::array::from_fn(|k| cv * radial[k] + sv * axis[k]);
+            let point = std::array::from_fn(|k| center[k] + major * radial[k] + minor * normal[k]);
+            if j == 0 {
+                face.outer_loop.push(point);
+            }
+            append_vertex(&mut face, point, normal);
+            let next_i = (i + 1) % nu;
+            let next_j = (j + 1) % nv;
+            let [a, b, c, d] = [
+                j * nu + i,
+                j * nu + next_i,
+                next_j * nu + i,
+                next_j * nu + next_i,
+            ]
+            .map(|index| index as u32);
+            face.indices.extend([a, b, c, b, d, c]);
+        }
+    }
+    finish_uv_primitive(
+        "torus",
+        face,
+        uv_deflection(major + minor, TAU / nu as f64, minor, TAU / nv as f64),
+    )
+}
+
+fn uv_deflection(radius_u: f64, step_u: f64, radius_v: f64, step_v: f64) -> f64 {
+    // Bound linear interpolation using parametric second derivatives and the
+    // variance of coordinates inside one UV cell. Include the angular step cap.
+    PREVIEW_DEFLECTION_MM.max((radius_u.sqrt() * step_u + radius_v.sqrt() * step_v).powi(2) / 8.0)
+}
+
+fn finish_uv_primitive(name: &str, mut face: BRepFace, deflection: f64) -> SolidShape {
+    face.face_id = format!("{name}_face");
+    face.set_discretization_deflection_mm(deflection);
+    let triangles: Vec<_> = face.mesh_triangles().collect();
+    face.area_mm2 = triangles
+        .iter()
+        .map(|&[a, b, c]| triangle_area(a, b, c))
+        .sum();
+    let mut bbox = super::BBox3::empty();
+    for &point in face.vertices.as_chunks::<3>().0 {
+        bbox.expand_point(point);
+    }
+    SolidShape {
+        exact_brep: false,
+        csg: CsgNode::Mesh {
+            bbox,
+            triangles,
+            closed: true,
+        },
+        faces: vec![face],
+        ..SolidShape::empty(name)
+    }
+}

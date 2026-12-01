@@ -16,7 +16,10 @@ pub mod transform;
 pub mod vec;
 
 pub use frame::CoordFrame3D;
-pub use geometry::{Line3D, LineClosestPoints, Plane3D, RigidFitResult, align_point_sets_rigid};
+pub use geometry::{
+    Line3D, LineClosestPoints, Plane3D, RigidFitResult, SymmetricEigen3, align_point_sets_rigid,
+    symmetric_eigen_3x3,
+};
 pub use spline::{BSpline2D, BSpline3D, CurveParameterization};
 pub use transform::{Mat3, Mat4, Quat};
 pub use vec::{
@@ -35,6 +38,8 @@ pub enum SpatialError {
     SingularMatrix,
     NotRigidTransform,
     InsufficientPoints,
+    InvalidChordTolerance,
+    SampleLimitExceeded,
 }
 
 impl std::fmt::Display for SpatialError {
@@ -49,6 +54,8 @@ impl std::fmt::Display for SpatialError {
             Self::InsufficientPoints => {
                 "rigid fitting requires equal point counts of at least three"
             }
+            Self::InvalidChordTolerance => "chord tolerance must be finite and positive",
+            Self::SampleLimitExceeded => "adaptive sampling needs a larger sample limit",
         })
     }
 }

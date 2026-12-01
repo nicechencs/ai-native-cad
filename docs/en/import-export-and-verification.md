@@ -63,10 +63,13 @@ Silent fallbacks break trust in engineering software. AI-Native CAD enforces exp
 | Format | Geometry Type | Preserved | Not Preserved / Not Certified |
 | :--- | :---: | :--- | :--- |
 | **STEP AP242** | `EXACT` (OCCT) / basic writer | Solid faces, inner loops, assembly hierarchy, basic metadata | Commercial semantic PMI, full materials/colors, assembly mates |
+| **IGES** (`--out-iges`) | `EXACT` (requires `occt-ffi`) | Millimetre B-Rep solids and exact NURBS faces | Unsupported on pure-Rust analytic backend; proprietary assembly mates |
+| **URDF** (`--out-urdf-zip`) | SI links + binary `.stl` meshes | Exact mass, center of mass, positive-definite inertia tensor, tree joints & limits | Closed-loop kinematic chains require external handling; `.stl` drops exact B-Rep |
+| **OpenUSD (`.usda`)** (`--out-usda`) | SI links + convex colliders + joints | `PhysicsArticulationRootAPI`, `PhysicsMassAPI` (principal inertia & axes), joint limits | ASCII `.usda` only (zero external USD SDK); excludes PBR textures |
 | **3MF** | `MESH` | Triangle mesh in millimetres | Exact B-Rep surfaces, feature history, mates |
 | **DXF** (`--out-dxf` / `--out-dxf-view`) | `APPROXIMATE` (polyline-discretized at `0.05 mm` deflection) | 1:1 mm cut contours (`--out-dxf-view` adds solid/dashed engineering views) | Exact B-Rep / exact curves, arbitrary 3D unfold, or CAM toolpaths (for sheet-metal flat DXF, use `cad-cli project unfold --mode auto\|history\|brep --out-dxf`) |
 | **SVG Drawings** (`build --out-drawing` / `--out-views`) | `EXACT` only when native OCCT HLR runs; else `APPROXIMATE` | Orthographic/isometric projections | Formal ISO/GB drafting certification |
-| **GB/T drawing sheets** (`drawing render --out-svg`, `--out-dxf`, `--out-pdf`) | 2D vectors at the defined paper size and view scale | Drawing views, sheet layout, dimensions, and symbols | Not DXF cut contours or CAM toolpaths; not a drafting certification |
+| **GB/T drawing sheets** (`drawing auto-draft`, `drawing refresh`, `drawing render --out-svg` / `--out-dxf` / `--out-pdf`) | 2D vectors at the defined paper size and view scale; native OCCT HLR emits exact analytic circles and arcs (DXF `AcDbCircle` / `AcDbArc`, SVG `<circle>` / `<path>`) | Drawing views, sheet layout, associative auto-dimensions (with 3D-edit refresh and layout locks), and GB/T symbols | Not DXF cut contours or CAM toolpaths; not a drafting certification |
 | **STEP AP242 with PMI** (`drawing render --out-step-pmi`) | Native OCCT (`occt-ffi`) | Model geometry and supported PMI | Not every annotation or association transfers as semantic PMI to other CAD systems |
 | **SceneMesh JSON / CMS2** | `MESH` | Viewport triangles, deduplicated GPU buffers, topology slots, edit handles | Viewport rendering & picking transport only; not a B-Rep deliverable |
 

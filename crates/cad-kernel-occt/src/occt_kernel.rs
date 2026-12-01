@@ -914,6 +914,14 @@ impl GeometryKernel for OcctKernel {
         }
     }
 
+    fn try_export_iges(
+        &self,
+        solid: &SolidShape,
+        path: &std::path::Path,
+    ) -> Result<(), KernelOperationError> {
+        occt_ffi::export_iges(solid, path)
+    }
+
     fn export_step(&self, shape: &SolidShape) -> Result<String, String> {
         match &shape.payload {
             KernelPayload::Occt(_) => crate::export_step_ap242(shape),

@@ -23,7 +23,8 @@ pub mod runtime_codes {
     pub const R014_VLM_DEGRADED: &str = "R014_VLM_DEGRADED";
     pub const R015_DAEMON_RECONNECT: &str = "R015_DAEMON_RECONNECT";
     pub const R016_IO_ERROR: &str = "R016_IO_ERROR";
-    pub const ALL: [&str; 7] = [
+    pub const R017_NON_INTERACTIVE_DISPLAY: &str = "R017_NON_INTERACTIVE_DISPLAY";
+    pub const ALL: [&str; 8] = [
         R010_GPU_FALLBACK,
         R011_IPC_FAILED,
         R012_KERNEL_NATIVE,
@@ -31,6 +32,7 @@ pub mod runtime_codes {
         R014_VLM_DEGRADED,
         R015_DAEMON_RECONNECT,
         R016_IO_ERROR,
+        R017_NON_INTERACTIVE_DISPLAY,
     ];
 }
 

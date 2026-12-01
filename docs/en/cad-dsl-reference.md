@@ -60,7 +60,8 @@ Profiles for `extrude`, `revolve`, and `sweep` must close cleanly (`E204_OPEN_SK
 | Category | Operators | Notes |
 | :--- | :--- | :--- |
 | **Sketch Block** | `sketch(plane = ...)` | Datum plane or uniquely selected planar face |
-| **Entities** | `point`, `line`, `arc`, `circle`, `rectangle`, `ellipse`, `spline` | 2D local sketch geometry |
+| **Entities** | `point`, `line`, `arc`, `circle`, `rectangle`, `ellipse`, `spline`, `parametric_curve` | 2D local sketch geometry (`ellipse` supports rotation & arc angles; `spline`/`parametric_curve` pass exact 2D NURBS to OCCT) |
+| **Sketch Patterns** | `sketch_pattern` (`polar` / `linear`) | Solves seed constraints first, then rigid-transforms exact 2D segments (up to 256 copies, optional closed-loop chaining) |
 | **Regions** | `region::closed([...])`, `region::path([...])` | Closed profile loop / open sweep trajectory |
 | **Constraints** | `constraint::coincident`, `fixed`, `equal`, `horizontal`, `vertical`, `parallel`, `perpendicular`, `tangent`, `distance`, `radius` | Solved with anti-flip homotopy continuation and DOF reporting |
 
@@ -70,10 +71,11 @@ Profiles for `extrude`, `revolve`, and `sweep` must close cleanly (`E204_OPEN_SK
 
 | Category | Operators | Notes |
 | :--- | :--- | :--- |
-| **Primitives** | `box(size = [w, d, h], origin = [x, y, z])`<br>`cylinder(d = ..., h = ..., origin = [...], axis = Z_AXIS)` | `box` `origin` is its min corner; `cylinder` `origin` is its base center along `+Z` by default |
-| **Sketch Solids** | `extrude(height = ..., direction = +Z)`<br>`extrude_symmetric(thickness = ...)`<br>`revolve(axis = ..., angle = 360deg)` | Builds 3D solids from closed sketch regions |
+| **Primitives** | `box(size = [w, d, h], origin = [x, y, z])`<br>`cylinder(d = ..., h = ..., origin = [...], axis = Z_AXIS)`<br>`primitive_sphere(radius = ..., origin = [...])`<br>`primitive_torus(major_radius = ..., minor_radius = ..., origin = [...], axis = ...)` | `box` `origin` is its min corner; `cylinder` `origin` is its base center; supports native spheres and tori |
+| **Sketch Solids** | `extrude(height = ..., depth_spec = ..., direction = +Z)`<br>`extrude_symmetric(thickness = ...)`<br>`revolve(axis = ..., angle = 360deg)` | `depth_spec` supports `blind`, `through_all`, `up_to_next`, `up_to_face`; auto-splits `> 179°` arcs and guards coplanar `Join` with thickness-bounded micro-overlap |
 | **Sweep & Loft** | `sweep(profile = ..., path = ...)`<br>`loft(sections = [...], height = ...)` | Swept path or multi-section lofted solids |
-| **Dress-Up** | `fillet(r = ...)`, `chamfer(d = ..., d2 = ..., angle = ...)`<br>`draft(faces = [...], pull_direction = +Z, neutral_plane = XY_PLANE, angle = 1.5deg)`<br>`shell(thickness = ..., open_faces = [...], inward = false)`<br>`mirror(plane = YZ_PLANE, merge = false)` | Supports asymmetric chamfers, per-face selective draft (`draft_faces`), and inward/outward shells; invalid radii or wall thickness raise `E205_INVALID_FILLET_CHAMFER` / `E206_INVALID_SHELL_THICKNESS` |
+| **Dress-Up & Split** | `fillet(r = ..., end_radius = ...)`, `chamfer(d = ..., d2 = ..., angle = ...)`<br>`draft(...)`, `shell(...)`, `mirror(...)`, `split_body(plane = ... \| tool_solid = ...)` | Supports variable fillets (`end_radius`), asymmetric chamfers, selective draft, shells, and plane/tool-solid splitting |
+| **Engineering Primitives** | `spur_gear(...)`, `helical_gear(...)`<br>`keyway_bore(...)`, `helical_spring(...)` | ISO 53 / DIN 867 involute gears (exact 2D NURBS flanks), DIN 6885-A keyways, and DIN 2095 helical springs; L2 checks `MateKindSpec::Gear` mesh compatibility |
 | **Holes** | `hole::simple(...)`, `hole::counterbore(...)`<br>`hole::tapped(spec = "M6x1.0-6H", depth = ..., ...)` | `hole::tapped` models the tap-drill bore with thread annotation (no physical helical threads); `cad-stdlib::electromech` also provides ISO 4161 flange nuts and ISO 8820 automotive fuses |
 | **Patterns & Booleans** | `array::linear(...)`, `array::polar(...)`<br>`boolean::union(...)`, `boolean::subtract(tools = [...], preserve_exact_interfaces = true)` | Preserves face provenance tags and inner loops across subtractions |
 | **Assemblies** | `component(part = ..., origin = [...], rotation = [...])`<br>`component_instance { placeholder_envelope = true, placeholder_note = "..." }`<br>`mate::coaxial(...)`, `mate::coincident(...)` | Instantiates subparts with BOM metadata and mate checks; `placeholder_envelope` marks OEM/molded parts governed by 3D master data |
@@ -113,7 +115,7 @@ Used inside `@ir_schema(1)` `.kcl 2.0` graph views (not inside CAD-DSL v0.2 `par
 | :--- | :--- |
 | `datum_frame.definition` | `origin_normal_x(origin = ..., normal = ..., x_axis = ...)` (`x_axis` optional)<br>`origin_xy(origin = ..., x_axis = ..., y_hint = ...)`<br>`three_points(origin = ..., x_point = ..., xy_point = ...)`<br>`three_point_refs(origin = ..., x_point = ..., xy_point = ...)` (accepts `point_ref(id)`)<br>`on_curve(curve = ..., parameter = 0.0, up_hint = ...)` (`parameter`, `up_hint` optional)<br>`pose(translation = ..., rotation = ...)`<br>`from_matrix(rows = ...)` |
 | `datum_plane.definition` | `from_frame(frame = ..., plane = "xy"\|"xz"\|"yz", offset = ...)`<br>`offset_datum(plane = "xy"\|"xz"\|"yz", offset = ...)`<br>`through_three_points(origin = ..., x_point = ..., xy_point = ...)` (accepts `point_ref(id)`)<br>`normal_to_curve(curve = ..., parameter = 0.0, up_hint = ...)` |
-| `curve_3d.definition` | `spline_interpolate(points = [...], closed = false, start_tangent = ..., end_tangent = ..., samples_per_span = ...)`<br>`polyline(points = [...], closed = false)`<br>`helix(radius = ..., pitch = ..., turns = ..., origin = ..., left_handed = false, samples_per_turn = ...)` |
+| `curve_3d.definition` | `spline_interpolate(points = [...], closed = false, start_tangent = ..., end_tangent = ..., samples_per_span = ...)`<br>`polyline(points = [...], closed = false)`<br>`helix(radius = ..., pitch = ..., turns = ..., origin = ..., left_handed = false, samples_per_turn = ...)`<br>`parametric(t_min = ..., t_max = ..., x_expr = ..., y_expr = ..., z_expr = ..., closed = false)` |
 | `transform.transform` | `translate_rotate(translation = ..., rotation = ...)`<br>`rotate_axis(origin = ..., axis = ..., angle = ...)`<br>`matrix(rows = ...)`<br>`frame_to_frame(from = ..., to = ...)` (omitting `from` starts at world) |
 
 - 3D point inputs in `three_point_refs`, `through_three_points`, `spline_interpolate`, and `polyline` accept `[x, y, z]` literals or `point_ref(datum_point_id)`. Coordinates and translations are in `mm`, `rotation = [rx, ry, rz]` uses Euler angles in degrees (`R = Rz(rz) Ry(ry) Rx(rx)`), and `rows` is a 4×4 homogeneous matrix. `rotate_axis` angles and `helix` `radius`/`pitch` accept literals or `param(...)`.
@@ -123,8 +125,8 @@ Used inside `@ir_schema(1)` `.kcl 2.0` graph views (not inside CAD-DSL v0.2 `par
 
 Use these builtins directly in CAD-DSL v0.2 expressions, such as `let rise = 10mm * sin(30deg)`. They are also available in `@formula("...")`.
 
-- `sin(angle)`, `cos(angle)`, and `tan(angle)` return dimensionless values. In CAD-DSL expressions, a bare number is interpreted as radians. In `@formula`, use an `Angle` such as `30deg` or `0.5rad`.
-- `atan2(y, x)` takes two numbers with matching dimensions and returns an `Angle`.
+- `sin(angle)`, `cos(angle)`, and `tan(angle)` return dimensionless values; inverse trig `asin(s)`, `acos(s)`, `atan(s)`, and `atan2(y, x)` return `Angle`; constants include `pi`/`PI` and `tau`/`TAU`.
+- `pow(a, b)`, `exp(x)`, `ln(x)`, `floor(x)`, and `ceil(x)` require dimensionless scalars; `clamp(x, lo, hi)` requires matching physical dimensions and preserves that dimension; parametric curves evaluate through the zero-allocation dual-number `CompiledScalarExpr` VM.
 - `dot(a, b)` and `cross(a, b)` compute the dot and cross products. At least one input must be dimensionless.
 - `norm(v)` returns the vector magnitude, `normalize(v)` returns a unit vector from a nonzero vector, and `dist(a, b)` returns the distance between vectors with matching size and units.
 - `rotate_vec(v, axis, angle)` rotates a vector around a nonzero, dimensionless 3D axis by an `Angle`. For example, `rotate_vec([1, 0, 0], Z_AXIS, 90deg)` turns `+X` into `+Y`.

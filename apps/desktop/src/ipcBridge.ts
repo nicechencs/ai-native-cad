@@ -22,15 +22,42 @@ import type {
   ProjectStorageKind,
 } from "../../../packages/workbench-shared/src/graphIr.ts";
 import type {
+  AutoDimDetailLevel,
+  AutoDimOmittedItemDto,
+  AutoDimReportDto,
+  AutoDimSectionSuggestionDto,
+  AutoDimStyle,
+  AutoDraftDrawingDimensionMeta,
+  AutoDraftDrawingRequest,
+  AutoDraftDrawingResult,
+  DimLayoutLock,
+  DimOriginKind,
   HlodLevel,
   ProjectBranchInfo,
+  ProjectContainerHistory,
+  ProjectExpectedRevision,
   ProjectInitResult,
   ProjectPatchResult,
+  ProjectPreviewRevisions,
   PrototypeChunkMap,
   PrototypeHlodChunkIds,
+  RefreshDrawingReportDto,
   TreePageSlice,
   VirtualTreeNode,
 } from "../../../packages/workbench-shared/src/projectTypes.ts";
+export type {
+  AutoDimDetailLevel,
+  AutoDimOmittedItemDto,
+  AutoDimReportDto,
+  AutoDimSectionSuggestionDto,
+  AutoDimStyle,
+  AutoDraftDrawingDimensionMeta,
+  AutoDraftDrawingRequest,
+  AutoDraftDrawingResult,
+  DimLayoutLock,
+  DimOriginKind,
+  RefreshDrawingReportDto,
+};
 import {
   HLOD_LEVELS,
   HLOD_SECTION_KIND,
@@ -309,7 +336,7 @@ export interface ExportRequest {
 }
 
 export interface ExportResult {
-  readonly format: "STEP_AP242" | "DXF" | "DRAWING_SVG" | "DRAWING_PDF" | "3MF" | "SCENE_MESH_JSON";
+  readonly format: "STEP_AP242" | "DXF" | "DRAWING_SVG" | "DRAWING_PDF" | "3MF" | "IGES" | "URDF" | "USDA" | "SCENE_MESH_JSON";
   readonly out_path: string;
   readonly trace_id?: string;
   readonly bytes_written: number;
@@ -384,6 +411,18 @@ export interface OpenAicadDocumentIpcRequest {
   readonly workspace_root?: string;
 }
 
+export interface PendingOpenProject {
+  readonly path: string;
+  readonly source: string;
+}
+
+export interface DisplayEnvironmentInfo {
+  readonly interactive: boolean;
+  readonly session_label: string;
+  readonly warning: string | null;
+}
+
+export const DESKTOP_OPEN_PROJECT_EVENT = "desktop://open-project";
 export const DESKTOP_FILE_DRAG_STATE_EVENT = "aicad://file-drag-state";
 export const DESKTOP_FILE_DROP_EVENT = "aicad://file-drop";
 
@@ -421,7 +460,21 @@ export interface ImportDroppedAicadDocumentIpcRequest {
 
 export type DocumentKindIpc = "part" | "assembly";
 
-export interface SaveAicadDocumentIpcRequest {
+interface DocumentRevisionIpcRequest extends ProjectExpectedRevision {
+  /** Legacy alias for expected_branch. */
+  readonly branch?: string;
+}
+
+function documentRevisionWire<T extends DocumentRevisionIpcRequest>(request: T) {
+  const { branch, ...wire } = request;
+  if (branch === undefined) return wire;
+  if (request.expected_branch !== undefined && request.expected_branch !== branch) {
+    throw new Error("E409_REVISION_CONFLICT: branch and expected_branch disagree");
+  }
+  return { ...wire, expected_branch: branch };
+}
+
+export interface SaveAicadDocumentIpcRequest extends DocumentRevisionIpcRequest {
   readonly project_path: string;
   readonly project_name: string;
   readonly source: string;
@@ -432,20 +485,13 @@ export interface SaveAicadDocumentIpcRequest {
   readonly request_id?: string;
   readonly document_id?: string;
   readonly client_revision?: number;
-  readonly expected_seq?: number;
-  readonly branch?: string;
 }
 
 export interface CancelActiveExportsRequest {
   readonly trace_id?: string | null;
 }
 
-export interface AicadContainerHistoryIpc {
-  readonly can_rollback: boolean;
-  readonly oplog_len: number;
-  readonly head_seq?: number | null;
-  readonly previous_seq?: number | null;
-}
+export type AicadContainerHistoryIpc = ProjectContainerHistory;
 
 export interface OpenAicadDocumentResult {
   readonly status: "ok";
@@ -475,10 +521,8 @@ export interface SaveAicadDocumentResult {
   readonly client_revision?: number;
 }
 
-export interface UndoAicadContainerIpcRequest {
+export interface UndoAicadContainerIpcRequest extends DocumentRevisionIpcRequest {
   readonly project_path: string;
-  readonly expected_seq?: number;
-  readonly branch?: string;
   readonly workspace_root?: string;
 }
 
@@ -519,6 +563,8 @@ export interface RenderedSheetDimensionMeta {
   readonly topoRefId: string;
   readonly view: string;
   readonly viewId?: string;
+  readonly origin?: DimOriginKind;
+  readonly layoutLock?: DimLayoutLock;
 }
 
 export interface RenderProjectDrawingSheetResult {
@@ -540,7 +586,7 @@ export interface RenderProjectDrawingSheetResult {
   readonly trace_id?: string;
 }
 
-export interface BranchAicadProjectIpcRequest {
+export interface BranchAicadProjectIpcRequest extends ProjectPreviewRevisions {
   readonly project_path: string;
   readonly action:
     | "list"
@@ -554,12 +600,12 @@ export interface BranchAicadProjectIpcRequest {
   readonly from_branch?: string;
   readonly purpose?: "main" | "user" | "ai_candidate";
   readonly to_seq?: number;
+  /** Legacy alias for the candidate's branch_revision. */
   readonly expected_seq?: number;
-  readonly main_revision?: number;
   readonly workspace_root?: string;
 }
 
-export interface DesktopBranchResponse {
+export interface DesktopBranchResponse extends ProjectPreviewRevisions {
   readonly status: "ok";
   readonly action: string;
   readonly active_branch: string;
@@ -727,6 +773,17 @@ const THREEMF_PUBLICATION: ExportPublication = {
   format: "3MF",
 };
 
+const EXCHANGE_FORMATS = { iges: "IGES", urdf: "URDF", usda: "USDA" } as const;
+type ExchangeFormat = keyof typeof EXCHANGE_FORMATS;
+
+function invokeExchangeExport(format: ExchangeFormat, request: ExportRequest, signal?: AbortSignal): Promise<ExportResult> {
+  return invokePublishedExport({ ...request, format }, signal, {
+    command: "export_exchange_artifact",
+    cancelCommand: "cancel_export_exchange_artifact",
+    format: EXCHANGE_FORMATS[format],
+  }, null);
+}
+
 export const AI_AGENT_PROGRESS_EVENT = "cad-agent://progress";
 export const APP_UPDATER_PROGRESS_EVENT = "app-updater://progress";
 
@@ -847,7 +904,7 @@ function isPublicationAbort(error: unknown): boolean {
 // Cancel while native work is in flight. A successful reply means the native
 // publication already committed; a late abort must not delete that file.
 async function invokePublishedExport(
-  request: ExportRequest,
+  request: ExportRequest & { readonly format?: ExchangeFormat },
   signal: AbortSignal | undefined,
   publication: ExportPublication,
   standalone: Omit<ExportResult, "format"> | null,
@@ -856,7 +913,7 @@ async function invokePublishedExport(
   const invoker = getTauriInvoker();
   if (!invoker) {
     if (standalone) return { ...standalone, format: publication.format };
-    throw new Error("3MF 导出只在 Tauri 桌面端可用，浏览器预览不会假装写出 3MF 文件。");
+    throw new Error(`${publication.format} 导出需要 Tauri 桌面端。`);
   }
   const traceId = request.trace_id?.trim() ?? "";
   const cancel = () => {
@@ -868,7 +925,7 @@ async function invokePublishedExport(
     signal?.throwIfAborted();
     const result = await invoker.invoke<ExportResult>(publication.command, { request });
     const outPath = isObject(result) && typeof result.out_path === "string" ? result.out_path : null;
-    const requiresPath = publication.format === "DRAWING_PDF" || publication.format === "3MF";
+    const requiresPath = request.format !== undefined || publication.format === "DRAWING_PDF" || publication.format === "3MF";
     if (outPath === null || (requiresPath && !outPath.trim()) || result.format !== publication.format || typeof result.message !== "string" ||
         !Number.isSafeInteger(result.bytes_written) || result.bytes_written < 0 ||
         !Number.isSafeInteger(result.pmi_entity_count) || result.pmi_entity_count < 0) {
@@ -1046,6 +1103,9 @@ export interface WriteMcpConfigResult {
 }
 
 export interface DesktopIpcClient {
+  takePendingOpenProject(): Promise<PendingOpenProject | null>;
+  getDisplayEnvironment(): Promise<DisplayEnvironmentInfo>;
+  onDesktopOpenProject(handler: (project: PendingOpenProject) => void): Promise<() => void>;
   getEngineStatus(): Promise<EngineStatus>;
   compileKcl(request: CompileKclRequest): Promise<DiagnosticsReport>;
   verifyKclDocument(request: VerifyKclDocumentRequest, signal?: AbortSignal): Promise<VerifyKclDocumentResult>;
@@ -1063,6 +1123,10 @@ export interface DesktopIpcClient {
   exportDrawingSvg(request: ExportRequest, signal?: AbortSignal): Promise<ExportResult>;
   exportDrawingPdf(request: ExportRequest, signal?: AbortSignal): Promise<ExportResult>;
   exportThreeMf(request: ExportRequest, signal?: AbortSignal): Promise<ExportResult>;
+  exportIges(request: ExportRequest, signal?: AbortSignal): Promise<ExportResult>;
+  /** Writes a .urdf.zip archive containing URDF and STL files. */
+  exportUrdf(request: ExportRequest, signal?: AbortSignal): Promise<ExportResult>;
+  exportUsda(request: ExportRequest, signal?: AbortSignal): Promise<ExportResult>;
   cancelActiveExports?(request?: CancelActiveExportsRequest): Promise<void>;
   getAiConfig(): Promise<AiConfigStatus>;
   getAiProfiles(): Promise<AiProfilesResponse>;
@@ -1091,6 +1155,10 @@ export interface DesktopIpcClient {
     request: RenderProjectDrawingSheetRequest,
     signal?: AbortSignal,
   ): Promise<RenderProjectDrawingSheetResult>;
+  autoDraftDrawingSheet?(
+    request: AutoDraftDrawingRequest,
+    signal?: AbortSignal,
+  ): Promise<AutoDraftDrawingResult>;
   startLiveAttach(projectPath: string): Promise<void>;
   stopLiveAttach(projectPath: string): Promise<void>;
   closeLiveAttachDocument(projectPath: string): Promise<void>;
@@ -1199,8 +1267,34 @@ function toCms2Artifact({ metadata, scene }: {
   };
 }
 
+function isPendingOpenProject(value: unknown): value is PendingOpenProject {
+  return isObject(value) && typeof value.path === "string" && value.path.length > 0 &&
+    typeof value.source === "string";
+}
+
 export function createDesktopIpcClient(): DesktopIpcClient {
   return {
+    async takePendingOpenProject() {
+      const command = "take_pending_open_project";
+      const pending = await requireTauri(command).invoke<unknown>(command);
+      if (pending === null || isPendingOpenProject(pending)) return pending;
+      throw new Error(`Invalid ${command} IPC response`);
+    },
+
+    getDisplayEnvironment() {
+      return invokeCheckedRead<DisplayEnvironmentInfo>("get_display_environment", undefined, (info) => (
+        typeof info.interactive === "boolean" && typeof info.session_label === "string" &&
+        (info.warning === null || typeof info.warning === "string")
+      ));
+    },
+
+    async onDesktopOpenProject(handler) {
+      const invoker = requireTauri(DESKTOP_OPEN_PROJECT_EVENT);
+      return listenTauriEvent<unknown>(invoker, DESKTOP_OPEN_PROJECT_EVENT, (payload) => {
+        if (isPendingOpenProject(payload)) handler(payload);
+      });
+    },
+
     async getEngineStatus(): Promise<EngineStatus> {
       const invoker = getTauriInvoker();
       if (invoker) {
@@ -1350,6 +1444,18 @@ export function createDesktopIpcClient(): DesktopIpcClient {
       return invokePublishedExport(request, signal, THREEMF_PUBLICATION, null);
     },
 
+    exportIges(request, signal) {
+      return invokeExchangeExport("iges", request, signal);
+    },
+
+    exportUrdf(request, signal) {
+      return invokeExchangeExport("urdf", request, signal);
+    },
+
+    exportUsda(request, signal) {
+      return invokeExchangeExport("usda", request, signal);
+    },
+
     async cancelActiveExports(request?: CancelActiveExportsRequest): Promise<void> {
       const invoker = getTauriInvoker();
       if (!invoker) return;
@@ -1438,7 +1544,14 @@ export function createDesktopIpcClient(): DesktopIpcClient {
     async branchAicadProject(request: BranchAicadProjectIpcRequest): Promise<DesktopBranchResponse> {
       const invoker = getTauriInvoker();
       if (!invoker) throw new Error("branch_aicad_project IPC requires the Tauri v2 desktop runtime.");
-      return invoker.invoke<DesktopBranchResponse>("branch_aicad_project", { request });
+      const { expected_seq, ...wire } = request;
+      if (expected_seq !== undefined && wire.branch_revision !== undefined && expected_seq !== wire.branch_revision) {
+        throw new Error("E409_REVISION_CONFLICT: expected_seq and branch_revision disagree");
+      }
+      const branchRevision = wire.branch_revision ?? expected_seq;
+      return invoker.invoke<DesktopBranchResponse>("branch_aicad_project", {
+        request: { ...wire, ...(branchRevision !== undefined ? { branch_revision: branchRevision } : {}) },
+      });
     },
 
     async sliceAicadContext(request: SliceAicadContextIpcRequest): Promise<DesktopContextSliceResponse> {
@@ -1480,13 +1593,32 @@ export function createDesktopIpcClient(): DesktopIpcClient {
     async saveAicadDocument(request: SaveAicadDocumentIpcRequest): Promise<SaveAicadDocumentResult> {
       const invoker = getTauriInvoker();
       if (!invoker) throw new Error("save_aicad_document IPC requires the Tauri v2 desktop runtime.");
-      return invoker.invoke<SaveAicadDocumentResult>("save_aicad_document", { request });
+      return invoker.invoke<SaveAicadDocumentResult>("save_aicad_document", { request: documentRevisionWire(request) });
     },
 
     async undoAicadContainer(request: UndoAicadContainerIpcRequest): Promise<UndoAicadContainerResult> {
       const invoker = getTauriInvoker();
       if (!invoker) throw new Error("undo_aicad_container IPC requires the Tauri v2 desktop runtime.");
-      return invoker.invoke<UndoAicadContainerResult>("undo_aicad_container", { request });
+      return invoker.invoke<UndoAicadContainerResult>("undo_aicad_container", { request: documentRevisionWire(request) });
+    },
+
+    async autoDraftDrawingSheet(
+      request: AutoDraftDrawingRequest,
+      signal?: AbortSignal,
+    ): Promise<AutoDraftDrawingResult> {
+      return invokeCheckedRead<AutoDraftDrawingResult>(
+        "auto_draft_drawing_sheet",
+        request,
+        (result) => (
+          result.status === "ok" &&
+          typeof result.sheet_id === "string" &&
+          typeof result.svg === "string" &&
+          typeof result.drawing_json === "string" &&
+          Array.isArray(result.views) &&
+          Array.isArray(result.dimensions)
+        ),
+        signal,
+      );
     },
 
     async renderProjectDrawingSheet(

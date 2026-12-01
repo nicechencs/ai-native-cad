@@ -404,8 +404,17 @@ impl SketchSystem {
         let lookup = variables.lookup();
         let n_vars = x_vec.len();
 
-        let (r0, sources) = self.eval_residuals_with_sources(&x_vec, &lookup);
+        let (mut r0, mut sources) = self.eval_residuals_with_sources(&x_vec, &lookup);
         let n_eqs = r0.len();
+        let arc_contacts = self.arc_tangent_contacts();
+        self.append_arc_contact_residuals(&mut r0, &arc_contacts, &x_vec, &lookup);
+        sources.extend(
+            arc_contacts
+                .iter()
+                .map(|contact| Some(contact.constraint_index)),
+        );
+        // Enforce the angular tolerance even when the solver's RMS tolerance is loose.
+        let arc_ranges_satisfied = |residuals: &[f64]| residuals[n_eqs..].iter().all(|&r| r == 0.0);
 
         if n_eqs == 0 {
             return SolveReport {
@@ -419,8 +428,8 @@ impl SketchSystem {
         }
 
         if n_vars == 0 {
-            let rms = rms_norm(&r0);
-            let status = if rms.is_finite() && rms <= tol {
+            let rms = rms_norm(&r0, n_eqs);
+            let status = if rms.is_finite() && rms <= tol && arc_ranges_satisfied(&r0) {
                 SolveStatus::Converged
             } else {
                 SolveStatus::OverConstrained
@@ -449,8 +458,8 @@ impl SketchSystem {
         let mut current_cost = 0.5 * dot(&current_r, &current_r);
 
         while iter < max_iters {
-            let rms = rms_norm(&current_r);
-            if !rms.is_finite() || rms <= tol {
+            let rms = rms_norm(&current_r, n_eqs);
+            if !rms.is_finite() || (rms <= tol && arc_ranges_satisfied(&current_r)) {
                 break;
             }
             iter += 1;
@@ -463,11 +472,12 @@ impl SketchSystem {
                 "gcs iteration"
             );
 
-            let jac = self.numeric_jacobian(&x_vec, &lookup, &current_r, jacobian_workers);
+            let jac =
+                self.numeric_jacobian(&x_vec, &lookup, &arc_contacts, &current_r, jacobian_workers);
             // Compute A = J^T J + lambda * diag(J^T J) and g = -J^T r
             let mut a = vec![vec![0.0; n_vars]; n_vars];
             let mut g = vec![0.0; n_vars];
-            for row in 0..n_eqs {
+            for row in 0..current_r.len() {
                 for j in 0..n_vars {
                     let j_rj = jac[row][j];
                     g[j] -= j_rj * current_r[row];
@@ -493,7 +503,7 @@ impl SketchSystem {
             for j in 0..n_vars {
                 candidate_x[j] += step[j];
             }
-            let cand_r = self.eval_residuals(&candidate_x, &lookup);
+            let cand_r = self.eval_solver_residuals(&candidate_x, &lookup, &arc_contacts);
             let cand_cost = 0.5 * dot(&cand_r, &cand_r);
 
             if cand_cost < current_cost {
@@ -515,17 +525,19 @@ impl SketchSystem {
         // Write solved coordinates back
         self.apply_vars(&x_vec, &variables.map);
 
-        let final_rms = rms_norm(&current_r);
+        let final_rms = rms_norm(&current_r, n_eqs);
         let named = self.named_residuals(&current_r, &sources);
         let dof = (n_vars as isize) - (n_eqs as isize);
 
-        let status = if final_rms.is_finite() && final_rms <= tol * 10.0 {
-            SolveStatus::Converged
-        } else if n_eqs > n_vars {
-            SolveStatus::OverConstrained
-        } else {
-            SolveStatus::FailedToConverge
-        };
+        let status =
+            if final_rms.is_finite() && final_rms <= tol * 10.0 && arc_ranges_satisfied(&current_r)
+            {
+                SolveStatus::Converged
+            } else if n_eqs > n_vars {
+                SolveStatus::OverConstrained
+            } else {
+                SolveStatus::FailedToConverge
+            };
 
         SolveReport {
             status,
@@ -555,6 +567,7 @@ impl SketchSystem {
         &self,
         x: &[f64],
         lookup: &VarLookup<'_>,
+        arc_contacts: &[ArcTangentContact],
         base_r: &[f64],
         workers: usize,
     ) -> Vec<Vec<f64>> {
@@ -563,7 +576,7 @@ impl SketchSystem {
         let evaluate_column = |xp: &mut [f64], j| {
             const EPS: f64 = 1e-7;
             xp[j] = x[j] + EPS;
-            let mut residuals = self.eval_residuals(xp, lookup);
+            let mut residuals = self.eval_solver_residuals(xp, lookup, arc_contacts);
             xp[j] = x[j];
             for (value, base) in residuals.iter_mut().zip(base_r) {
                 *value = (*value - base) / EPS;
@@ -655,9 +668,95 @@ impl SketchSystem {
         (residuals, sources)
     }
 
+    fn eval_solver_residuals(
+        &self,
+        x: &[f64],
+        lookup: &VarLookup<'_>,
+        arc_contacts: &[ArcTangentContact],
+    ) -> Vec<f64> {
+        let mut residuals = self.eval_residuals(x, lookup);
+        self.append_arc_contact_residuals(&mut residuals, arc_contacts, x, lookup);
+        residuals
+    }
+
     fn residual_rms(&self) -> f64 {
         let variables = SolverVariables::new(self);
-        rms_norm(&self.eval_residuals(&variables.values, &variables.lookup()))
+        let arc_contacts = self.arc_tangent_contacts();
+        let r = self.eval_solver_residuals(&variables.values, &variables.lookup(), &arc_contacts);
+        rms_norm(&r, r.len() - arc_contacts.len())
+    }
+
+    // Interior contacts have a range inequality. Keep it out of the equality
+    // Jacobian used to count degrees of freedom.
+    fn arc_tangent_contacts(&self) -> Vec<ArcTangentContact> {
+        self.constraints
+            .iter()
+            .enumerate()
+            .filter_map(|(constraint_index, constraint)| {
+                if constraint.role() == ConstraintRole::Driven {
+                    return None;
+                }
+                let (arc_id, point) = match *constraint.definition() {
+                    Constraint::TangentLineArc {
+                        arc_id,
+                        at_point: Some(point),
+                        ..
+                    }
+                    | Constraint::TangentLineArcLive {
+                        arc_id,
+                        at_point: Some(point),
+                        ..
+                    } => (arc_id, point),
+                    _ => return None,
+                };
+                let SketchGeom::Arc {
+                    p1,
+                    p2,
+                    center,
+                    ccw,
+                    ..
+                } = *self.geoms.get(arc_id)?
+                else {
+                    return None;
+                };
+                (point != p1 && point != p2 && point < self.points.len()).then_some(
+                    ArcTangentContact {
+                        constraint_index,
+                        p1,
+                        p2,
+                        center,
+                        ccw,
+                        point,
+                    },
+                )
+            })
+            .collect()
+    }
+
+    fn append_arc_contact_residuals(
+        &self,
+        residuals: &mut Vec<f64>,
+        contacts: &[ArcTangentContact],
+        x: &[f64],
+        lookup: &VarLookup<'_>,
+    ) {
+        residuals.extend(contacts.iter().map(|contact| {
+            let (cx, cy) = self.point_xy(contact.center, x, lookup);
+            let radial = |point| {
+                let (px, py) = self.point_xy(point, x, lookup);
+                (px - cx, py - cy)
+            };
+            let (sx, sy) = radial(contact.p1);
+            let (ex, ey) = radial(contact.p2);
+            let (px, py) = radial(contact.point);
+            arc_range_residual(
+                sx.hypot(sy),
+                sy.atan2(sx),
+                ey.atan2(ex),
+                py.atan2(px),
+                contact.ccw,
+            )
+        }));
     }
 
     fn eval_residuals_impl(
@@ -778,7 +877,7 @@ impl SketchSystem {
                 if let SketchGeom::Arc { p1, p2, center, .. } = self.geoms[*arc_id] {
                     let (cx, cy) = self.point_xy(center, x, var_map);
                     let (x1, y1) = self.point_xy(p1, x, var_map);
-                    let r = ((x1 - cx).powi(2) + (y1 - cy).powi(2)).sqrt();
+                    let r = (x1 - cx).hypot(y1 - cy);
                     let lnorm = (line_dir[0] * line_dir[0] + line_dir[1] * line_dir[1])
                         .sqrt()
                         .max(1e-9);
@@ -792,9 +891,10 @@ impl SketchSystem {
                         let nx = -ty;
                         let ny = tx;
                         res.push((ax - line_point[0]) * nx + (ay - line_point[1]) * ny);
+                        if *at_pid != p1 && *at_pid != p2 {
+                            res.push((ax - cx).hypot(ay - cy) - r);
+                        }
                     } else {
-                        let (x2, y2) = self.point_xy(p2, x, var_map);
-                        let _ = (x2, y2);
                         let nx = -ty;
                         let ny = tx;
                         let dist = ((cx - line_point[0]) * nx + (cy - line_point[1]) * ny).abs();
@@ -1100,33 +1200,7 @@ impl SketchSystem {
         }
         let a1 = (start_p.y - c.y).atan2(start_p.x - c.x);
         let a2 = (end_p.y - c.y).atan2(end_p.x - c.x);
-        let dtheta = match ccw {
-            Some(ccw_from_p1) => {
-                let effective_ccw = if reverse { !ccw_from_p1 } else { *ccw_from_p1 };
-                let raw = (a2 - a1).rem_euclid(std::f64::consts::TAU);
-                if effective_ccw {
-                    if raw <= 1e-9 {
-                        std::f64::consts::TAU
-                    } else {
-                        raw
-                    }
-                } else if raw <= 1e-9 {
-                    -std::f64::consts::TAU
-                } else {
-                    raw - std::f64::consts::TAU
-                }
-            }
-            None => {
-                let mut delta = a2 - a1;
-                while delta > std::f64::consts::PI {
-                    delta -= std::f64::consts::TAU;
-                }
-                while delta <= -std::f64::consts::PI {
-                    delta += std::f64::consts::TAU;
-                }
-                delta
-            }
-        };
+        let dtheta = signed_arc_sweep(a2 - a1, ccw.map(|ccw| ccw ^ reverse));
         let mid_angle = a1 + 0.5 * dtheta;
         let mid_xy = [c.x + r * mid_angle.cos(), c.y + r * mid_angle.sin()];
         Ok((
@@ -1363,6 +1437,15 @@ impl SketchSystem {
     }
 }
 
+struct ArcTangentContact {
+    constraint_index: usize,
+    p1: PointId,
+    p2: PointId,
+    center: PointId,
+    ccw: Option<bool>,
+    point: PointId,
+}
+
 struct SolverVariables {
     map: Vec<(VarKind, usize)>,
     values: Vec<f64>,
@@ -1479,6 +1562,45 @@ fn wrap_angle(angle: f64) -> f64 {
     }
 }
 
+fn signed_arc_sweep(delta: f64, ccw: Option<bool>) -> f64 {
+    use std::f64::consts::TAU;
+
+    let Some(ccw) = ccw else {
+        return wrap_angle(delta);
+    };
+    let sweep = delta.rem_euclid(TAU);
+    if ccw {
+        if sweep <= 1e-9 { TAU } else { sweep }
+    } else if sweep <= 1e-9 {
+        -TAU
+    } else {
+        sweep - TAU
+    }
+}
+
+fn arc_range_residual(radius: f64, start: f64, end: f64, angle: f64, ccw: Option<bool>) -> f64 {
+    use cad_math::tolerance::{ANGULAR_TOLERANCE_RAD, LINEAR_TOLERANCE_MM};
+    use std::f64::consts::TAU;
+
+    let sweep = signed_arc_sweep(end - start, ccw);
+    let progress = ((angle - start) * sweep.signum()).rem_euclid(TAU);
+    if !progress.is_finite() || !sweep.is_finite() || !radius.is_finite() {
+        return f64::INFINITY;
+    }
+    let radius = radius.max(LINEAR_TOLERANCE_MM);
+    let tol = ANGULAR_TOLERANCE_RAD.min(LINEAR_TOLERANCE_MM / radius);
+    let past_end = progress - sweep.abs() - tol;
+    let before_start = TAU - progress - tol;
+    if past_end <= 0.0 || before_start <= 0.0 {
+        return 0.0;
+    }
+
+    // Blend the two endpoint distances to avoid a cusp halfway across the gap.
+    // The quadratic ramp gives a zero slope at either end of the allowed span.
+    let overshoot = past_end * (before_start / (past_end + before_start));
+    radius * overshoot * (overshoot / (overshoot + tol))
+}
+
 fn positive_circle_radius(radius: f64) -> f64 {
     if radius.is_finite() {
         radius.abs().max(1e-4)
@@ -1499,12 +1621,9 @@ fn norm(a: &[f64]) -> f64 {
     dot(a, a).sqrt()
 }
 
-fn rms_norm(a: &[f64]) -> f64 {
-    if a.is_empty() {
-        0.0
-    } else {
-        (dot(a, a) / (a.len() as f64)).sqrt()
-    }
+fn rms_norm(residuals: &[f64], equation_count: usize) -> f64 {
+    // Satisfied range inequalities should not dilute the equality residuals.
+    (dot(residuals, residuals) / equation_count.max(1) as f64).sqrt()
 }
 
 fn solve_linear_system(a: &mut [Vec<f64>], b: &mut [f64]) -> Option<Vec<f64>> {

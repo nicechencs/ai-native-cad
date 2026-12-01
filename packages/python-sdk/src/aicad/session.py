@@ -275,7 +275,7 @@ def _normalize_project_compare_path(workspace: Path, candidate: str | Path) -> P
     path = raw if raw.is_absolute() else base / raw
     try:
         path = path.resolve()
-    except (OSError, RuntimeError):
+    except (OSError, ValueError, RuntimeError):
         path = Path(os.path.abspath(path))
     return Path(_strip_windows_verbatim(str(path)))
 
@@ -511,20 +511,15 @@ class RuntimeSession:
             rpc=("verify_project", {"project_path": str(self.project)}, False),
         )
 
-    def _branch_project_arg(self) -> str:
-        project = Path(_strip_windows_verbatim(str(self.project)))
-        return str(project if project.is_absolute() else (self.workspace / project).absolute())
-
     def create_candidate(self, name: str | None = None, *, from_branch: str = "main") -> dict[str, Any]:
         """Create an ``ai_candidate`` branch with ``cad-cli project branch create``."""
         branch = self.candidate_branch if name is None else _branch_name(name, "candidate branch")
         source = _branch_name(from_branch, "from_branch")
-        proj_arg = self._branch_project_arg()
         return self._invoke(
             [
                 "project",
                 "branch",
-                proj_arg,
+                str(self.project),
                 "create",
                 branch,
                 "--from",
@@ -537,7 +532,6 @@ class RuntimeSession:
             rpc=(
                 "branch_op",
                 {
-                    "project_path": proj_arg,
                     "action": "create",
                     "branch_name": branch,
                     "from_branch": source,
@@ -549,25 +543,19 @@ class RuntimeSession:
 
     def list_branches(self) -> dict[str, Any]:
         """Return ``cad-cli project branch list --json``."""
-        proj_arg = self._branch_project_arg()
         return self._invoke(
-            ["project", "branch", proj_arg, "list", "--json"],
+            ["project", "branch", str(self.project), "list", "--json"],
             "cad-cli project branch list",
-            rpc=("branch_op", {"project_path": proj_arg, "action": "list"}, False),
+            rpc=("branch_op", {"action": "list"}, False),
         )
 
     def checkout_branch(self, branch: str) -> dict[str, Any]:
         """Switch the active branch with ``cad-cli project branch checkout``."""
         name = _branch_name(branch, "branch")
-        proj_arg = self._branch_project_arg()
         return self._invoke(
-            ["project", "branch", proj_arg, "checkout", name, "--json"],
+            ["project", "branch", str(self.project), "checkout", name, "--json"],
             "cad-cli project branch checkout",
-            rpc=(
-                "branch_op",
-                {"project_path": proj_arg, "action": "checkout", "branch_name": name},
-                True,
-            ),
+            rpc=("branch_op", {"action": "checkout", "branch_name": name}, True),
         )
 
     def open_candidate(self, name: str | None = None, *, from_branch: str = "main") -> dict[str, Any]:
@@ -800,10 +788,46 @@ class RuntimeSession:
     ) -> dict[str, Any]:
         binary = self._binary()
         argv = [binary, *args]
-        live = False
-        project = self._branch_project_arg()
-        if args[0] != "project":
-            project, live = self._resolve_session()
+        project, live = self._resolve_session()
+        if args[0] == "project":
+            # This command takes a positional path relative to the process CWD.
+            project = str((self.workspace / project).absolute())
+            argv[3] = project
+            if live:
+                # `project branch` opens SQLite directly. Only list is available over MCP.
+                if args[1] == "branch" and args[3] == "list":
+                    result = self._invoke_mcp_tool(
+                        "cad_branch_control",
+                        {"action": "list"},
+                        context,
+                        resolved_session=(project, live),
+                    )
+                    branches = result.get("branches")
+                    if not isinstance(branches, list):
+                        raise RuntimeError(f"{context} returned an invalid branch list")
+                    active = next(
+                        (
+                            branch.get("branch_name")
+                            for branch in branches
+                            if isinstance(branch, Mapping) and branch.get("is_active") is True
+                        ),
+                        None,
+                    )
+                    return {"status": "ok", "active_branch": active, "branches": branches}
+                payload = {
+                    "status": "error",
+                    "code": "E_LIVE_ATTACH_UNSUPPORTED",
+                    "message": (
+                        "This project command requires RuntimeSession(headless=True) "
+                        "while the project is open in the desktop."
+                    ),
+                }
+                err = CliError(
+                    argv, _SdkDaemonCompleted(1, json.dumps(payload), payload["message"]), payload=payload
+                )
+                self._emit_cli_error(context, err)
+                raise err
+        else:
             argv[argv.index("--project") + 1] = project
             if not live and (self.headless or self.workspace.is_dir()):
                 argv.insert(argv.index("--json"), "--headless")
@@ -899,8 +923,10 @@ class RuntimeSession:
         tool_name: str,
         arguments: Mapping[str, Any],
         context: str,
+        *,
+        resolved_session: tuple[str, bool] | None = None,
     ) -> dict[str, Any]:
-        project, live = self._resolve_session()
+        project, live = self._resolve_session() if resolved_session is None else resolved_session
         argv = [self._binary(), "mcp", "--transport", "stdio"]
         if not live:
             argv.append("--headless")

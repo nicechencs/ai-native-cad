@@ -82,7 +82,7 @@ pub use merkle_cache::{MerkleEvalCache, PersistentBrepCache};
 pub use scene_graph::{EvaluatedInstance, EvaluatedPrototype, EvaluatedScene, PrototypeHash};
 pub use sheet_metal_unfold::{
     BendLine2D, SheetMetalEdgeSide, SheetMetalFlangeSpec, SheetMetalPartSpec, UnfoldedSheetPattern,
-    unfold_sheet_metal_body, unfold_sheet_metal_part,
+    extract_terminal_flat_pattern, unfold_sheet_metal_body, unfold_sheet_metal_part,
 };
 pub use sketch_sample::{sample_closed_spline_polygon, sample_helix_path, sample_spline3d_path};
 #[cfg(feature = "container")]

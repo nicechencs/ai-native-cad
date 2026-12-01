@@ -1,9 +1,15 @@
-import { useEffect, useRef, useState } from "react";
+import { useContext, useEffect, useRef, useState } from "react";
 import { useModalFocusTrap } from "../../hooks/useModalFocusTrap.ts";
+import { StudioExtendedExportContext } from "../../hooks/useWorkbenchDocument.ts";
 import { countSceneFacesWithoutUnpack } from "../viewport/cms2ViewportAdapter.ts";
 import { exportBlockedDetail } from "../../hooks/quickFeatureOutcome.ts";
 import type { DecodedCompactScene } from "../../sync/cms2Decoder.ts";
-import type { ExportKind, WorkbenchBackend } from "../../sync/workbenchBackend.ts";
+import {
+  isStudioWebExportKind,
+  STUDIO_WEB_EXPORTS,
+  type ExportKind,
+  type WorkbenchBackend,
+} from "../../sync/workbenchBackend.ts";
 import type { DiagnosticsReport, SceneMeshPayload } from "../../types/scene.ts";
 import { CadIcon } from "../../ui/icons/CadIcons.tsx";
 
@@ -24,10 +30,9 @@ export interface ExportDeliverablesModalProps {
   readonly compactScene?: DecodedCompactScene | null;
 }
 
-/**
- * On-demand modal for engineering deliverable exports (STEP, DXF, SVG, PDF, 3MF, JSON)
- * and export status logs, replacing the redundant permanent sidebar Export tab.
- */
+const webExportKinds = Object.keys(STUDIO_WEB_EXPORTS).filter(isStudioWebExportKind);
+
+/** On-demand geometry, drawing, and simulation exports with a shared status log. */
 export function ExportDeliverablesModal({
   open,
   onClose,
@@ -44,6 +49,7 @@ export function ExportDeliverablesModal({
   sceneMesh,
   compactScene = null,
 }: ExportDeliverablesModalProps) {
+  const exportWebModel = useContext(StudioExtendedExportContext) ?? onExport;
   const dialogRef = useRef<HTMLDivElement>(null);
   const [cancelling, setCancelling] = useState(false);
   useEffect(() => {
@@ -179,6 +185,22 @@ export function ExportDeliverablesModal({
             >
               {busyFormat === "3mf" ? "导出中..." : backendKind === "tauri" ? "导出 3MF" : "下载 3MF"}
             </button>
+            {backendKind === "http" && webExportKinds.map((kind) => {
+              const label = kind === "urdf" ? "URDF（含 STL 网格，ZIP）" : STUDIO_WEB_EXPORTS[kind].label;
+              const requiresExactKernel = kind === "iges" && diagnosticsReport.metrics.kernel_authoritative === false;
+              return (
+                <button
+                  key={kind}
+                  type="button"
+                  className="btn-secondary"
+                  disabled={!canExport || !hostModel || busyFormat !== undefined || requiresExactKernel}
+                  title={requiresExactKernel ? "IGES 导出需要精确 OCCT 实体" : undefined}
+                  onClick={() => exportWebModel(kind)}
+                >
+                  {busyFormat === kind ? "导出中..." : `下载 ${label}`}
+                </button>
+              );
+            })}
             <button
               type="button"
               className="btn-secondary"

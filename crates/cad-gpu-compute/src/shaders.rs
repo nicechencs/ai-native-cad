@@ -771,3 +771,246 @@ fn main(@builtin(global_invocation_id) invocation: vec3<u32>) {
     }
 }
 "#;
+
+/// Bidirectional surface deviation closest-point LBVH kernel.
+///
+/// Group 0 bindings:
+/// - 0: `Params` uniform (`query_count`, `node_count`, `tri_count`, `_pad`)
+/// - 1: `queries` storage (`vec4<f32>` ROI-local query coordinates)
+/// - 2: `nodes` storage (`GpuLbvhNode` 48-byte preorder LBVH nodes)
+/// - 3: `triangles` storage (`DevTriangle`: three `vec4<f32>` vertices in ROI-local coordinates)
+/// - 4: `results` read_write storage (`signed_dist_bits_or_f32`, `nearest_tri_idx`, `flags`, `_pad`)
+///
+/// `flags & 1u != 0u` signals traversal stack overflow so the host re-evaluates in `f64`.
+pub const SURFACE_DEVIATION_WGSL: &str = r#"
+const NO_TRIANGLE: u32 = 0xffffffffu;
+const STACK_CAP: u32 = 64u;
+
+struct Params {
+    query_count: u32,
+    node_count: u32,
+    tri_count: u32,
+    _pad: u32,
+};
+
+struct Node {
+    lo: vec4<f32>,
+    hi: vec4<f32>,
+    links: vec4<u32>,
+};
+
+struct DevTriangle {
+    a: vec4<f32>,
+    b: vec4<f32>,
+    c: vec4<f32>,
+};
+
+struct DevResult {
+    signed_dist: f32,
+    nearest_tri_idx: u32,
+    flags: u32,
+    _pad: u32,
+};
+
+@group(0) @binding(0) var<uniform> params: Params;
+@group(0) @binding(1) var<storage, read> queries: array<vec4<f32>>;
+@group(0) @binding(2) var<storage, read> nodes: array<Node>;
+@group(0) @binding(3) var<storage, read> triangles: array<DevTriangle>;
+@group(0) @binding(4) var<storage, read_write> results: array<DevResult>;
+
+fn aabb_point_dist_sq(p: vec3<f32>, lo: vec3<f32>, hi: vec3<f32>) -> f32 {
+    let clamped = clamp(p, lo, hi);
+    let d = p - clamped;
+    return dot(d, d);
+}
+
+fn closest_point_on_segment(p: vec3<f32>, a: vec3<f32>, b: vec3<f32>) -> vec3<f32> {
+    let ab = b - a;
+    let len_sq = dot(ab, ab);
+    if (len_sq <= 1.0e-20) {
+        return a;
+    }
+    let t = clamp(dot(p - a, ab) / len_sq, 0.0, 1.0);
+    return a + ab * t;
+}
+
+fn closest_point_on_triangle(p: vec3<f32>, a: vec3<f32>, b: vec3<f32>, c: vec3<f32>) -> vec3<f32> {
+    let ab = b - a;
+    let ac = c - a;
+    let n = cross(ab, ac);
+    if (dot(n, n) <= 1.0e-20) {
+        let p0 = closest_point_on_segment(p, a, b);
+        let p1 = closest_point_on_segment(p, b, c);
+        let p2 = closest_point_on_segment(p, c, a);
+        let d0 = dot(p - p0, p - p0);
+        let d1 = dot(p - p1, p - p1);
+        let d2 = dot(p - p2, p - p2);
+        if (d0 <= d1 && d0 <= d2) { return p0; }
+        if (d1 <= d2) { return p1; }
+        return p2;
+    }
+
+    let ap = p - a;
+    let d1 = dot(ab, ap);
+    let d2 = dot(ac, ap);
+    if (d1 <= 0.0 && d2 <= 0.0) { return a; }
+
+    let bp = p - b;
+    let d3 = dot(ab, bp);
+    let d4 = dot(ac, bp);
+    if (d3 >= 0.0 && d4 <= d3) { return b; }
+
+    let vc = d1 * d4 - d3 * d2;
+    let ab_denom = d1 - d3;
+    if (vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0 && ab_denom > 0.0) {
+        return a + ab * (d1 / ab_denom);
+    }
+
+    let cp = p - c;
+    let d5 = dot(ab, cp);
+    let d6 = dot(ac, cp);
+    if (d6 >= 0.0 && d5 <= d6) { return c; }
+
+    let vb = d5 * d2 - d1 * d6;
+    let ac_denom = d2 - d6;
+    if (vb <= 0.0 && d2 >= 0.0 && d6 <= 0.0 && ac_denom > 0.0) {
+        return a + ac * (d2 / ac_denom);
+    }
+
+    let va = d3 * d6 - d5 * d4;
+    let bc_b = d4 - d3;
+    let bc_c = d5 - d6;
+    let bc_denom = bc_b + bc_c;
+    if (va <= 0.0 && bc_b >= 0.0 && bc_c >= 0.0 && bc_denom > 0.0) {
+        return b + (c - b) * (bc_b / bc_denom);
+    }
+
+    let denom = va + vb + vc;
+    if (denom <= 1.0e-20) {
+        return a;
+    }
+    let inv_denom = 1.0 / denom;
+    return a + ab * (vb * inv_denom) + ac * (vc * inv_denom);
+}
+
+@compute @workgroup_size(64)
+fn main(@builtin(global_invocation_id) invocation: vec3<u32>) {
+    let q_idx = invocation.x;
+    if (q_idx >= min(params.query_count, min(arrayLength(&queries), arrayLength(&results)))) {
+        return;
+    }
+    let node_count = min(params.node_count, arrayLength(&nodes));
+    let tri_count = min(params.tri_count, arrayLength(&triangles));
+    if (node_count == 0u || tri_count == 0u) {
+        results[q_idx] = DevResult(0.0, NO_TRIANGLE, 1u, 0u);
+        return;
+    }
+
+    let p = queries[q_idx].xyz;
+    var stack_idx: array<u32, 64>;
+    var stack_lb: array<f32, 64>;
+    var sp: u32 = 1u;
+    stack_idx[0u] = 0u;
+    stack_lb[0u] = aabb_point_dist_sq(p, nodes[0u].lo.xyz, nodes[0u].hi.xyz);
+
+    var best_dist_sq: f32 = 3.4e38;
+    var best_tri_idx: u32 = NO_TRIANGLE;
+    var best_closest: vec3<f32> = vec3<f32>(0.0);
+    var tied_normal_sum: vec3<f32> = vec3<f32>(0.0);
+    var overflow: u32 = 0u;
+
+    while (sp > 0u) {
+        sp -= 1u;
+        let idx = stack_idx[sp];
+        let lb = stack_lb[sp];
+        let tie_tol = max(1.0e-7, best_dist_sq * 1.0e-5);
+        if (lb > best_dist_sq + tie_tol) {
+            continue;
+        }
+        let node = nodes[idx];
+        if (node.links.y != NO_TRIANGLE) {
+            if (node.links.y < tri_count) {
+                let tri = triangles[node.links.y];
+                let closest = closest_point_on_triangle(p, tri.a.xyz, tri.b.xyz, tri.c.xyz);
+                let delta = p - closest;
+                let d_sq = dot(delta, delta);
+                let raw_n = cross(tri.b.xyz - tri.a.xyz, tri.c.xyz - tri.a.xyz);
+                let n_len = length(raw_n);
+                let unit_n = select(vec3<f32>(0.0), raw_n / n_len, n_len > 1.0e-12);
+                let eps = max(1.0e-7, best_dist_sq * 1.0e-5);
+                if (d_sq + eps < best_dist_sq) {
+                    best_dist_sq = d_sq;
+                    best_tri_idx = node.links.y;
+                    best_closest = closest;
+                    tied_normal_sum = unit_n;
+                } else if (abs(d_sq - best_dist_sq) <= eps) {
+                    tied_normal_sum += unit_n;
+                    if (d_sq < best_dist_sq || node.links.y < best_tri_idx) {
+                        best_dist_sq = d_sq;
+                        best_tri_idx = node.links.y;
+                        best_closest = closest;
+                    }
+                }
+            }
+        } else {
+            let left_idx = idx + 1u;
+            if (left_idx >= node_count) {
+                continue;
+            }
+            let right_idx = nodes[left_idx].links.x;
+            let left_lb = aabb_point_dist_sq(p, nodes[left_idx].lo.xyz, nodes[left_idx].hi.xyz);
+            let has_right = right_idx < node_count;
+            let right_lb = select(3.4e38, aabb_point_dist_sq(p, nodes[right_idx].lo.xyz, nodes[right_idx].hi.xyz), has_right);
+            let prune_limit = best_dist_sq + max(1.0e-7, best_dist_sq * 1.0e-5);
+            if (left_lb < right_lb) {
+                if (has_right && right_lb <= prune_limit) {
+                    if (sp < STACK_CAP) {
+                        stack_idx[sp] = right_idx;
+                        stack_lb[sp] = right_lb;
+                        sp += 1u;
+                    } else {
+                        overflow = 1u;
+                    }
+                }
+                if (left_lb <= prune_limit) {
+                    if (sp < STACK_CAP) {
+                        stack_idx[sp] = left_idx;
+                        stack_lb[sp] = left_lb;
+                        sp += 1u;
+                    } else {
+                        overflow = 1u;
+                    }
+                }
+            } else {
+                if (left_lb <= prune_limit) {
+                    if (sp < STACK_CAP) {
+                        stack_idx[sp] = left_idx;
+                        stack_lb[sp] = left_lb;
+                        sp += 1u;
+                    } else {
+                        overflow = 1u;
+                    }
+                }
+                if (has_right && right_lb <= prune_limit) {
+                    if (sp < STACK_CAP) {
+                        stack_idx[sp] = right_idx;
+                        stack_lb[sp] = right_lb;
+                        sp += 1u;
+                    } else {
+                        overflow = 1u;
+                    }
+                }
+            }
+        }
+    }
+
+    if (best_tri_idx == NO_TRIANGLE) {
+        results[q_idx] = DevResult(0.0, NO_TRIANGLE, 1u, 0u);
+        return;
+    }
+    let dist = sqrt(best_dist_sq);
+    let sign = select(-1.0, 1.0, dist <= 1.0e-6 || dot(p - best_closest, tied_normal_sum) >= 0.0);
+    let signed_dist = select(sign * dist, 0.0, dist <= 1.0e-6);
+    results[q_idx] = DevResult(signed_dist, best_tri_idx, overflow, 0u);
+}
+"#;

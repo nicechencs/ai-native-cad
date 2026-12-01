@@ -3,7 +3,7 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet},
-    f64::consts::PI,
+    f64::consts::{PI, TAU},
 };
 
 use cad_math::{Mat3, SpatialError, add3, cross3, dist3, dot3, norm3, normalize3, scale3, sub3};
@@ -90,9 +90,19 @@ pub enum BuiltinFunc {
     Dist,
     Atan2,
     RotateVec,
+    Asin,
+    Acos,
+    Atan,
+    Pow,
+    Exp,
+    Ln,
+    Floor,
+    Ceil,
+    Clamp,
 }
 
 impl BuiltinFunc {
+    /// Recognize the builtins shared by formulas and the KCL lowering path.
     pub fn parse(name: &str) -> Option<Self> {
         match name {
             "min" => Some(Self::Min),
@@ -113,6 +123,21 @@ impl BuiltinFunc {
         }
     }
 
+    fn parse_formula_name(name: &str) -> Option<Self> {
+        match name {
+            "asin" => Some(Self::Asin),
+            "acos" => Some(Self::Acos),
+            "atan" => Some(Self::Atan),
+            "pow" => Some(Self::Pow),
+            "exp" => Some(Self::Exp),
+            "ln" => Some(Self::Ln),
+            "floor" => Some(Self::Floor),
+            "ceil" => Some(Self::Ceil),
+            "clamp" => Some(Self::Clamp),
+            _ => Self::parse(name),
+        }
+    }
+
     pub const fn arity(self) -> usize {
         match self {
             Self::Abs
@@ -121,9 +146,22 @@ impl BuiltinFunc {
             | Self::Cos
             | Self::Tan
             | Self::Norm
-            | Self::Normalize => 1,
-            Self::Min | Self::Max | Self::Dot | Self::Cross | Self::Dist | Self::Atan2 => 2,
-            Self::RotateVec => 3,
+            | Self::Normalize
+            | Self::Asin
+            | Self::Acos
+            | Self::Atan
+            | Self::Exp
+            | Self::Ln
+            | Self::Floor
+            | Self::Ceil => 1,
+            Self::Min
+            | Self::Max
+            | Self::Dot
+            | Self::Cross
+            | Self::Dist
+            | Self::Atan2
+            | Self::Pow => 2,
+            Self::RotateVec | Self::Clamp => 3,
         }
     }
 
@@ -143,6 +181,15 @@ impl BuiltinFunc {
             Self::Dist => "dist",
             Self::Atan2 => "atan2",
             Self::RotateVec => "rotate_vec",
+            Self::Asin => "asin",
+            Self::Acos => "acos",
+            Self::Atan => "atan",
+            Self::Pow => "pow",
+            Self::Exp => "exp",
+            Self::Ln => "ln",
+            Self::Floor => "floor",
+            Self::Ceil => "ceil",
+            Self::Clamp => "clamp",
         }
     }
 }
@@ -154,6 +201,7 @@ pub enum FormulaExpr {
     Scalar(f64),
     Quantity(Quantity),
     ConstPi,
+    ConstTau,
     ParamRef(ParamId),
     Unary {
         op: UnaryOp,
@@ -179,7 +227,7 @@ impl FormulaExpr {
         let mut stack = vec![self];
         while let Some(node) = stack.pop() {
             match node {
-                Self::Scalar(_) | Self::Quantity(_) | Self::ConstPi => {}
+                Self::Scalar(_) | Self::Quantity(_) | Self::ConstPi | Self::ConstTau => {}
                 Self::ParamRef(id) => {
                     deps.insert(id.clone());
                 }
@@ -200,6 +248,13 @@ impl FormulaExpr {
                 }
             }
         }
+        deps
+    }
+
+    /// Collect graph parameter dependencies for a formula with a local variable.
+    pub fn referenced_params_excluding(&self, local_var: &str) -> BTreeSet<ParamId> {
+        let mut deps = self.referenced_params();
+        deps.remove(&ParamId::from(local_var));
         deps
     }
 }
@@ -228,6 +283,7 @@ impl Drop for FormulaExpr {
             FormulaExpr::Scalar(_)
             | FormulaExpr::Quantity(_)
             | FormulaExpr::ConstPi
+            | FormulaExpr::ConstTau
             | FormulaExpr::ParamRef(_) => {}
         };
         detach(self, &mut stack);
@@ -260,6 +316,333 @@ pub fn parse_formula(param: &ParamId, input: &str) -> Result<FormulaExpr, IrErro
         });
     }
     Ok(expr)
+}
+
+/// Parse a formula whose local identifier will be bound by [`CompiledScalarExpr`].
+/// Identifiers remain parameter references in the AST until compilation.
+pub fn parse_formula_with_local(src: &str, local_var: &str) -> Result<FormulaExpr, IrError> {
+    parse_formula(&ParamId::from(local_var), src)
+}
+
+/// A numeric graph parameter to bind when compiling a scalar expression.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum FormulaValue {
+    Scalar(f64),
+    Quantity(Quantity),
+}
+
+impl FormulaValue {
+    fn for_vm(self) -> Result<DimValue, IrError> {
+        match self {
+            Self::Scalar(value) => DimValue::checked(Dimension::Scalar, value),
+            Self::Quantity(Quantity::Angle { value, unit }) => {
+                let rad = match unit {
+                    AngleUnit::Deg => value.to_radians(),
+                    AngleUnit::Rad => value,
+                };
+                DimValue::checked(Dimension::Angle, rad)
+            }
+            Self::Quantity(quantity) => DimValue::from_quantity(quantity),
+        }
+    }
+}
+
+/// Immutable stack program with one dimensionless local variable. Evaluation
+/// uses a private fixed-size stack and performs no heap allocation.
+#[derive(Debug, Clone)]
+pub struct CompiledScalarExpr {
+    code: Box<[Instruction]>,
+    dimension: Dimension,
+}
+
+// Each AST level can retain at most two earlier operands of a ternary call.
+const MAX_FORMULA_STACK: usize = 2 * MAX_FORMULA_DEPTH + 1;
+
+impl CompiledScalarExpr {
+    /// Bind graph parameters as constants and check dimensions and arity.
+    /// In compiled expressions, trig also accepts a dimensionless radian input.
+    pub fn compile(
+        expr: &FormulaExpr,
+        local_var: &str,
+        bound_params: &BTreeMap<ParamId, FormulaValue>,
+    ) -> Result<Self, IrError> {
+        let mut compiler = ScalarCompiler {
+            local: ParamId::from(local_var),
+            bound_params,
+            code: Vec::new(),
+            nodes: 0,
+        };
+        let result = compiler.emit(expr, 0)?;
+        Ok(Self {
+            code: compiler.code.into_boxed_slice(),
+            dimension: result.dim,
+        })
+    }
+
+    pub fn dimension(&self) -> Dimension {
+        self.dimension
+    }
+
+    /// Evaluate in millimetres for length and radians for angles. Other results
+    /// use the graph's canonical units, and scalars are unitless.
+    pub fn eval(&self, t: f64) -> Result<f64, IrError> {
+        Ok(self.run::<false>(t)?.value)
+    }
+
+    /// Return the value and its derivative with respect to the local variable.
+    /// At ties, `min` and `max` use the first argument's derivative, and `clamp`
+    /// uses the input's derivative at the bounds. `abs` at zero and `floor`
+    /// and `ceil` everywhere use zero. A nonfinite derivative is an error.
+    pub fn eval_with_deriv(&self, t: f64) -> Result<(f64, f64), IrError> {
+        let result = self.run::<true>(t)?;
+        Ok((result.value, result.derivative))
+    }
+
+    fn run<const DERIV: bool>(&self, t: f64) -> Result<Dual, IrError> {
+        let local = Dual {
+            value: checked_number(t)?,
+            derivative: if DERIV { 1.0 } else { 0.0 },
+        };
+        let mut stack = [Dual::default(); MAX_FORMULA_STACK];
+        let mut end = 0;
+        for &instruction in &self.code {
+            let next = match instruction {
+                Instruction::Immediate(value) => Dual {
+                    value,
+                    derivative: 0.0,
+                },
+                Instruction::Local => local,
+                Instruction::Apply(op) => {
+                    let arity = op.arity();
+                    end -= arity;
+                    let mut values = [0.0; 3];
+                    let mut derivatives = [0.0; 3];
+                    for (i, operand) in stack[end..end + arity].iter().enumerate() {
+                        values[i] = operand.value;
+                        if DERIV {
+                            derivatives[i] = operand.derivative;
+                        }
+                    }
+                    let value = op.eval(values)?;
+                    let derivative = if DERIV {
+                        checked_number(op.derivative(values, derivatives, value))?
+                    } else {
+                        0.0
+                    };
+                    Dual { value, derivative }
+                }
+            };
+            stack[end] = next;
+            end += 1;
+        }
+        debug_assert_eq!(end, 1);
+        Ok(stack[0])
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct Dual {
+    value: f64,
+    derivative: f64,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum Instruction {
+    Immediate(f64),
+    Local,
+    Apply(ScalarOp),
+}
+
+#[derive(Debug, Clone, Copy)]
+enum ScalarOp {
+    Neg,
+    Binary(BinaryOp),
+    Call(BuiltinFunc),
+}
+
+impl ScalarOp {
+    fn arity(self) -> usize {
+        match self {
+            Self::Neg => 1,
+            Self::Binary(_) => 2,
+            Self::Call(func) => func.arity(),
+        }
+    }
+
+    fn eval(self, args: [f64; 3]) -> Result<f64, IrError> {
+        let value = match self {
+            Self::Neg => -args[0],
+            Self::Binary(op) => eval_scalar_binary(op, args[0], args[1])?,
+            Self::Call(func) => eval_scalar_builtin(func, args)?,
+        };
+        checked_number(value)
+    }
+
+    fn derivative(self, [x, y, z]: [f64; 3], [dx, dy, dz]: [f64; 3], value: f64) -> f64 {
+        use BuiltinFunc::*;
+        if dx == 0.0 && dy == 0.0 && dz == 0.0 {
+            return 0.0;
+        }
+        match self {
+            Self::Neg => -dx,
+            Self::Binary(BinaryOp::Add) => dx + dy,
+            Self::Binary(BinaryOp::Sub) => dx - dy,
+            Self::Binary(BinaryOp::Mul) => dx * y + x * dy,
+            Self::Binary(BinaryOp::Div) => (-value).mul_add(dy, dx) / y,
+            Self::Call(func) => match func {
+                Sin => dx * x.cos(),
+                Cos => -dx * x.sin(),
+                Tan => dx * (1.0 + value * value),
+                Asin => dx / ((1.0 - x) * (1.0 + x)).sqrt(),
+                Acos => -dx / ((1.0 - x) * (1.0 + x)).sqrt(),
+                Atan => dx / (1.0 + x * x),
+                Atan2 => {
+                    let scale = x.abs().max(y.abs());
+                    let (a, b) = (x / scale, y / scale);
+                    ((b * dx - a * dy) / (a * a + b * b)) / scale
+                }
+                Sqrt => dx / (2.0 * value),
+                Abs if x < 0.0 => -dx,
+                Abs if x > 0.0 => dx,
+                Abs | Floor | Ceil => 0.0,
+                Pow => pow_derivative(x, y, dx, dy, value),
+                Exp => dx * value,
+                Ln => dx / x,
+                Min if x <= y => dx,
+                Max if x >= y => dx,
+                Min | Max => dy,
+                Clamp if x < y => dy,
+                Clamp if x > z => dz,
+                Clamp => dx,
+                Dot | Cross | Norm | Normalize | Dist | RotateVec => {
+                    unreachable!("scalar function dimensions were checked")
+                }
+            },
+        }
+    }
+}
+
+fn pow_derivative(base: f64, exponent: f64, d_base: f64, d_exponent: f64, value: f64) -> f64 {
+    let from_base = if d_base == 0.0 || exponent == 0.0 {
+        0.0
+    } else {
+        d_base * exponent * base.powf(exponent - 1.0)
+    };
+    let from_exponent = if d_exponent == 0.0 || (base == 0.0 && exponent > 0.0) {
+        0.0
+    } else {
+        d_exponent * value * base.ln()
+    };
+    from_base + from_exponent
+}
+
+struct CompiledOperand {
+    dim: Dimension,
+    constant: Option<f64>,
+}
+
+struct ScalarCompiler<'a> {
+    local: ParamId,
+    bound_params: &'a BTreeMap<ParamId, FormulaValue>,
+    code: Vec<Instruction>,
+    nodes: usize,
+}
+
+impl ScalarCompiler<'_> {
+    fn emit(&mut self, expr: &FormulaExpr, depth: usize) -> Result<CompiledOperand, IrError> {
+        self.nodes += 1;
+        if depth > MAX_FORMULA_DEPTH || self.nodes > MAX_FORMULA_NODES {
+            return Err(IrError::FormulaParseError {
+                param: self.local.clone(),
+                message: "formula exceeds depth or node limit".to_owned(),
+            });
+        }
+        let literal = match expr {
+            FormulaExpr::Scalar(value) => FormulaValue::Scalar(*value),
+            FormulaExpr::Quantity(quantity) => FormulaValue::Quantity(*quantity),
+            FormulaExpr::ConstPi => FormulaValue::Scalar(PI),
+            FormulaExpr::ConstTau => FormulaValue::Scalar(TAU),
+            FormulaExpr::ParamRef(id) if id == &self.local => {
+                self.code.push(Instruction::Local);
+                return Ok(CompiledOperand {
+                    dim: Dimension::Scalar,
+                    constant: None,
+                });
+            }
+            FormulaExpr::ParamRef(id) => *self
+                .bound_params
+                .get(id)
+                .ok_or_else(|| IrError::DanglingParameter(id.clone()))?,
+            FormulaExpr::Unary {
+                op: UnaryOp::Plus,
+                operand,
+            } => {
+                return self.emit(operand, depth + 1);
+            }
+            FormulaExpr::Unary {
+                op: UnaryOp::Neg,
+                operand,
+            } => {
+                return self.emit_op(ScalarOp::Neg, [operand.as_ref()], depth);
+            }
+            FormulaExpr::Binary { op, left, right } => {
+                return self.emit_op(
+                    ScalarOp::Binary(*op),
+                    [left.as_ref(), right.as_ref()],
+                    depth,
+                );
+            }
+            FormulaExpr::Call { func, args } => {
+                check_builtin_arity(&self.local, *func, args.len())?;
+                return self.emit_op(ScalarOp::Call(*func), args, depth);
+            }
+            FormulaExpr::Vec3(_) => {
+                return Err(IrError::FormulaDimensionMismatch {
+                    param: self.local.clone(),
+                    message: "compiled scalar expressions require numeric values".to_owned(),
+                });
+            }
+        };
+        let value = literal.for_vm()?;
+        self.code.push(Instruction::Immediate(value.canonical));
+        Ok(CompiledOperand {
+            dim: value.dim,
+            constant: Some(value.canonical),
+        })
+    }
+
+    fn emit_op<'a>(
+        &mut self,
+        op: ScalarOp,
+        args: impl IntoIterator<Item = &'a FormulaExpr>,
+        depth: usize,
+    ) -> Result<CompiledOperand, IrError> {
+        let start = self.code.len();
+        let mut dims = [Dimension::Scalar; 3];
+        let mut constants = [None; 3];
+        for (i, arg) in args.into_iter().enumerate() {
+            let operand = self.emit(arg, depth + 1)?;
+            dims[i] = operand.dim;
+            constants[i] = operand.constant;
+        }
+        let dim = match op {
+            ScalarOp::Neg => dims[0],
+            ScalarOp::Binary(op) => binary_dimension(&self.local, op, dims[0], dims[1])?,
+            ScalarOp::Call(func) => {
+                scalar_builtin_dimension(&self.local, func, &dims[..op.arity()], true)?
+            }
+        };
+        let constant = if constants[..op.arity()].iter().all(Option::is_some) {
+            let value = op.eval(constants.map(Option::unwrap_or_default))?;
+            self.code.truncate(start);
+            self.code.push(Instruction::Immediate(value));
+            Some(value)
+        } else {
+            self.code.push(Instruction::Apply(op));
+            None
+        };
+        Ok(CompiledOperand { dim, constant })
+    }
 }
 
 /// Collect parameter dependencies directly from a raw formula string.
@@ -360,6 +743,14 @@ impl CanonicalGraph {
     }
 }
 
+fn checked_number(value: f64) -> Result<f64, IrError> {
+    if value.is_finite() {
+        Ok(wire::canonical_zero(value))
+    } else {
+        Err(IrError::NonFiniteNumber)
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct DimValue {
     dim: Dimension,
@@ -368,12 +759,9 @@ struct DimValue {
 
 impl DimValue {
     fn checked(dim: Dimension, canonical: f64) -> Result<Self, IrError> {
-        if !canonical.is_finite() {
-            return Err(IrError::NonFiniteNumber);
-        }
         Ok(Self {
             dim,
-            canonical: wire::canonical_zero(canonical),
+            canonical: checked_number(canonical)?,
         })
     }
 
@@ -549,6 +937,7 @@ fn eval_expr(
         FormulaExpr::Scalar(v) => Ok(EvalValue::Dim(DimValue::checked(Dimension::Scalar, *v)?)),
         FormulaExpr::Quantity(q) => Ok(EvalValue::Dim(DimValue::from_quantity(*q)?)),
         FormulaExpr::ConstPi => Ok(EvalValue::Dim(DimValue::checked(Dimension::Scalar, PI)?)),
+        FormulaExpr::ConstTau => Ok(EvalValue::Dim(DimValue::checked(Dimension::Scalar, TAU)?)),
         FormulaExpr::ParamRef(dep_id) => {
             if let Some(&val) = env.get(dep_id.0.as_str()) {
                 Ok(val)
@@ -702,65 +1091,119 @@ fn eval_dim_binary(
     lhs: DimValue,
     rhs: DimValue,
 ) -> Result<DimValue, IrError> {
+    let dim = binary_dimension(param, op, lhs.dim, rhs.dim)?;
+    DimValue::checked(dim, eval_scalar_binary(op, lhs.canonical, rhs.canonical)?)
+}
+
+fn binary_dimension(
+    param: &ParamId,
+    op: BinaryOp,
+    lhs: Dimension,
+    rhs: Dimension,
+) -> Result<Dimension, IrError> {
+    use Dimension::Scalar;
+    match (op, lhs, rhs) {
+        (BinaryOp::Add | BinaryOp::Sub, a, b) if a == b => Ok(a),
+        (BinaryOp::Mul, Scalar, d) | (BinaryOp::Mul | BinaryOp::Div, d, Scalar) => Ok(d),
+        (BinaryOp::Div, a, b) if a == b => Ok(Scalar),
+        _ => Err(IrError::FormulaDimensionMismatch {
+            param: param.clone(),
+            message: format!(
+                "cannot apply {op:?} to {} and {}",
+                lhs.as_str(),
+                rhs.as_str()
+            ),
+        }),
+    }
+}
+
+fn eval_scalar_binary(op: BinaryOp, lhs: f64, rhs: f64) -> Result<f64, IrError> {
     match op {
-        BinaryOp::Add => {
-            if lhs.dim != rhs.dim {
-                return Err(IrError::FormulaDimensionMismatch {
-                    param: param.clone(),
-                    message: format!(
-                        "cannot add {} and {}",
-                        lhs.dim.as_str(),
-                        rhs.dim.as_str()
-                    ),
-                });
-            }
-            DimValue::checked(lhs.dim, lhs.canonical + rhs.canonical)
-        }
-        BinaryOp::Sub => {
-            if lhs.dim != rhs.dim {
-                return Err(IrError::FormulaDimensionMismatch {
-                    param: param.clone(),
-                    message: format!(
-                        "cannot subtract {} from {}",
-                        rhs.dim.as_str(),
-                        lhs.dim.as_str()
-                    ),
-                });
-            }
-            DimValue::checked(lhs.dim, lhs.canonical - rhs.canonical)
-        }
-        BinaryOp::Mul => match (lhs.dim, rhs.dim) {
-            (Dimension::Scalar, d) | (d, Dimension::Scalar) => {
-                DimValue::checked(d, lhs.canonical * rhs.canonical)
-            }
-            _ => Err(IrError::FormulaDimensionMismatch {
+        BinaryOp::Add => Ok(lhs + rhs),
+        BinaryOp::Sub => Ok(lhs - rhs),
+        BinaryOp::Mul => Ok(lhs * rhs),
+        BinaryOp::Div if rhs == 0.0 => Err(IrError::DivisionByZero),
+        BinaryOp::Div => Ok(lhs / rhs),
+    }
+}
+
+fn scalar_builtin_dimension(
+    param: &ParamId,
+    func: BuiltinFunc,
+    dims: &[Dimension],
+    allow_scalar_radians: bool,
+) -> Result<Dimension, IrError> {
+    use BuiltinFunc::*;
+    use Dimension::{Angle, Scalar};
+    match (func, dims) {
+        (Abs, &[x]) => Ok(x),
+        (Min | Max, &[a, b]) if a == b => Ok(a),
+        (Atan2, &[a, b]) if a == b => Ok(Angle),
+        (Clamp, &[x, lo, hi]) if x == lo && x == hi => Ok(x),
+        (Sin | Cos | Tan, [Angle]) => Ok(Scalar),
+        (Sin | Cos | Tan, [Scalar]) if allow_scalar_radians => Ok(Scalar),
+        (Asin | Acos | Atan, [Scalar]) => Ok(Angle),
+        (Sqrt | Exp | Ln | Floor | Ceil, [Scalar]) | (Pow, [Scalar, Scalar]) => Ok(Scalar),
+        _ => {
+            let dims: Vec<_> = dims.iter().map(|dim| dim.as_str()).collect();
+            Err(IrError::FormulaDimensionMismatch {
                 param: param.clone(),
-                message: format!(
-                    "cannot multiply {} by {} (product dimension is unsupported)",
-                    lhs.dim.as_str(),
-                    rhs.dim.as_str()
-                ),
-            }),
-        },
-        BinaryOp::Div => {
-            if rhs.canonical == 0.0 {
-                return Err(IrError::DivisionByZero);
-            }
-            match (lhs.dim, rhs.dim) {
-                (d, Dimension::Scalar) => DimValue::checked(d, lhs.canonical / rhs.canonical),
-                (d1, d2) if d1 == d2 => {
-                    DimValue::checked(Dimension::Scalar, lhs.canonical / rhs.canonical)
-                }
-                _ => Err(IrError::FormulaDimensionMismatch {
-                    param: param.clone(),
-                    message: format!(
-                        "cannot divide {} by {}",
-                        lhs.dim.as_str(),
-                        rhs.dim.as_str()
-                    ),
-                }),
-            }
+                message: format!("{}() does not accept ({})", func.as_str(), dims.join(", ")),
+            })
         }
+    }
+}
+
+// Angle inputs to trigonometric functions and angle results are in radians.
+fn eval_scalar_builtin(func: BuiltinFunc, [x, y, z]: [f64; 3]) -> Result<f64, IrError> {
+    use BuiltinFunc::*;
+    let domain_error = |message| IrError::FormulaDomainError {
+        operation: func.as_str(),
+        message,
+    };
+    Ok(match func {
+        Min => x.min(y),
+        Max => x.max(y),
+        Abs => x.abs(),
+        Sqrt if x < 0.0 => return Err(domain_error("input must be nonnegative")),
+        Sqrt => x.sqrt(),
+        Sin => x.sin(),
+        Cos => x.cos(),
+        Tan if x.cos().abs() < 1e-15 => return Err(IrError::DivisionByZero),
+        Tan => x.tan(),
+        Asin | Acos if !(-1.0..=1.0).contains(&x) => {
+            return Err(domain_error("input must be in [-1, 1]"));
+        }
+        Asin => x.asin(),
+        Acos => x.acos(),
+        Atan => x.atan(),
+        Atan2 => x.atan2(y),
+        Pow => x.powf(y),
+        Exp => x.exp(),
+        Ln if x <= 0.0 => return Err(domain_error("input must be positive")),
+        Ln => x.ln(),
+        Floor => x.floor(),
+        Ceil => x.ceil(),
+        Clamp if y > z => return Err(domain_error("lower bound exceeds upper bound")),
+        Clamp => x.clamp(y, z),
+        Dot | Cross | Norm | Normalize | Dist | RotateVec => {
+            unreachable!("scalar function dimensions were checked")
+        }
+    })
+}
+
+fn check_builtin_arity(param: &ParamId, func: BuiltinFunc, count: usize) -> Result<(), IrError> {
+    if count == func.arity() {
+        Ok(())
+    } else {
+        Err(IrError::FormulaParseError {
+            param: param.clone(),
+            message: format!(
+                "function `{}` expects {} argument(s), got {count}",
+                func.as_str(),
+                func.arity(),
+            ),
+        })
     }
 }
 
@@ -771,85 +1214,37 @@ fn eval_builtin(
 ) -> Result<EvalValue, IrError> {
     use EvalValue::{Dim, Vec3Dir, Vec3Length};
 
-    if args.len() != func.arity() {
-        return Err(IrError::FormulaParseError {
-            param: param.clone(),
-            message: format!(
-                "function `{}` expects {} argument(s), got {}",
-                func.as_str(),
-                func.arity(),
-                args.len()
-            ),
-        });
+    check_builtin_arity(param, func, args.len())?;
+    if args.iter().all(|arg| matches!(arg, Dim(_))) {
+        let mut dims = [Dimension::Scalar; 3];
+        let mut values = [0.0; 3];
+        for (i, arg) in args.iter().enumerate() {
+            let d = arg.expect_dim(param, func.as_str())?;
+            dims[i] = d.dim;
+            values[i] = d.canonical;
+        }
+        let dim = scalar_builtin_dimension(param, func, &dims[..args.len()], false)?;
+        // Preserve the graph's canonical degrees. The shared numerical operations
+        // take radians for trig and return radians for inverse trig.
+        if matches!(func, BuiltinFunc::Sin | BuiltinFunc::Cos | BuiltinFunc::Tan) {
+            values[0] = values[0].to_radians();
+        }
+        let mut value = eval_scalar_builtin(func, values).map_err(|error| match error {
+            IrError::FormulaDomainError { operation, message } => IrError::FormulaEvalError {
+                param: param.clone(),
+                message: format!("{operation}() domain error: {message}"),
+            },
+            other => other,
+        })?;
+        if matches!(
+            func,
+            BuiltinFunc::Asin | BuiltinFunc::Acos | BuiltinFunc::Atan | BuiltinFunc::Atan2
+        ) {
+            value = value.to_degrees();
+        }
+        return DimValue::checked(dim, value).map(Dim);
     }
     match (func, args) {
-        (BuiltinFunc::Min | BuiltinFunc::Max | BuiltinFunc::Atan2, [Dim(a), Dim(b)]) => {
-            if a.dim != b.dim {
-                return Err(IrError::FormulaDimensionMismatch {
-                    param: param.clone(),
-                    message: format!(
-                        "{}() requires matching dimensions, got {} and {}",
-                        func.as_str(),
-                        a.dim.as_str(),
-                        b.dim.as_str()
-                    ),
-                });
-            }
-            let (dim, value) = match func {
-                BuiltinFunc::Min => (a.dim, a.canonical.min(b.canonical)),
-                BuiltinFunc::Max => (a.dim, a.canonical.max(b.canonical)),
-                BuiltinFunc::Atan2 => (
-                    Dimension::Angle,
-                    a.canonical.atan2(b.canonical).to_degrees(),
-                ),
-                _ => unreachable!(),
-            };
-            DimValue::checked(dim, value).map(Dim)
-        }
-        (BuiltinFunc::Abs, [Dim(x)]) => DimValue::checked(x.dim, x.canonical.abs()).map(Dim),
-        (BuiltinFunc::Sqrt, [Dim(x)]) => {
-            if x.dim != Dimension::Scalar {
-                return Err(IrError::FormulaDimensionMismatch {
-                    param: param.clone(),
-                    message: format!(
-                        "sqrt() requires a dimensionless scalar, got {}",
-                        x.dim.as_str()
-                    ),
-                });
-            }
-            if x.canonical < 0.0 {
-                return Err(IrError::FormulaEvalError {
-                    param: param.clone(),
-                    message: format!("sqrt() domain error: negative input {}", x.canonical),
-                });
-            }
-            DimValue::checked(Dimension::Scalar, x.canonical.sqrt()).map(Dim)
-        }
-        (BuiltinFunc::Sin | BuiltinFunc::Cos | BuiltinFunc::Tan, [Dim(angle)]) => {
-            if angle.dim != Dimension::Angle {
-                return Err(IrError::FormulaDimensionMismatch {
-                    param: param.clone(),
-                    message: format!(
-                        "{}() requires an angle argument, got {}",
-                        func.as_str(),
-                        angle.dim.as_str()
-                    ),
-                });
-            }
-            let rad = angle.canonical.to_radians();
-            let result = match func {
-                BuiltinFunc::Sin => rad.sin(),
-                BuiltinFunc::Cos => rad.cos(),
-                BuiltinFunc::Tan => {
-                    if rad.cos().abs() < 1e-15 {
-                        return Err(IrError::DivisionByZero);
-                    }
-                    rad.tan()
-                }
-                _ => unreachable!(),
-            };
-            DimValue::checked(Dimension::Scalar, result).map(Dim)
-        }
         (BuiltinFunc::Dot, [Vec3Dir(a), Vec3Dir(b)]) => {
             DimValue::checked(Dimension::Scalar, dot3(*a, *b)).map(Dim)
         }
@@ -1342,7 +1737,7 @@ impl<'a> Parser<'a> {
                         self.alloc_node()?;
                         return Ok((FormulaExpr::ParamRef(ParamId(param_name.clone())), 0));
                     }
-                    let Some(func) = BuiltinFunc::parse(name) else {
+                    let Some(func) = BuiltinFunc::parse_formula_name(name) else {
                         return Err(IrError::FormulaParseError {
                             param: self.param.clone(),
                             message: format!("unknown function `{name}`"),
@@ -1372,32 +1767,25 @@ impl<'a> Parser<'a> {
                         }
                     }
                     self.next(); // consume ')'
-                    if args.len() != func.arity() {
-                        return Err(IrError::FormulaParseError {
-                            param: self.param.clone(),
-                            message: format!(
-                                "function `{name}` expects {} argument(s), got {}",
-                                func.arity(),
-                                args.len()
-                            ),
-                        });
-                    }
+                    check_builtin_arity(self.param, func, args.len())?;
                     let height = max_arg_h + 1;
                     self.check_depth(height)?;
                     self.alloc_node()?;
                     Ok((FormulaExpr::Call { func, args }, height))
-                } else if name == "PI" {
+                } else {
                     self.alloc_node()?;
+                    let (expr, value) = match name.as_str() {
+                        "pi" | "PI" => (FormulaExpr::ConstPi, PI),
+                        "tau" | "TAU" => (FormulaExpr::ConstTau, TAU),
+                        _ => return Ok((FormulaExpr::ParamRef(ParamId(name.clone())), 0)),
+                    };
                     if let Some(Token::Ident(unit_name)) = self.peek()
                         && let Some(unit) = parse_unit(unit_name)
                     {
                         self.next();
-                        return Ok((FormulaExpr::Quantity(build_quantity(PI, unit)?), 0));
+                        return Ok((FormulaExpr::Quantity(build_quantity(value, unit)?), 0));
                     }
-                    Ok((FormulaExpr::ConstPi, 0))
-                } else {
-                    self.alloc_node()?;
-                    Ok((FormulaExpr::ParamRef(ParamId(name.clone())), 0))
+                    Ok((expr, 0))
                 }
             }
             Token::LParen => {

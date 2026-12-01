@@ -10,6 +10,8 @@ use cad_math::{
     tolerance::LINEAR_TOLERANCE_MM,
 };
 
+use crate::sketch_sample::sample_parametric_curve;
+
 use super::{
     CachedOutput, Evaluated, FeatureError, NodeInputs,
     graph_mech_features::{accept, solid_of},
@@ -590,12 +592,21 @@ fn build_bspline_curve(
     closed: bool,
     start_tan: Option<[f64; 3]>,
     end_tan: Option<[f64; 3]>,
-    segs: usize,
+    uniform_preview_samples_per_span: Option<usize>,
 ) -> Result<EvaluatedCurve3D, FeatureError> {
     let bspline = BSpline3D::interpolate(&world_pts, closed, start_tan, end_tan)
         .map_err(|err| err.to_string())?;
-    let sampled_points = bspline.sample(segs);
+    // Formula curves keep the adaptively accepted points instead of resampling
+    // the fitted spline and discarding the original chord tolerance and budget.
+    let sampled_points = match uniform_preview_samples_per_span {
+        Some(segs) => bspline.sample(segs),
+        None => world_pts.clone(),
+    };
+    let segs = uniform_preview_samples_per_span.unwrap_or(4);
     let arc_length_mm = bspline.arc_length(segs);
+    if !arc_length_mm.is_finite() || arc_length_mm <= 0.0 {
+        return Err("3D B-spline has invalid arc length".into());
+    }
     let start_tangent = bspline.tangent(0.0).map_err(|err| err.to_string())?;
     let end_tangent = bspline.tangent(1.0).map_err(|err| err.to_string())?;
     let propagate_ends = !closed && world_pts.len() >= 3;
@@ -659,7 +670,57 @@ pub(super) fn eval_curve_3d(inputs: &NodeInputs<'_>) -> Result<Evaluated, Featur
             let start_tan = transform_dir(start_tangent);
             let end_tan = transform_dir(end_tangent);
             let segs = samples_per_span.unwrap_or(16).clamp(4, 64) as usize;
-            build_bspline_curve(world_pts, closed, start_tan, end_tan, segs)?
+            build_bspline_curve(world_pts, closed, start_tan, end_tan, Some(segs))?
+        }
+        Curve3DDef::Parametric {
+            t_param,
+            t_min,
+            t_max,
+            x_expr,
+            y_expr,
+            z_expr,
+            closed,
+            chord_tolerance_mm,
+            max_samples,
+        } => {
+            let sampled = sample_parametric_curve(
+                &t_param,
+                &t_min,
+                &t_max,
+                [&x_expr, &y_expr, &z_expr],
+                chord_tolerance_mm,
+                max_samples,
+                &inputs.graph.parameters,
+            )?;
+            let mut world_pts = sampled.points;
+            if closed {
+                let start = world_pts[0];
+                let end = world_pts
+                    .last_mut()
+                    .expect("parametric samples include endpoints");
+                if dist3(start, *end) > LINEAR_TOLERANCE_MM {
+                    return Err("closed parametric curve endpoints do not coincide".into());
+                }
+                *end = start;
+            }
+            let parent = parent.unwrap_or_else(CoordFrame3D::world);
+            for point in &mut world_pts {
+                *point = parent.local_to_world_point(*point);
+            }
+            let tangent_direction = |derivative: [f64; 3]| {
+                let scale = derivative.into_iter().map(f64::abs).fold(0.0, f64::max);
+                // A stationary endpoint has no first-derivative direction. Let
+                // the spline provide its natural endpoint tangent in that case.
+                (!closed && scale > 0.0)
+                    .then(|| parent.local_to_world_dir(derivative.map(|v| v / scale)))
+            };
+            build_bspline_curve(
+                world_pts,
+                closed,
+                tangent_direction(sampled.start_tangent),
+                tangent_direction(sampled.end_tangent),
+                None,
+            )?
         }
         Curve3DDef::Polyline { points, closed } => {
             let mut world_pts = Vec::with_capacity(points.len());

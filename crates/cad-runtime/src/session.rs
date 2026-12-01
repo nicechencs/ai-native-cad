@@ -23,6 +23,7 @@ use cad_container::{
 };
 use cad_evaluator::{
     CoordFrame3D, EvaluatedCurve3D, MerkleEvalCache, PreloadedExternalRefs, ProjectEvalInput,
+    SheetMetalBodyState,
 };
 use cad_ir::{KernelIdentity, VerificationReport};
 use cad_kernel_occt::{
@@ -325,10 +326,12 @@ pub struct DocumentSession {
     pub(crate) merkle_cache: Arc<MerkleEvalCache>,
     pub(crate) last_solids: SolidDigest,
     pub(crate) output_solids: BTreeMap<NodeId, SolidShape>,
+    pub(crate) local_component_solids: BTreeMap<NodeId, SolidShape>,
     datum_points_cache: BTreeMap<NodeId, [f64; 3]>,
     datum_frames_cache: BTreeMap<NodeId, CoordFrame3D>,
     datum_planes_cache: BTreeMap<NodeId, CoordFrame3D>,
     curves_3d_cache: BTreeMap<NodeId, EvaluatedCurve3D>,
+    pub(crate) sheet_metal_states: BTreeMap<NodeId, SheetMetalBodyState>,
     pub(crate) topo_cache: TopoSnapshot,
     pub(crate) eval_facts: EvalFacts,
     pub(crate) actor: Actor,
@@ -622,10 +625,12 @@ impl DocumentSession {
             merkle_cache,
             last_solids: product.digest,
             output_solids: product.solids,
+            local_component_solids: product.local_component_solids,
             datum_points_cache: product.datum_points,
             datum_frames_cache: product.datum_frames,
             datum_planes_cache: product.datum_planes,
             curves_3d_cache: product.curves_3d,
+            sheet_metal_states: product.sheet_metal_states,
             topo_cache: product.snapshot,
             eval_facts: product.facts,
             actor: Actor::HumanUi,
@@ -729,6 +734,11 @@ impl DocumentSession {
     pub fn terminal_solids(&self) -> Vec<(&NodeId, &SolidShape)> {
         crate::session_export::select_solids(&self.graph, &self.output_solids, None, None)
             .unwrap_or_default()
+    }
+
+    /// Returns an evaluated solid for a specific node ID, if present.
+    pub fn output_solid(&self, node_id: &NodeId) -> Option<&SolidShape> {
+        self.output_solids.get(node_id)
     }
 
     pub fn kernel(&self) -> &Arc<dyn GeometryKernel + Send + Sync> {
@@ -936,6 +946,30 @@ impl DocumentSession {
             profile,
         );
         Ok((report, product.digest))
+    }
+
+    /// Evaluates and returns owned terminal solids for a named branch without changing checkout state.
+    pub fn evaluate_branch_terminal_solids(
+        &mut self,
+        branch_name: &str,
+    ) -> Result<Vec<(NodeId, SolidShape)>, RuntimeError> {
+        self.require_branch(branch_name)?;
+        if branch_name == self.active_branch
+            && head_of(&self.container, branch_name)? == self.revision
+        {
+            return Ok(self
+                .terminal_solids()
+                .into_iter()
+                .map(|(id, solid)| (id.clone(), solid.clone()))
+                .collect());
+        }
+        let graph = self.load_graph_for(branch_name)?;
+        let product = self.evaluate_graph_cancellable(&graph, None)?;
+        let selected = crate::session_export::select_solids(&graph, &product.solids, None, None)?;
+        Ok(selected
+            .into_iter()
+            .map(|(id, solid)| (id.clone(), solid.clone()))
+            .collect())
     }
 
     /// Evaluate and verify candidates on the shared background workers,
@@ -2132,6 +2166,7 @@ impl DocumentSession {
                 self.datum_frames_cache.clear();
                 self.datum_planes_cache.clear();
                 self.curves_3d_cache.clear();
+                self.sheet_metal_states.clear();
                 Err(err)
             }
         }
@@ -2211,10 +2246,12 @@ impl DocumentSession {
 
     fn adopt(&mut self, product: EvalProduct) -> SolidDigest {
         self.output_solids = product.solids;
+        self.local_component_solids = product.local_component_solids;
         self.datum_points_cache = product.datum_points;
         self.datum_frames_cache = product.datum_frames;
         self.datum_planes_cache = product.datum_planes;
         self.curves_3d_cache = product.curves_3d;
+        self.sheet_metal_states = product.sheet_metal_states;
         self.topo_cache = product.snapshot;
         self.eval_facts = product.facts;
         self.last_solids = product.digest.clone();

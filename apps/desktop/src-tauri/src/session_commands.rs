@@ -708,12 +708,24 @@ fn read_stamp(path: &Path) -> Result<CadpackFileStamp, String> {
 }
 
 fn resolve_session_path(root: &Path, session_id: &str) -> Result<PathBuf, String> {
-    if Path::new(session_id)
-        .extension()
-        .and_then(|ext| ext.to_str())
-        .is_some_and(|ext| ext.eq_ignore_ascii_case("cadpack"))
+    if session_id
+        .rsplit_once('.')
+        .is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("cadpack"))
     {
-        return resolve_project_path(root, session_id);
+        let direct = resolve_project_path(root, session_id)?;
+        if session_id.contains(['/', '\\'])
+            || !matches!(direct.symlink_metadata(), Err(err) if err.kind() == ErrorKind::NotFound)
+        {
+            return Ok(direct);
+        }
+        for directory in ["sessions", "assets"] {
+            let candidate = resolve_project_path(root, &format!("{directory}/{session_id}"))?;
+            if !matches!(candidate.symlink_metadata(), Err(err) if err.kind() == ErrorKind::NotFound)
+            {
+                return Ok(candidate);
+            }
+        }
+        return Ok(direct);
     }
     if session_id.is_empty()
         || session_id == "."

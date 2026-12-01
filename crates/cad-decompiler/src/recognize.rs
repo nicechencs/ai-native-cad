@@ -10,6 +10,8 @@
 
 use std::collections::BTreeSet;
 
+use cad_ir::SketchPlaneSpec;
+use cad_kernel_occt::ProfileLoop2D;
 use serde::{Deserialize, Serialize};
 
 use crate::{
@@ -18,13 +20,20 @@ use crate::{
         AagFace, AttributedAdjacencyGraph, EdgeConvexity, Vec3, add, canonical_axis, cross, dot,
         norm, ortho_basis, radial_distance, scale, sub, unit,
     },
-    sketch_profile::{CircularRim, PlanarRim, RecoveredSketchProfile, recover_sketch_profile},
+    sketch_profile::{
+        CircularRim, PlanarRim, RecoveredSketchProfile, recover_kernel_profile,
+        recover_sketch_profile,
+    },
 };
 
 const DIST_TOL: f64 = 0.05;
 const AXIS_DOT_TOL: f64 = 0.998;
 
-/// Tunable tolerances for prismatic feature recognition.
+const fn default_true() -> bool {
+    true
+}
+
+/// Tunable tolerances for prismatic and revolved feature recognition.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RecognitionOptions {
     pub distance_tol_mm: f64,
@@ -33,6 +42,9 @@ pub struct RecognitionOptions {
     pub min_full_cylinder_fraction: f64,
     /// Enable grouping identical holes into parametric polar/linear arrays.
     pub detect_hole_patterns: bool,
+    /// Enable recognition of axisymmetric revolved bases, spheres, and toruses.
+    #[serde(default = "default_true")]
+    pub detect_revolved_base: bool,
 }
 
 impl Default for RecognitionOptions {
@@ -42,6 +54,7 @@ impl Default for RecognitionOptions {
             angle_dot_tol: AXIS_DOT_TOL,
             min_full_cylinder_fraction: 0.85,
             detect_hole_patterns: true,
+            detect_revolved_base: true,
         }
     }
 }
@@ -67,9 +80,52 @@ pub enum BaseStock {
         height_mm: f64,
         face_ids: Vec<usize>,
     },
+    BaseRevolve {
+        axis_origin_mm: Vec3,
+        axis_direction: Vec3,
+        /// Closed 2D meridian half-profile `[radius_mm, axial_height_mm]`.
+        meridian_profile_mm: Vec<[f64; 2]>,
+        angle_deg: f64,
+        face_ids: Vec<usize>,
+    },
+    BaseSphere {
+        center_mm: Vec3,
+        radius_mm: f64,
+        face_ids: Vec<usize>,
+    },
+    BaseTorus {
+        center_mm: Vec3,
+        axis: Vec3,
+        major_radius_mm: f64,
+        minor_radius_mm: f64,
+        face_ids: Vec<usize>,
+    },
 }
 
-/// Kind of recognized cylindrical hole.
+impl BaseStock {
+    /// Build sketch stock from ordered kernel profile loops supplied by a recognizer.
+    /// Ellipses stay editable as conics. B-splines become line segments sampled
+    /// within `chord_tolerance_mm`. Invalid loops or exhausted sampling budgets
+    /// return `None`.
+    pub fn from_profile_extrusion(
+        plane: SketchPlaneSpec,
+        loops: &[ProfileLoop2D],
+        height_mm: f64,
+        face_ids: Vec<usize>,
+        chord_tolerance_mm: f64,
+    ) -> Option<Self> {
+        if !height_mm.is_finite() || height_mm <= 0.0 {
+            return None;
+        }
+        Some(Self::SketchExtrusion {
+            profile: recover_kernel_profile(plane, loops, chord_tolerance_mm)?,
+            height_mm,
+            face_ids,
+        })
+    }
+}
+
+/// Kind of recognized cylindrical or conical hole.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum HoleKind {
@@ -77,9 +133,11 @@ pub enum HoleKind {
     BlindHole,
     CounterboreThrough,
     CounterboreBlind,
+    CountersinkThrough,
+    CountersinkBlind,
 }
 
-/// Recognized cylindrical hole (simple or stepped counterbore).
+/// Recognized cylindrical hole (simple, counterbored, or countersunk).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct HoleFeature {
     pub id: String,
@@ -94,6 +152,10 @@ pub struct HoleFeature {
     pub counterbore_diameter_mm: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub counterbore_depth_mm: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub countersink_diameter_mm: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub countersink_angle_deg: Option<f64>,
     pub face_ids: Vec<usize>,
 }
 
@@ -295,12 +357,53 @@ impl StitchedCylinder {
     }
 }
 
+#[derive(Debug, Clone)]
+struct StitchedCone {
+    axis: Vec3,
+    line_point: Vec3,
+    axial_min: f64,
+    axial_max: f64,
+    radius_at_min_mm: f64,
+    radius_at_max_mm: f64,
+    half_angle_deg: f64,
+    area_mm2: f64,
+    is_inward: bool,
+    face_ids: Vec<usize>,
+}
+
+impl StitchedCone {
+    fn height(&self) -> f64 {
+        (self.axial_max - self.axial_min).max(0.0)
+    }
+
+    fn start_point(&self) -> Vec3 {
+        add(self.line_point, scale(self.axis, self.axial_min))
+    }
+
+    fn end_point(&self) -> Vec3 {
+        add(self.line_point, scale(self.axis, self.axial_max))
+    }
+
+    fn wrap_fraction(&self) -> f64 {
+        let slant = self
+            .height()
+            .hypot(self.radius_at_max_mm - self.radius_at_min_mm);
+        let full = std::f64::consts::PI * (self.radius_at_min_mm + self.radius_at_max_mm) * slant;
+        if full <= 1e-9 {
+            0.0
+        } else {
+            self.area_mm2 / full
+        }
+    }
+}
+
 fn run_prismatic_recognition(
     aag: &AttributedAdjacencyGraph,
     options: &RecognitionOptions,
 ) -> RecognitionResult {
     let mut explained: BTreeSet<usize> = BTreeSet::new();
     let cylinders = stitch_cylinders(aag, options);
+    let cones = stitch_cones(aag, options);
 
     // Separate full cylinders from partial cylindrical blends (fillets).
     let mut full_outward: Vec<StitchedCylinder> = Vec::new();
@@ -319,8 +422,22 @@ fn run_prismatic_recognition(
         }
     }
 
+    let mut full_outward_cones: Vec<StitchedCone> = Vec::new();
+    let mut full_inward_cones: Vec<StitchedCone> = Vec::new();
+    for cone in cones {
+        if cone.wrap_fraction() >= options.min_full_cylinder_fraction {
+            if cone.is_inward {
+                full_inward_cones.push(cone);
+            } else {
+                full_outward_cones.push(cone);
+            }
+        }
+    }
+
     // Prefer standard stock and uniform box dress-ups where they fit.
-    let (mut base_stock, used_outward_idx) = recognize_base_stock(aag, &full_outward, options);
+    let (mut base_stock, mut used_outward_idx) =
+        recognize_base_stock(aag, &full_outward, options);
+    let has_outward_cones = !full_outward_cones.is_empty();
     if !matches!(base_stock, Some(BaseStock::BaseCylinder { .. })) {
         let mut primitive_faces = BTreeSet::new();
         let uniform_dressup = if let Some(BaseStock::BaseBox { face_ids, .. }) = &base_stock {
@@ -336,15 +453,37 @@ fn run_prismatic_recognition(
         } else {
             false
         };
-        if !uniform_dressup && let Some(prism) = recognize_sketch_base(aag, options) {
+        if !uniform_dressup
+            && !has_outward_cones
+            && let Some(prism) = recognize_sketch_base(aag, options)
+        {
             base_stock = Some(prism);
+        }
+    }
+    if options.detect_revolved_base {
+        let replace_cyl_with_revolve = match &base_stock {
+            None => true,
+            Some(BaseStock::BaseCylinder { axis, .. }) => full_outward_cones
+                .iter()
+                .any(|c| dot(c.axis, *axis).abs() >= options.angle_dot_tol),
+            _ => false,
+        };
+        if replace_cyl_with_revolve
+            && let Some(rev) =
+                recognize_revolve_or_quadric_base(aag, &full_outward, &full_outward_cones, options)
+        {
+            base_stock = Some(rev);
+            used_outward_idx = None;
         }
     }
     if let Some(base) = &base_stock {
         match base {
             BaseStock::BaseBox { face_ids, .. }
             | BaseStock::BaseCylinder { face_ids, .. }
-            | BaseStock::SketchExtrusion { face_ids, .. } => {
+            | BaseStock::SketchExtrusion { face_ids, .. }
+            | BaseStock::BaseRevolve { face_ids, .. }
+            | BaseStock::BaseSphere { face_ids, .. }
+            | BaseStock::BaseTorus { face_ids, .. } => {
                 explained.extend(face_ids.iter().copied());
             }
         }
@@ -365,10 +504,11 @@ fn run_prismatic_recognition(
     let dressup_hints =
         recognize_dressups(aag, base_stock.as_ref(), &partial_cylinders, &mut explained);
 
-    // 4. Recognize holes (including stepped counterbores) from full inward cylinders.
+    // 4. Recognize holes (including stepped counterbores and conical countersinks).
     let raw_holes = recognize_holes(
         aag,
         &full_inward,
+        &full_inward_cones,
         base_stock.as_ref(),
         &bosses,
         options,
@@ -470,6 +610,296 @@ fn stitch_cylinders(
             .then_with(|| a.face_ids.first().cmp(&b.face_ids.first()))
     });
     stitched
+}
+
+fn stitch_cones(
+    aag: &AttributedAdjacencyGraph,
+    options: &RecognitionOptions,
+) -> Vec<StitchedCone> {
+    let mut stitched: Vec<StitchedCone> = Vec::new();
+    for face in &aag.faces {
+        let Some(c) = &face.cone else {
+            continue;
+        };
+        let axis = canonical_axis(c.axis);
+        let line_point = sub(c.origin, scale(axis, dot(c.origin, axis)));
+        let (r_min, r_max) = if dot(c.axis, axis) >= 0.0 {
+            (c.radius_at_origin_mm, c.radius_at_end_mm)
+        } else {
+            (c.radius_at_end_mm, c.radius_at_origin_mm)
+        };
+        let cand = StitchedCone {
+            axis,
+            line_point,
+            axial_min: c.axial_min,
+            axial_max: c.axial_max,
+            radius_at_min_mm: r_min,
+            radius_at_max_mm: r_max,
+            half_angle_deg: c.half_angle_deg,
+            area_mm2: face.area_mm2,
+            is_inward: c.is_inward,
+            face_ids: vec![face.id.0],
+        };
+        let mut merged = false;
+        for existing in &mut stitched {
+            let same_radial_span = (existing.axial_min - cand.axial_min).abs()
+                <= options.distance_tol_mm
+                && (existing.axial_max - cand.axial_max).abs() <= options.distance_tol_mm
+                && (existing.radius_at_min_mm - cand.radius_at_min_mm).abs()
+                    <= options.distance_tol_mm
+                && (existing.radius_at_max_mm - cand.radius_at_max_mm).abs()
+                    <= options.distance_tol_mm;
+            if existing.is_inward == cand.is_inward
+                && (existing.half_angle_deg - cand.half_angle_deg).abs() <= 0.5
+                && dot(existing.axis, cand.axis).abs() >= options.angle_dot_tol
+                && radial_distance(cand.line_point, existing.line_point, existing.axis)
+                    <= options.distance_tol_mm
+                && same_radial_span
+            {
+                existing.area_mm2 += cand.area_mm2;
+                existing.face_ids.extend(cand.face_ids.iter().copied());
+                merged = true;
+                break;
+            }
+        }
+        if !merged {
+            stitched.push(cand);
+        }
+    }
+    stitched.sort_by(|a, b| {
+        a.axial_min
+            .total_cmp(&b.axial_min)
+            .then_with(|| a.radius_at_min_mm.total_cmp(&b.radius_at_min_mm))
+            .then_with(|| a.face_ids.first().cmp(&b.face_ids.first()))
+    });
+    stitched
+}
+
+fn recognize_revolve_or_quadric_base(
+    aag: &AttributedAdjacencyGraph,
+    full_outward_cyls: &[StitchedCylinder],
+    full_outward_cones: &[StitchedCone],
+    options: &RecognitionOptions,
+) -> Option<BaseStock> {
+    let tol = options.distance_tol_mm;
+
+    // 1. Check full outward Sphere or Torus base.
+    for f in &aag.faces {
+        if let Some(s) = &f.sphere
+            && !s.is_inward
+            && s.solid_angle_fraction >= options.min_full_cylinder_fraction
+            && aag.faces.len() <= 2
+        {
+            return Some(BaseStock::BaseSphere {
+                center_mm: s.center,
+                radius_mm: s.radius_mm,
+                face_ids: vec![f.id.0],
+            });
+        }
+        if let Some(t) = &f.torus
+            && !t.is_inward
+            && t.area_fraction >= options.min_full_cylinder_fraction
+            && aag.faces.len() <= 2
+        {
+            return Some(BaseStock::BaseTorus {
+                center_mm: t.center,
+                axis: t.axis,
+                major_radius_mm: t.major_radius_mm,
+                minor_radius_mm: t.minor_radius_mm,
+                face_ids: vec![f.id.0],
+            });
+        }
+    }
+
+    // 2. Group coaxial full outward cylinders & cones into an axisymmetric revolve envelope.
+    #[derive(Clone)]
+    struct RevSeg {
+        h0: f64,
+        h1: f64,
+        r0: f64,
+        r1: f64,
+        is_cone: bool,
+        face_ids: Vec<usize>,
+        area: f64,
+    }
+    struct AxisGroup {
+        axis: Vec3,
+        line_point: Vec3,
+        segs: Vec<RevSeg>,
+        total_area: f64,
+    }
+
+    let mut groups: Vec<AxisGroup> = Vec::new();
+    let mut push_seg = |axis: Vec3, line_point: Vec3, seg: RevSeg| {
+        let axis = canonical_axis(axis);
+        let line_point = sub(line_point, scale(axis, dot(line_point, axis)));
+        if let Some(g) = groups.iter_mut().find(|g| {
+            dot(g.axis, axis).abs() >= options.angle_dot_tol
+                && radial_distance(line_point, g.line_point, g.axis) <= tol
+        }) {
+            g.total_area += seg.area;
+            g.segs.push(seg);
+        } else {
+            groups.push(AxisGroup {
+                axis,
+                line_point,
+                total_area: seg.area,
+                segs: vec![seg],
+            });
+        }
+    };
+
+    for cyl in full_outward_cyls {
+        push_seg(
+            cyl.axis,
+            cyl.line_point,
+            RevSeg {
+                h0: cyl.axial_min,
+                h1: cyl.axial_max,
+                r0: cyl.radius_mm,
+                r1: cyl.radius_mm,
+                is_cone: false,
+                face_ids: cyl.face_ids.clone(),
+                area: cyl.area_mm2,
+            },
+        );
+    }
+    for cone in full_outward_cones {
+        push_seg(
+            cone.axis,
+            cone.line_point,
+            RevSeg {
+                h0: cone.axial_min,
+                h1: cone.axial_max,
+                r0: cone.radius_at_min_mm,
+                r1: cone.radius_at_max_mm,
+                is_cone: true,
+                face_ids: cone.face_ids.clone(),
+                area: cone.area_mm2,
+            },
+        );
+    }
+
+    groups.sort_by(|a, b| b.total_area.total_cmp(&a.total_area));
+    for mut g in groups {
+        let has_cone = g.segs.iter().any(|s| s.is_cone);
+        if !has_cone && g.segs.len() < 2 {
+            continue;
+        }
+        g.segs.sort_by(|a, b| a.h0.total_cmp(&b.h0).then_with(|| a.h1.total_cmp(&b.h1)));
+        // Ensure segments are non-overlapping along the axis and contiguous.
+        let mut contiguous = true;
+        for w in g.segs.windows(2) {
+            if (w[0].h1 - w[1].h0).abs() > tol * 2.0 {
+                contiguous = false;
+                break;
+            }
+        }
+        if !contiguous {
+            continue;
+        }
+
+        let h_min = g.segs.first()?.h0;
+        let h_max = g.segs.last()?.h1;
+        if h_max - h_min <= tol {
+            continue;
+        }
+
+        let mut profile: Vec<[f64; 2]> = Vec::new();
+        let push_pt = |pts: &mut Vec<[f64; 2]>, pt: [f64; 2]| {
+            if let Some(last) = pts.last()
+                && (last[0] - pt[0]).hypot(last[1] - pt[1]) <= 1e-5
+            {
+                return;
+            }
+            pts.push(pt);
+        };
+
+        push_pt(&mut profile, [0.0, h_min]);
+        if g.segs[0].r0 > tol {
+            push_pt(&mut profile, [g.segs[0].r0, h_min]);
+        }
+        for i in 0..g.segs.len() {
+            let s = &g.segs[i];
+            push_pt(&mut profile, [s.r1, s.h1]);
+            if i + 1 < g.segs.len() {
+                let next = &g.segs[i + 1];
+                if (s.r1 - next.r0).abs() > tol {
+                    push_pt(&mut profile, [next.r0, next.h0]);
+                }
+            }
+        }
+        let last_r = g.segs.last()?.r1;
+        if last_r > tol {
+            push_pt(&mut profile, [0.0, h_max]);
+        }
+        if profile.len() >= 2
+            && (profile[0][0] - profile.last()?[0]).hypot(profile[0][1] - profile.last()?[1])
+                <= 1e-5
+        {
+            profile.pop();
+        }
+        if profile.len() < 3 {
+            continue;
+        }
+        let mut area2 = 0.0;
+        for i in 0..profile.len() {
+            let a = profile[i];
+            let b = profile[(i + 1) % profile.len()];
+            area2 += a[0] * b[1] - b[0] * a[1];
+        }
+        if area2.abs() <= tol * tol {
+            continue;
+        }
+        if area2 < 0.0 {
+            profile.reverse();
+        }
+
+        let mut face_ids: Vec<usize> = g.segs.iter().flat_map(|s| s.face_ids.iter().copied()).collect();
+        // Collect end-cap & annular step planes perpendicular to axis that lie on profile horizontal spans.
+        let mut h_planes: Vec<(f64, f64, f64)> = Vec::new();
+        if g.segs[0].r0 > tol {
+            h_planes.push((h_min, 0.0, g.segs[0].r0));
+        }
+        for i in 0..g.segs.len() - 1 {
+            let r_a = g.segs[i].r1;
+            let r_b = g.segs[i + 1].r0;
+            if (r_a - r_b).abs() > tol {
+                h_planes.push((g.segs[i].h1, r_a.min(r_b), r_a.max(r_b)));
+            }
+        }
+        if last_r > tol {
+            h_planes.push((h_max, 0.0, last_r));
+        }
+
+        for f in &aag.faces {
+            let Some(p) = &f.plane else { continue };
+            if dot(p.normal, g.axis).abs() < options.angle_dot_tol {
+                continue;
+            }
+            let h_f = dot(p.origin, g.axis);
+            for &(h_target, _r_lo, r_hi) in &h_planes {
+                if (h_f - h_target).abs() <= tol * 2.0
+                    && face_radial_extent_fits_cylinder(f, g.line_point, g.axis, r_hi + tol * 2.0)
+                {
+                    face_ids.push(f.id.0);
+                    break;
+                }
+            }
+        }
+        face_ids.sort_unstable();
+        face_ids.dedup();
+
+        return Some(BaseStock::BaseRevolve {
+            axis_origin_mm: g.line_point,
+            axis_direction: g.axis,
+            meridian_profile_mm: profile,
+            angle_deg: 360.0,
+            face_ids,
+        });
+    }
+
+    None
 }
 
 fn recognize_base_stock(
@@ -1168,7 +1598,24 @@ fn point_on_base_surface(pt: Vec3, base: Option<&BaseStock>, tol: f64) -> bool {
             let t = dot(sub(pt, origin_mm), normal);
             t.abs() <= tol || (t - height_mm).abs() <= tol
         }
-        None => false,
+        Some(BaseStock::BaseRevolve {
+            axis_origin_mm,
+            axis_direction,
+            meridian_profile_mm,
+            ..
+        }) => {
+            let h_min = meridian_profile_mm
+                .iter()
+                .map(|p| p[1])
+                .fold(f64::INFINITY, f64::min);
+            let h_max = meridian_profile_mm
+                .iter()
+                .map(|p| p[1])
+                .fold(f64::NEG_INFINITY, f64::max);
+            let t = dot(sub(pt, *axis_origin_mm), *axis_direction);
+            (t - h_min).abs() <= tol || (t - h_max).abs() <= tol
+        }
+        Some(BaseStock::BaseSphere { .. } | BaseStock::BaseTorus { .. }) | None => false,
     }
 }
 
@@ -1431,6 +1878,7 @@ fn detect_box_chamfers(
 fn recognize_holes(
     aag: &AttributedAdjacencyGraph,
     full_inward: &[StitchedCylinder],
+    full_inward_cones: &[StitchedCone],
     base_stock: Option<&BaseStock>,
     bosses: &[BossFeature],
     options: &RecognitionOptions,
@@ -1532,6 +1980,92 @@ fn recognize_holes(
                 depth_mm: cbore.height() + shaft.height(),
                 counterbore_diameter_mm: Some(2.0 * cbore.radius_mm),
                 counterbore_depth_mm: Some(cbore.height()),
+                countersink_diameter_mm: None,
+                countersink_angle_deg: None,
+                face_ids: fids,
+            });
+            break;
+        }
+    }
+
+    // Pass 1b: Detect coaxial conical countersink pairs (inward cone + inward cylinder shaft).
+    let mut cone_consumed = vec![false; full_inward_cones.len()];
+    for (ci, cone) in full_inward_cones.iter().enumerate() {
+        if cone_consumed[ci] {
+            continue;
+        }
+        for (si, shaft) in full_inward.iter().enumerate() {
+            if consumed[si] {
+                continue;
+            }
+            if dot(cone.axis, shaft.axis).abs() < options.angle_dot_tol {
+                continue;
+            }
+            if radial_distance(shaft.line_point, cone.line_point, cone.axis)
+                > options.distance_tol_mm
+            {
+                continue;
+            }
+            let cone_above_shaft = (cone.axial_min - shaft.axial_max).abs()
+                <= options.distance_tol_mm * 2.0
+                && (cone.radius_at_min_mm - shaft.radius_mm).abs() <= options.distance_tol_mm * 2.0
+                && cone.radius_at_max_mm > shaft.radius_mm + options.distance_tol_mm;
+            let cone_below_shaft = (shaft.axial_min - cone.axial_max).abs()
+                <= options.distance_tol_mm * 2.0
+                && (cone.radius_at_max_mm - shaft.radius_mm).abs() <= options.distance_tol_mm * 2.0
+                && cone.radius_at_min_mm > shaft.radius_mm + options.distance_tol_mm;
+            if !cone_above_shaft && !cone_below_shaft {
+                continue;
+            }
+
+            let (entry_center_mm, drill_axis, shaft_far_end, sink_radius) = if cone_above_shaft {
+                (
+                    cone.end_point(),
+                    scale(cone.axis, -1.0),
+                    shaft.start_point(),
+                    cone.radius_at_max_mm,
+                )
+            } else {
+                (
+                    cone.start_point(),
+                    cone.axis,
+                    shaft.end_point(),
+                    cone.radius_at_min_mm,
+                )
+            };
+
+            let mut fids = cone.face_ids.clone();
+            fids.extend(shaft.face_ids.iter().copied());
+            let blind_cap = find_hole_cap(
+                aag,
+                shaft_far_end,
+                scale(drill_axis, -1.0),
+                shaft.radius_mm,
+                options,
+            );
+            let kind = if let Some(cap_id) = blind_cap {
+                fids.push(cap_id);
+                HoleKind::CountersinkBlind
+            } else {
+                HoleKind::CountersinkThrough
+            };
+            fids.sort_unstable();
+            fids.dedup();
+            explained.extend(fids.iter().copied());
+            cone_consumed[ci] = true;
+            consumed[si] = true;
+
+            holes.push(HoleFeature {
+                id: format!("hole_{}", holes.len() + 1),
+                kind,
+                entry_center_mm,
+                axis: drill_axis,
+                diameter_mm: 2.0 * shaft.radius_mm,
+                depth_mm: cone.height() + shaft.height(),
+                counterbore_diameter_mm: None,
+                counterbore_depth_mm: None,
+                countersink_diameter_mm: Some(2.0 * sink_radius),
+                countersink_angle_deg: Some(2.0 * cone.half_angle_deg),
                 face_ids: fids,
             });
             break;
@@ -1578,6 +2112,8 @@ fn recognize_holes(
             depth_mm: cyl.height(),
             counterbore_diameter_mm: None,
             counterbore_depth_mm: None,
+            countersink_diameter_mm: None,
+            countersink_angle_deg: None,
             face_ids: fids,
         });
     }
@@ -1633,6 +2169,8 @@ fn group_hole_patterns(
                 && (s.depth_mm - hole.depth_mm).abs() <= options.distance_tol_mm * 2.0
                 && opt_close(s.counterbore_diameter_mm, hole.counterbore_diameter_mm, options.distance_tol_mm)
                 && opt_close(s.counterbore_depth_mm, hole.counterbore_depth_mm, options.distance_tol_mm * 2.0)
+                && opt_close(s.countersink_diameter_mm, hole.countersink_diameter_mm, options.distance_tol_mm * 2.0)
+                && opt_close(s.countersink_angle_deg, hole.countersink_angle_deg, 1.0)
                 && dot(s.axis, sub(hole.entry_center_mm, s.entry_center_mm)).abs()
                     <= options.distance_tol_mm * 2.0
         });

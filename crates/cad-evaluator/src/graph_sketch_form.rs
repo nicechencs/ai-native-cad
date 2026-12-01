@@ -5,22 +5,25 @@
 //! to the graph before this module runs.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::f64::consts::{FRAC_PI_2, TAU};
 
 use cad_gcs::{
     Constraint, ContinuationConfig, DofStatus, DrivenMeasurement, EdgeId, OrientationLock, PointId,
     SketchGeom, SketchLoopSegment2D, SketchSystem, SolveReport, SolveStatus, analyze_dof,
     solve_with_continuation,
 };
+use cad_ir::sketch::MAX_SKETCH_PATTERN_COPIES;
 use cad_ir::{
-    BlobHandle, DimInput, FeatureBodyOp, FeatureSpec, IrType, IrValue, NodeId, NodeKind, ParamId,
-    SketchAnchor, SketchConstraint2D, SketchDimValue, SketchEntity2D, SketchPlaneSpec,
-    SketchPointRef, StructuredSketch2D, SweepPathSpec,
+    BlobHandle, DimInput, ExtrudeDepthSpec, FeatureBodyOp, FeatureSpec, IrType, IrValue, NodeId,
+    NodeKind, ParamId, SketchAnchor, SketchConstraint2D, SketchDimValue, SketchEntity2D,
+    SketchPattern2D, SketchPlaneSpec, SketchPointRef, StructuredSketch2D, SweepPathSpec,
 };
 use cad_kernel_occt::{
-    GeometryKernel, Mat4, ProfileFrame3D, ProfileLoop2D, ProfileSegment2D, SketchPlane, SolidShape,
+    BRepFace, GeometryKernel, KernelOperationError, Mat4, NativeSolidKind, ProfileFrame3D,
+    ProfileLoop2D, ProfileSegment2D, SketchPlane, SolidShape, SurfaceType, inspect_native_solids,
 };
 use cad_math::{
-    BSpline3D, CoordFrame3D, add3, dist3, dot3, lerp3, normalize3, scale3, sub3,
+    BSpline2D, BSpline3D, CoordFrame3D, add3, dist3, dot3, lerp3, normalize3, scale3, sub3,
     tolerance::SKETCH_CLOSURE_TOLERANCE_MM,
 };
 use cad_syntax::Span;
@@ -30,13 +33,13 @@ use super::{
 };
 use crate::sheet_metal_unfold::signed_area_2d;
 use crate::sketch_sample::{
-    DEFAULT_SPLINE_SEGMENTS_PER_SPAN, sample_closed_spline_polygon, sample_ellipse_polygon,
-    sample_sketch_path,
+    DEFAULT_SPLINE_SEGMENTS_PER_SPAN, ordered_parallel_map, sample_ellipse_polygon,
+    sample_parametric_curve, sample_sketch_path,
 };
 
 const SOLVE_ITERS: usize = 100;
 const SOLVE_TOL: f64 = 1e-6;
-const ARC_SEGMENTS: usize = 16;
+const ARC_SEGMENTS: usize = 24;
 
 /// Solve status and profile counts for one sketch node.
 #[derive(Debug, Clone, PartialEq)]
@@ -56,7 +59,7 @@ pub struct SketchEvalSummary {
 pub(super) struct SolvedLoop {
     pub(super) polygon_2d: Vec<[f64; 2]>,
     pub(super) exact_segments: Vec<ProfileSegment2D>,
-    pub(super) is_outer: bool,
+    is_outer: Option<bool>,
 }
 
 #[derive(Debug, Clone)]
@@ -142,6 +145,7 @@ struct EntityRec {
     construction: bool,
     closed_polygon: Option<Vec<[f64; 2]>>,
     open_points: Option<Vec<[f64; 2]>>,
+    exact_curve: Option<ProfileSegment2D>,
 }
 
 struct BuiltSketch {
@@ -206,19 +210,21 @@ pub(super) fn eval_sketch(inputs: &NodeInputs<'_>) -> Result<Evaluated, FeatureE
             frame,
         ));
     }
-    let (loops, open_paths) = match extract_profiles(&sys, &built.entities, &sketch) {
+    let (loops, open_paths) = match extract_profiles(inputs, &sys, &built.entities, &sketch) {
         Ok(profiles) => profiles,
         Err(reason) => {
             let mut err = sketch_failure(
-                reason.clone(),
+                reason.reason.clone(),
                 SolveStatus::FailedToConverge,
                 remaining,
                 report.iterations,
                 report.rms_residual,
                 frame,
             );
-            let lower = reason.to_ascii_lowercase();
-            if lower.contains("open sketch")
+            let lower = reason.reason.to_ascii_lowercase();
+            if reason.detail.is_some() {
+                err.detail = reason.detail;
+            } else if lower.contains("open sketch")
                 || lower.contains("not closed")
                 || lower.contains("disconnected")
             {
@@ -226,7 +232,7 @@ pub(super) fn eval_sketch(inputs: &NodeInputs<'_>) -> Result<Evaluated, FeatureE
                     code: "E204_OPEN_SKETCH_REGION".to_owned(),
                     operation: Some("sketch".to_owned()),
                     native_status: None,
-                    message: reason,
+                    message: reason.reason,
                 });
             }
             return Err(err);
@@ -445,6 +451,7 @@ pub(super) fn eval_extrude(
     let FeatureSpec::Extrude {
         sketch,
         distance,
+        depth_spec,
         direction,
         symmetric,
         operation,
@@ -454,11 +461,111 @@ pub(super) fn eval_extrude(
         return Err("extrude node is missing an Extrude feature spec".into());
     };
     let solved = require_sketch(inputs, &sketch)?;
-    let distance = resolve_dim(inputs, &distance, IrType::Length)?;
-    let height = extrusion_height(&solved.frame, direction, distance, symmetric)?;
-    let tool = extrude_solved(kernel, solved, height, symmetric)?;
-    let solid = apply_body_op(inputs, kernel, operation, target.as_ref(), tool)?;
-    accept_solid(solid)
+    let depth_spec = depth_spec.unwrap_or(ExtrudeDepthSpec::Blind { distance });
+    if let ExtrudeDepthSpec::Blind { distance } = depth_spec {
+        let distance = resolve_dim(inputs, &distance, IrType::Length)?;
+        let height = extrusion_height(&solved.frame, direction, distance, symmetric)?;
+        let tool = extrude_solved(kernel, solved, height, symmetric)?;
+        if operation == FeatureBodyOp::Join && !symmetric {
+            let target = target.as_ref().ok_or("join requires a target body")?;
+            return extrude_join(
+                inputs,
+                kernel,
+                solved,
+                height.signum(),
+                target,
+                tool,
+                Some(height.abs()),
+            );
+        }
+        return accept_solid(apply_body_op(
+            inputs,
+            kernel,
+            operation,
+            target.as_ref(),
+            tool,
+        )?);
+    }
+    let target_id = target
+        .as_ref()
+        .ok_or("non-blind extrude depth requires a target body")?;
+    let target_snapshot = inputs
+        .cache
+        .get(target_id)
+        .ok_or("extrude target has not been evaluated")?;
+    let base = target_snapshot
+        .solid
+        .as_ref()
+        .ok_or("extrude target has no solid")?;
+    let sign = direction.map_or(Ok(1.0), |dir| parallel_sign(&solved.frame.normal, dir))?;
+    let n = scale3(solved.frame.normal, sign);
+    let bbox = base.csg.bbox();
+    let rays = extrusion_rays(solved)?;
+    let tool = match depth_spec {
+        ExtrudeDepthSpec::Blind { .. } => unreachable!(),
+        ExtrudeDepthSpec::ThroughAll => {
+            let (lo, hi) = graph_mech_features::bbox_span(base, solved.frame.origin, n);
+            let margin = (0.05 * dist3(bbox.min, bbox.max)).max(2.0);
+            if !symmetric && hi <= 1e-6 {
+                return Err(no_next_face("the ThroughAll target lies behind the sketch"));
+            }
+            let start = if symmetric {
+                -lo.abs().max(hi.abs()) - margin
+            } else if operation == FeatureBodyOp::Cut
+                && coplanar_face(base, solved, n, &rays, -1.0).is_some()
+            {
+                -0.1
+            } else {
+                0.0
+            };
+            let end = if symmetric {
+                -start
+            } else {
+                hi.max(hi - lo) + margin
+            };
+            extrude_interval(kernel, solved, sign, start, end)?
+        }
+        ExtrudeDepthSpec::UpToNext | ExtrudeDepthSpec::UpToFace { .. } => {
+            if symmetric {
+                return Err("UpToNext and UpToFace require a one-sided extrusion".into());
+            }
+            let face = match depth_spec {
+                ExtrudeDepthSpec::UpToFace { face } => {
+                    let generated;
+                    let snapshot = match target_snapshot.topo_snapshot.as_ref() {
+                        Some(snapshot) => snapshot,
+                        None => {
+                            generated = crate::graph_eval_topo::snapshot_topology_from_solid(
+                                target_id, base,
+                            );
+                            &generated
+                        }
+                    };
+                    let index =
+                        graph_mech_features::resolve_face_expr(snapshot, base, &face, true)?[0];
+                    &base.faces[index]
+                }
+                _ => next_extrude_face(base, &rays, n)
+                    .ok_or_else(|| no_next_face("no target face intersects the extrusion rays"))?,
+            };
+            if face.surface_type == SurfaceType::Plane {
+                extrude_to_plane(kernel, solved, sign, &rays, face)?
+            } else {
+                extrude_to_curved_face(kernel, solved, sign, base, &rays, face)?
+            }
+        }
+    };
+    if operation == FeatureBodyOp::Join && !symmetric {
+        // Derive the original axial extent but preserve the trim when adding overlap.
+        return extrude_join(inputs, kernel, solved, sign, target_id, tool, None);
+    }
+    accept_solid(apply_body_op(
+        inputs,
+        kernel,
+        operation,
+        target.as_ref(),
+        tool,
+    )?)
 }
 
 pub(super) fn eval_revolve(
@@ -586,7 +693,7 @@ pub(super) fn eval_sweep(
             SweepPathSpec::Curve3D { node_id } => {
                 let curve = super::graph_spatial::resolve_cached_curve(inputs, node_id)?;
                 let spine = curve.to_sweep_spine();
-                sweep_along_bspline_spine(
+                sweep_along_curve_spine(
                     kernel,
                     &solved.frame,
                     &loops,
@@ -629,7 +736,7 @@ pub(super) fn eval_sweep(
                     end_tangent: propagate_ends.then_some(end_tangent),
                     samples_per_span: spline.samples_per_span,
                 };
-                sweep_along_bspline_spine(
+                sweep_along_curve_spine(
                     kernel,
                     &solved.frame,
                     &loops,
@@ -650,7 +757,7 @@ pub(super) fn eval_sweep(
                         points: path_3d.clone(),
                         closed: false,
                     };
-                    let normalized_loops = split_curve_sweep_circles(&loops);
+                    let normalized_loops = split_curve_sweep_conics(&loops);
                     if has_holes {
                         if !matches_start {
                             return Err(
@@ -718,32 +825,142 @@ pub(super) fn eval_sweep(
 }
 
 // A periodic section edge can leave an invalid seam on the swept surface.
-fn split_curve_sweep_circles(loops: &[ProfileLoop2D]) -> Vec<ProfileLoop2D> {
+fn split_curve_sweep_conics(loops: &[ProfileLoop2D]) -> Vec<ProfileLoop2D> {
     loops
         .iter()
-        .map(|lp| {
-            let segments = if lp.segments.len() == 1
-                && let ProfileSegment2D::Circle {
-                    center,
-                    radius,
-                    ccw,
-                } = lp.segments[0]
-            {
-                circle_as_four_arcs(center, radius, ccw)
-            } else {
-                lp.segments.clone()
-            };
-            ProfileLoop2D {
-                segments,
-                polygon_2d: lp.polygon_2d.clone(),
-                is_outer: lp.is_outer,
-            }
+        .map(|lp| ProfileLoop2D {
+            segments: split_sweep_conics(&lp.segments),
+            polygon_2d: lp.polygon_2d.clone(),
+            is_outer: lp.is_outer,
         })
         .collect()
 }
 
-#[allow(clippy::too_many_arguments)]
-fn sweep_along_bspline_spine(
+fn split_sweep_conics(segments: &[ProfileSegment2D]) -> Vec<ProfileSegment2D> {
+    segments
+        .iter()
+        .flat_map(|seg| match *seg {
+            ProfileSegment2D::Circle {
+                center,
+                radius,
+                ccw,
+            } => circle_as_four_arcs(center, radius, ccw),
+            ProfileSegment2D::EllipseArc {
+                rx,
+                ry,
+                full: true,
+                ccw,
+                ..
+            } => {
+                let start = if rx >= ry { 0.0 } else { FRAC_PI_2 };
+                split_ellipse_arc(seg, start, if ccw { TAU } else { -TAU }, 4)
+            }
+            _ => vec![seg.clone()],
+        })
+        .collect()
+}
+
+fn split_ellipse_arc(
+    segment: &ProfileSegment2D,
+    start: f64,
+    sweep: f64,
+    parts: usize,
+) -> Vec<ProfileSegment2D> {
+    let ProfileSegment2D::EllipseArc {
+        center,
+        rx,
+        ry,
+        rotation_rad,
+        ccw,
+        ..
+    } = *segment
+    else {
+        unreachable!("only ellipse arcs can be split here");
+    };
+    (0..parts)
+        .map(|i| ProfileSegment2D::EllipseArc {
+            center,
+            rx,
+            ry,
+            rotation_rad,
+            start_rad: start + sweep * i as f64 / parts as f64,
+            end_rad: start + sweep * (i + 1) as f64 / parts as f64,
+            full: false,
+            ccw,
+        })
+        .collect()
+}
+
+fn normalize_profile_segments(segments: &[ProfileSegment2D]) -> Vec<ProfileSegment2D> {
+    let parts = |sweep: f64| {
+        (sweep.abs() / 120.0_f64.to_radians())
+            .ceil()
+            .clamp(2.0, 3.0) as usize
+    };
+    let max_sweep = 179.0_f64.to_radians();
+    let mut result = Vec::with_capacity(segments.len());
+    for segment in segments {
+        match *segment {
+            ProfileSegment2D::Arc { start, mid, end } => {
+                // Solve in the local frame of the start vertex to avoid loss from large offsets.
+                let [bx, by] = [mid[0] - start[0], mid[1] - start[1]];
+                let [cx, cy] = [end[0] - start[0], end[1] - start[1]];
+                let det = 2.0 * (bx * cy - by * cx);
+                if det != 0.0 {
+                    let b2 = bx * bx + by * by;
+                    let c2 = cx * cx + cy * cy;
+                    let u = (b2 * cy - c2 * by) / det;
+                    let v = (bx * c2 - cx * b2) / det;
+                    let angle = (-v).atan2(-u);
+                    let end_angle = ((cy - v).atan2(cx - u) - angle).rem_euclid(TAU);
+                    let sweep = if det > 0.0 {
+                        end_angle
+                    } else {
+                        end_angle - TAU
+                    };
+                    if sweep.abs() > max_sweep {
+                        let radius = u.hypot(v);
+                        let n = parts(sweep);
+                        let at = |index: f64| {
+                            let (sin, cos) = (angle + index * sweep / n as f64).sin_cos();
+                            [start[0] + u + radius * cos, start[1] + v + radius * sin]
+                        };
+                        let mut from = start;
+                        for i in 0..n {
+                            let to = if i + 1 == n { end } else { at((i + 1) as f64) };
+                            result.push(ProfileSegment2D::Arc {
+                                start: from,
+                                mid: at(i as f64 + 0.5),
+                                end: to,
+                            });
+                            from = to;
+                        }
+                        continue;
+                    }
+                }
+            }
+            ProfileSegment2D::EllipseArc {
+                start_rad,
+                end_rad,
+                ccw,
+                full: false,
+                ..
+            } => {
+                let sign = if ccw { 1.0 } else { -1.0 };
+                let sweep = sign * (sign * (end_rad - start_rad)).rem_euclid(TAU);
+                if sweep.abs() > max_sweep {
+                    result.extend(split_ellipse_arc(segment, start_rad, sweep, parts(sweep)));
+                    continue;
+                }
+            }
+            _ => {}
+        }
+        result.push(segment.clone());
+    }
+    result
+}
+
+fn sweep_along_curve_spine(
     kernel: &dyn GeometryKernel,
     profile_frame: &SketchFrame,
     loops: &[ProfileLoop2D],
@@ -754,15 +971,42 @@ fn sweep_along_bspline_spine(
     keep_normal: bool,
     span: Span,
 ) -> Result<SolidShape, FeatureError> {
-    let normalized_loops = split_curve_sweep_circles(loops);
-    let outer = &normalized_loops[outer_idx];
+    use cad_kernel_occt::SweepSpine3D;
+
+    let outer = &loops[outer_idx];
+    let frame = exact_form_frame(profile_frame);
     let matches_start = sweep_profile_matches_curve_start(
         profile_frame,
         &outer.polygon_2d,
         start_point,
         start_tangent,
     );
-    if normalized_loops.len() > 1 {
+    let multi_turn_helix = matches!(spine, SweepSpine3D::Helix { turns, .. } if turns.abs() > 1.0);
+
+    // A single exact circle on an open helix avoids building and validating
+    // four swept faces per spine edge. Keep the split-section route as a
+    // fallback when the native kernel cannot close the periodic section.
+    if multi_turn_helix
+        && matches_start
+        && loops.len() == 1
+        && matches!(outer.segments.as_slice(), [ProfileSegment2D::Circle { .. }])
+        && kernel.supports_authoritative_delivery()
+        && let Ok(solid) = kernel.try_sweep_curve_profile_loops(frame, loops, spine, keep_normal, span)
+        && kernel.check_solid(&solid).watertight
+    {
+        return Ok(solid);
+    }
+
+    // Split periodic section edges only for paths with a closing seam or multiple edges.
+    let split_conics = match spine {
+        SweepSpine3D::BSplineInterpolate { closed, .. } => *closed,
+        SweepSpine3D::Helix { .. } => multi_turn_helix,
+        SweepSpine3D::Polyline { points, closed } => *closed || points.len() > 2,
+    };
+    let split_loops = split_conics.then(|| split_curve_sweep_conics(loops));
+    let loops = split_loops.as_deref().unwrap_or(loops);
+    let outer = &loops[outer_idx];
+    if loops.len() > 1 {
         if !matches_start {
             return Err(
                 "multi-loop sweep profile must start on and perpendicular to the sweep curve"
@@ -770,26 +1014,12 @@ fn sweep_along_bspline_spine(
             );
         }
         return kernel
-            .try_sweep_curve_profile_loops(
-                exact_form_frame(profile_frame),
-                &normalized_loops,
-                spine,
-                keep_normal,
-                span,
-            )
+            .try_sweep_curve_profile_loops(frame, loops, spine, keep_normal, span)
             .map_err(FeatureError::from);
     }
     exact_form_or_else(
         !outer.segments.is_empty() && matches_start,
-        || {
-            kernel.try_sweep_curve_profile_loops(
-                exact_form_frame(profile_frame),
-                &normalized_loops,
-                spine,
-                keep_normal,
-                span,
-            )
-        },
+        || kernel.try_sweep_curve_profile_loops(frame, loops, spine, keep_normal, span),
         || {
             kernel
                 .sweep_curve_polygon(&outer.polygon_2d, spine, keep_normal, span)
@@ -889,6 +1119,14 @@ fn sweep_with_twist_and_scale(
         [dot3(rel, f0.x_axis), dot3(rel, f0.y_axis)]
     };
 
+    let projection_rotation =
+        dot3(solved.frame.x_axis, f0.y_axis).atan2(dot3(solved.frame.x_axis, f0.x_axis));
+    let projection_sign = if dot3(solved.frame.normal, f0.z_axis) < 0.0 {
+        -1.0
+    } else {
+        1.0
+    };
+
     if has_holes {
         if !matches_start {
             return Err(
@@ -903,30 +1141,17 @@ fn sweep_with_twist_and_scale(
                 return Err("sweep profile polygon requires at least 3 vertices".into());
             }
             let poly_f0: Vec<[f64; 2]> = raw_poly.into_iter().map(project_to_f0).collect();
-            let segs_f0: Vec<ProfileSegment2D> = lp
-                .segments
-                .iter()
-                .map(|seg| match *seg {
-                    ProfileSegment2D::Line { start, end } => ProfileSegment2D::Line {
-                        start: project_to_f0(start),
-                        end: project_to_f0(end),
-                    },
-                    ProfileSegment2D::Arc { start, mid, end } => ProfileSegment2D::Arc {
-                        start: project_to_f0(start),
-                        mid: project_to_f0(mid),
-                        end: project_to_f0(end),
-                    },
-                    ProfileSegment2D::Circle {
-                        center,
-                        radius,
-                        ccw,
-                    } => ProfileSegment2D::Circle {
-                        center: project_to_f0(center),
-                        radius,
-                        ccw,
-                    },
+            let segs_f0 = lp.segments.iter().cloned()
+                .map(|seg| {
+                    transform_profile_segment(
+                        seg,
+                        project_to_f0,
+                        projection_rotation,
+                        projection_sign,
+                        1.0,
+                    )
                 })
-                .collect();
+                .collect::<Vec<_>>();
             base_loops.push((segs_f0, poly_f0, lp.is_outer));
         }
 
@@ -962,18 +1187,7 @@ fn sweep_with_twist_and_scale(
     if raw_poly.len() < 3 {
         return Err("sweep profile polygon requires at least 3 vertices".into());
     }
-    let expanded_segments: Vec<ProfileSegment2D> = profile
-        .segments
-        .iter()
-        .flat_map(|seg| match *seg {
-            ProfileSegment2D::Circle {
-                center,
-                radius,
-                ccw,
-            } => circle_as_four_arcs(center, radius, ccw),
-            other => vec![other],
-        })
-        .collect();
+    let expanded_segments = split_sweep_conics(&profile.segments);
 
     let base_poly: Vec<[f64; 2]> = if matches_start {
         raw_poly.iter().copied().map(project_to_f0).collect()
@@ -982,26 +1196,15 @@ fn sweep_with_twist_and_scale(
     };
     let base_segments: Vec<ProfileSegment2D> = if matches_start {
         expanded_segments
-            .iter()
-            .map(|seg| match *seg {
-                ProfileSegment2D::Line { start, end } => ProfileSegment2D::Line {
-                    start: project_to_f0(start),
-                    end: project_to_f0(end),
-                },
-                ProfileSegment2D::Arc { start, mid, end } => ProfileSegment2D::Arc {
-                    start: project_to_f0(start),
-                    mid: project_to_f0(mid),
-                    end: project_to_f0(end),
-                },
-                ProfileSegment2D::Circle {
-                    center,
-                    radius,
-                    ccw,
-                } => ProfileSegment2D::Circle {
-                    center: project_to_f0(center),
-                    radius,
-                    ccw,
-                },
+            .into_iter()
+            .map(|seg| {
+                transform_profile_segment(
+                    seg,
+                    project_to_f0,
+                    projection_rotation,
+                    projection_sign,
+                    1.0,
+                )
             })
             .collect()
     } else {
@@ -1027,7 +1230,12 @@ fn sweep_with_twist_and_scale(
         }
         let ring = base_poly
             .iter()
-            .map(|&[u, v]| add3(frame_i.origin, add3(scale3(rx, u * scale), scale3(ry, v * scale))))
+            .map(|&[u, v]| {
+                add3(
+                    frame_i.origin,
+                    add3(scale3(rx, u * scale), scale3(ry, v * scale)),
+                )
+            })
             .collect();
         rings.push(ring);
     }
@@ -1046,27 +1254,72 @@ fn sweep_with_twist_and_scale(
 fn scale_profile_segments(segments: &[ProfileSegment2D], scale: f64) -> Vec<ProfileSegment2D> {
     segments
         .iter()
-        .map(|seg| match *seg {
-            ProfileSegment2D::Line { start, end } => ProfileSegment2D::Line {
-                start: [start[0] * scale, start[1] * scale],
-                end: [end[0] * scale, end[1] * scale],
-            },
-            ProfileSegment2D::Arc { start, mid, end } => ProfileSegment2D::Arc {
-                start: [start[0] * scale, start[1] * scale],
-                mid: [mid[0] * scale, mid[1] * scale],
-                end: [end[0] * scale, end[1] * scale],
-            },
-            ProfileSegment2D::Circle {
-                center,
-                radius,
-                ccw,
-            } => ProfileSegment2D::Circle {
-                center: [center[0] * scale, center[1] * scale],
-                radius: radius * scale,
-                ccw,
-            },
-        })
+        .cloned()
+        .map(|seg| transform_profile_segment(seg, |[x, y]| [x * scale, y * scale], 0.0, 1.0, scale))
         .collect()
+}
+
+fn transform_profile_segment(
+    segment: ProfileSegment2D,
+    map: impl Fn([f64; 2]) -> [f64; 2],
+    rotation: f64,
+    orientation: f64,
+    scale: f64,
+) -> ProfileSegment2D {
+    match segment {
+        ProfileSegment2D::Line { start, end } => ProfileSegment2D::Line {
+            start: map(start),
+            end: map(end),
+        },
+        ProfileSegment2D::Arc { start, mid, end } => ProfileSegment2D::Arc {
+            start: map(start),
+            mid: map(mid),
+            end: map(end),
+        },
+        ProfileSegment2D::Circle {
+            center,
+            radius,
+            ccw,
+        } => ProfileSegment2D::Circle {
+            center: map(center),
+            radius: radius * scale,
+            ccw: ccw == (orientation > 0.0),
+        },
+        ProfileSegment2D::EllipseArc {
+            center,
+            rx,
+            ry,
+            rotation_rad,
+            start_rad,
+            end_rad,
+            full,
+            ccw,
+        } => ProfileSegment2D::EllipseArc {
+            center: map(center),
+            rx: rx * scale,
+            ry: ry * scale,
+            rotation_rad: rotation + orientation * rotation_rad,
+            start_rad: orientation * start_rad,
+            end_rad: orientation * end_rad,
+            full,
+            ccw: ccw == (orientation > 0.0),
+        },
+        ProfileSegment2D::BSpline2D {
+            degree,
+            closed,
+            poles,
+            weights,
+            knots,
+            multiplicities,
+        } => ProfileSegment2D::BSpline2D {
+            degree,
+            closed,
+            poles: poles.into_iter().map(map).collect(),
+            weights,
+            knots,
+            multiplicities,
+        },
+    }
 }
 
 fn strip_closing_vertex(poly: &[[f64; 2]]) -> Vec<[f64; 2]> {
@@ -1879,7 +2132,9 @@ pub(super) fn resolve_dim(
     match dim {
         DimInput::Literal(quantity) => quantity_value(quantity, expected),
         DimInput::Param { param_id } => resolve_param(inputs, param_id, expected),
-        DimInput::NodeOutput { node_id, port } => resolve_node_output(inputs, node_id, port, expected),
+        DimInput::NodeOutput { node_id, port } => {
+            resolve_node_output(inputs, node_id, port, expected)
+        }
     }
 }
 
@@ -1976,6 +2231,460 @@ fn apply_body_op(
         }
         FeatureBodyOp::Cut => Ok(kernel.try_boolean_subtract_detailed(base, vec![tool])?),
         FeatureBodyOp::Intersect => Ok(kernel.try_boolean_intersect_detailed(base, tool)?),
+    }
+}
+
+const COPLANAR_TOL_MM: f64 = 1e-3;
+const EXTRUDE_RAY_EPS_MM: f64 = 1e-6;
+
+fn extrude_interval(
+    kernel: &dyn GeometryKernel,
+    solved: &SolvedSketch,
+    sign: f64,
+    start: f64,
+    end: f64,
+) -> Result<SolidShape, FeatureError> {
+    let tool = extrude_solved(kernel, solved, sign * (end - start), false)?;
+    let [x, y, z] = scale3(solved.frame.normal, sign * start);
+    place_solid(kernel, tool, Mat4::translate(x, y, z))
+}
+
+fn extrusion_rays(solved: &SolvedSketch) -> Result<Vec<[f64; 3]>, FeatureError> {
+    let classified = classify_profile_loops(solved);
+    let mut rays = Vec::new();
+    for profile in &classified {
+        if profile.is_outer && !profile.polygon_2d.is_empty() {
+            let poly = &profile.polygon_2d;
+            let n = poly.len() as f64;
+            let center = poly.iter().fold([0.0; 2], |[x, y], [u, v]| [x + u / n, y + v / n]);
+            let in_material = |p| {
+                point_in_polygon_2d(p, poly)
+                    && !classified.iter().any(|lp| !lp.is_outer && point_in_polygon_2d(p, &lp.polygon_2d))
+            };
+            for p in std::iter::once(center).chain(interior_probe_point(poly)).filter(|&p| in_material(p)) {
+                rays.push(solved.frame.map(p[0], p[1]));
+            }
+        }
+        rays.extend(
+            profile
+                .polygon_2d
+                .iter()
+                .map(|&[u, v]| solved.frame.map(u, v)),
+        );
+    }
+    if rays.is_empty() {
+        return Err("extrusion sketch has no closed profile".into());
+    }
+    Ok(rays)
+}
+
+fn plane_hit(origin: [f64; 3], dir: [f64; 3], face: &BRepFace) -> Option<f64> {
+    let alignment = dot3(dir, face.normal_hint);
+    if alignment.abs() <= 1e-10 {
+        return None;
+    }
+    Some(dot3(sub3(face.center_hint, origin), face.normal_hint) / alignment)
+}
+
+fn planar_face_contains(face: &BRepFace, point: [f64; 3]) -> bool {
+    let normal = face.normal_hint.map(f64::abs);
+    let i = (0..3)
+        .max_by(|&i, &j| normal[i].total_cmp(&normal[j]))
+        .expect("three axes");
+    let project = |p: [f64; 3]| [p[(i + 1) % 3], p[(i + 2) % 3]];
+    let pt = project(point);
+    let within = |ring: &[[f64; 3]], boundary: bool| {
+        let ring: Vec<_> = ring.iter().copied().map(project).collect();
+        point_in_polygon_2d(pt, &ring)
+            || (boundary
+                && ring
+                    .iter()
+                    .zip(ring.iter().cycle().skip(1))
+                    .any(|(&a, &b)| {
+                        let d = [b[0] - a[0], b[1] - a[1]];
+                        let l2 = d[0] * d[0] + d[1] * d[1];
+                        let t = if l2 > 0.0 {
+                            (((pt[0] - a[0]) * d[0] + (pt[1] - a[1]) * d[1]) / l2).clamp(0.0, 1.0)
+                        } else {
+                            0.0
+                        };
+                        point_gap(pt, [a[0] + t * d[0], a[1] + t * d[1]]) <= EXTRUDE_RAY_EPS_MM
+                    }))
+    };
+    within(&face.outer_loop, true) && !face.inner_loops.iter().any(|hole| within(hole, false))
+}
+
+fn face_ray_hit(face: &BRepFace, origin: [f64; 3], dir: [f64; 3], min_t: f64) -> Option<f64> {
+    if face.surface_type == SurfaceType::Plane {
+        let t = plane_hit(origin, dir, face)?;
+        return (t > min_t && planar_face_contains(face, add3(origin, scale3(dir, t))))
+            .then_some(t);
+    }
+    // Curved hits locate the terminating face and bound the exact native trim.
+    face.mesh_triangles()
+        .filter_map(|[a, b, c]| {
+            let e1 = sub3(b, a);
+            let e2 = sub3(c, a);
+            let h = cross(dir, e2);
+            let det = dot3(e1, h);
+            if det.abs() <= 1e-14 {
+                return None;
+            }
+            let rel = sub3(origin, a);
+            let u = dot3(rel, h) / det;
+            let q = cross(rel, e1);
+            let v = dot3(dir, q) / det;
+            let t = dot3(e2, q) / det;
+            (u >= -1e-9 && v >= -1e-9 && u + v <= 1.0 + 1e-9 && t > min_t).then_some(t)
+        })
+        .min_by(f64::total_cmp)
+}
+
+fn next_extrude_face<'a>(
+    base: &'a SolidShape,
+    rays: &[[f64; 3]],
+    n: [f64; 3],
+) -> Option<&'a BRepFace> {
+    base.faces
+        .iter()
+        .filter_map(|face| {
+            let t = rays
+                .iter()
+                .filter_map(|&p| face_ray_hit(face, p, n, EXTRUDE_RAY_EPS_MM))
+                .min_by(f64::total_cmp)?;
+            Some((t, face))
+        })
+        .min_by(|a, b| a.0.total_cmp(&b.0))
+        .map(|(_, face)| face)
+}
+
+fn extrude_to_plane(
+    kernel: &dyn GeometryKernel,
+    solved: &SolvedSketch,
+    sign: f64,
+    rays: &[[f64; 3]],
+    face: &BRepFace,
+) -> Result<SolidShape, FeatureError> {
+    let n = scale3(solved.frame.normal, sign);
+    let mut lo = f64::INFINITY;
+    let mut hi = 0.0_f64;
+    for &point in rays {
+        let t = plane_hit(point, n, face)
+            .filter(|t| *t > EXTRUDE_RAY_EPS_MM)
+            .ok_or_else(|| {
+                no_next_face(
+                    "terminating plane is parallel to the extrusion or crosses behind the sketch",
+                )
+            })?;
+        lo = lo.min(t);
+        hi = hi.max(t);
+    }
+    let tilt = cross(n, face.normal_hint);
+    if dot3(tilt, tilt) <= 1e-24 {
+        return extrude_interval(kernel, solved, sign, 0.0, hi);
+    }
+    let normal = scale3(face.normal_hint, -dot3(face.normal_hint, n).signum());
+    match kernel.try_make_half_space(face.center_hint, normal, Span::default()) {
+        Ok(half) => {
+            // Overshoot the finite projection extrema and clip the exact extrusion at the plane.
+            let tool = extrude_interval(kernel, solved, sign, 0.0, hi + (hi - lo).max(2.0))?;
+            Ok(kernel.try_boolean_intersect_detailed(tool, half)?)
+        }
+        Err(KernelOperationError::Unsupported(_)) => {
+            let loops = classify_profile_loops(solved);
+            let loft = |lp: &ProfileLoop2D| -> Result<SolidShape, FeatureError> {
+                let bottom: Vec<_> = strip_closing_vertex(&lp.polygon_2d)
+                    .into_iter()
+                    .map(|[u, v]| solved.frame.map(u, v))
+                    .collect();
+                let top = bottom
+                    .iter()
+                    .map(|&p| {
+                        add3(
+                            p,
+                            scale3(n, plane_hit(p, n, face).expect("plane is transverse")),
+                        )
+                    })
+                    .collect();
+                Ok(kernel
+                    .loft_rings(
+                        "planar capped extrusion",
+                        &[bottom, top],
+                        false,
+                        Span::default(),
+                    )
+                    .map_err(|error| error.to_string())?)
+            };
+            let material = loops
+                .iter()
+                .filter(|lp| lp.is_outer)
+                .map(loft)
+                .collect::<Result<Vec<_>, _>>()?;
+            let holes = loops
+                .iter()
+                .filter(|lp| !lp.is_outer)
+                .map(loft)
+                .collect::<Result<Vec<_>, _>>()?;
+            let body = union_solids(kernel, material, "planar capped extrusion")?;
+            if holes.is_empty() {
+                Ok(body)
+            } else {
+                Ok(kernel.try_boolean_cut_many(body, holes)?)
+            }
+        }
+        Err(error) => Err(error.into()),
+    }
+}
+
+fn extrude_to_curved_face(
+    kernel: &dyn GeometryKernel,
+    solved: &SolvedSketch,
+    sign: f64,
+    base: &SolidShape,
+    rays: &[[f64; 3]],
+    face: &BRepFace,
+) -> Result<SolidShape, FeatureError> {
+    if kernel.backend_name() != "occt" {
+        return Err("a non-planar extrusion limit requires OCCT (--features occt-ffi)".into());
+    }
+    let n = scale3(solved.frame.normal, sign);
+    let mut lo = f64::INFINITY;
+    let mut hi = 0.0_f64;
+    for &point in rays {
+        let t = face_ray_hit(face, point, n, EXTRUDE_RAY_EPS_MM).ok_or_else(|| {
+            no_next_face("the curved terminating face does not cover the full profile")
+        })?;
+        lo = lo.min(t);
+        hi = hi.max(t);
+    }
+    let pad = (2.0 * face.discretization_deflection_mm()).max(0.05);
+    let probe = (0.5 * lo).min(1e-4);
+    let inside = |p| {
+        #[cfg(feature = "occt-ffi")]
+        if let cad_kernel_occt::KernelPayload::Occt(handle) = &base.payload
+            && let Some(inside) = handle.contains_point(p)
+        {
+            return inside;
+        }
+        base.csg.contains(p)
+    };
+    let starts_inside = inside(add3(rays[0], scale3(n, probe)));
+    // Intersect for an exit face; subtract for an entry face. Bound the over-travel
+    // before the following face so an unrelated region cannot become part of the tool.
+    let mut next = f64::INFINITY;
+    for &point in rays {
+        if inside(add3(point, scale3(n, probe))) != starts_inside {
+            return Err("curved extrusion limit has mixed entry and exit rays".into());
+        }
+        let own = face_ray_hit(face, point, n, EXTRUDE_RAY_EPS_MM).expect("checked face hit");
+        if base
+            .faces
+            .iter()
+            .filter(|f| f.face_id != face.face_id)
+            .any(|f| face_ray_hit(f, point, n, EXTRUDE_RAY_EPS_MM).is_some_and(|t| t < own - pad))
+        {
+            return Err("curved extrusion limit is blocked by another target face".into());
+        }
+        for f in &base.faces {
+            if let Some(t) = face_ray_hit(f, point, n, own + EXTRUDE_RAY_EPS_MM) {
+                next = next.min(t);
+            }
+        }
+    }
+    if next <= hi + pad {
+        return Err("cannot isolate curved extrusion limit from the next material boundary".into());
+    }
+    let over = extrude_interval(kernel, solved, sign, 0.0, hi + pad)?;
+    let body = if starts_inside {
+        kernel.try_boolean_intersect_detailed(over, base.clone())?
+    } else {
+        kernel.try_boolean_subtract_detailed(over, vec![base.clone()])?
+    };
+    if !is_single_extrusion_solid(&body) {
+        return Err("curved extrusion trim did not leave a single solid".into());
+    }
+    Ok(body)
+}
+
+fn is_single_extrusion_solid(solid: &SolidShape) -> bool {
+    if solid.faces.is_empty() || solid.components.len() > 1 {
+        return false;
+    }
+    match solid.payload {
+        cad_kernel_occt::KernelPayload::Analytic => true,
+        _ => inspect_native_solids(solid).is_ok_and(|pieces| {
+            pieces.len() == 1 && pieces[0].kind == NativeSolidKind::ClosedSolid
+        }),
+    }
+}
+
+fn coplanar_face<'a>(
+    base: &'a SolidShape,
+    solved: &SolvedSketch,
+    n: [f64; 3],
+    rays: &[[f64; 3]],
+    sense: f64,
+) -> Option<&'a BRepFace> {
+    base.faces
+        .iter()
+        .filter(|face| {
+            face.surface_type == SurfaceType::Plane
+                && dot3(face.normal_hint, n) * sense > 1.0 - 1e-8
+        })
+        .filter_map(|face| {
+            let t = plane_hit(solved.frame.origin, n, face)?;
+            (t.abs() <= COPLANAR_TOL_MM
+                && rays.iter().all(|&p| plane_hit(p, n, face).is_some_and(|t| t.abs() <= COPLANAR_TOL_MM))
+                && rays
+                    .iter()
+                    .any(|&p| planar_face_contains(face, add3(p, scale3(n, t)))))
+            .then_some((t.abs(), face))
+        })
+        .min_by(|a, b| a.0.total_cmp(&b.0))
+        .map(|(_, face)| face)
+}
+
+fn extrude_join(
+    inputs: &NodeInputs<'_>,
+    kernel: &dyn GeometryKernel,
+    solved: &SolvedSketch,
+    sign: f64,
+    target: &NodeId,
+    tool: SolidShape,
+    blind_height: Option<f64>,
+) -> Result<Evaluated, FeatureError> {
+    let base = inputs
+        .cache
+        .get(target)
+        .and_then(|snap| snap.solid.as_ref())
+        .ok_or_else(|| format!("target body `{target}` has no solid"))?;
+    let union = |items| kernel.try_boolean_union_detailed(items, &inputs.node.name);
+    let first = union(vec![base.clone(), tool.clone()]);
+    let n = scale3(solved.frame.normal, sign);
+    let analytic_unstitched = matches!(base.payload, cad_kernel_occt::KernelPayload::Analytic)
+        && first
+            .as_ref()
+            .is_ok_and(|body| body.faces.len() >= base.faces.len() + tool.faces.len());
+    if let Ok(ref solid) = first
+        && is_single_extrusion_solid(solid)
+        && !analytic_unstitched
+    {
+        return accept_solid(first?);
+    }
+    let rays = extrusion_rays(solved)?;
+    let Some(face) = coplanar_face(base, solved, n, &rays, 1.0) else {
+        return accept_solid(first?);
+    };
+    let t = plane_hit(solved.frame.origin, n, face).expect("coplanar face is transverse");
+    let inward = scale3(n, -1.0);
+    let thickness = rays
+        .iter()
+        .map(|&p| add3(p, scale3(n, t)))
+        .filter(|&p| planar_face_contains(face, p))
+        .filter_map(|p| {
+            base.faces
+                .iter()
+                .filter(|f| f.face_id != face.face_id)
+                .filter_map(|f| face_ray_hit(f, p, inward, EXTRUDE_RAY_EPS_MM))
+                .min_by(f64::total_cmp)
+        })
+        .min_by(f64::total_cmp);
+    let Some(delta) = thickness.map(|value| (0.25 * value).min(0.02)) else {
+        return accept_solid(first?);
+    };
+    let start = t - delta;
+    if start >= -EXTRUDE_RAY_EPS_MM {
+        return accept_solid(first?);
+    }
+    let items = if let Some(height) = blind_height {
+        let overlap = analytic_box_extrusion(kernel, solved, n, start, height)?;
+        let overlap = match overlap {
+            Some(box_solid) => box_solid,
+            None => extrude_interval(kernel, solved, sign, start, height)?,
+        };
+        vec![base.clone(), overlap]
+    } else {
+        let (_, hi) = graph_mech_features::bbox_span(&tool, solved.frame.origin, n);
+        let collar = extrude_interval(kernel, solved, sign, start, delta.min(0.25 * hi))?;
+        vec![base.clone(), tool, collar]
+    };
+    let solid = union(items)?;
+    if !is_single_extrusion_solid(&solid) {
+        return Err(
+            "coplanar extrude Join remains disconnected after thickness-bounded overlap".into(),
+        );
+    }
+    if !valid_bbox(solid.csg.bbox()) {
+        return Err("coplanar extrude Join returned an invalid solid".into());
+    }
+    let message =
+        format!("coplanar extrude Join retried with {delta:.6} mm thickness-bounded overlap");
+    tracing::info!(%message);
+    Ok(Evaluated::SolidWithWarnings(
+        solid,
+        None,
+        vec![cad_ir::NodeErrorDetail {
+            code: "N_EXTRUDE_COPLANAR_OVERLAP".into(),
+            operation: Some("extrude".into()),
+            native_status: None,
+            message,
+        }],
+    ))
+}
+
+/// The preview kernel can merge overlapping boxes directly, but does not
+/// generally merge overlapping prisms. Give it a box only when the profile
+/// is exactly an axis-aligned rectangle; never substitute a bounding box.
+fn analytic_box_extrusion(
+    kernel: &dyn GeometryKernel,
+    solved: &SolvedSketch,
+    n: [f64; 3],
+    start: f64,
+    end: f64,
+) -> Result<Option<SolidShape>, FeatureError> {
+    if kernel.backend_name() != "rust-brep-mvp" || solved.loops.len() != 1 {
+        return Ok(None);
+    }
+    let segments = &solved.loops[0].exact_segments;
+    if segments.len() != 4 || !n.iter().any(|x| x.abs() == 1.0) {
+        return Ok(None);
+    }
+    let mut bounds = cad_kernel_occt::BBox3::empty();
+    for segment in segments {
+        let ProfileSegment2D::Line { start: a, end: b } = *segment else {
+            return Ok(None);
+        };
+        let a = solved.frame.map(a[0], a[1]);
+        let b = solved.frame.map(b[0], b[1]);
+        if (0..3).filter(|&i| a[i] != b[i]).count() != 1 {
+            return Ok(None);
+        }
+        bounds.expand_point(add3(a, scale3(n, start)));
+        bounds.expand_point(add3(b, scale3(n, end)));
+    }
+    Ok(Some(kernel.try_make_box(
+        bounds.size(),
+        bounds.min,
+        Span::default(),
+    )?))
+}
+
+fn no_next_face(reason: &str) -> FeatureError {
+    let message = format!("{reason}; flip the extrusion direction or use Blind depth");
+    FeatureError {
+        reason: message.clone(),
+        detail: Some(cad_ir::NodeErrorDetail {
+            code: "E_EXTRUDE_NO_NEXT_FACE".into(),
+            operation: Some("extrude".into()),
+            native_status: None,
+            message: message.clone(),
+        }),
+        sketch: None,
+        recovery_hint: Some(cad_topo::RecoveryHint::geometry_bound_exceeded(
+            "depth_spec",
+            None,
+            message,
+        )),
     }
 }
 
@@ -2174,7 +2883,11 @@ fn exact_form_frame(frame: &SketchFrame) -> cad_kernel_occt::ProfileFrame3D {
     }
 }
 
-fn circle_as_four_arcs(center: [f64; 2], radius: f64, ccw: bool) -> Vec<ProfileSegment2D> {
+pub(super) fn circle_as_four_arcs(
+    center: [f64; 2],
+    radius: f64,
+    ccw: bool,
+) -> Vec<ProfileSegment2D> {
     let [cx, cy] = center;
     let s = radius * std::f64::consts::FRAC_1_SQRT_2;
     let e0 = [cx + radius, cy];
@@ -2325,29 +3038,6 @@ fn partition_single_outer_loops(
 }
 
 pub(super) fn classify_profile_loops(solved: &SolvedSketch) -> Vec<ProfileLoop2D> {
-    let any_outer = solved.loops.iter().any(|loop_| loop_.is_outer);
-    if any_outer {
-        return solved
-            .loops
-            .iter()
-            .map(|loop_| ProfileLoop2D {
-                segments: loop_.exact_segments.clone(),
-                polygon_2d: loop_.polygon_2d.clone(),
-                is_outer: loop_.is_outer,
-            })
-            .collect();
-    }
-    if solved.loops.len() <= 1 {
-        return solved
-            .loops
-            .iter()
-            .map(|loop_| ProfileLoop2D {
-                segments: loop_.exact_segments.clone(),
-                polygon_2d: loop_.polygon_2d.clone(),
-                is_outer: true,
-            })
-            .collect();
-    }
     let areas: Vec<f64> = solved
         .loops
         .iter()
@@ -2358,23 +3048,26 @@ pub(super) fn classify_profile_loops(solved: &SolvedSketch) -> Vec<ProfileLoop2D
         .iter()
         .enumerate()
         .map(|(i, loop_i)| {
-            let is_outer = match interior_probe_point(&loop_i.polygon_2d) {
-                None => true,
-                Some(probe) => {
-                    let mut depth = 0usize;
-                    for (j, loop_j) in solved.loops.iter().enumerate() {
-                        if i == j || areas[j] <= areas[i] + 1e-6 {
-                            continue;
+            let is_outer =
+                loop_i
+                    .is_outer
+                    .unwrap_or_else(|| match interior_probe_point(&loop_i.polygon_2d) {
+                        None => true,
+                        Some(probe) => {
+                            let mut depth = 0usize;
+                            for (j, loop_j) in solved.loops.iter().enumerate() {
+                                if i == j || areas[j] <= areas[i] + 1e-6 {
+                                    continue;
+                                }
+                                if point_in_polygon_2d(probe, &loop_j.polygon_2d) {
+                                    depth += 1;
+                                }
+                            }
+                            depth % 2 == 0
                         }
-                        if point_in_polygon_2d(probe, &loop_j.polygon_2d) {
-                            depth += 1;
-                        }
-                    }
-                    depth % 2 == 0
-                }
-            };
+                    });
             ProfileLoop2D {
-                segments: loop_i.exact_segments.clone(),
+                segments: normalize_profile_segments(&loop_i.exact_segments),
                 polygon_2d: loop_i.polygon_2d.clone(),
                 is_outer,
             }
@@ -2834,7 +3527,12 @@ fn build_entity(
     entity: &SketchEntity2D,
     unspecified_ccw: &BTreeSet<String>,
 ) -> Result<EntityRec, String> {
-    let mentioned = |id: &str| sketch.constraints.iter().any(|c| constraint_mentions(c, id));
+    let mentioned = |id: &str| {
+        sketch
+            .constraints
+            .iter()
+            .any(|c| constraint_mentions(c, id))
+    };
     match entity {
         SketchEntity2D::Point {
             position_mm,
@@ -2963,56 +3661,50 @@ fn build_entity(
             ..
         } => {
             let (points, blob_closed) = parse_spline_points(blob_bytes(inputs, blob)?)?;
-            if *closed || blob_closed {
-                // The periodic sampler closes the polygon itself; do not append a control point.
-                let polygon =
-                    sample_closed_spline_polygon(&points, DEFAULT_SPLINE_SEGMENTS_PER_SPAN)?;
-                Ok(record(
-                    RecKind::Spline,
-                    None,
-                    None,
-                    None,
-                    None,
-                    None,
-                    *construction,
-                    Some(polygon),
-                    None,
-                ))
-            } else {
-                let sampled = sample_open_spline_2d(&points, None)?;
-                Ok(record(
-                    RecKind::Spline,
-                    None,
-                    None,
-                    None,
-                    None,
-                    None,
-                    *construction,
-                    None,
-                    Some(sampled),
-                ))
-            }
+            spline_record(&points, *closed || blob_closed, None, *construction)
         }
         SketchEntity2D::Ellipse {
             center_mm,
             rx_mm,
             ry_mm,
+            rotation_deg,
+            start_angle_deg,
+            end_angle_deg,
             segments,
             construction,
             ..
         } => {
-            let polygon = sample_ellipse_polygon(*center_mm, *rx_mm, *ry_mm, segments.map(f64::from))?;
-            Ok(record(
-                RecKind::Spline,
-                None,
-                None,
-                None,
-                None,
-                None,
-                *construction,
-                Some(polygon),
-                None,
-            ))
+            let start_rad = start_angle_deg.unwrap_or(0.0).to_radians();
+            let end_rad = end_angle_deg.unwrap_or(360.0).to_radians();
+            let span = (end_rad - start_rad).rem_euclid(TAU);
+            let full = start_angle_deg.is_none() || span <= 1e-12 || TAU - span <= 1e-12;
+            let exact = ProfileSegment2D::EllipseArc {
+                center: *center_mm,
+                rx: *rx_mm,
+                ry: *ry_mm,
+                rotation_rad: rotation_deg.to_radians(),
+                start_rad,
+                end_rad,
+                full,
+                ccw: true,
+            };
+            let points = if full {
+                let (sin, cos) = rotation_deg.to_radians().sin_cos();
+                sample_ellipse_polygon([0.0; 2], *rx_mm, *ry_mm, segments.map(f64::from))?
+                    .into_iter()
+                    .map(|[x, y]| {
+                        [
+                            center_mm[0] + cos * x - sin * y,
+                            center_mm[1] + sin * x + cos * y,
+                        ]
+                    })
+                    .collect()
+            } else {
+                let n = segments.unwrap_or(48).clamp(12, 512) as usize;
+                let chord_tol = rx_mm.max(*ry_mm) * 2.0 * (span / (4.0 * n as f64)).sin().powi(2);
+                exact.sample_points(chord_tol, n + 2)
+            };
+            curve_record(exact, points, full, *construction)
         }
         SketchEntity2D::Spline {
             control_points_mm,
@@ -3020,58 +3712,118 @@ fn build_entity(
             segments_per_span,
             construction,
             ..
+        } => spline_record(
+            control_points_mm,
+            *closed,
+            *segments_per_span,
+            *construction,
+        ),
+        SketchEntity2D::ParametricCurve {
+            t_param,
+            t_min,
+            t_max,
+            x_expr,
+            y_expr,
+            closed,
+            chord_tolerance_mm,
+            max_samples,
+            construction,
+            ..
         } => {
+            let mut samples = sample_parametric_curve(
+                t_param,
+                t_min,
+                t_max,
+                [x_expr.as_str(), y_expr.as_str()],
+                *chord_tolerance_mm,
+                *max_samples,
+                &inputs.graph.parameters,
+            )?;
             if *closed {
-                let segs = segments_per_span
-                    .map(|n| n as usize)
-                    .unwrap_or(DEFAULT_SPLINE_SEGMENTS_PER_SPAN);
-                let polygon = sample_closed_spline_polygon(control_points_mm, segs)?;
-                Ok(record(
-                    RecKind::Spline,
-                    None,
-                    None,
-                    None,
-                    None,
-                    None,
-                    *construction,
-                    Some(polygon),
-                    None,
-                ))
-            } else {
-                let sampled = sample_open_spline_2d(
-                    control_points_mm,
-                    segments_per_span.map(|n| n as usize),
-                )?;
-                Ok(record(
-                    RecKind::Spline,
-                    None,
-                    None,
-                    None,
-                    None,
-                    None,
-                    *construction,
-                    None,
-                    Some(sampled),
-                ))
+                let first = samples.points[0];
+                let last = samples
+                    .points
+                    .last_mut()
+                    .expect("sampler includes both endpoints");
+                if point_gap(first, *last) > cad_math::tolerance::LINEAR_TOLERANCE_MM {
+                    return Err("closed parametric curve endpoints do not coincide".into());
+                }
+                *last = first;
             }
+            let tangent = |v: [f64; 2]| {
+                let scale = v[0].abs().max(v[1].abs());
+                (scale > 0.0).then(|| v.map(|x| x / scale))
+            };
+            let spline = BSpline2D::interpolate_with_tangents(
+                &samples.points,
+                *closed,
+                tangent(samples.start_tangent),
+                tangent(samples.end_tangent),
+            )
+            .map_err(|err| err.to_string())?;
+            curve_record(
+                ProfileSegment2D::from_cad_math_bspline(&spline),
+                samples.points,
+                *closed,
+                *construction,
+            )
         }
     }
 }
 
-fn sample_open_spline_2d(
+fn spline_record(
     points: &[[f64; 2]],
-    segments_per_span: Option<usize>,
-) -> Result<Vec<[f64; 2]>, String> {
-    if points.len() < 2 {
-        return Err("open spline requires at least 2 points".to_string());
+    closed: bool,
+    segments_per_span: Option<u32>,
+    construction: bool,
+) -> Result<EntityRec, String> {
+    let spline = BSpline2D::interpolate(points, closed).map_err(|err| err.to_string())?;
+    let points =
+        spline.sample(segments_per_span.map_or(DEFAULT_SPLINE_SEGMENTS_PER_SPAN, |n| n as usize));
+    curve_record(
+        ProfileSegment2D::from_cad_math_bspline(&spline),
+        points,
+        closed,
+        construction,
+    )
+}
+
+fn curve_record(
+    exact: ProfileSegment2D,
+    mut points: Vec<[f64; 2]>,
+    closed: bool,
+    construction: bool,
+) -> Result<EntityRec, String> {
+    if closed {
+        points = strip_closing_vertex(&points);
+        let kind = if matches!(exact, ProfileSegment2D::BSpline2D { .. }) {
+            "spline"
+        } else {
+            "ellipse"
+        };
+        validate_profile_polygon(&points, kind)?;
     }
-    if points.len() == 2 {
-        return Ok(points.to_vec());
+    if points.len() < if closed { 3 } else { 2 } {
+        return Err("invalid or degenerate sketch curve".into());
     }
-    let segs = segments_per_span.unwrap_or(DEFAULT_SPLINE_SEGMENTS_PER_SPAN);
-    cad_math::BSpline2D::interpolate(points, false)
-        .map(|bspline| bspline.sample(segs))
-        .map_err(|err| err.to_string())
+    let (polygon, path) = if closed {
+        (Some(points), None)
+    } else {
+        (None, Some(points))
+    };
+    let mut rec = record(
+        RecKind::Spline,
+        None,
+        None,
+        None,
+        None,
+        None,
+        construction,
+        polygon,
+        path,
+    );
+    rec.exact_curve = Some(exact);
+    Ok(rec)
 }
 
 fn record(
@@ -3096,6 +3848,7 @@ fn record(
         construction,
         closed_polygon,
         open_points,
+        exact_curve: None,
     }
 }
 
@@ -3488,23 +4241,31 @@ fn lower_line_circle_tangent(
 }
 
 fn extract_profiles(
+    inputs: &NodeInputs<'_>,
     sys: &SketchSystem,
     entities: &BTreeMap<String, EntityRec>,
     sketch: &StructuredSketch2D,
-) -> Result<(Vec<SolvedLoop>, Vec<Vec<[f64; 2]>>), String> {
+) -> Result<(Vec<SolvedLoop>, Vec<Vec<[f64; 2]>>), FeatureError> {
     let mut used = BTreeSet::new();
     let mut loops = Vec::new();
+    // Copies are deliberately absent from the constraint system; only solved seed geometry is used.
+    for pattern in &sketch.patterns {
+        let (ids, copies) = expand_sketch_pattern(inputs, sys, entities, pattern)?;
+        used.extend(ids.iter().cloned());
+        loops.extend(copies);
+    }
+    let patterned = used.clone();
     if sketch.profiles.is_empty() {
         for entity in &sketch.entities {
             let rec = entity_rec(entities, entity.id())?;
-            if rec.construction {
+            if rec.construction || used.contains(entity.id()) {
                 continue;
             }
             if let Some(polygon) = &rec.closed_polygon {
                 loops.push(SolvedLoop {
                     polygon_2d: polygon.clone(),
-                    exact_segments: Vec::new(),
-                    is_outer: false,
+                    exact_segments: rec.exact_curve.iter().cloned().collect(),
+                    is_outer: None,
                 });
                 used.insert(entity.id().to_owned());
             } else if matches!(rec.kind, RecKind::Circle | RecKind::Rectangle)
@@ -3515,18 +4276,31 @@ fn extract_profiles(
                 loops.push(SolvedLoop {
                     polygon_2d,
                     exact_segments: gcs_segs.into_iter().map(to_profile_segment).collect(),
-                    is_outer: false,
+                    is_outer: None,
                 });
                 used.insert(entity.id().to_owned());
             }
         }
     } else {
+        let explicit_roles = sketch.profiles.iter().any(|profile| {
+            profile.is_outer && !profile.entity_ids.iter().all(|id| patterned.contains(id))
+        });
         for profile in &sketch.profiles {
+            if profile.entity_ids.iter().all(|id| patterned.contains(id)) {
+                continue;
+            }
+            if profile.entity_ids.iter().any(|id| patterned.contains(id)) {
+                return Err(format!(
+                    "profile `{}` mixes pattern sources with unpatterned entities",
+                    profile.id
+                )
+                .into());
+            }
             let (polygon_2d, exact_segments) = sample_profile(sys, entities, profile)?;
             loops.push(SolvedLoop {
                 polygon_2d,
                 exact_segments,
-                is_outer: profile.is_outer,
+                is_outer: explicit_roles.then_some(profile.is_outer),
             });
             used.extend(profile.entity_ids.iter().cloned());
         }
@@ -3626,8 +4400,25 @@ fn sample_profile(
             ));
         }
         if let Some(polygon) = &rec.closed_polygon {
-            return Ok((polygon.clone(), Vec::new()));
+            return Ok((polygon.clone(), rec.exact_curve.iter().cloned().collect()));
         }
+    }
+    if profile.entity_ids.iter().any(|id| {
+        entities
+            .get(id)
+            .is_some_and(|rec| rec.exact_curve.is_some())
+    }) {
+        let segments = ordered_segments(
+            sys,
+            entities,
+            &profile.entity_ids,
+            SKETCH_CLOSURE_TOLERANCE_MM,
+            true,
+        )
+        .map_err(|err| format!("profile `{}`: {err}", profile.id))?;
+        let polygon = profile_polygon(&segments)?;
+        validate_profile_polygon(&polygon, "sketch profile")?;
+        return Ok((polygon, segments));
     }
     let mut edges = Vec::new();
     for id in &profile.entity_ids {
@@ -3654,6 +4445,382 @@ fn sample_profile(
         .map_err(|err| format!("profile `{}`: {err}", profile.id))
 }
 
+const PATTERN_GAP_MM: f64 = 0.01;
+
+fn point_gap(a: [f64; 2], b: [f64; 2]) -> f64 {
+    (a[0] - b[0]).hypot(a[1] - b[1])
+}
+
+fn reverse_segment(segment: &mut ProfileSegment2D) {
+    match segment {
+        ProfileSegment2D::Line { start, end } | ProfileSegment2D::Arc { start, end, .. } => {
+            std::mem::swap(start, end);
+        }
+        ProfileSegment2D::Circle { ccw, .. } => *ccw = !*ccw,
+        ProfileSegment2D::EllipseArc {
+            start_rad,
+            end_rad,
+            ccw,
+            ..
+        } => {
+            std::mem::swap(start_rad, end_rad);
+            *ccw = !*ccw;
+        }
+        ProfileSegment2D::BSpline2D {
+            poles,
+            weights,
+            knots,
+            multiplicities,
+            ..
+        } => {
+            poles.reverse();
+            if let Some(weights) = weights {
+                weights.reverse();
+            }
+            multiplicities.reverse();
+            let [min, max] = [knots[0], knots[knots.len() - 1]];
+            knots.reverse();
+            for knot in knots {
+                *knot = min + (max - *knot);
+            }
+        }
+    }
+}
+
+fn ordered_segments(
+    sys: &SketchSystem,
+    entities: &BTreeMap<String, EntityRec>,
+    ids: &[String],
+    tolerance: f64,
+    closed: bool,
+) -> Result<Vec<ProfileSegment2D>, String> {
+    let xy = |id: PointId| [sys.points[id].x, sys.points[id].y];
+    let mut segments = Vec::new();
+    for id in ids {
+        let rec = entity_rec(entities, id)?;
+        if rec.construction {
+            return Err(format!("construction entity `{id}` cannot form a profile"));
+        }
+        if let Some(curve) = &rec.exact_curve {
+            segments.push(curve.clone());
+            continue;
+        }
+        let edge = rec
+            .edge
+            .ok_or_else(|| format!("entity `{id}` cannot form a profile"))?;
+        match sys.geoms[edge] {
+            SketchGeom::Line { p1, p2, .. } => segments.push(ProfileSegment2D::Line {
+                start: xy(p1),
+                end: xy(p2),
+            }),
+            SketchGeom::Arc { .. } => {
+                let (start, mid, end, ..) = sys.resolve_arc_sweep(edge, false)?;
+                segments.push(ProfileSegment2D::Arc { start, mid, end });
+            }
+            SketchGeom::Circle { .. } | SketchGeom::Rectangle { .. } => {
+                let (_, exact) = sys.sample_closed_region_with_segments(&[edge], ARC_SEGMENTS)?;
+                segments.extend(exact.into_iter().map(to_profile_segment));
+            }
+        }
+    }
+    if segments.is_empty() {
+        return Err("empty sketch profile".into());
+    }
+    if closed && segments.len() == 1 && segments[0].endpoints().is_none() {
+        return Ok(segments);
+    }
+    let order = |reverse| -> Result<Vec<ProfileSegment2D>, String> {
+        let mut chain = segments.clone();
+        if reverse {
+            reverse_segment(&mut chain[0]);
+        }
+        let (first, mut previous) = chain[0]
+            .endpoints()
+            .ok_or("expected an open profile segment")?;
+        for segment in chain.iter_mut().skip(1) {
+            let (start, end) = segment
+                .endpoints()
+                .ok_or("closed curve must be the only profile entity")?;
+            if point_gap(previous, start) <= tolerance {
+                previous = end;
+            } else if point_gap(previous, end) <= tolerance {
+                reverse_segment(segment);
+                previous = start;
+            } else {
+                return Err(format!(
+                    "disconnected profile: gap {:.6} mm exceeds {tolerance} mm",
+                    point_gap(previous, start).min(point_gap(previous, end))
+                ));
+            }
+        }
+        if closed && point_gap(previous, first) > tolerance {
+            return Err(format!(
+                "profile is not closed: gap {:.6} mm exceeds {tolerance} mm",
+                point_gap(previous, first)
+            ));
+        }
+        let mut bridged = Vec::with_capacity(chain.len());
+        for i in 0..chain.len() {
+            if i > 0 {
+                let (_, end) = chain[i - 1].endpoints().expect("open segment");
+                let (start, _) = chain[i].endpoints().expect("open segment");
+                bridged.extend(profile_gap_bridge(end, start));
+            }
+            bridged.push(chain[i].clone());
+        }
+        if closed {
+            bridged.extend(profile_gap_bridge(previous, first));
+        }
+        Ok(bridged)
+    };
+    order(false).or_else(|error| order(true).map_err(|_| error))
+}
+
+// OCCT cannot raise vertex tolerances for the exact conic/spline wire. Keep
+// the curves unmodified and represent an accepted nonzero gap with a short edge.
+fn profile_gap_bridge(end: [f64; 2], start: [f64; 2]) -> Option<ProfileSegment2D> {
+    (point_gap(end, start) > 1e-7).then_some(ProfileSegment2D::Line {
+        start: end,
+        end: start,
+    })
+}
+
+fn profile_polygon(segments: &[ProfileSegment2D]) -> Result<Vec<[f64; 2]>, String> {
+    let mut polygon = Vec::new();
+    for segment in segments {
+        let points = segment.sample_points(0.01, 4096);
+        if points.len() < 2 {
+            return Err("cannot sample sketch profile segment within its polygon budget".into());
+        }
+        let n = points.len() - 1;
+        polygon.extend(points.into_iter().take(n));
+    }
+    Ok(polygon)
+}
+
+fn validate_profile_polygon(polygon: &[[f64; 2]], kind: &str) -> Result<(), String> {
+    let area = signed_area_2d(polygon);
+    if polygon.len() < 3 || !area.is_finite() || area.abs() <= 1e-6 {
+        return Err(format!("closed {kind} polygon has zero area"));
+    }
+    // Sweep along X before testing edge pairs; typical profiles overlap few neighbours.
+    let n = polygon.len();
+    let edge = |i: usize| (polygon[i], polygon[(i + 1) % n]);
+    let x_min = |i| {
+        let (a, b) = edge(i);
+        a[0].min(b[0])
+    };
+    let mut order: Vec<_> = (0..n).collect();
+    order.sort_by(|&i, &j| x_min(i).total_cmp(&x_min(j)));
+    for (k, &i) in order.iter().enumerate() {
+        let (a, b) = edge(i);
+        for &j in &order[k + 1..] {
+            if x_min(j) > a[0].max(b[0]) + 1e-8 {
+                break;
+            }
+            if (i + 1) % n == j || (j + 1) % n == i {
+                continue;
+            }
+            let (c, d) = edge(j);
+            if crate::sketch_sample::segments_intersect_2d(a, b, c, d) {
+                return Err(format!("closed {kind} polygon is self-intersecting"));
+            }
+        }
+    }
+    Ok(())
+}
+
+#[derive(Clone, Copy)]
+struct PatternPlacement {
+    center: [f64; 2],
+    translation: [f64; 2],
+    angle: f64,
+}
+
+impl PatternPlacement {
+    fn point_map(self) -> impl Fn([f64; 2]) -> [f64; 2] {
+        let (sin, cos) = self.angle.sin_cos();
+        move |[x, y]| {
+            if self.angle == 0.0 {
+                return [x + self.translation[0], y + self.translation[1]];
+            }
+            let u = x - self.center[0];
+            let v = y - self.center[1];
+            [
+                self.center[0] + cos * u - sin * v,
+                self.center[1] + sin * u + cos * v,
+            ]
+        }
+    }
+}
+
+fn expand_sketch_pattern<'a>(
+    inputs: &NodeInputs<'_>,
+    sys: &SketchSystem,
+    entities: &BTreeMap<String, EntityRec>,
+    pattern: &'a SketchPattern2D,
+) -> Result<(&'a [String], Vec<SolvedLoop>), FeatureError> {
+    let checked_count = |value: &cad_ir::IntInput| -> Result<usize, FeatureError> {
+        let count = graph_mech_features::resolve_int(inputs, value)?;
+        if !(1..=i64::from(MAX_SKETCH_PATTERN_COPIES)).contains(&count) {
+            return Err(format!("sketch pattern count must be 1..={MAX_SKETCH_PATTERN_COPIES}; use 3D LinearPattern or PolarPattern for larger arrays").into());
+        }
+        Ok(count as usize)
+    };
+    let linear_axis = |direction: [f64; 2],
+                       count: &cad_ir::IntInput,
+                       spacing: &SketchDimValue|
+     -> Result<_, FeatureError> {
+        let length = direction[0].hypot(direction[1]);
+        if !length.is_finite() || length <= 1e-12 {
+            return Err("sketch pattern direction must be finite and non-zero".into());
+        }
+        let pitch = resolve_sketch_dim(inputs, spacing, IrType::Length)?;
+        let step = [direction[0] / length * pitch, direction[1] / length * pitch];
+        Ok((step, checked_count(count)?))
+    };
+    let (id, ids, placements, join) = match pattern {
+        SketchPattern2D::Polar {
+            id,
+            source_entity_ids,
+            center_mm,
+            count,
+            total_angle,
+            include_end,
+            join_into_closed_loop,
+        } => {
+            let count = checked_count(count)?;
+            let angle = resolve_sketch_dim(inputs, total_angle, IrType::Angle)?.to_radians();
+            let step = angle / (count - usize::from(*include_end)).max(1) as f64;
+            let placements = (0..count)
+                .map(|i| PatternPlacement {
+                    center: *center_mm,
+                    translation: [0.0; 2],
+                    angle: i as f64 * step,
+                })
+                .collect::<Vec<_>>();
+            (id, source_entity_ids, placements, *join_into_closed_loop)
+        }
+        SketchPattern2D::Linear {
+            id,
+            source_entity_ids,
+            direction,
+            count,
+            spacing,
+            second_direction,
+        } => {
+            let (step, count) = linear_axis(*direction, count, spacing)?;
+            let (second, rows) = second_direction
+                .as_ref()
+                .map(|axis| linear_axis(axis.direction, &axis.count, &axis.spacing))
+                .transpose()?
+                .unwrap_or(([0.0; 2], 1));
+            if count * rows > MAX_SKETCH_PATTERN_COPIES as usize {
+                return Err(format!("sketch pattern `{id}` exceeds {MAX_SKETCH_PATTERN_COPIES} copies; use 3D LinearPattern or PolarPattern for larger arrays").into());
+            }
+            let placements = (0..rows)
+                .flat_map(|j| {
+                    (0..count).map(move |i| PatternPlacement {
+                        center: [0.0; 2],
+                        angle: 0.0,
+                        translation: [
+                            i as f64 * step[0] + j as f64 * second[0],
+                            i as f64 * step[1] + j as f64 * second[1],
+                        ],
+                    })
+                })
+                .collect::<Vec<_>>();
+            (id, source_entity_ids, placements, false)
+        }
+    };
+    if placements.iter().any(|p| {
+        !p.angle.is_finite() || !p.translation.into_iter().all(f64::is_finite)
+    }) {
+        return Err(format!("sketch pattern `{id}` placement is not finite").into());
+    }
+    let gap_error = |reason: String| FeatureError {
+        reason: format!("sketch pattern `{id}`: {reason}"),
+        detail: Some(cad_ir::NodeErrorDetail {
+            code: "E_SKETCH_PATTERN_GAP".into(),
+            operation: Some("sketch_pattern".into()),
+            native_status: None,
+            message: reason,
+        }),
+        sketch: None,
+        recovery_hint: None,
+    };
+    let mut seed =
+        ordered_segments(sys, entities, ids, PATTERN_GAP_MM, !join).map_err(gap_error)?;
+    if join && placements.len() > 1 {
+        let start = seed[0].endpoints().expect("ordered open seed").0;
+        let end = seed
+            .last()
+            .and_then(ProfileSegment2D::endpoints)
+            .expect("ordered open seed")
+            .1;
+        let next = placements[1].point_map();
+        if point_gap(end, next(start)) > PATTERN_GAP_MM
+            && point_gap(start, next(end)) <= PATTERN_GAP_MM
+        {
+            seed.reverse();
+            seed.iter_mut().for_each(reverse_segment);
+        }
+    }
+    let seed_polygon = profile_polygon(&seed)?;
+    let copy = |placement: PatternPlacement| {
+        let map = placement.point_map();
+        SolvedLoop {
+            polygon_2d: seed_polygon.iter().copied().map(&map).collect(),
+            exact_segments: seed
+                .iter()
+                .cloned()
+                .map(|seg| transform_profile_segment(seg, &map, placement.angle, 1.0, 1.0))
+                .collect(),
+            is_outer: Some(true),
+        }
+    };
+    let workers = std::thread::available_parallelism().map_or(1, usize::from);
+    let copies = ordered_parallel_map(&placements, workers, |&placement| copy(placement));
+    if !join {
+        validate_profile_polygon(&seed_polygon, "sketch pattern")?;
+        return Ok((ids, copies));
+    }
+    let mut merged = SolvedLoop {
+        polygon_2d: Vec::new(),
+        exact_segments: Vec::new(),
+        is_outer: None,
+    };
+    let mut bridges = Vec::with_capacity(copies.len());
+    for i in 0..copies.len() {
+        let prev = (i + copies.len() - 1) % copies.len();
+        let end = copies[prev]
+            .exact_segments
+            .last()
+            .and_then(ProfileSegment2D::endpoints)
+            .ok_or_else(|| gap_error("pattern produced an invalid end point".into()))?.1;
+        let start = copies[i].exact_segments[0]
+            .endpoints()
+            .ok_or_else(|| gap_error("pattern produced an invalid start point".into()))?.0;
+        let gap = point_gap(end, start);
+        if gap > PATTERN_GAP_MM {
+            return Err(gap_error(format!(
+                "gap between copies {prev} and {i} is {gap:.6} mm (limit {PATTERN_GAP_MM} mm)"
+            )));
+        }
+        bridges.push(profile_gap_bridge(end, start));
+    }
+    for (copy, bridge) in copies.into_iter().zip(bridges) {
+        if let Some(seg @ ProfileSegment2D::Line { start, .. }) = bridge {
+            merged.polygon_2d.push(start);
+            merged.exact_segments.push(seg);
+        }
+        merged.polygon_2d.extend(copy.polygon_2d);
+        merged.exact_segments.extend(copy.exact_segments);
+    }
+    validate_profile_polygon(&merged.polygon_2d, "sketch pattern")?;
+    Ok((ids, vec![merged]))
+}
+
 fn push_chain(
     sys: &SketchSystem,
     chain: &mut Vec<EdgeId>,
@@ -3675,9 +4842,11 @@ fn constraint_mentions(constraint: &SketchConstraint2D, id: &str) -> bool {
     match constraint {
         SketchConstraint2D::Coincident { a, b, .. } => a.entity_id == id || b.entity_id == id,
         SketchConstraint2D::PointOnLine { point, line, .. }
-        | SketchConstraint2D::PointOnCircle { point, circle: line, .. } => {
-            point.entity_id == id || line == id
-        },
+        | SketchConstraint2D::PointOnCircle {
+            point,
+            circle: line,
+            ..
+        } => point.entity_id == id || line == id,
         SketchConstraint2D::Horizontal { entity, .. }
         | SketchConstraint2D::Vertical { entity, .. }
         | SketchConstraint2D::Radius { entity, .. }

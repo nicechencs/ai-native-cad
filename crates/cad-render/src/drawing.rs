@@ -546,7 +546,7 @@ fn material_catalog() -> &'static [MaterialCatalogEntry] {
 ///
 /// Loaded from `schemas/materials.json`, the single source of truth shared with
 /// the Studio workbench presets. Unknown designations stay unavailable.
-fn known_density(material: &str) -> Option<f64> {
+pub(crate) fn known_density(material: &str) -> Option<f64> {
     let key = material.trim();
     if key.is_empty() {
         return None;

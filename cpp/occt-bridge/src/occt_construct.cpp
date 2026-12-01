@@ -10,12 +10,12 @@
 
 #if defined(AI_NATIVE_CAD_HAS_OCCT)
 
+#include "occt_profile_wire.h"
+
 #include <BRepAlgoAPI_Cut.hxx>
 #include <BRepAlgoAPI_Fuse.hxx>
-#include <BRepBuilderAPI_MakeEdge.hxx>
 #include <BRepBuilderAPI_MakeFace.hxx>
 #include <BRepBuilderAPI_MakePolygon.hxx>
-#include <BRepBuilderAPI_MakeWire.hxx>
 #include <BRepBuilderAPI_TransitionMode.hxx>
 #include <BRepCheck_Analyzer.hxx>
 #include <BRepLib.hxx>
@@ -23,17 +23,12 @@
 #include <BRepOffsetAPI_ThruSections.hxx>
 #include <BRepPrimAPI_MakeCylinder.hxx>
 #include <BRepPrimAPI_MakePrism.hxx>
-#include <ElSLib.hxx>
-#include <GC_MakeArcOfCircle.hxx>
-#include <Geom_TrimmedCurve.hxx>
 #include <Precision.hxx>
 #include <ShapeFix_Face.hxx>
-#include <TopExp.hxx>
 #include <TopoDS.hxx>
 #include <TopoDS_Wire.hxx>
 #include <gp_Ax2.hxx>
 #include <gp_Ax3.hxx>
-#include <gp_Circ.hxx>
 #include <gp_Dir.hxx>
 #include <gp_Pln.hxx>
 #include <gp_Pnt.hxx>
@@ -43,7 +38,6 @@
 #include <cmath>
 #include <cstddef>
 #include <limits>
-#include <numbers>
 #include <vector>
 
 namespace {
@@ -79,84 +73,6 @@ int32_t open_count(const double* xy_pairs, int32_t count) {
     return count;
 }
 
-struct Pt2 {
-    double u;
-    double v;
-};
-
-double dist2(Pt2 a, Pt2 b) {
-    return std::hypot(b.u - a.u, b.v - a.v);
-}
-
-double signed_area_2d(const std::vector<Pt2>& poly) {
-    if (poly.size() < 3) return 0.0;
-    const Pt2 origin = poly.front();
-    double twice = 0.0;
-    for (std::size_t i = 1; i + 1 < poly.size(); ++i) {
-        const Pt2& a = poly[i];
-        const Pt2& b = poly[i + 1];
-        twice += (a.u - origin.u) * (b.v - origin.v) - (b.u - origin.u) * (a.v - origin.v);
-    }
-    return 0.5 * twice;
-}
-
-bool point_in_polygon_2d(Pt2 pt, const std::vector<Pt2>& poly) {
-    if (poly.size() < 3) return false;
-    bool inside = false;
-    for (std::size_t i = 0, j = poly.size() - 1; i < poly.size(); j = i++) {
-        const double xi = poly[i].u, yi = poly[i].v;
-        const double xj = poly[j].u, yj = poly[j].v;
-        if (((yi > pt.v) != (yj > pt.v)) &&
-            (pt.u < (xj - xi) * (pt.v - yi) / ((yj - yi) + 1.0e-30) + xi)) {
-            inside = !inside;
-        }
-    }
-    return inside;
-}
-
-Pt2 interior_probe_2d(const std::vector<Pt2>& poly) {
-    if (poly.empty()) return Pt2{0.0, 0.0};
-    double su = 0.0, sv = 0.0;
-    double vmin = poly[0].v, vmax = poly[0].v;
-    for (const Pt2& p : poly) {
-        su += p.u;
-        sv += p.v;
-        vmin = std::min(vmin, p.v);
-        vmax = std::max(vmax, p.v);
-    }
-    const Pt2 centroid{su / static_cast<double>(poly.size()), sv / static_cast<double>(poly.size())};
-    if (point_in_polygon_2d(centroid, poly)) return centroid;
-    const double span_v = vmax - vmin;
-    constexpr double kRatios[] = {0.5, 0.37, 0.63, 0.27, 0.73, 0.19, 0.81};
-    Pt2 best_pt = centroid;
-    double best_gap = -1.0;
-    for (double ratio : kRatios) {
-        const double scan_v = vmin + span_v * ratio;
-        std::vector<double> xs;
-        for (std::size_t i = 0; i < poly.size(); ++i) {
-            const Pt2& a = poly[i];
-            const Pt2& b = poly[(i + 1) % poly.size()];
-            if ((a.v <= scan_v && b.v > scan_v) || (b.v <= scan_v && a.v > scan_v)) {
-                const double t = (scan_v - a.v) / (b.v - a.v);
-                xs.push_back(a.u + t * (b.u - a.u));
-            }
-        }
-        std::sort(xs.begin(), xs.end());
-        for (std::size_t k = 0; k + 1 < xs.size(); k += 2) {
-            const double gap = xs[k + 1] - xs[k];
-            const Pt2 cand{0.5 * (xs[k] + xs[k + 1]), scan_v};
-            if (gap > best_gap && point_in_polygon_2d(cand, poly)) {
-                best_gap = gap;
-                best_pt = cand;
-            }
-        }
-        if (best_gap > 0.0) {
-            return best_pt;
-        }
-    }
-    return best_pt;
-}
-
 void orient_solid_outward(TopoDS_Shape* shape) {
     if (!shape || shape->IsNull()) return;
     if (shape->ShapeType() == TopAbs_SOLID) {
@@ -187,178 +103,6 @@ void plane_basis(int32_t plane_code, gp_Dir* out_u, gp_Dir* out_n_uv) {
             *out_n_uv = gp_Dir(0.0, 0.0, 1.0);
             return;
     }
-}
-
-struct BuiltProfileLoop {
-    TopoDS_Wire wire;       // CCW for outer, CW for hole (face boundary orientation)
-    TopoDS_Wire solid_wire; // Always CCW (outward solid extrusion/sweep/loft orientation)
-    std::vector<Pt2> poly;
-    double abs_area;
-    Pt2 probe;
-    bool is_outer;
-};
-
-template <typename MapUvFn>
-bool build_profile_loop_2d(
-    const BridgeError& error,
-    const gp_Pln& sketch_plane,
-    const gp_Dir& plane_normal,
-    const gp_Dir& plane_u_dir,
-    MapUvFn map_uv,
-    const OcctProfileSegment2D* loop_segs,
-    int32_t seg_count,
-    bool is_outer,
-    BuiltProfileLoop* out) {
-    if (!loop_segs || seg_count <= 0) {
-        error.no_handle(-1, "Each profile loop must contain at least one segment");
-        return false;
-    }
-    for (int32_t i = 0; i < seg_count; ++i) {
-        const auto& s = loop_segs[i];
-        if (s.kind < 0 || s.kind > 2 || !std::isfinite(s.u0) || !std::isfinite(s.v0) ||
-            !std::isfinite(s.u1) || !std::isfinite(s.v1) || !std::isfinite(s.u_mid) ||
-            !std::isfinite(s.v_mid)) {
-            error.no_handle(-1, "Profile segment kind must be 0..2 with finite coordinates");
-            return false;
-        }
-    }
-
-    BuiltProfileLoop built{};
-    built.is_outer = is_outer;
-
-    if (seg_count == 1 && loop_segs[0].kind == 2) {
-        const double cx = loop_segs[0].u0;
-        const double cy = loop_segs[0].v0;
-        const double radius = loop_segs[0].u1;
-        if (radius <= 1.0e-7) {
-            error.no_handle(-1, "Circle profile radius must exceed 1e-7 mm");
-            return false;
-        }
-        constexpr int kCircleSamples = 64;
-        constexpr double kTwoPi = 2.0 * std::numbers::pi;
-        built.poly.reserve(kCircleSamples);
-        for (int k = 0; k < kCircleSamples; ++k) {
-            const double ang = kTwoPi * static_cast<double>(k) / kCircleSamples;
-            built.poly.push_back({cx + radius * std::cos(ang), cy + radius * std::sin(ang)});
-        }
-        built.abs_area = std::numbers::pi * radius * radius;
-        built.probe = {cx, cy};
-
-        const gp_Circ circ(gp_Ax2(map_uv(cx, cy), plane_normal, plane_u_dir), radius);
-        TopoDS_Edge circle_edge = BRepBuilderAPI_MakeEdge(circ).Edge();
-        BRepBuilderAPI_MakeWire wire_maker(circle_edge);
-        if (!wire_maker.IsDone()) {
-            error.no_handle(-3, "OCCT failed to construct closed circular wire");
-            return false;
-        }
-        built.solid_wire = wire_maker.Wire();
-        built.wire = built.solid_wire;
-        if (!is_outer) built.wire.Reverse();
-        *out = std::move(built);
-        return true;
-    }
-
-    std::vector<OcctProfileSegment2D> snapped(loop_segs, loop_segs + seg_count);
-    for (std::size_t k = 0; k < snapped.size(); ++k) {
-        if (snapped[k].kind == 2) {
-            error.no_handle(-1, "Full circle must appear as the sole segment of its loop");
-            return false;
-        }
-        const std::size_t next = (k + 1) % snapped.size();
-        const Pt2 p_end{snapped[k].u1, snapped[k].v1};
-        const Pt2 p_next{snapped[next].u0, snapped[next].v0};
-        const double gap = dist2(p_end, p_next);
-        if (gap > 1.0e-2) {
-            error.no_handle(-1, "Profile segments in a loop do not form a closed chain");
-            return false;
-        }
-        if (gap > 0.0) {
-            const double mu = 0.5 * (p_end.u + p_next.u);
-            const double mv = 0.5 * (p_end.v + p_next.v);
-            snapped[k].u1 = mu;
-            snapped[k].v1 = mv;
-            snapped[next].u0 = mu;
-            snapped[next].v0 = mv;
-        }
-    }
-
-    BRepBuilderAPI_MakeWire wire_maker;
-    int edge_count = 0;
-    for (const auto& s : snapped) {
-        const Pt2 p0_2{s.u0, s.v0};
-        const Pt2 p1_2{s.u1, s.v1};
-        const double chord = dist2(p0_2, p1_2);
-        if (chord <= Precision::Confusion()) {
-            continue;
-        }
-        const gp_Pnt p0 = map_uv(s.u0, s.v0);
-        const gp_Pnt p1 = map_uv(s.u1, s.v1);
-        if (s.kind == 0) {
-            built.poly.push_back(p0_2);
-            BRepBuilderAPI_MakeEdge edge_maker(p0, p1);
-            if (!edge_maker.IsDone()) {
-                error.no_handle(-3, "OCCT failed to construct profile line edge");
-                return false;
-            }
-            wire_maker.Add(edge_maker.Edge());
-            ++edge_count;
-        } else {
-            const gp_Pnt pm = map_uv(s.u_mid, s.v_mid);
-            GC_MakeArcOfCircle arc_maker(p0, pm, p1);
-            if (!arc_maker.IsDone()) {
-                error.no_handle(-1, "OCCT failed to construct 3-point arc of circle");
-                return false;
-            }
-            const auto& arc = arc_maker.Value();
-            // Use the same arc for the winding and hole-containment samples.
-            const double first = arc->FirstParameter();
-            const double span = arc->LastParameter() - first;
-            constexpr int kArcPolySteps = 16;
-            built.poly.push_back(p0_2);
-            for (int step = 1; step < kArcPolySteps; ++step) {
-                const double param = first + span * step / kArcPolySteps;
-                Pt2 uv{};
-                ElSLib::Parameters(sketch_plane, arc->Value(param), uv.u, uv.v);
-                built.poly.push_back(uv);
-            }
-            BRepBuilderAPI_MakeEdge edge_maker(arc);
-            if (!edge_maker.IsDone()) {
-                error.no_handle(-3, "OCCT failed to create edge from 3-point arc");
-                return false;
-            }
-            wire_maker.Add(edge_maker.Edge());
-            ++edge_count;
-        }
-    }
-    if (edge_count < 2 || !wire_maker.IsDone()) {
-        error.no_handle(-1, "Profile wire requires at least two valid edges and must close");
-        return false;
-    }
-    TopoDS_Wire wire = wire_maker.Wire();
-    TopoDS_Vertex vfirst, vlast;
-    TopExp::Vertices(wire, vfirst, vlast);
-    if (vfirst.IsNull() || vlast.IsNull() || !vfirst.IsSame(vlast)) {
-        error.no_handle(-1, "Profile wire failed topological closure check");
-        return false;
-    }
-    const double s_area = signed_area_2d(built.poly);
-    if (!std::isfinite(s_area) || std::abs(s_area) <= 1.0e-7) {
-        error.no_handle(-1, "Profile loop has zero enclosed area");
-        return false;
-    }
-    TopoDS_Wire ccw_wire = wire;
-    if (s_area < 0.0) {
-        ccw_wire.Reverse();
-    }
-    built.solid_wire = ccw_wire;
-    built.wire = ccw_wire;
-    if (!is_outer) {
-        built.wire.Reverse();
-    }
-    built.abs_area = std::abs(s_area);
-    built.probe = interior_probe_2d(built.poly);
-    *out = std::move(built);
-    return true;
 }
 
 } // namespace occt_construct
@@ -505,7 +249,7 @@ uint64_t occt_bridge_loft_polygons(int32_t section_count, const int32_t* section
     }
 }
 
-uint64_t occt_bridge_extrude_profile(
+uint64_t occt_bridge_extrude_profile_ex(
     int32_t plane_code,
     const OcctProfileSegment2D* segments,
     int32_t total_segment_count,
@@ -514,7 +258,8 @@ uint64_t occt_bridge_extrude_profile(
     int32_t loop_count,
     double offset_mm,
     double height,
-    int32_t symmetric) {
+    int32_t symmetric,
+    const OcctProfileAuxBuffer* aux) {
     const BridgeError error("extrude_profile");
     if (plane_code < 0 || plane_code > 2 || !segments || !loop_segment_counts || !loop_is_outer) {
         return error.no_handle(-1, "Invalid profile extrusion plane or null buffer");
@@ -540,15 +285,6 @@ uint64_t occt_bridge_extrude_profile(
         return error.no_handle(-1, "Profile loop segment counts do not sum to total or no outer loop is marked");
     }
 
-    for (int32_t i = 0; i < total_segment_count; ++i) {
-        const auto& s = segments[i];
-        if (s.kind < 0 || s.kind > 2 || !std::isfinite(s.u0) || !std::isfinite(s.v0) ||
-            !std::isfinite(s.u1) || !std::isfinite(s.v1) || !std::isfinite(s.u_mid) ||
-            !std::isfinite(s.v_mid)) {
-            return error.no_handle(-1, "Profile segment kind must be 0..2 with finite coordinates");
-        }
-    }
-
     const double z0 = offset_mm + ((symmetric != 0) ? (-0.5 * height) : 0.0);
 
     try {
@@ -558,12 +294,9 @@ uint64_t occt_bridge_extrude_profile(
         occt_construct::plane_basis(plane_code, &u_dir, &n_uv);
         const gp_Pln sketch_plane(gp_Ax3(map_plane_point(plane_code, 0.0, 0.0, z0), n_uv, u_dir));
 
-        std::vector<occt_construct::BuiltProfileLoop> outer_loops;
-        std::vector<occt_construct::BuiltProfileLoop> hole_loops;
+        std::vector<occt_profile_wire::BuiltProfileLoop> outer_loops;
+        std::vector<occt_profile_wire::BuiltProfileLoop> hole_loops;
         int32_t cursor = 0;
-        const auto map_uv = [&](double u, double v) {
-            return map_plane_point(plane_code, u, v, z0);
-        };
 
         for (int32_t l = 0; l < loop_count; ++l) {
             const int32_t seg_count = loop_segment_counts[l];
@@ -571,9 +304,9 @@ uint64_t occt_bridge_extrude_profile(
             const OcctProfileSegment2D* loop_segs = segments + cursor;
             cursor += seg_count;
 
-            occt_construct::BuiltProfileLoop built{};
-            if (!occt_construct::build_profile_loop_2d(
-                    error, sketch_plane, n_uv, u_dir, map_uv, loop_segs, seg_count, is_outer, &built)) {
+            occt_profile_wire::BuiltProfileLoop built{};
+            if (!occt_profile_wire::build_profile_loop_2d(
+                    error, sketch_plane, loop_segs, seg_count, aux, is_outer, &built)) {
                 return 0;
             }
 
@@ -593,7 +326,7 @@ uint64_t occt_bridge_extrude_profile(
             for (std::size_t oi = 0; oi < outer_loops.size(); ++oi) {
                 if (outer_loops[oi].abs_area > hole_loops[hi].abs_area &&
                     outer_loops[oi].abs_area < best_area &&
-                    occt_construct::point_in_polygon_2d(hole_loops[hi].probe, outer_loops[oi].poly)) {
+                    occt_profile_wire::point_in_polygon_2d(hole_loops[hi].probe, outer_loops[oi].poly)) {
                     best_area = outer_loops[oi].abs_area;
                     best_outer = oi;
                 }
@@ -667,6 +400,7 @@ uint64_t occt_bridge_extrude_profile(
             result = cut.Shape();
         }
 
+        result = occt_profile_wire::convert_swept_splines(result, segments, total_segment_count, false);
         occt_construct::orient_solid_outward(&result);
         // The exact curve-on-surface check requires matching edge parameters.
         BRepLib::SameParameter(result, Precision::Confusion());
@@ -686,9 +420,9 @@ uint64_t occt_bridge_extrude_profile(
 
 extern "C" {
 
-uint64_t occt_bridge_extrude_profile(int32_t, const OcctProfileSegment2D*, int32_t,
-                                     const int32_t*, const int32_t*, int32_t,
-                                     double, double, int32_t) {
+uint64_t occt_bridge_extrude_profile_ex(
+    int32_t, const OcctProfileSegment2D*, int32_t, const int32_t*, const int32_t*, int32_t,
+    double, double, int32_t, const OcctProfileAuxBuffer*) {
     const BridgeError error("extrude_profile");
     return error.no_handle(-4, "OCCT backend not enabled");
 }
@@ -738,3 +472,22 @@ uint64_t occt_bridge_loft_polygons(int32_t, const int32_t*, const int32_t*, cons
 } // extern "C"
 
 #endif
+
+extern "C" {
+
+uint64_t occt_bridge_extrude_profile(
+    int32_t plane_code,
+    const OcctProfileSegment2D* segments,
+    int32_t total_segment_count,
+    const int32_t* loop_segment_counts,
+    const int32_t* loop_is_outer,
+    int32_t loop_count,
+    double offset_mm,
+    double height,
+    int32_t symmetric) {
+    return occt_bridge_extrude_profile_ex(
+        plane_code, segments, total_segment_count, loop_segment_counts, loop_is_outer, loop_count,
+        offset_mm, height, symmetric, nullptr);
+}
+
+} // extern "C"

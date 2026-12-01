@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use cad_ir::{CanonicalGraph, IrNode, IrType, IrValue, NodeId, NodeKind, NodeState};
+use cad_ir::{CanonicalGraph, FeatureSpec, IrNode, IrType, IrValue, NodeId, NodeKind, NodeState};
 use cad_kernel_occt::{BRepEdge, BRepFace, CurveType, SolidShape, SurfaceType};
 use cad_topo::{
     CurveClass, EntityKind, EvolutionOptions, GeometricFingerprint, SurfaceClass, TopoSnapshot,
@@ -94,6 +94,8 @@ fn face_fingerprint(face: &BRepFace) -> GeometricFingerprint {
 fn face_axis_span(face: &BRepFace, origin: [f64; 3], direction: [f64; 3]) -> Option<[[f64; 3]; 2]> {
     use cad_math::vec::{add3, dot3, scale3, sub3};
 
+    // The boundary polylines can sample oblique rims between their B-Rep vertices.
+    // Include the face mesh as well to cover faces without explicit loops.
     let vertices = face.vertices.as_chunks::<3>().0;
     let points = vertices
         .iter()
@@ -190,16 +192,20 @@ pub(crate) fn primary_node_value(node: &IrNode) -> Option<&IrValue> {
             .or_else(|| raw(BOOLEAN_TOOL_PORTS)),
         NodeKind::BooleanSubtract | NodeKind::BooleanIntersect => boolean_base(),
         NodeKind::TagFaces => raw(TAG_GEOMETRY_PORTS),
-        NodeKind::AssertGate => raw(&["solid"]),
+        NodeKind::AssertGate | NodeKind::StdLibCall => raw(&["solid"]),
         NodeKind::ImplicitLatticeInfill => raw(&["domain"]).or_else(|| raw(SOLID_PORTS)),
         _ => raw(SOLID_PORTS).or_else(|| raw(&["geometry"])),
     }
 }
 
 /// Collect the inputs consumed by a solid-producing node. A suppressed feature
-/// passes its base solid through and does not consume any other tools.
+/// passes its base solid through. A split tool is a reference and stays independent.
 pub fn collect_consumed_node_ids(node: &IrNode, consumed: &mut BTreeSet<NodeId>) {
-    if node.state == NodeState::Suppressed {
+    if node.state == NodeState::Suppressed
+        || (node.kind == NodeKind::StdLibCall
+            && node.inputs.contains_key("tool_solid")
+            && matches!(node.try_feature_spec(), Ok(FeatureSpec::SplitBody { .. })))
+    {
         if let Some(IrValue::NodeRef { node_id, .. }) = primary_node_value(node) {
             consumed.insert(node_id.clone());
         }

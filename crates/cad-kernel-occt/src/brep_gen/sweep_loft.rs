@@ -578,37 +578,50 @@ fn make_ring_cap_face(
     }
 }
 
-fn resample_polygon_2d(poly: &[[f64; 2]], target_n: usize) -> Vec<[f64; 2]> {
-    let n = poly.len();
-    if n == 0 {
+fn polygon_perimeter_stations(poly: &[[f64; 2]]) -> Vec<f64> {
+    let mut stations = vec![0.0];
+    for (a, b) in poly.iter().zip(poly.iter().cycle().skip(1)) {
+        stations.push(stations.last().unwrap() + (b[0] - a[0]).hypot(b[1] - a[1]));
+    }
+    let total = *stations.last().unwrap();
+    if total > 0.0 {
+        for station in &mut stations {
+            *station /= total;
+        }
+    }
+    stations
+}
+
+fn resample_polygon_at(
+    poly: &[[f64; 2]],
+    fractions: impl IntoIterator<Item = f64>,
+) -> Vec<[f64; 2]> {
+    if poly.is_empty() {
         return Vec::new();
     }
-    let mut cum = Vec::with_capacity(n + 1);
-    cum.push(0.0);
-    let mut total = 0.0;
-    for i in 0..n {
-        let a = poly[i];
-        let b = poly[(i + 1) % n];
-        total += (b[0] - a[0]).hypot(b[1] - a[1]);
-        cum.push(total);
-    }
-    if total < 1e-9 {
-        return vec![poly[0]; target_n];
-    }
-    let mut out = Vec::with_capacity(target_n);
-    for k in 0..target_n {
-        let s = total * (k as f64) / (target_n as f64);
-        let mut seg = 0usize;
-        while seg + 1 < n && cum[seg + 1] < s {
-            seg += 1;
-        }
-        let seg_len = (cum[seg + 1] - cum[seg]).max(1e-12);
-        let t = ((s - cum[seg]) / seg_len).clamp(0.0, 1.0);
-        let a = poly[seg];
-        let b = poly[(seg + 1) % n];
-        out.push([a[0] + t * (b[0] - a[0]), a[1] + t * (b[1] - a[1])]);
-    }
-    out
+    let stations = polygon_perimeter_stations(poly);
+    let mut edge = 0;
+    fractions
+        .into_iter()
+        .map(|f| {
+            while edge + 1 < poly.len() && stations[edge + 1] < f {
+                edge += 1;
+            }
+            let width = stations[edge + 1] - stations[edge];
+            let t = if width > 0.0 {
+                ((f - stations[edge]) / width).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let a = poly[edge];
+            let b = poly[(edge + 1) % poly.len()];
+            [a[0] + t * (b[0] - a[0]), a[1] + t * (b[1] - a[1])]
+        })
+        .collect()
+}
+
+fn resample_polygon_2d(poly: &[[f64; 2]], target_n: usize) -> Vec<[f64; 2]> {
+    resample_polygon_at(poly, (0..target_n).map(|i| i as f64 / target_n as f64))
 }
 
 fn collect_face_tris(f: &BRepFace, tris: &mut Vec<[[f64; 3]; 3]>, bbox: &mut BBox3) {
@@ -680,86 +693,63 @@ fn parallel_transport_frame(
     (n_next, b_next)
 }
 
-fn sample_arc_2d(start: [f64; 2], mid: [f64; 2], end: [f64; 2], steps: usize) -> Vec<[f64; 2]> {
-    let ax = start[0];
-    let ay = start[1];
-    let bx = mid[0];
-    let by = mid[1];
-    let cx = end[0];
-    let cy = end[1];
-    let d = 2.0 * (ax * (by - cy) + bx * (cy - ay) + cx * (ay - by));
-    if d.abs() < 1e-12 {
-        return vec![start, mid];
+pub(crate) fn sample_profile_segments(
+    segments: &[ProfileSegment2D],
+    chord_tol_mm: f64,
+) -> Result<(Vec<[f64; 2]>, Vec<bool>), String> {
+    const MAX_SAMPLES: usize = 8192;
+    if segments.iter().any(ProfileSegment2D::is_full_curve) && segments.len() != 1 {
+        return Err("a full conic or periodic spline must be the sole loop segment".into());
     }
-    let a2 = ax * ax + ay * ay;
-    let b2 = bx * bx + by * by;
-    let c2 = cx * cx + cy * cy;
-    let ux = (a2 * (by - cy) + b2 * (cy - ay) + c2 * (ay - by)) / d;
-    let uy = (a2 * (cx - bx) + b2 * (ax - cx) + c2 * (bx - ax)) / d;
-    let r = (ax - ux).hypot(ay - uy);
-    if !r.is_finite() || r < 1e-9 {
-        return vec![start, mid];
+    let mut vertices = Vec::new();
+    let mut curved_edges = Vec::new();
+    let mut previous: Option<([f64; 2], bool)> = None;
+    let mut close = true;
+    for segment in segments {
+        let mut samples = segment.sample_points(chord_tol_mm, MAX_SAMPLES);
+        let end = samples
+            .pop()
+            .filter(|_| !samples.is_empty())
+            .ok_or_else(|| {
+                "invalid profile curve or chord tolerance exceeds sampling budget".to_string()
+            })?;
+        let is_exact_curve = segment.uses_profile_aux();
+        if let Some(([u, v], prev_is_exact)) = previous
+            && (is_exact_curve || prev_is_exact)
+            && (samples[0][0] - u).hypot(samples[0][1] - v) > 1e-7
+        {
+            return Err("profile segments do not form a closed chain".into());
+        }
+        if previous.is_none() {
+            close = is_exact_curve;
+        }
+        previous = Some((end, is_exact_curve));
+        let curved = !matches!(segment, ProfileSegment2D::Line { .. });
+        curved_edges.extend(std::iter::repeat_n(curved, samples.len()));
+        vertices.extend(samples);
     }
-    let a0 = (ay - uy).atan2(ax - ux);
-    let am = (by - uy).atan2(bx - ux);
-    let a1 = (cy - uy).atan2(cx - ux);
-    let norm_pos = |a: f64| a.rem_euclid(std::f64::consts::TAU);
-    let d_am = norm_pos(am - a0);
-    let d_a1 = norm_pos(a1 - a0);
-    let sweep = if d_am <= d_a1 {
-        d_a1
-    } else {
-        d_a1 - std::f64::consts::TAU
-    };
-    let mut out = Vec::with_capacity(steps);
-    out.push(start);
-    for k in 1..steps {
-        let t = (k as f64) / (steps as f64);
-        let ang = a0 + t * sweep;
-        out.push([ux + r * ang.cos(), uy + r * ang.sin()]);
+    if let (Some(first), Some(([u, v], last_is_exact))) = (vertices.first(), previous)
+        && (close || last_is_exact)
+        && (first[0] - u).hypot(first[1] - v) > 1e-7
+    {
+        return Err("profile segments do not form a closed chain".into());
     }
-    out
+    if vertices.len() < 3 || signed_area_2d(&vertices).abs() < 1e-9 {
+        return Err("profile loop requires at least 3 vertices and nonzero enclosed area".into());
+    }
+    Ok((vertices, curved_edges))
 }
 
 fn sample_profile_loop_2d(loop_spec: &ProfileLoop2D) -> Result<Vec<[f64; 2]>, String> {
-    let mut pts = if loop_spec.polygon_2d.len() >= 3 {
+    let mut pts = if loop_spec.polygon_2d.len() >= 3
+        && !loop_spec
+            .segments
+            .iter()
+            .any(ProfileSegment2D::uses_profile_aux)
+    {
         loop_spec.polygon_2d.clone()
-    } else if !loop_spec.segments.is_empty() {
-        let mut sampled = Vec::new();
-        for seg in &loop_spec.segments {
-            match *seg {
-                ProfileSegment2D::Line { start, .. } => sampled.push(start),
-                ProfileSegment2D::Arc { start, mid, end } => {
-                    sampled.extend(sample_arc_2d(start, mid, end, 16));
-                }
-                ProfileSegment2D::Circle {
-                    center,
-                    radius,
-                    ccw,
-                } => {
-                    if loop_spec.segments.len() != 1 {
-                        return Err(
-                            "full circle must appear as the sole segment of its profile loop"
-                                .to_string(),
-                        );
-                    }
-                    if !radius.is_finite() || radius <= 1e-7 {
-                        return Err("circle profile radius must be finite and > 1e-7 mm".to_string());
-                    }
-                    let sign = if ccw { 1.0 } else { -1.0 };
-                    for k in 0..32 {
-                        let ang = sign * std::f64::consts::TAU * (k as f64) / 32.0;
-                        sampled.push([
-                            center[0] + radius * ang.cos(),
-                            center[1] + radius * ang.sin(),
-                        ]);
-                    }
-                }
-            }
-        }
-        sampled
     } else {
-        return Err("profile loop has neither polygon vertices nor curve segments".to_string());
+        sample_profile_segments(&loop_spec.segments, super::PROFILE_CHORD_TOL_MM)?.0
     };
     if pts
         .iter()
@@ -853,7 +843,9 @@ fn segments_properly_intersect_2d(a: [f64; 2], b: [f64; 2], c: [f64; 2], d: [f64
         && ((o3 > EPS && o4 < -EPS) || (o3 < -EPS && o4 > EPS))
 }
 
-fn profile_frame_axes(frame: &ProfileFrame3D) -> Result<([f64; 3], [f64; 3], [f64; 3]), String> {
+pub(super) fn profile_frame_axes(
+    frame: &ProfileFrame3D,
+) -> Result<([f64; 3], [f64; 3], [f64; 3]), String> {
     if frame.origin_mm.iter().any(|v| !v.is_finite())
         || frame.normal.iter().any(|v| !v.is_finite())
         || frame.x_dir.iter().any(|v| !v.is_finite())
@@ -1463,7 +1455,30 @@ pub fn loft_profiles_loops_analytic(
         }
     }
 
-    const RESAMPLE_N: usize = 32;
+    let uses_aux = section_loops
+        .iter()
+        .flatten()
+        .flat_map(|lp| &lp.segments)
+        .any(ProfileSegment2D::uses_profile_aux);
+    let stations = if uses_aux {
+        // Inserting stations along existing chords preserves each section's
+        // sampled outline, including its corners and short knot spans.
+        let mut stations: Vec<_> = parsed_sections
+            .iter()
+            .flat_map(|(_, _, outer, holes)| std::iter::once(outer).chain(holes))
+            .flat_map(|poly| {
+                let mut stations = polygon_perimeter_stations(poly);
+                stations.pop();
+                stations
+            })
+            .collect();
+        stations.sort_by(f64::total_cmp);
+        stations.dedup_by(|a, b| (*a - *b).abs() <= 1e-12);
+        stations
+    } else {
+        (0..32).map(|i| i as f64 / 32.0).collect()
+    };
+    let ring_size = stations.len();
     let mut outer_rings: Vec<Vec<[f64; 3]>> = Vec::with_capacity(frames.len());
     let mut hole_rings_list: Vec<Vec<Vec<[f64; 3]>>> =
         vec![Vec::with_capacity(frames.len()); hole_count];
@@ -1471,10 +1486,11 @@ pub fn loft_profiles_loops_analytic(
     for (section, (origin, (x_ax, y_ax, _), outer_2d, holes_2d)) in
         parsed_sections.iter().enumerate()
     {
-        let resampled_outer = resample_polygon_2d(outer_2d, RESAMPLE_N);
+        let resampled_outer = resample_polygon_at(outer_2d, stations.iter().copied());
         outer_rings.push(ring_from_axes(&resampled_outer, *origin, *x_ax, *y_ax));
         let centers_2d: Vec<_> = holes_2d.iter().map(|hole| polygon_centroid(hole)).collect();
-        let centers = ring_from_axes(&centers_2d, *origin, *x_ax, *y_ax);
+        // Keep the frame orientation and omit its translation from the matching costs.
+        let centers = ring_from_axes(&centers_2d, [0.0; 3], *x_ax, *y_ax);
         let assignment = if section == 0 {
             (0..hole_count).collect()
         } else {
@@ -1487,7 +1503,7 @@ pub fn loft_profiles_loops_analytic(
         };
         previous_centers.clear();
         for (track, index) in hole_rings_list.iter_mut().zip(assignment) {
-            let resampled = resample_polygon_2d(&holes_2d[index], RESAMPLE_N);
+            let resampled = resample_polygon_at(&holes_2d[index], stations.iter().copied());
             let mut ring = ring_from_axes(&resampled, *origin, *x_ax, *y_ax);
             if let Some(previous) = track.last() {
                 align_ring_start(previous, &mut ring);
@@ -1515,20 +1531,20 @@ pub fn loft_profiles_loops_analytic(
 
     let solid = build_multi_loop_ring_solid("loft", &outer_rings, &hole_rings_list, false, span)?;
     if hole_count != 0 {
-        let faces_per_wall = (frames.len() - 1) * RESAMPLE_N;
+        let faces_per_wall = (frames.len() - 1) * ring_size;
         let mut previous_walls: Vec<(Vec<WallTriangle>, BBox3)> = Vec::new();
         for (wall, faces) in solid.faces[2..].chunks_exact(faces_per_wall).enumerate() {
             let mut triangles = Vec::new();
             let mut bbox = BBox3::empty();
             for (quad, face) in faces.iter().enumerate() {
-                let section = quad / RESAMPLE_N;
-                let i = quad % RESAMPLE_N;
-                let j = (i + 1) % RESAMPLE_N;
+                let section = quad / ring_size;
+                let i = quad % ring_size;
+                let j = (i + 1) % ring_size;
                 let indices = [
-                    section * RESAMPLE_N + j,
-                    section * RESAMPLE_N + i,
-                    (section + 1) * RESAMPLE_N + i,
-                    (section + 1) * RESAMPLE_N + j,
+                    section * ring_size + j,
+                    section * ring_size + i,
+                    (section + 1) * ring_size + i,
+                    (section + 1) * ring_size + j,
                 ];
                 for tri in face.indices.as_chunks::<3>().0 {
                     let points = tri.map(|v| face.outer_loop[v as usize]);
@@ -1588,8 +1604,29 @@ fn match_hole_centroids(from: &[[f64; 3]], to: &[[f64; 3]]) -> Option<Vec<usize>
     if n < 2 {
         return Some((0..n).collect());
     }
+    // Independent section translations add the same constant to every assignment.
+    // Center relative to a local anchor to keep that constant out of the tie check.
+    let center = |points: &[[f64; 3]]| {
+        let mut offsets: Vec<_> = points.iter().map(|&p| sub(p, points[0])).collect();
+        let mean = avg_pts(&offsets);
+        for p in &mut offsets {
+            *p = sub(*p, mean);
+        }
+        offsets
+    };
+    let from = center(from);
+    let to = center(to);
+    let scale = from
+        .iter()
+        .chain(&to)
+        .flatten()
+        .map(|v| v.abs())
+        .fold(0.0, f64::max);
+    if scale == 0.0 || !scale.is_finite() {
+        return None;
+    }
     let cost = |row: usize, col: usize| {
-        let delta = sub(from[row - 1], to[col - 1]);
+        let delta = sub(from[row - 1], to[col - 1]).map(|v| v / scale);
         dot3(delta, delta)
     };
     let mut rows = vec![0.0; n + 1];

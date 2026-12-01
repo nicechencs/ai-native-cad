@@ -2,10 +2,12 @@
 //! deterministic lossless conversion to/from [`IrNode`].
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::ops::RangeInclusive;
 
 use cad_math::{CoordFrame3D, Mat3, Mat4, SpatialError};
 use serde::{Deserialize, Serialize};
 
+use crate::sketch::{collect_curve_params, default_curve_param, validate_parametric_curve};
 use crate::{
     AngleUnit, BlobHandle, DatumPlane, ExternalRefId, FlangeHoleSpec, IrError, IrNode, IrType,
     IrValue, LengthUnit, NodeId, NodeKind, NodeState, OUTPUT_PORT, ParamId, Quantity,
@@ -179,9 +181,28 @@ impl IntInput {
         }
     }
 
-    fn collect_param(&self, out: &mut BTreeSet<ParamId>) {
+    pub(crate) fn collect_param(&self, out: &mut BTreeSet<ParamId>) {
         if let Self::Param { param_id } = self {
             out.insert(param_id.clone());
+        }
+    }
+
+    pub(crate) fn validate_range(
+        &self,
+        node_id: &NodeId,
+        field: &str,
+        range: RangeInclusive<i64>,
+    ) -> Result<(), IrError> {
+        match self {
+            Self::Literal { value } if !range.contains(value) => Err(IrError::InvalidFeatureSpec {
+                node_id: node_id.clone(),
+                message: format!("field `{field}` must be in {range:?}"),
+            }),
+            Self::Param { param_id } if param_id.0.trim().is_empty() => Err(IrError::EmptyId {
+                entity: "parameter",
+            }),
+            Self::NodeOutput { node_id, .. } => check_node_id(node_id, "node"),
+            _ => Ok(()),
         }
     }
 }
@@ -244,10 +265,37 @@ pub enum SweepPathSpec {
     Sketch { node_id: NodeId },
     Polyline { points_mm: Vec<[f64; 3]> },
     #[serde(rename = "curve_3d")]
-    Curve3D { node_id: NodeId },
+    Curve3D {
+        node_id: NodeId,
+    },
 }
 
-/// Depth specification for `Hole` and `StdFastenerHole`.
+/// How an extrusion terminates when an explicit depth mode is provided.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "mode", rename_all = "snake_case", deny_unknown_fields)]
+pub enum ExtrudeDepthSpec {
+    Blind { distance: DimInput },
+    ThroughAll,
+    UpToNext,
+    UpToFace { face: TopoRefExpr },
+}
+
+impl ExtrudeDepthSpec {
+    fn validate(&self, node_id: &NodeId) -> Result<(), IrError> {
+        match self {
+            Self::Blind { distance } => {
+                distance.validate_expected(node_id, IrType::Length, "depth_spec.distance")
+            }
+            Self::UpToFace { face } if face.trim().is_empty() => Err(IrError::InvalidFeatureSpec {
+                node_id: node_id.clone(),
+                message: "extrude up_to_face reference cannot be empty".to_owned(),
+            }),
+            _ => Ok(()),
+        }
+    }
+}
+
+/// Depth specification for `Hole`, `StdFastenerHole`, and `KeywayBore`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum HoleDepthSpec {
@@ -611,6 +659,25 @@ pub enum Curve3DDef {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         samples_per_turn: Option<u32>,
     },
+    Parametric {
+        #[serde(default = "default_curve_param")]
+        t_param: String,
+        t_min: String,
+        t_max: String,
+        x_expr: String,
+        y_expr: String,
+        z_expr: String,
+        #[serde(default)]
+        closed: bool,
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            serialize_with = "serialize_opt_number"
+        )]
+        chord_tolerance_mm: Option<f64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_samples: Option<u32>,
+    },
 }
 
 impl Curve3DDef {
@@ -706,13 +773,50 @@ impl Curve3DDef {
                 }
                 Ok(())
             }
+            Self::Parametric {
+                t_param,
+                t_min,
+                t_max,
+                x_expr,
+                y_expr,
+                z_expr,
+                chord_tolerance_mm,
+                max_samples,
+                ..
+            } => validate_parametric_curve(
+                node_id,
+                t_param,
+                &[
+                    ("t_min", t_min),
+                    ("t_max", t_max),
+                    ("x_expr", x_expr),
+                    ("y_expr", y_expr),
+                    ("z_expr", z_expr),
+                ],
+                *chord_tolerance_mm,
+                *max_samples,
+            ),
         }
     }
 
     fn collect_params(&self, out: &mut BTreeSet<ParamId>) {
-        if let Self::Helix { radius, pitch, .. } = self {
-            radius.collect_param(out);
-            pitch.collect_param(out);
+        match self {
+            Self::Helix { radius, pitch, .. } => {
+                radius.collect_param(out);
+                pitch.collect_param(out);
+            }
+            Self::Parametric {
+                t_param,
+                t_min,
+                t_max,
+                x_expr,
+                y_expr,
+                z_expr,
+                ..
+            } => {
+                collect_curve_params(t_param, &[t_min, t_max, x_expr, y_expr, z_expr], out);
+            }
+            Self::SplineInterpolate { .. } | Self::Polyline { .. } => {}
         }
     }
 }
@@ -839,6 +943,8 @@ pub enum FeatureSpec {
     Extrude {
         sketch: NodeId,
         distance: DimInput,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        depth_spec: Option<ExtrudeDepthSpec>,
         #[serde(
             default,
             skip_serializing_if = "Option::is_none",
@@ -923,6 +1029,8 @@ pub enum FeatureSpec {
         solid: NodeId,
         edges: Vec<TopoRefExpr>,
         radius: DimInput,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        end_radius: Option<DimInput>,
     },
     Chamfer {
         solid: NodeId,
@@ -1035,6 +1143,111 @@ pub enum FeatureSpec {
         assertion_id: String,
         kind: DesignAssertionKind,
     },
+    SpurGear {
+        module: DimInput,
+        teeth: IntInput,
+        face_width: DimInput,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pressure_angle: Option<DimInput>,
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            serialize_with = "serialize_opt_number"
+        )]
+        profile_shift_x: Option<f64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        backlash: Option<DimInput>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        bore_diameter: Option<DimInput>,
+        #[serde(default)]
+        keyway: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        hub_diameter: Option<DimInput>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        hub_length: Option<DimInput>,
+        #[serde(default, serialize_with = "wire::vec3")]
+        origin_mm: [f64; 3],
+        #[serde(default = "default_z_axis", serialize_with = "wire::vec3")]
+        axis: [f64; 3],
+    },
+    HelicalGear {
+        module: DimInput,
+        teeth: IntInput,
+        face_width: DimInput,
+        helix_angle: DimInput,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pressure_angle: Option<DimInput>,
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            serialize_with = "serialize_opt_number"
+        )]
+        profile_shift_x: Option<f64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        backlash: Option<DimInput>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        bore_diameter: Option<DimInput>,
+        #[serde(default)]
+        keyway: bool,
+        #[serde(default, serialize_with = "wire::vec3")]
+        origin_mm: [f64; 3],
+        #[serde(default = "default_z_axis", serialize_with = "wire::vec3")]
+        axis: [f64; 3],
+    },
+    KeywayBore {
+        solid: NodeId,
+        #[serde(default, serialize_with = "wire::vec3")]
+        origin_mm: [f64; 3],
+        #[serde(default = "default_neg_z_axis", serialize_with = "wire::vec3")]
+        axis: [f64; 3],
+        #[serde(default = "default_x_axis", serialize_with = "wire::vec3")]
+        key_direction: [f64; 3],
+        shaft_diameter: DimInput,
+        depth: HoleDepthSpec,
+        #[serde(default = "default_true")]
+        standard_din6885: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        custom_width: Option<DimInput>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        custom_depth: Option<DimInput>,
+    },
+    HelicalSpring {
+        wire_diameter: DimInput,
+        mean_diameter: DimInput,
+        #[serde(serialize_with = "wire::number")]
+        active_coils: f64,
+        free_length: DimInput,
+        #[serde(default = "default_spring_end_style")]
+        end_style: String,
+        #[serde(default)]
+        left_handed: bool,
+        #[serde(default, serialize_with = "wire::vec3")]
+        origin_mm: [f64; 3],
+        #[serde(default = "default_z_axis", serialize_with = "wire::vec3")]
+        axis: [f64; 3],
+    },
+    PrimitiveSphere {
+        radius: DimInput,
+        #[serde(default, serialize_with = "wire::vec3")]
+        origin_mm: [f64; 3],
+    },
+    PrimitiveTorus {
+        major_radius: DimInput,
+        minor_radius: DimInput,
+        #[serde(default, serialize_with = "wire::vec3")]
+        origin_mm: [f64; 3],
+        #[serde(default = "default_z_axis", serialize_with = "wire::vec3")]
+        axis: [f64; 3],
+    },
+    SplitBody {
+        solid: NodeId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        plane: Option<SketchPlaneSpec>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tool_solid: Option<NodeId>,
+        #[serde(default = "default_true")]
+        keep_positive: bool,
+    },
     SheetMetalBaseFlange {
         sketch: NodeId,
         thickness: DimInput,
@@ -1114,6 +1327,14 @@ pub enum FeatureSpec {
     },
 }
 
+const fn default_x_axis() -> [f64; 3] {
+    [1.0, 0.0, 0.0]
+}
+
+fn default_spring_end_style() -> String {
+    "closed_ground".to_owned()
+}
+
 const fn default_z_axis() -> [f64; 3] {
     [0.0, 0.0, 1.0]
 }
@@ -1179,7 +1400,7 @@ fn serialize_opt_vec3<S: serde::Serializer>(
     }
 }
 
-fn serialize_opt_number<S: serde::Serializer>(
+pub(crate) fn serialize_opt_number<S: serde::Serializer>(
     v: &Option<f64>,
     serializer: S,
 ) -> Result<S::Ok, S::Error> {
@@ -1282,7 +1503,14 @@ impl FeatureSpec {
             Self::Sweep { .. } => NodeKind::Sweep,
             Self::Loft { .. } => NodeKind::LoftGuided,
             Self::Hole { .. } => NodeKind::Hole,
-            Self::StdFastenerHole { .. } => NodeKind::StdLibCall,
+            Self::StdFastenerHole { .. }
+            | Self::SpurGear { .. }
+            | Self::HelicalGear { .. }
+            | Self::KeywayBore { .. }
+            | Self::HelicalSpring { .. }
+            | Self::PrimitiveSphere { .. }
+            | Self::PrimitiveTorus { .. }
+            | Self::SplitBody { .. } => NodeKind::StdLibCall,
             Self::Fillet { .. } => NodeKind::Fillet,
             Self::Chamfer { .. } => NodeKind::Chamfer,
             Self::Shell { .. } => NodeKind::Shell,
@@ -1336,9 +1564,119 @@ impl FeatureSpec {
         }
     }
 
+    // Share field names and types across validation and both dependency projections.
+    fn mechanical_dimensions(&self) -> impl Iterator<Item = (&'static str, &DimInput, IrType)> {
+        use IrType::{Angle, Length};
+        let fields = match self {
+            Self::SpurGear {
+                module,
+                face_width,
+                pressure_angle,
+                backlash,
+                bore_diameter,
+                ..
+            }
+            | Self::HelicalGear {
+                module,
+                face_width,
+                pressure_angle,
+                backlash,
+                bore_diameter,
+                ..
+            } => {
+                let mut fields = vec![
+                    ("module", Some(module), Length),
+                    ("face_width", Some(face_width), Length),
+                    ("pressure_angle", pressure_angle.as_ref(), Angle),
+                    ("backlash", backlash.as_ref(), Length),
+                    ("bore_diameter", bore_diameter.as_ref(), Length),
+                ];
+                match self {
+                    Self::SpurGear {
+                        hub_diameter,
+                        hub_length,
+                        ..
+                    } => fields.extend([
+                        ("hub_diameter", hub_diameter.as_ref(), Length),
+                        ("hub_length", hub_length.as_ref(), Length),
+                    ]),
+                    Self::HelicalGear { helix_angle, .. } => {
+                        fields.push(("helix_angle", Some(helix_angle), Angle))
+                    }
+                    _ => unreachable!(),
+                }
+                fields
+            }
+            Self::KeywayBore {
+                shaft_diameter,
+                custom_width,
+                custom_depth,
+                depth,
+                ..
+            } => vec![
+                ("shaft_diameter", Some(shaft_diameter), Length),
+                ("custom_width", custom_width.as_ref(), Length),
+                ("custom_depth", custom_depth.as_ref(), Length),
+                (
+                    "depth",
+                    match depth {
+                        HoleDepthSpec::Blind { depth } => Some(depth),
+                        HoleDepthSpec::ThroughAll => None,
+                    },
+                    Length,
+                ),
+            ],
+            Self::HelicalSpring {
+                wire_diameter,
+                mean_diameter,
+                free_length,
+                ..
+            } => vec![
+                ("wire_diameter", Some(wire_diameter), Length),
+                ("mean_diameter", Some(mean_diameter), Length),
+                ("free_length", Some(free_length), Length),
+            ],
+            Self::PrimitiveSphere { radius, .. } => vec![("radius", Some(radius), Length)],
+            Self::PrimitiveTorus {
+                major_radius,
+                minor_radius,
+                ..
+            } => vec![
+                ("major_radius", Some(major_radius), Length),
+                ("minor_radius", Some(minor_radius), Length),
+            ],
+            _ => Vec::new(),
+        };
+        fields
+            .into_iter()
+            .filter_map(|(name, dim, ty)| Some((name, dim?, ty)))
+    }
+
+    /// Collect all [`NodeId`]s directly referenced by this feature's inputs.
+    pub fn referenced_nodes(&self) -> BTreeSet<NodeId> {
+        let mut inputs = BTreeMap::new();
+        self.populate_canonical_inputs(&mut inputs);
+        let mut pending: Vec<_> = inputs.into_values().collect();
+        let mut nodes = BTreeSet::new();
+        while let Some(value) = pending.pop() {
+            match value {
+                IrValue::NodeRef { node_id, .. } => {
+                    nodes.insert(node_id);
+                }
+                IrValue::List(items) => pending.extend(items),
+                IrValue::Map(entries) => pending.extend(entries.into_values()),
+                _ => {}
+            }
+        }
+        nodes
+    }
+
     /// Collect all [`ParamId`]s directly bound inside this feature specification.
     pub fn referenced_params(&self) -> BTreeSet<ParamId> {
         let mut params = BTreeSet::new();
+        for (_, dim, _) in self.mechanical_dimensions() {
+            dim.collect_param(&mut params);
+        }
         match self {
             Self::PrimitiveBox {
                 width,
@@ -1365,7 +1703,22 @@ impl FeatureSpec {
             } => {
                 angle.collect_param(&mut params);
             }
-            Self::Extrude { distance, .. } => distance.collect_param(&mut params),
+            Self::Extrude {
+                distance,
+                depth_spec,
+                ..
+            } => {
+                distance.collect_param(&mut params);
+                if let Some(ExtrudeDepthSpec::Blind { distance }) = depth_spec {
+                    distance.collect_param(&mut params);
+                }
+            }
+            Self::SpurGear { teeth, .. } | Self::HelicalGear { teeth, .. } => {
+                teeth.collect_param(&mut params)
+            }
+            Self::SplitBody {
+                plane: Some(plane), ..
+            } => params.extend(plane.referenced_param().cloned()),
             Self::Revolve { angle, .. } => angle.collect_param(&mut params),
             Self::Sweep {
                 twist_angle: Some(tw),
@@ -1411,7 +1764,14 @@ impl FeatureSpec {
                     td.collect_param(&mut params);
                 }
             }
-            Self::Fillet { radius, .. } => radius.collect_param(&mut params),
+            Self::Fillet {
+                radius, end_radius, ..
+            } => {
+                radius.collect_param(&mut params);
+                if let Some(end_radius) = end_radius {
+                    end_radius.collect_param(&mut params);
+                }
+            }
             Self::Chamfer {
                 distance,
                 distance2,
@@ -1525,6 +1885,20 @@ impl FeatureSpec {
     /// Validate local invariants of this feature specification (finite numbers,
     /// non-zero directions, matching dimensional kinds, and valid sketch structure).
     pub fn validate(&self, node_id: &NodeId) -> Result<(), IrError> {
+        let invalid = |message| IrError::InvalidFeatureSpec {
+            node_id: node_id.clone(),
+            message,
+        };
+        for (field, dim, expected) in self.mechanical_dimensions() {
+            dim.validate_expected(node_id, expected, field)?;
+            if let DimInput::Literal(q) = dim
+                && expected == IrType::Length
+                && (q.canonical_value() < 0.0
+                    || (q.canonical_value() == 0.0 && field != "backlash"))
+            {
+                return Err(invalid(format!("field `{field}` has an invalid length")));
+            }
+        }
         match self {
             Self::PrimitiveBox {
                 width,
@@ -1585,10 +1959,14 @@ impl FeatureSpec {
             }
             Self::Extrude {
                 distance,
+                depth_spec,
                 direction,
                 ..
             } => {
                 distance.validate_expected(node_id, IrType::Length, "distance")?;
+                if let Some(depth_spec) = depth_spec {
+                    depth_spec.validate(node_id)?;
+                }
                 if let Some(dir) = direction {
                     check_nonzero_dir(node_id, dir, "direction")?;
                 }
@@ -1714,8 +2092,13 @@ impl FeatureSpec {
                     td.validate_expected(node_id, IrType::Length, "thread_depth")?;
                 }
             }
-            Self::Fillet { radius, .. } => {
+            Self::Fillet {
+                radius, end_radius, ..
+            } => {
                 radius.validate_expected(node_id, IrType::Length, "radius")?;
+                if let Some(end_radius) = end_radius {
+                    end_radius.validate_expected(node_id, IrType::Length, "end_radius")?;
+                }
             }
             Self::Chamfer {
                 distance,
@@ -1897,6 +2280,110 @@ impl FeatureSpec {
                     | DesignAssertionKind::Custom { .. } => {}
                 }
             }
+            Self::SpurGear {
+                teeth,
+                profile_shift_x,
+                origin_mm,
+                axis,
+                ..
+            }
+            | Self::HelicalGear {
+                teeth,
+                profile_shift_x,
+                origin_mm,
+                axis,
+                ..
+            } => {
+                teeth.validate_range(node_id, "teeth", 1..=i64::from(u32::MAX))?;
+                if profile_shift_x.is_some_and(|shift| !shift.is_finite()) {
+                    return Err(IrError::NonFiniteNumber);
+                }
+                check_finite_vec3(origin_mm)?;
+                check_nonzero_dir(node_id, axis, "axis")?;
+            }
+            Self::KeywayBore {
+                solid,
+                origin_mm,
+                axis,
+                key_direction,
+                standard_din6885,
+                custom_width,
+                custom_depth,
+                ..
+            } => {
+                check_node_id(solid, "solid")?;
+                check_finite_vec3(origin_mm)?;
+                check_nonzero_dir(node_id, axis, "axis")?;
+                check_nonzero_dir(node_id, key_direction, "key_direction")?;
+                if !standard_din6885 && (custom_width.is_none() || custom_depth.is_none()) {
+                    return Err(invalid(
+                        "custom keyway requires custom_width and custom_depth".to_owned(),
+                    ));
+                }
+            }
+            Self::HelicalSpring {
+                active_coils,
+                end_style,
+                origin_mm,
+                axis,
+                ..
+            } => {
+                if !active_coils.is_finite() {
+                    return Err(IrError::NonFiniteNumber);
+                }
+                if *active_coils <= 0.0 {
+                    return Err(invalid("spring active_coils must be positive".to_owned()));
+                }
+                if !matches!(end_style.as_str(), "open" | "closed" | "closed_ground") {
+                    return Err(invalid(
+                        "spring end_style must be open, closed, or closed_ground".to_owned(),
+                    ));
+                }
+                check_finite_vec3(origin_mm)?;
+                check_nonzero_dir(node_id, axis, "axis")?;
+            }
+            Self::PrimitiveSphere { origin_mm, .. } => check_finite_vec3(origin_mm)?,
+            Self::PrimitiveTorus {
+                major_radius,
+                minor_radius,
+                origin_mm,
+                axis,
+            } => {
+                if let (DimInput::Literal(major), DimInput::Literal(minor)) =
+                    (major_radius, minor_radius)
+                    && major.canonical_value() <= minor.canonical_value()
+                {
+                    return Err(invalid(
+                        "torus major_radius must exceed minor_radius".to_owned(),
+                    ));
+                }
+                check_finite_vec3(origin_mm)?;
+                check_nonzero_dir(node_id, axis, "axis")?;
+            }
+            Self::SplitBody {
+                solid,
+                plane,
+                tool_solid,
+                ..
+            } => {
+                check_node_id(solid, "solid")?;
+                match (plane, tool_solid) {
+                    (Some(plane), None) => plane.validate(node_id)?,
+                    (None, Some(tool)) => {
+                        check_node_id(tool, "tool_solid")?;
+                        if tool == solid {
+                            return Err(invalid(
+                                "split body requires a distinct tool_solid".to_owned(),
+                            ));
+                        }
+                    }
+                    _ => {
+                        return Err(invalid(
+                            "split body requires exactly one of plane or tool_solid".to_owned(),
+                        ));
+                    }
+                }
+            }
             Self::SheetMetalBaseFlange {
                 thickness,
                 default_bend_radius,
@@ -2032,6 +2519,9 @@ impl FeatureSpec {
     }
 
     fn populate_canonical_inputs(&self, inputs: &mut BTreeMap<String, IrValue>) {
+        for (field, dim, _) in self.mechanical_dimensions() {
+            insert_dim(inputs, field, dim);
+        }
         match self {
             Self::PrimitiveBox {
                 width,
@@ -2109,6 +2599,7 @@ impl FeatureSpec {
                         insert_dim(inputs, "radius", radius);
                         insert_dim(inputs, "pitch", pitch);
                     }
+                    Curve3DDef::Parametric { .. } => {}
                 }
             }
             Self::Transform {
@@ -2131,6 +2622,16 @@ impl FeatureSpec {
             }
             Self::Sketch2D(sketch) => {
                 insert_plane_frame(inputs, &sketch.plane);
+                let counts: Vec<_> = sketch
+                    .pattern_counts()
+                    .filter_map(|count| match count {
+                        IntInput::NodeOutput { .. } => count.to_port_value(),
+                        _ => None,
+                    })
+                    .collect();
+                if !counts.is_empty() {
+                    inputs.insert("pattern_counts".to_owned(), IrValue::List(counts));
+                }
                 let blobs: Vec<IrValue> = sketch
                     .referenced_blobs()
                     .into_iter()
@@ -2143,12 +2644,16 @@ impl FeatureSpec {
             Self::Extrude {
                 sketch,
                 distance,
+                depth_spec,
                 direction,
                 target,
                 ..
             } => {
                 inputs.insert("sketch".to_owned(), node_ref(sketch));
                 insert_dim(inputs, "distance", distance);
+                if let Some(ExtrudeDepthSpec::Blind { distance }) = depth_spec {
+                    insert_dim(inputs, "depth_distance", distance);
+                }
                 if let Some(dir) = direction {
                     inputs.insert("direction".to_owned(), IrValue::Vec3(*dir));
                 }
@@ -2272,6 +2777,7 @@ impl FeatureSpec {
                 solid,
                 edges,
                 radius,
+                end_radius,
             } => {
                 inputs.insert("solid".to_owned(), node_ref(solid));
                 inputs.insert(
@@ -2279,6 +2785,9 @@ impl FeatureSpec {
                     IrValue::List(edges.iter().cloned().map(IrValue::TopoRefExpr).collect()),
                 );
                 insert_dim(inputs, "radius", radius);
+                if let Some(end_radius) = end_radius {
+                    insert_dim(inputs, "end_radius", end_radius);
+                }
             }
             Self::Chamfer {
                 solid,
@@ -2451,6 +2960,29 @@ impl FeatureSpec {
                     _ => {}
                 }
             }
+            Self::SpurGear { teeth, .. } | Self::HelicalGear { teeth, .. } => {
+                insert_int(inputs, "teeth", teeth);
+            }
+            Self::KeywayBore { solid, .. } => {
+                inputs.insert("solid".to_owned(), node_ref(solid));
+            }
+            Self::SplitBody {
+                solid,
+                plane,
+                tool_solid,
+                ..
+            } => {
+                inputs.insert("solid".to_owned(), node_ref(solid));
+                if let Some(plane) = plane {
+                    insert_plane_frame(inputs, plane);
+                }
+                if let Some(tool) = tool_solid {
+                    inputs.insert("tool_solid".to_owned(), node_ref(tool));
+                }
+            }
+            Self::HelicalSpring { .. }
+            | Self::PrimitiveSphere { .. }
+            | Self::PrimitiveTorus { .. } => {}
             Self::SheetMetalBaseFlange {
                 sketch,
                 thickness,
@@ -2596,6 +3128,11 @@ impl IrNode {
     /// When the node carries an explicit `feature_spec` payload, decodes it
     /// losslessly and verifies consistency with `self.kind` and `self.output_type`.
     /// Otherwise, attempts deterministic decoding from legacy canonical ports.
+    pub fn to_feature_spec(&self) -> Result<FeatureSpec, IrError> {
+        self.try_feature_spec()
+    }
+
+    /// Decode and validate the typed feature specification, if available.
     pub fn try_feature_spec(&self) -> Result<FeatureSpec, IrError> {
         if let Some(raw) = self.inputs.get(FEATURE_SPEC_PORT) {
             let IrValue::String(spec_json) = raw else {
@@ -2655,6 +3192,7 @@ fn decode_legacy_ports(node: &IrNode) -> Result<FeatureSpec, IrError> {
         NodeKind::Extrude => FeatureSpec::Extrude {
             sketch: required_node_ref(node, &["sketch", "profile"])?,
             distance: required_dim(node, &["distance", "height", "depth", "thickness"])?,
+            depth_spec: None,
             direction: optional_vec3(node, "direction")?,
             symmetric: optional_bool(node, "symmetric").unwrap_or(false),
             operation: FeatureBodyOp::NewBody,
@@ -2673,6 +3211,7 @@ fn decode_legacy_ports(node: &IrNode) -> Result<FeatureSpec, IrError> {
         NodeKind::Fillet => FeatureSpec::Fillet {
             solid: required_node_ref(node, &["solid", "base", "target", "body"])?,
             edges: optional_topo_list(node, "edges")?,
+            end_radius: None,
             radius: required_dim(node, &["radius", "r"])?,
         },
         NodeKind::Chamfer => FeatureSpec::Chamfer {

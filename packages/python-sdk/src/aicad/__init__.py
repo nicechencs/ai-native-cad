@@ -74,10 +74,18 @@ from aicad.semantic import (
     circle_entity,
     datum_plane_from_frame_def,
     datum_point_ref,
+    ellipse_entity,
+    extrude_depth_blind,
+    extrude_depth_through_all,
+    extrude_depth_up_to_face,
+    extrude_depth_up_to_next,
     frame_plane,
     line_entity,
+    linear_sketch_pattern,
     normalize_semantic_command,
+    parametric_curve_entity,
     plane_ref,
+    polar_sketch_pattern,
     point3_literal,
     polyline_entities,
     profile_loop,
@@ -110,6 +118,16 @@ from aicad.subd import SubDCage, decode_subd_blob, encode_subd_blob
 from aicad.units import Quantity, deg, g, inch, kg, meter, mm, mpa, newton, rad
 
 __version__ = "0.1.0"
+
+# These aliases take a SemanticModelBuilder as their first argument.
+create_parametric_curve_3d = SemanticModelBuilder.create_parametric_curve_3d
+create_spur_gear = SemanticModelBuilder.create_spur_gear
+create_helical_gear = SemanticModelBuilder.create_helical_gear
+create_keyway_bore = SemanticModelBuilder.create_keyway_bore
+create_helical_spring = SemanticModelBuilder.create_helical_spring
+create_primitive_sphere = SemanticModelBuilder.create_primitive_sphere
+create_primitive_torus = SemanticModelBuilder.create_primitive_torus
+split_body = SemanticModelBuilder.split_body
 
 __all__ = [
     "AicadProject",
@@ -155,6 +173,13 @@ __all__ = [
     "build_profile_adjustment_commands",
     "circle_entity",
     "close_daemon_pool",
+    "create_helical_gear",
+    "create_helical_spring",
+    "create_keyway_bore",
+    "create_parametric_curve_3d",
+    "create_primitive_sphere",
+    "create_primitive_torus",
+    "create_spur_gear",
     "cross_section_image_to_svg",
     "datum_plane_from_frame_def",
     "datum_point_ref",
@@ -162,12 +187,17 @@ __all__ = [
     "decode_subd_blob",
     "deg",
     "detect_cross_section_roi",
+    "ellipse_entity",
     "encode_spline_blob",
     "encode_subd_blob",
     "estimate_profile_linear_mass_kg_per_m",
     "export_cadpack",
     "extract_xlsx_profile_catalog",
     "extrusion_profile_commands",
+    "extrude_depth_blind",
+    "extrude_depth_through_all",
+    "extrude_depth_up_to_face",
+    "extrude_depth_up_to_next",
     "find_cad_cli",
     "frame_plane",
     "g",
@@ -183,6 +213,7 @@ __all__ = [
     "ir_quantity",
     "kg",
     "line_entity",
+    "linear_sketch_pattern",
     "normalize_semantic_command",
     "list_extrusion_profiles",
     "load_dxf_sketch_commands",
@@ -193,9 +224,11 @@ __all__ = [
     "mm",
     "mpa",
     "newton",
+    "parametric_curve_entity",
     "parametric_extrusion_profile_commands",
     "plane_ref",
     "point3_literal",
+    "polar_sketch_pattern",
     "polyline_entities",
     "profile_end_tap_hole_commands",
     "profile_loop",
@@ -207,6 +240,7 @@ __all__ = [
     "save_aicad_sharded_directory",
     "sha256_hex",
     "spline_blob_entity",
+    "split_body",
     "vectorize_cross_section_image",
     "verify_profile_fidelity",
 ]

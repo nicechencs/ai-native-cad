@@ -573,6 +573,8 @@ fn merge_plane(
             .collect::<BTreeSet<_>>()
             .into_iter()
             .collect();
+        let deflection_mm = face.discretization_deflection_mm();
+        face.set_discretization_deflection_mm(deflection_mm);
         retriangulate_face_in_place(&mut face);
         if face.indices.is_empty() {
             return None;

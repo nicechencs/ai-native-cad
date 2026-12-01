@@ -88,6 +88,7 @@ RUNTIME_CODES: Final[tuple[str, ...]] = (
     "R014_VLM_DEGRADED",
     "R015_DAEMON_RECONNECT",
     "R016_IO_ERROR",
+    "R017_NON_INTERACTIVE_DISPLAY",
 )
 RUNTIME_CODE_SET: Final[frozenset[str]] = frozenset(RUNTIME_CODES)
 

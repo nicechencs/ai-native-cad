@@ -1,6 +1,5 @@
 use super::ViewKind;
 use cad_kernel_occt::{BRepFace, CheckReport, CurveType, GeometryKernel, SolidShape, SurfaceType};
-use cad_math::distance::point_triangle_dist_sq_3d;
 use cad_math::{add3, cross3, dot3, norm_sq3, norm3, scale3, sub3};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
@@ -130,8 +129,13 @@ pub fn render_dxf_with_metadata(
         }
     }
     let circle_count = analytic_circle_count + fitted_circle_count;
+    let planar_cut_deflection_mm = shape
+        .faces
+        .iter()
+        .map(BRepFace::discretization_deflection_mm)
+        .fold(0.0, f64::max);
     let sagitta_mm = if lwpolyline_count > 0 {
-        source_profile_deflection(shape)
+        source_profile_deflection(shape, planar_cut_deflection_mm)
     } else {
         0.0
     };
@@ -147,7 +151,7 @@ pub fn render_dxf_with_metadata(
         exact_curves: false,
         geometry_fidelity: "APPROXIMATE",
         polyline_discretized: lwpolyline_count > 0 || fitted_circle_count > 0,
-        uses_mesh_projection: tessellated_face_count > 0,
+        uses_mesh_projection: tessellated_face_count > 0 || planar_cut_deflection_mm > 0.0,
         deflection_mm,
         snap_tolerance_mm: Some(CHAIN_SNAP_MM),
         vertex_weld_mm: VERTEX_WELD_MM,
@@ -403,7 +407,7 @@ struct Segment {
 const VERTEX_WELD_MM: f64 = 1.0e-4;
 const PROBE_DISTANCES_MM: [f64; 4] = [EPS * 4.0, 1.0e-4, 1.0e-3, 0.01];
 
-fn source_profile_deflection(shape: &SolidShape) -> f64 {
+fn source_profile_deflection(shape: &SolidShape, planar_cut_deflection_mm: f64) -> f64 {
     let faces = shape.faces.iter().map(face_deflection);
     let edges = shape.edges.iter().map(|edge| match edge.curve_type {
         CurveType::Circle | CurveType::Arc => {
@@ -412,66 +416,15 @@ fn source_profile_deflection(shape: &SolidShape) -> f64 {
         CurveType::Ellipse | CurveType::Bspline => f64::INFINITY,
         CurveType::Line | CurveType::Polyline => 0.0,
     });
-    faces.chain(edges).fold(0.0, f64::max)
+    faces.chain(edges).fold(planar_cut_deflection_mm, f64::max)
 }
 
 fn face_deflection(face: &BRepFace) -> f64 {
-    if face.indices.len() < 3 {
+    if matches!(face.surface_type, SurfaceType::Plane | SurfaceType::Mesh) {
         return 0.0;
     }
-    let axis = match face.surface_type {
-        SurfaceType::Plane | SurfaceType::Mesh => return 0.0,
-        SurfaceType::Sphere => None,
-        SurfaceType::Cylinder | SurfaceType::Cone => {
-            let Some(axis) = face.axis_dir() else {
-                return f64::INFINITY;
-            };
-            Some(axis)
-        }
-        SurfaceType::Torus | SurfaceType::Bspline => return f64::INFINITY,
-    };
-    let cone = face.surface_type == SurfaceType::Cone;
-    let radius = face.radius_hint.unwrap_or(f64::INFINITY);
-    if (!cone && (!radius.is_finite() || radius <= 0.0))
-        || face.center_hint.iter().any(|x| !x.is_finite())
-    {
-        return f64::INFINITY;
-    }
-    let radial = |p| {
-        let offset = sub3(p, face.center_hint);
-        axis.map_or(offset, |axis| {
-            sub3(offset, scale3(axis, dot3(offset, axis)))
-        })
-    };
-    mesh_triangles(face)
-        .map(|triangle| {
-            let [a, b, c] = triangle.map(radial);
-            let radii = [a, b, c].map(norm3);
-            if radii.iter().any(|r| !r.is_finite()) {
-                return f64::INFINITY;
-            }
-            let max_radius = radii.into_iter().fold(0.0, f64::max);
-            if cone {
-                // At a given axial position the cone's radius is linear. The
-                // radial deficit is bounded by the largest angular sagitta
-                // scaled to the triangle's largest radius. Apex vertices
-                // contribute zero weight to the radial direction.
-                let vertices = [a, b, c];
-                let dirs: [_; 3] = std::array::from_fn(|i| {
-                    (radii[i] > 0.0).then(|| scale3(vertices[i], radii[i].recip()))
-                });
-                let Some(first) = dirs.into_iter().flatten().next() else {
-                    return 0.0;
-                };
-                let [a, b, c] = dirs.map(|d| d.unwrap_or(first));
-                return max_radius * (1.0 - point_triangle_dist_sq_3d([0.0; 3], a, b, c).sqrt());
-            }
-            // The closest point to the axis (or sphere center) can be in the
-            // facet interior. Removing the axial component excludes cylinder
-            // height from the chord length, even on diagonal mesh edges.
-            let min_radius = point_triangle_dist_sq_3d([0.0; 3], a, b, c).sqrt();
-            (radius - min_radius).max(max_radius - radius)
-        })
+    face.mesh_triangles()
+        .map(|triangle| face.curved_triangle_deflection_mm(triangle))
         .fold(0.0, f64::max)
 }
 
@@ -594,21 +547,6 @@ fn sagitta(radius: f64, step: f64) -> f64 {
     2.0 * radius * (0.25 * step).sin().powi(2)
 }
 
-fn mesh_triangles(face: &BRepFace) -> impl Iterator<Item = [[f64; 3]; 3]> + '_ {
-    let vertices = face.vertices.as_chunks::<3>().0;
-    face.indices
-        .as_chunks::<3>()
-        .0
-        .iter()
-        .filter_map(|&[a, b, c]| {
-            Some([
-                *vertices.get(a as usize)?,
-                *vertices.get(b as usize)?,
-                *vertices.get(c as usize)?,
-            ])
-        })
-}
-
 pub(super) fn projected_profiles(
     shape: &SolidShape,
     view: ViewKind,
@@ -643,7 +581,7 @@ fn projected_profiles_with_stats(
             if !triangles.is_empty() {
                 tessellated_face_count += 1;
             }
-            for triangle in mesh_triangles(face) {
+            for triangle in face.mesh_triangles() {
                 regions.extend(Region::new(triangle.map(project).to_vec(), Vec::new()));
             }
         }

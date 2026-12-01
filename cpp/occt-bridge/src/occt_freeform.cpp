@@ -3,6 +3,7 @@
 #if defined(AI_NATIVE_CAD_HAS_OCCT)
 
 #include "occt_freeform.h"
+#include "occt_profile_wire.h"
 
 #include <BRepAdaptor_Curve.hxx>
 #include <BRepAdaptor_Surface.hxx>
@@ -25,7 +26,6 @@
 #include <BRep_Tool.hxx>
 #include <Bnd_Box.hxx>
 #include <GCE2d_MakeSegment.hxx>
-#include <GC_MakeArcOfCircle.hxx>
 #include <GeomAPI_Interpolate.hxx>
 #include <GeomAPI_PointsToBSplineSurface.hxx>
 #include <Geom_BSplineCurve.hxx>
@@ -52,7 +52,6 @@
 #include <gp_Ax1.hxx>
 #include <gp_Ax2.hxx>
 #include <gp_Ax3.hxx>
-#include <gp_Circ.hxx>
 #include <gp_Dir.hxx>
 #include <gp_Pln.hxx>
 #include <gp_Pnt.hxx>
@@ -137,60 +136,6 @@ bool valid_profile_count(int32_t count) {
     return count > 0 && count <= max_profile_items;
 }
 
-TopoDS_Wire make_local_profile_wire(const OcctProfileSegment2D* segments, int32_t count) {
-    const double tolerance = Precision::Confusion();
-    for (int32_t i = 0; i < count; ++i) {
-        const auto& segment = segments[i];
-        if (segment.kind < 0 || segment.kind > 2 || !std::isfinite(segment.u0) ||
-            !std::isfinite(segment.v0) || !std::isfinite(segment.u1) || !std::isfinite(segment.v1) ||
-            !std::isfinite(segment.u_mid) || !std::isfinite(segment.v_mid)) {
-            return {};
-        }
-        if (segment.kind == 2 && (count != 1 || segment.u1 <= tolerance)) return {};
-    }
-
-    BRepBuilderAPI_MakeWire wire;
-    if (segments[0].kind == 2) {
-        const auto& circle = segments[0];
-        const gp_Ax2 axes(gp_Pnt(circle.u0, circle.v0, 0.0), gp_Dir(0.0, 0.0, 1.0),
-                         gp_Dir(1.0, 0.0, 0.0));
-        BRepBuilderAPI_MakeEdge builder(gp_Circ(axes, circle.u1));
-        if (!builder.IsDone()) return {};
-        TopoDS_Edge edge = builder.Edge();
-        if (circle.v1 < 0.0) edge.Reverse();
-        wire.Add(edge);
-    } else {
-        if (count < 2) return {};
-        for (int32_t i = 0; i < count; ++i) {
-            const auto& segment = segments[i];
-            const auto& next = segments[(i + 1) % count];
-            if (std::hypot(segment.u1 - next.u0, segment.v1 - next.v0) > tolerance ||
-                std::hypot(segment.u1 - segment.u0, segment.v1 - segment.v0) <= tolerance) {
-                return {};
-            }
-            const gp_Pnt start(segment.u0, segment.v0, 0.0);
-            const gp_Pnt end(segment.u1, segment.v1, 0.0);
-            if (segment.kind == 0) {
-                BRepBuilderAPI_MakeEdge edge(start, end);
-                if (!edge.IsDone()) return {};
-                wire.Add(edge.Edge());
-            } else {
-                const gp_Pnt mid(segment.u_mid, segment.v_mid, 0.0);
-                const GC_MakeArcOfCircle arc(start, mid, end);
-                if (!arc.IsDone()) return {};
-                BRepBuilderAPI_MakeEdge edge(arc.Value());
-                if (!edge.IsDone()) return {};
-                wire.Add(edge.Edge());
-            }
-            if (!wire.IsDone()) return {};
-        }
-    }
-    if (!wire.IsDone()) return {};
-    TopoDS_Vertex first, last;
-    TopExp::Vertices(wire.Wire(), first, last);
-    return !first.IsNull() && first.IsSame(last) ? wire.Wire() : TopoDS_Wire{};
-}
-
 struct ProfileSection {
     TopoDS_Wire wire;
     TopoDS_Face face;
@@ -198,16 +143,24 @@ struct ProfileSection {
 };
 
 std::optional<ProfileSection> make_profile_section(
-    const OcctProfileFrame3D& frame, const OcctProfileSegment2D* segments, int32_t count) {
+    const BridgeError& error, const OcctProfileFrame3D& frame, const OcctProfileSegment2D* segments,
+    int32_t count, const OcctProfileAuxBuffer* aux = nullptr) {
     const auto axes = profile_axes(frame);
-    if (!axes) return std::nullopt;
-    const auto wire = make_local_profile_wire(segments, count);
-    if (wire.IsNull()) return std::nullopt;
+    if (!axes) {
+        error.no_handle(-1, "Invalid profile frame");
+        return std::nullopt;
+    }
     const gp_Ax3 local;
-    BRepBuilderAPI_MakeFace face(gp_Pln(local), wire, Standard_True);
-    if (!face.IsDone() || !BRepCheck_Analyzer(face.Face()).IsValid()) return std::nullopt;
+    const gp_Pln local_pln(local);
+    const auto wire = occt_profile_wire::make_wire(error, local_pln, segments, count, aux);
+    if (wire.IsNull()) return std::nullopt;
+    BRepBuilderAPI_MakeFace face(local_pln, wire, Standard_True);
+    if (!face.IsDone() || !BRepCheck_Analyzer(face.Face()).IsValid()) {
+        error.no_handle(-1, "Invalid closed profile face");
+        return std::nullopt;
+    }
 
-    // Fit arcs in local coordinates and locate their unchanged exact curves in 3D.
+    // Build the exact curves in local coordinates and locate them in 3D.
     gp_Trsf transform;
     transform.SetDisplacement(local, *axes);
     const TopLoc_Location location(transform);
@@ -230,7 +183,8 @@ std::optional<ProfileLoopsSection> make_profile_loops_section(
     const OcctProfileSegment2D* segments,
     const int32_t* loop_segment_counts,
     const int32_t* loop_is_outer,
-    int32_t loop_count) {
+    int32_t loop_count,
+    const OcctProfileAuxBuffer* aux) {
     const auto axes = profile_axes(frame);
     if (!axes) {
         error.no_handle(-1, "Invalid profile frame");
@@ -257,20 +211,16 @@ std::optional<ProfileLoopsSection> make_profile_loops_section(
 
     const gp_Ax3 local;
     const gp_Pln local_pln(local);
-    const gp_Dir local_n(0.0, 0.0, 1.0);
-    const gp_Dir local_u(1.0, 0.0, 0.0);
-    const auto map_uv = [](double u, double v) { return gp_Pnt(u, v, 0.0); };
 
-    std::optional<occt_construct::BuiltProfileLoop> outer_loop;
-    std::vector<occt_construct::BuiltProfileLoop> hole_loops;
+    std::optional<occt_profile_wire::BuiltProfileLoop> outer_loop;
+    std::vector<occt_profile_wire::BuiltProfileLoop> hole_loops;
     int32_t cursor = 0;
     for (int32_t l = 0; l < loop_count; ++l) {
         const int32_t seg_count = loop_segment_counts[l];
         const bool is_outer = (loop_is_outer[l] != 0);
-        occt_construct::BuiltProfileLoop built{};
-        if (!occt_construct::build_profile_loop_2d(
-                error, local_pln, local_n, local_u, map_uv, segments + cursor, seg_count, is_outer,
-                &built)) {
+        occt_profile_wire::BuiltProfileLoop built{};
+        if (!occt_profile_wire::build_profile_loop_2d(
+                error, local_pln, segments + cursor, seg_count, aux, is_outer, &built)) {
             return std::nullopt;
         }
         cursor += seg_count;
@@ -293,7 +243,7 @@ std::optional<ProfileLoopsSection> make_profile_loops_section(
     }
     for (const auto& hole : hole_loops) {
         if (outer_loop->abs_area <= hole.abs_area ||
-            !occt_construct::point_in_polygon_2d(hole.probe, outer_loop->poly)) {
+            !occt_profile_wire::point_in_polygon_2d(hole.probe, outer_loop->poly)) {
             error.no_handle(-1, "Profile inner hole loop must lie strictly inside the outer loop");
             return std::nullopt;
         }
@@ -463,28 +413,42 @@ std::optional<std::vector<std::size_t>> match_holes(
     return match;
 }
 
+bool validate_exact_solid(const BridgeError& error, TopoDS_Shape& shape, const char* diagnostic) {
+    BRepLib::SameParameter(shape, Precision::Confusion());
+    const auto is_exactly_valid = [](const TopoDS_Shape& candidate) {
+        return BRepCheck_Analyzer(candidate, Standard_True, Standard_False, Standard_True).IsValid();
+    };
+    if (is_exactly_valid(shape)) return true;
+
+    ShapeFix_Shape fixer(shape);
+    fixer.Perform();
+    TopoDS_Shape fixed = fixer.Shape();
+    if (!fixed.IsNull()) {
+        occt_construct::orient_solid_outward(&fixed);
+        BRepLib::SameParameter(fixed, Precision::Confusion(), Standard_True);
+        if (is_exactly_valid(fixed)) {
+            shape = fixed;
+            return true;
+        }
+    }
+    error.no_handle(-3, diagnostic);
+    return false;
+}
+
 bool finalize_boolean_cut_solid(const BridgeError& error, TopoDS_Shape* shape) {
     if (!shape || shape->IsNull()) {
         error.no_handle(-3, "Boolean subtraction produced null shape");
         return false;
     }
     occt_construct::orient_solid_outward(shape);
-    BRepLib::SameParameter(*shape, Precision::Confusion());
-    if (!BRepCheck_Analyzer(*shape, Standard_True, Standard_False, Standard_True).IsValid()) {
-        ShapeFix_Shape fixer(*shape);
-        fixer.Perform();
-        const TopoDS_Shape fixed = fixer.Shape();
-        if (!fixed.IsNull()) {
-            *shape = fixed;
-            occt_construct::orient_solid_outward(shape);
-            BRepLib::SameParameter(*shape, Precision::Confusion());
-        }
+    return validate_exact_solid(error, *shape, "Multi-loop solid failed exact B-Rep validation");
+}
+
+uint64_t store_single_loop_sweep(const BridgeError& error, TopoDS_Shape& shape) {
+    if (!validate_exact_solid(error, shape, "Single-loop sweep failed exact B-Rep validation")) {
+        return 0;
     }
-    if (!BRepCheck_Analyzer(*shape, Standard_True, Standard_False, Standard_True).IsValid()) {
-        error.no_handle(-3, "Multi-loop solid failed exact B-Rep validation");
-        return false;
-    }
-    return true;
+    return store_valid_solid(shape, MeshOptions{});
 }
 
 bool has_solid(const TopoDS_Shape& shape) {
@@ -809,9 +773,10 @@ uint64_t draft_faces_impl(
 
 extern "C" {
 
-uint64_t occt_bridge_revolve_profile(
+uint64_t occt_bridge_revolve_profile_ex(
     const OcctProfileFrame3D* frame, const OcctProfileSegment2D* segments, int32_t segment_count,
-    const double axis_origin[3], const double axis_dir[3], double angle_deg) {
+    const double axis_origin[3], const double axis_dir[3], double angle_deg,
+    const OcctProfileAuxBuffer* aux) {
     const BridgeError error("revolve_profile");
     const double magnitude = std::abs(angle_deg);
     if (!frame || !segments || !occt_freeform::valid_profile_count(segment_count) ||
@@ -823,12 +788,14 @@ uint64_t occt_bridge_revolve_profile(
         auto direction = occt_freeform::profile_direction(axis_dir);
         if (!direction) return error.no_handle(-1, "Revolution axis direction must be finite and nonzero");
         if (angle_deg < 0.0) direction->Reverse();
-        const auto section = occt_freeform::make_profile_section(*frame, segments, segment_count);
-        if (!section) return error.no_handle(-1, "Invalid revolution profile frame or closed loop");
+        const auto section = occt_freeform::make_profile_section(error, *frame, segments, segment_count, aux);
+        if (!section) return 0;
         const gp_Ax1 axis(occt_freeform::point_from_xyz(axis_origin), *direction);
         const double angle = magnitude * (std::numbers::pi / 180.0);
         BRepPrimAPI_MakeRevol revol(section->face, axis, angle, Standard_True);
-        return revol.IsDone() ? store_valid_solid(revol.Shape(), MeshOptions{}) : 0;
+        if (!revol.IsDone()) return 0;
+        auto shape = occt_profile_wire::convert_swept_splines(revol.Shape(), segments, segment_count, true);
+        return store_valid_solid(shape, MeshOptions{});
     });
 }
 
@@ -841,8 +808,8 @@ uint64_t occt_bridge_sweep_profile(
         return error.no_handle(-1, "Sweep needs a profile and an open path of at least two points");
     }
     return occt_freeform::run(error, [&]() -> uint64_t {
-        const auto section = occt_freeform::make_profile_section(*frame, segments, segment_count);
-        if (!section) return error.no_handle(-1, "Invalid sweep profile frame or closed loop");
+        const auto section = occt_freeform::make_profile_section(error, *frame, segments, segment_count);
+        if (!section) return 0;
         const double tolerance = Precision::Confusion();
         BRepBuilderAPI_MakePolygon spine;
         gp_Pnt first, previous;
@@ -891,10 +858,8 @@ uint64_t occt_bridge_sweep_curve_profile(
         return error.no_handle(-1, "Sweep curve needs a valid profile frame and segments");
     }
     return occt_freeform::run(error, [&]() -> uint64_t {
-        const auto section = occt_freeform::make_profile_section(*frame, segments, segment_count);
-        if (!section) {
-            return error.no_handle(-1, "Invalid sweep profile frame or closed loop");
-        }
+        const auto section = occt_freeform::make_profile_section(error, *frame, segments, segment_count);
+        if (!section) return 0;
         const TopoDS_Wire spine_wire = occt_freeform::make_curve_spine_wire(
             error, curve_kind, path_xyz, path_count, closed,
             has_start_tangent, start_tangent, has_end_tangent, end_tangent);
@@ -1026,8 +991,8 @@ uint64_t occt_bridge_loft_profiles(
         int32_t offset = 0;
         for (int32_t i = 0; i < section_count; ++i) {
             const int32_t count = section_segment_counts[i];
-            const auto section = occt_freeform::make_profile_section(frames[i], segments + offset, count);
-            if (!section) return error.no_handle(-1, "Invalid loft section frame or closed loop");
+            const auto section = occt_freeform::make_profile_section(error, frames[i], segments + offset, count);
+            if (!section) return 0;
             loft.AddWire(section->wire);
             offset += count;
         }
@@ -1036,7 +1001,7 @@ uint64_t occt_bridge_loft_profiles(
     });
 }
 
-uint64_t occt_bridge_sweep_profile_loops(
+uint64_t occt_bridge_sweep_profile_loops_ex(
     const OcctProfileFrame3D* frame,
     const OcctProfileSegment2D* segments,
     int32_t total_segment_count,
@@ -1044,7 +1009,8 @@ uint64_t occt_bridge_sweep_profile_loops(
     const int32_t* loop_is_outer,
     int32_t loop_count,
     const double* path_xyz,
-    int32_t path_count) {
+    int32_t path_count,
+    const OcctProfileAuxBuffer* aux) {
     const BridgeError error("sweep_profile_loops");
     if (!frame || !segments || !loop_segment_counts || !loop_is_outer || !path_xyz ||
         !occt_freeform::valid_profile_count(total_segment_count) ||
@@ -1065,7 +1031,7 @@ uint64_t occt_bridge_sweep_profile_loops(
 
     return occt_freeform::run(error, [&]() -> uint64_t {
         const auto section = occt_freeform::make_profile_loops_section(
-            error, *frame, segments, loop_segment_counts, loop_is_outer, loop_count);
+            error, *frame, segments, loop_segment_counts, loop_is_outer, loop_count, aux);
         if (!section) return 0;
 
         const double tolerance = Precision::Confusion();
@@ -1118,6 +1084,10 @@ uint64_t occt_bridge_sweep_profile_loops(
             }
             result = cut.Shape();
         }
+        result = occt_profile_wire::convert_swept_splines(result, segments, total_segment_count, false);
+        if (section->hole_solid_wires.empty()) {
+            return occt_freeform::store_single_loop_sweep(error, result);
+        }
         if (!occt_freeform::finalize_boolean_cut_solid(error, &result)) {
             return 0;
         }
@@ -1125,7 +1095,7 @@ uint64_t occt_bridge_sweep_profile_loops(
     });
 }
 
-uint64_t occt_bridge_sweep_curve_profile_loops(
+uint64_t occt_bridge_sweep_curve_profile_loops_ex(
     const OcctProfileFrame3D* frame,
     const OcctProfileSegment2D* segments,
     int32_t total_segment_count,
@@ -1140,7 +1110,8 @@ uint64_t occt_bridge_sweep_curve_profile_loops(
     const double* start_tangent,
     int32_t has_end_tangent,
     const double* end_tangent,
-    int32_t keep_normal) {
+    int32_t keep_normal,
+    const OcctProfileAuxBuffer* aux) {
     const BridgeError error("sweep_curve_profile_loops");
     if (!frame || !segments || !loop_segment_counts || !loop_is_outer ||
         !occt_freeform::valid_profile_count(total_segment_count) ||
@@ -1160,7 +1131,7 @@ uint64_t occt_bridge_sweep_curve_profile_loops(
 
     return occt_freeform::run(error, [&]() -> uint64_t {
         const auto section = occt_freeform::make_profile_loops_section(
-            error, *frame, segments, loop_segment_counts, loop_is_outer, loop_count);
+            error, *frame, segments, loop_segment_counts, loop_is_outer, loop_count, aux);
         if (!section) return 0;
 
         const TopoDS_Wire spine_wire = occt_freeform::make_curve_spine_wire(
@@ -1194,6 +1165,10 @@ uint64_t occt_bridge_sweep_curve_profile_loops(
             }
             result = cut.Shape();
         }
+        result = occt_profile_wire::convert_swept_splines(result, segments, total_segment_count, false);
+        if (section->hole_solid_wires.empty()) {
+            return occt_freeform::store_single_loop_sweep(error, result);
+        }
         if (!occt_freeform::finalize_boolean_cut_solid(error, &result)) {
             return 0;
         }
@@ -1201,7 +1176,7 @@ uint64_t occt_bridge_sweep_curve_profile_loops(
     });
 }
 
-uint64_t occt_bridge_loft_profiles_loops(
+uint64_t occt_bridge_loft_profiles_loops_ex(
     int32_t section_count,
     const OcctProfileFrame3D* frames,
     const int32_t* section_loop_counts,
@@ -1210,7 +1185,8 @@ uint64_t occt_bridge_loft_profiles_loops(
     int32_t total_loop_count,
     const OcctProfileSegment2D* segments,
     int32_t total_segment_count,
-    int32_t ruled) {
+    int32_t ruled,
+    const OcctProfileAuxBuffer* aux) {
     const BridgeError error("loft_profiles_loops");
     if (section_count < 2 || section_count > occt_freeform::max_profile_items || !frames ||
         !section_loop_counts || !loop_segment_counts || !loop_is_outer || !segments ||
@@ -1259,7 +1235,8 @@ uint64_t occt_bridge_loft_profiles_loops(
                 segments + seg_cursor,
                 loop_segment_counts + loop_cursor,
                 loop_is_outer + loop_cursor,
-                lc);
+                lc,
+                aux);
             if (!built) return 0;
             sections.push_back(*built);
             loop_cursor += lc;
@@ -1341,6 +1318,7 @@ uint64_t occt_bridge_loft_profiles_loops(
             result = cut.Shape();
         }
 
+        result = occt_profile_wire::convert_swept_splines(result, segments, total_segment_count, false);
         if (!occt_freeform::finalize_boolean_cut_solid(error, &result)) {
             return 0;
         }
@@ -1553,8 +1531,9 @@ uint64_t occt_bridge_sew_quad_grids(
 
 extern "C" {
 
-uint64_t occt_bridge_revolve_profile(const OcctProfileFrame3D*, const OcctProfileSegment2D*,
-                                     int32_t, const double*, const double*, double) {
+uint64_t occt_bridge_revolve_profile_ex(
+    const OcctProfileFrame3D*, const OcctProfileSegment2D*, int32_t,
+    const double*, const double*, double, const OcctProfileAuxBuffer*) {
     const BridgeError error("revolve_profile");
     return error.no_handle(-4, "OCCT backend not enabled");
 }
@@ -1585,25 +1564,24 @@ uint64_t occt_bridge_loft_profiles(int32_t, const OcctProfileFrame3D*, const int
     return error.no_handle(-4, "OCCT backend not enabled");
 }
 
-uint64_t occt_bridge_sweep_profile_loops(const OcctProfileFrame3D*, const OcctProfileSegment2D*,
-                                         int32_t, const int32_t*, const int32_t*, int32_t,
-                                         const double*, int32_t) {
+uint64_t occt_bridge_sweep_profile_loops_ex(
+    const OcctProfileFrame3D*, const OcctProfileSegment2D*, int32_t,
+    const int32_t*, const int32_t*, int32_t, const double*, int32_t, const OcctProfileAuxBuffer*) {
     const BridgeError error("sweep_profile_loops");
     return error.no_handle(-4, "OCCT backend not enabled");
 }
 
-uint64_t occt_bridge_sweep_curve_profile_loops(const OcctProfileFrame3D*,
-                                               const OcctProfileSegment2D*, int32_t,
-                                               const int32_t*, const int32_t*, int32_t, int32_t,
-                                               const double*, int32_t, int32_t, int32_t,
-                                               const double*, int32_t, const double*, int32_t) {
+uint64_t occt_bridge_sweep_curve_profile_loops_ex(
+    const OcctProfileFrame3D*, const OcctProfileSegment2D*, int32_t,
+    const int32_t*, const int32_t*, int32_t, int32_t, const double*, int32_t, int32_t,
+    int32_t, const double*, int32_t, const double*, int32_t, const OcctProfileAuxBuffer*) {
     const BridgeError error("sweep_curve_profile_loops");
     return error.no_handle(-4, "OCCT backend not enabled");
 }
 
-uint64_t occt_bridge_loft_profiles_loops(int32_t, const OcctProfileFrame3D*, const int32_t*,
-                                        const int32_t*, const int32_t*, int32_t,
-                                        const OcctProfileSegment2D*, int32_t, int32_t) {
+uint64_t occt_bridge_loft_profiles_loops_ex(
+    int32_t, const OcctProfileFrame3D*, const int32_t*, const int32_t*, const int32_t*, int32_t,
+    const OcctProfileSegment2D*, int32_t, int32_t, const OcctProfileAuxBuffer*) {
     const BridgeError error("loft_profiles_loops");
     return error.no_handle(-4, "OCCT backend not enabled");
 }
@@ -1642,3 +1620,65 @@ uint64_t occt_bridge_sew_quad_grids(int32_t, const int32_t*, const int32_t*, con
 } // extern "C"
 
 #endif
+
+extern "C" {
+
+uint64_t occt_bridge_revolve_profile(
+    const OcctProfileFrame3D* frame, const OcctProfileSegment2D* segments, int32_t segment_count,
+    const double axis_origin[3], const double axis_dir[3], double angle_deg) {
+    return occt_bridge_revolve_profile_ex(
+        frame, segments, segment_count, axis_origin, axis_dir, angle_deg, nullptr);
+}
+
+uint64_t occt_bridge_sweep_profile_loops(
+    const OcctProfileFrame3D* frame,
+    const OcctProfileSegment2D* segments,
+    int32_t total_segment_count,
+    const int32_t* loop_segment_counts,
+    const int32_t* loop_is_outer,
+    int32_t loop_count,
+    const double* path_xyz,
+    int32_t path_count) {
+    return occt_bridge_sweep_profile_loops_ex(
+        frame, segments, total_segment_count, loop_segment_counts, loop_is_outer, loop_count,
+        path_xyz, path_count, nullptr);
+}
+
+uint64_t occt_bridge_sweep_curve_profile_loops(
+    const OcctProfileFrame3D* frame,
+    const OcctProfileSegment2D* segments,
+    int32_t total_segment_count,
+    const int32_t* loop_segment_counts,
+    const int32_t* loop_is_outer,
+    int32_t loop_count,
+    int32_t curve_kind,
+    const double* path_xyz,
+    int32_t path_count,
+    int32_t closed,
+    int32_t has_start_tangent,
+    const double* start_tangent,
+    int32_t has_end_tangent,
+    const double* end_tangent,
+    int32_t keep_normal) {
+    return occt_bridge_sweep_curve_profile_loops_ex(
+        frame, segments, total_segment_count, loop_segment_counts, loop_is_outer, loop_count,
+        curve_kind, path_xyz, path_count, closed, has_start_tangent, start_tangent,
+        has_end_tangent, end_tangent, keep_normal, nullptr);
+}
+
+uint64_t occt_bridge_loft_profiles_loops(
+    int32_t section_count,
+    const OcctProfileFrame3D* frames,
+    const int32_t* section_loop_counts,
+    const int32_t* loop_segment_counts,
+    const int32_t* loop_is_outer,
+    int32_t total_loop_count,
+    const OcctProfileSegment2D* segments,
+    int32_t total_segment_count,
+    int32_t ruled) {
+    return occt_bridge_loft_profiles_loops_ex(
+        section_count, frames, section_loop_counts, loop_segment_counts, loop_is_outer,
+        total_loop_count, segments, total_segment_count, ruled, nullptr);
+}
+
+} // extern "C"

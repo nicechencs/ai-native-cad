@@ -5,12 +5,12 @@ use std::collections::BTreeMap;
 use cad_ir::{
     BlobHandle, BooleanOpKind, ComponentSourceSpec, Curve3DDef, DatumFrameDef, DatumPlane,
     DatumPlaneDef, DesignAssertionKind, DimInput, DirectFaceEditOp, ExternalRefId,
-    FastenerHoleStandard, FeatureBodyOp, FeatureSpec, FlangeHoleSpec, HoleDepthSpec,
-    HoleProfileSpec, IntInput, LinearPatternAxisSpec, MateKindSpec, NodeId, OUTPUT_PORT,
-    Point3Input, Quantity, SheetMetalBendPosition, SheetMetalBendSide, SheetMetalReliefKind,
-    SheetMetalReliefSpec, SketchAnchor, SketchConstraint2D, SketchDimValue, SketchEntity2D,
-    SketchPlaneSpec, SketchPointRef, SketchProfileLoop, StructuredSketch2D, SweepPathSpec,
-    TransformSpec,
+    ExtrudeDepthSpec, FastenerHoleStandard, FeatureBodyOp, FeatureSpec, FlangeHoleSpec,
+    HoleDepthSpec, HoleProfileSpec, IntInput, LinearPatternAxisSpec, MateKindSpec, NodeId,
+    OUTPUT_PORT, Point3Input, Quantity, SheetMetalBendPosition, SheetMetalBendSide,
+    SheetMetalReliefKind, SheetMetalReliefSpec, SketchAnchor, SketchConstraint2D, SketchDimValue,
+    SketchEntity2D, SketchLinearPatternAxis2D, SketchPattern2D, SketchPlaneSpec, SketchPointRef,
+    SketchProfileLoop, StructuredSketch2D, SweepPathSpec, TransformSpec,
 };
 use cad_syntax::{Token, TokenKind};
 
@@ -20,6 +20,7 @@ use crate::BridgeError;
 const ZERO: [f64; 3] = [0.0, 0.0, 0.0];
 const Z_AXIS: [f64; 3] = [0.0, 0.0, 1.0];
 const NEG_Z: [f64; 3] = [0.0, 0.0, -1.0];
+const X_AXIS: [f64; 3] = [1.0, 0.0, 0.0];
 
 pub(crate) struct ParsedFeature {
     pub spec: FeatureSpec,
@@ -142,6 +143,37 @@ fn lower_feature(
         "assembly::mate" => lower_mate(cur, block_at, fields),
         "tag::faces" => lower_tag(cur, block_at, fields),
         "assert::gate" => lower_assert(cur, block_at, fields),
+        "spur_gear" | "helical_gear" => lower_gear(cur, block_at, fields, op == "helical_gear"),
+        "keyway_bore" => lower_keyway_bore(cur, block_at, fields),
+        "helical_spring" => lower_helical_spring(cur, block_at, fields),
+        "primitive_sphere" => {
+            allow_keys(fields, &["radius", "origin"])?;
+            Ok(FeatureSpec::PrimitiveSphere {
+                radius: cur.as_dim(required(fields, "radius", block_at)?)?,
+                origin_mm: optional_vec3(fields, "origin")?.unwrap_or(ZERO),
+            })
+        }
+        "primitive_torus" => {
+            allow_keys(fields, &["major_radius", "minor_radius", "origin", "axis"])?;
+            Ok(FeatureSpec::PrimitiveTorus {
+                major_radius: cur.as_dim(required(fields, "major_radius", block_at)?)?,
+                minor_radius: cur.as_dim(required(fields, "minor_radius", block_at)?)?,
+                origin_mm: optional_vec3(fields, "origin")?.unwrap_or(ZERO),
+                axis: optional_vec3(fields, "axis")?.unwrap_or(Z_AXIS),
+            })
+        }
+        "split_body" => {
+            allow_keys(fields, &["solid", "plane", "tool_solid", "keep_positive"])?;
+            Ok(FeatureSpec::SplitBody {
+                solid: cur.as_node_id(required(fields, "solid", block_at)?)?,
+                plane: fields
+                    .get("plane")
+                    .map(|fx| as_plane(cur, fx))
+                    .transpose()?,
+                tool_solid: optional_node(cur, fields, "tool_solid")?,
+                keep_positive: optional_bool(fields, "keep_positive")?.unwrap_or(true),
+            })
+        }
         "sheet_metal_base_flange" => lower_sheet_metal_base_flange(cur, block_at, fields),
         "sheet_metal_edge_flange" => lower_sheet_metal_edge_flange(cur, block_at, fields),
         "sheet_metal_curl" => lower_sheet_metal_curl(cur, block_at, fields),
@@ -248,7 +280,14 @@ fn lower_sketch(
 ) -> Result<FeatureSpec, BridgeError> {
     allow_keys(
         fields,
-        &["plane", "entities", "profiles", "constraints", "dof"],
+        &[
+            "plane",
+            "entities",
+            "profiles",
+            "constraints",
+            "patterns",
+            "dof",
+        ],
     )?;
     let plane = as_plane(cur, required(fields, "plane", at)?)?;
     let entities = match fields.get("entities") {
@@ -272,6 +311,13 @@ fn lower_sketch(
             .map(as_constraint)
             .collect::<Result<Vec<_>, _>>()?,
     };
+    let patterns = match fields.get("patterns") {
+        None => Vec::new(),
+        Some(fx) => as_list(fx)?
+            .iter()
+            .map(|item| as_sketch_pattern(cur, item))
+            .collect::<Result<Vec<_>, _>>()?,
+    };
     let remaining_dof = match fields.get("dof") {
         None => None,
         Some(fx) => Some(as_u32(fx)?),
@@ -281,6 +327,7 @@ fn lower_sketch(
         entities,
         profiles,
         constraints,
+        patterns,
         remaining_dof,
     }))
 }
@@ -295,6 +342,7 @@ fn lower_extrude(
         &[
             "sketch",
             "distance",
+            "depth_spec",
             "direction",
             "symmetric",
             "operation",
@@ -304,6 +352,10 @@ fn lower_extrude(
     Ok(FeatureSpec::Extrude {
         sketch: cur.as_node_id(required(fields, "sketch", at)?)?,
         distance: cur.as_dim(required(fields, "distance", at)?)?,
+        depth_spec: fields
+            .get("depth_spec")
+            .map(|fx| as_extrude_depth(cur, fx))
+            .transpose()?,
         direction: optional_vec3(fields, "direction")?,
         symmetric: optional_bool(fields, "symmetric")?.unwrap_or(false),
         operation: optional_body_op(fields)?.unwrap_or(FeatureBodyOp::NewBody),
@@ -481,11 +533,12 @@ fn lower_fillet(
     at: (usize, usize),
     fields: &BTreeMap<String, Fx>,
 ) -> Result<FeatureSpec, BridgeError> {
-    allow_keys(fields, &["solid", "edges", "radius"])?;
+    allow_keys(fields, &["solid", "edges", "radius", "end_radius"])?;
     Ok(FeatureSpec::Fillet {
         solid: cur.as_node_id(required(fields, "solid", at)?)?,
         edges: optional_topo_list(fields, "edges")?,
         radius: cur.as_dim(required(fields, "radius", at)?)?,
+        end_radius: optional_dim(cur, fields, "end_radius")?,
     })
 }
 
@@ -773,6 +826,138 @@ fn lower_assert(
     })
 }
 
+fn lower_gear(
+    cur: &mut Cur<'_>,
+    at: (usize, usize),
+    fields: &BTreeMap<String, Fx>,
+    helical: bool,
+) -> Result<FeatureSpec, BridgeError> {
+    let mut keys = vec![
+        "module",
+        "teeth",
+        "face_width",
+        "pressure_angle",
+        "profile_shift_x",
+        "backlash",
+        "bore_diameter",
+        "keyway",
+        "origin",
+        "axis",
+    ];
+    if helical {
+        keys.push("helix_angle");
+    } else {
+        keys.extend(["hub_diameter", "hub_length"]);
+    }
+    allow_keys(fields, &keys)?;
+    let module = cur.as_dim(required(fields, "module", at)?)?;
+    let teeth = cur.as_int(required(fields, "teeth", at)?)?;
+    let face_width = cur.as_dim(required(fields, "face_width", at)?)?;
+    let pressure_angle = optional_dim(cur, fields, "pressure_angle")?;
+    let profile_shift_x = optional_f64(fields, "profile_shift_x")?;
+    let backlash = optional_dim(cur, fields, "backlash")?;
+    let bore_diameter = optional_dim(cur, fields, "bore_diameter")?;
+    let keyway = optional_bool(fields, "keyway")?.unwrap_or(false);
+    let origin_mm = optional_vec3(fields, "origin")?.unwrap_or(ZERO);
+    let axis = optional_vec3(fields, "axis")?.unwrap_or(Z_AXIS);
+    if helical {
+        Ok(FeatureSpec::HelicalGear {
+            module,
+            teeth,
+            face_width,
+            helix_angle: cur.as_dim(required(fields, "helix_angle", at)?)?,
+            pressure_angle,
+            profile_shift_x,
+            backlash,
+            bore_diameter,
+            keyway,
+            origin_mm,
+            axis,
+        })
+    } else {
+        Ok(FeatureSpec::SpurGear {
+            module,
+            teeth,
+            face_width,
+            pressure_angle,
+            profile_shift_x,
+            backlash,
+            bore_diameter,
+            keyway,
+            hub_diameter: optional_dim(cur, fields, "hub_diameter")?,
+            hub_length: optional_dim(cur, fields, "hub_length")?,
+            origin_mm,
+            axis,
+        })
+    }
+}
+
+fn lower_keyway_bore(
+    cur: &mut Cur<'_>,
+    at: (usize, usize),
+    fields: &BTreeMap<String, Fx>,
+) -> Result<FeatureSpec, BridgeError> {
+    allow_keys(
+        fields,
+        &[
+            "solid",
+            "origin",
+            "axis",
+            "key_direction",
+            "shaft_diameter",
+            "depth",
+            "standard_din6885",
+            "custom_width",
+            "custom_depth",
+        ],
+    )?;
+    Ok(FeatureSpec::KeywayBore {
+        solid: cur.as_node_id(required(fields, "solid", at)?)?,
+        origin_mm: optional_vec3(fields, "origin")?.unwrap_or(ZERO),
+        axis: optional_vec3(fields, "axis")?.unwrap_or(NEG_Z),
+        key_direction: optional_vec3(fields, "key_direction")?.unwrap_or(X_AXIS),
+        shaft_diameter: cur.as_dim(required(fields, "shaft_diameter", at)?)?,
+        depth: as_depth(cur, required(fields, "depth", at)?)?,
+        standard_din6885: optional_bool(fields, "standard_din6885")?.unwrap_or(true),
+        custom_width: optional_dim(cur, fields, "custom_width")?,
+        custom_depth: optional_dim(cur, fields, "custom_depth")?,
+    })
+}
+
+fn lower_helical_spring(
+    cur: &mut Cur<'_>,
+    at: (usize, usize),
+    fields: &BTreeMap<String, Fx>,
+) -> Result<FeatureSpec, BridgeError> {
+    allow_keys(
+        fields,
+        &[
+            "wire_diameter",
+            "mean_diameter",
+            "active_coils",
+            "free_length",
+            "end_style",
+            "left_handed",
+            "origin",
+            "axis",
+        ],
+    )?;
+    Ok(FeatureSpec::HelicalSpring {
+        wire_diameter: cur.as_dim(required(fields, "wire_diameter", at)?)?,
+        mean_diameter: cur.as_dim(required(fields, "mean_diameter", at)?)?,
+        active_coils: as_f64(required(fields, "active_coils", at)?)?,
+        free_length: cur.as_dim(required(fields, "free_length", at)?)?,
+        end_style: fields
+            .get("end_style")
+            .map(as_text)
+            .transpose()?
+            .unwrap_or_else(|| "closed_ground".to_owned()),
+        left_handed: optional_bool(fields, "left_handed")?.unwrap_or(false),
+        origin_mm: optional_vec3(fields, "origin")?.unwrap_or(ZERO),
+        axis: optional_vec3(fields, "axis")?.unwrap_or(Z_AXIS),
+    })
+}
+
 fn lower_sheet_metal_base_flange(
     cur: &mut Cur<'_>,
     at: (usize, usize),
@@ -1055,6 +1240,32 @@ fn optional_body_op(fields: &BTreeMap<String, Fx>) -> Result<Option<FeatureBodyO
     body_op_from(&name)
         .map(Some)
         .ok_or_else(|| fail(fx, format!("unknown body operation `{name}`")))
+}
+
+fn as_extrude_depth(cur: &mut Cur<'_>, fx: &Fx) -> Result<ExtrudeDepthSpec, BridgeError> {
+    match &fx.kind {
+        FxKind::Ident(name) if name == "through_all" => return Ok(ExtrudeDepthSpec::ThroughAll),
+        FxKind::Ident(name) if name == "up_to_next" => return Ok(ExtrudeDepthSpec::UpToNext),
+        FxKind::Call { name, .. } if name == "blind" || name == "up_to_face" => {
+            let call = as_call(fx)?;
+            allow_named(&call, &[])?;
+            let value = one_positional(&call)?;
+            return if name == "blind" {
+                Ok(ExtrudeDepthSpec::Blind {
+                    distance: cur.as_dim(value)?,
+                })
+            } else {
+                Ok(ExtrudeDepthSpec::UpToFace {
+                    face: as_topo(value)?,
+                })
+            };
+        }
+        _ => {}
+    }
+    Err(fail(
+        fx,
+        "depth_spec must be `blind(...)`, `through_all`, `up_to_next`, or `up_to_face(...)`",
+    ))
 }
 
 fn as_depth(cur: &mut Cur<'_>, fx: &Fx) -> Result<HoleDepthSpec, BridgeError> {
@@ -1401,6 +1612,36 @@ fn as_curve_definition(cur: &mut Cur<'_>, fx: &Fx) -> Result<Curve3DDef, BridgeE
                 samples_per_turn: named(&call, "samples_per_turn").map(as_u32).transpose()?,
             })
         }
+        "parametric_curve" => {
+            allow_named(
+                &call,
+                &[
+                    "t_param",
+                    "t_min",
+                    "t_max",
+                    "x_expr",
+                    "y_expr",
+                    "z_expr",
+                    "closed",
+                    "chord_tolerance_mm",
+                    "max_samples",
+                ],
+            )?;
+            Ok(Curve3DDef::Parametric {
+                t_param: named(&call, "t_param")
+                    .map(as_text)
+                    .transpose()?
+                    .unwrap_or_else(|| "t".to_owned()),
+                t_min: as_string(must_named(&call, "t_min")?)?,
+                t_max: as_string(must_named(&call, "t_max")?)?,
+                x_expr: as_string(must_named(&call, "x_expr")?)?,
+                y_expr: as_string(must_named(&call, "y_expr")?)?,
+                z_expr: as_string(must_named(&call, "z_expr")?)?,
+                closed: flag(&call, "closed")?,
+                chord_tolerance_mm: named(&call, "chord_tolerance_mm").map(as_f64).transpose()?,
+                max_samples: named(&call, "max_samples").map(as_u32).transpose()?,
+            })
+        }
         _ => Err(fail(
             fx,
             format!("unknown curve_3d definition `{}`", call.name),
@@ -1593,7 +1834,16 @@ fn as_entity(fx: &Fx) -> Result<SketchEntity2D, BridgeError> {
         "ellipse" => {
             allow_named(
                 &call,
-                &["center", "rx", "ry", "segments", "construction"],
+                &[
+                    "center",
+                    "rx",
+                    "ry",
+                    "rotation",
+                    "start_angle",
+                    "end_angle",
+                    "segments",
+                    "construction",
+                ],
             )?;
             let segments = match named(&call, "segments") {
                 None => None,
@@ -1604,15 +1854,123 @@ fn as_entity(fx: &Fx) -> Result<SketchEntity2D, BridgeError> {
                 center_mm: as_vec2(must_named(&call, "center")?)?,
                 rx_mm: as_f64(must_named(&call, "rx")?)?,
                 ry_mm: as_f64(must_named(&call, "ry")?)?,
+                rotation_deg: named(&call, "rotation")
+                    .map(as_f64)
+                    .transpose()?
+                    .unwrap_or(0.0),
+                start_angle_deg: named(&call, "start_angle").map(as_f64).transpose()?,
+                end_angle_deg: named(&call, "end_angle").map(as_f64).transpose()?,
                 segments,
                 construction: flag(&call, "construction")?,
             })
         }
-        _ => Err(fail(
-            fx,
-            "expected `point`, `line`, `arc`, `circle`, `rectangle`, `ellipse`, or `spline`",
-        )),
+        "parametric_curve" => {
+            allow_named(
+                &call,
+                &[
+                    "t_param",
+                    "t_min",
+                    "t_max",
+                    "x_expr",
+                    "y_expr",
+                    "closed",
+                    "chord_tolerance_mm",
+                    "max_samples",
+                    "construction",
+                ],
+            )?;
+            Ok(SketchEntity2D::ParametricCurve {
+                id,
+                t_param: named(&call, "t_param")
+                    .map(as_text)
+                    .transpose()?
+                    .unwrap_or_else(|| "t".to_owned()),
+                t_min: as_string(must_named(&call, "t_min")?)?,
+                t_max: as_string(must_named(&call, "t_max")?)?,
+                x_expr: as_string(must_named(&call, "x_expr")?)?,
+                y_expr: as_string(must_named(&call, "y_expr")?)?,
+                closed: flag(&call, "closed")?,
+                chord_tolerance_mm: named(&call, "chord_tolerance_mm").map(as_f64).transpose()?,
+                max_samples: named(&call, "max_samples").map(as_u32).transpose()?,
+                construction: flag(&call, "construction")?,
+            })
+        }
+        _ => Err(fail(fx, format!("unknown sketch entity `{}`", call.name))),
     }
+}
+
+fn as_sketch_pattern(cur: &mut Cur<'_>, fx: &Fx) -> Result<SketchPattern2D, BridgeError> {
+    let call = as_call(fx)?;
+    let id = as_text(one_positional(&call)?)?;
+    let source_entity_ids = as_list(must_named(&call, "sources")?)?
+        .iter()
+        .map(as_text)
+        .collect::<Result<Vec<_>, _>>()?;
+    let count = cur.as_int(must_named(&call, "count")?)?;
+    match call.name {
+        "polar" => {
+            allow_named(
+                &call,
+                &[
+                    "sources",
+                    "center",
+                    "count",
+                    "total_angle",
+                    "include_end",
+                    "join_into_closed_loop",
+                ],
+            )?;
+            Ok(SketchPattern2D::Polar {
+                id,
+                source_entity_ids,
+                count,
+                center_mm: as_vec2(must_named(&call, "center")?)?,
+                total_angle: as_sketch_dim(must_named(&call, "total_angle")?)?,
+                include_end: flag(&call, "include_end")?,
+                join_into_closed_loop: flag(&call, "join_into_closed_loop")?,
+            })
+        }
+        "linear" => {
+            allow_named(
+                &call,
+                &[
+                    "sources",
+                    "direction",
+                    "count",
+                    "spacing",
+                    "second_direction",
+                ],
+            )?;
+            Ok(SketchPattern2D::Linear {
+                id,
+                source_entity_ids,
+                count,
+                direction: as_vec2(must_named(&call, "direction")?)?,
+                spacing: as_sketch_dim(must_named(&call, "spacing")?)?,
+                second_direction: named(&call, "second_direction")
+                    .map(|fx| as_sketch_pattern_axis(cur, fx))
+                    .transpose()?,
+            })
+        }
+        _ => Err(fail(fx, "expected `polar(...)` or `linear(...)`")),
+    }
+}
+
+fn as_sketch_pattern_axis(
+    cur: &mut Cur<'_>,
+    fx: &Fx,
+) -> Result<SketchLinearPatternAxis2D, BridgeError> {
+    let call = as_call(fx)?;
+    if call.name != "axis" {
+        return Err(fail(fx, "expected `axis(...)`"));
+    }
+    allow_named(&call, &["direction", "count", "spacing"])?;
+    expect_positional(&call, 0)?;
+    Ok(SketchLinearPatternAxis2D {
+        direction: as_vec2(must_named(&call, "direction")?)?,
+        count: cur.as_int(must_named(&call, "count")?)?,
+        spacing: as_sketch_dim(must_named(&call, "spacing")?)?,
+    })
 }
 
 fn as_profile(fx: &Fx) -> Result<SketchProfileLoop, BridgeError> {

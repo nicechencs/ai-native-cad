@@ -197,6 +197,7 @@ pub struct ParameterSummary {
 pub struct FeatureOutlineEntry {
     pub node_id: NodeId,
     pub name: String,
+    /// Semantic feature kind, for example `helical_gear` or `split_body`.
     pub feature: String,
     pub suppressed: bool,
     #[serde(default)]

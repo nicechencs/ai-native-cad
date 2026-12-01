@@ -18,6 +18,7 @@ const RUNTIME_CODES = new Set([
   "R014_VLM_DEGRADED",
   "R015_DAEMON_RECONNECT",
   "R016_IO_ERROR",
+  "R017_NON_INTERACTIVE_DISPLAY",
 ]);
 const SAFE_TOKEN_RE = /^[A-Za-z0-9_.-]{1,64}$/;
 const SAFE_ID_RE = /^[0-9A-Za-z_-]{8,64}$/;

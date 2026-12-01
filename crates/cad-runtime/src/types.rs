@@ -281,7 +281,11 @@ pub struct ExportArtifactReport {
     pub project_path: String,
     pub revision: u64,
     pub branch: String,
+    /// Size of the primary artifact identified by `resolved_path` and `sha256`.
     pub bytes_written: u64,
+    /// Paths relative to the primary artifact's parent directory.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub companion_files: Vec<String>,
     pub sha256: String,
     pub kernel_backend: String,
     /// True when the session geometry kernel supports authoritative B-Rep delivery (OCCT).

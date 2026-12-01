@@ -97,6 +97,23 @@ with RuntimeSession("work/plate.aicad", workspace=workspace, timeout=120.0) as s
 
 By default, `RuntimeSession(..., use_daemon=True)` reuses a persistent `cad-cli daemon` JSON-RPC process pool per workspace (automatically falling back to one-shot `cad-cli` invocations on unsupported methods or when `AICAD_NO_DAEMON=1` is set; call `close_daemon_pool()` on shutdown if explicit cleanup is needed outside a `with` block).
 
+### 2b. Mechanical Components & Parametric Sketch Features / 机械特征与参数化草图
+
+```python
+from aicad import SemanticModelBuilder, ellipse_entity, extrude_depth_through_all
+
+model = SemanticModelBuilder()
+gear = model.create_spur_gear("Gear", module=2, teeth=24, face_width=8)
+bore = model.create_keyway_bore("Keyed bore", gear, shaft_diameter=10, origin_mm=(0, 0, 8))
+sketch = model.create_sketch("Oval cut", entities=[ellipse_entity("oval", (15, 0), 3, 2)])
+model.extrude_sketch("Cut through gear", sketch, distance=8, depth_spec=extrude_depth_through_all(),
+                     operation="cut", target=bore)
+```
+
+The SDK also supports `create_helical_gear`, `create_helical_spring`, `create_primitive_sphere`, `create_primitive_torus`, and `split_body`. For sketches, use `parametric_curve_entity` for formula curves and `polar_sketch_pattern` or `linear_sketch_pattern` with `create_sketch(patterns=...)` for repetition. Use `create_parametric_curve_3d` for spatial formula curves and `fillet_edges(end_radius=...)` for a variable radius. `extrude_sketch` requires `distance` even when `depth_spec` controls the termination.
+
+SDK 也支持斜齿轮、螺旋弹簧、球体、圆环体和实体分割。草图可用 `parametric_curve_entity` 表达公式曲线，并通过 `patterns` 添加极轴或线性阵列。空间公式曲线用 `create_parametric_curve_3d` 创建，变半径圆角通过 `fillet_edges(end_radius=...)` 指定。使用 `depth_spec` 控制挤出终点时，仍需传入 `distance`。
+
 ### 3. Standard Aluminum Extrusion Profiles, Sheet Metal, `.xlsx` Catalogs & 2D Raster/DXF/SVG Import
 
 ```python

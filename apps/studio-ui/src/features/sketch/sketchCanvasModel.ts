@@ -1,4 +1,8 @@
-import type { SketchConstraint2D, SketchEntity2D, SketchPointRef, SketchProfileLoop, Vec2 } from "../../types/apiCommands.ts";
+import type {
+  IntInput, ParametricCurveInput, SketchConstraint2D, SketchDimValue, SketchEntity2D, SketchLinearPatternAxis2D,
+  SketchPattern2D, SketchPointRef, SketchProfileLoop, Vec2, Vec3,
+} from "../../types/apiCommands.ts";
+import type { CanonicalGraph, LengthUnit, Quantity } from "../../types/graphIr.ts";
 export { estimateSketchDof } from "../../core/modeling/featureDashboardModel.ts";
 
 export type SketchTool = "select" | "point" | "line" | "rect" | "circle" | "arc";
@@ -9,7 +13,11 @@ export interface SketchCanvasData {
   readonly entities: readonly SketchEntity2D[];
   readonly constraints: readonly SketchConstraint2D[];
   readonly profiles?: readonly SketchProfileLoop[];
+  readonly patterns?: readonly SketchPattern2D[];
 }
+
+/** Graph values already resolved by the caller; the preview never evaluates graph formulas. */
+export type SketchPreviewParameters = CanonicalGraph["parameters"];
 
 export interface SketchCanvasView {
   readonly width: number;
@@ -162,7 +170,236 @@ export function snapSketchPoint(
 export type SketchShape =
   | { readonly kind: "point"; readonly point: Vec2 }
   | { readonly kind: "polyline"; readonly points: readonly Vec2[] }
-  | { readonly kind: "curve"; readonly center: Vec2; readonly radius: number; readonly start: number; readonly sweep: number };
+  | {
+      readonly kind: "curve";
+      readonly center: Vec2;
+      readonly radius: number;
+      readonly start: number;
+      readonly sweep: number;
+      readonly endpoints?: readonly [Vec2, Vec2];
+    };
+
+const RADIANS_PER_DEGREE = Math.PI / 180;
+const LENGTH_UNIT_MM: Readonly<Record<LengthUnit, number>> = { mm: 1, m: 1000, in: 25.4, um: 0.001, cm: 10, ft: 304.8 };
+
+type PreviewDimension = "scalar" | "length" | "angle";
+type Formula = { readonly dimension: PreviewDimension; readonly at: (t: number) => number };
+
+function previewQuantity(quantity: Quantity): readonly [PreviewDimension, number] | undefined {
+  if (!Number.isFinite(quantity.value)) return undefined;
+  if (quantity.dimension === "length" && Object.hasOwn(LENGTH_UNIT_MM, quantity.unit)) {
+    return ["length", quantity.value * LENGTH_UNIT_MM[quantity.unit]];
+  }
+  if (quantity.dimension === "angle") {
+    if (quantity.unit === "deg") return ["angle", quantity.value * RADIANS_PER_DEGREE];
+    if (quantity.unit === "rad") return ["angle", quantity.value];
+  }
+  return undefined;
+}
+
+function previewParam(parameters: SketchPreviewParameters | undefined, id: string) {
+  return parameters && Object.hasOwn(parameters, id) ? parameters[id].value : undefined;
+}
+
+function checkedFormulaValue(value: number): number {
+  if (!Number.isFinite(value)) throw new Error("Non-finite preview value");
+  return value;
+}
+
+function formulaConstant(dimension: PreviewDimension, value: number): Formula {
+  const finite = checkedFormulaValue(value);
+  return { dimension, at: () => finite };
+}
+
+const SCALAR_FUNCTIONS = new Map<string, (x: number) => number>([
+  ["sqrt", Math.sqrt], ["exp", Math.exp], ["ln", Math.log],
+]);
+const TRIG_FUNCTIONS = new Map<string, (x: number) => number>([
+  ["sin", Math.sin], ["cos", Math.cos], ["tan", (x) => Math.abs(Math.cos(x)) < 1e-15 ? NaN : Math.tan(x)],
+]);
+
+/** A bounded, read-only subset of cad-ir formulas. Unsupported syntax has no geometry preview. */
+function compilePreviewFormula(source: string, local: string, allowLocal: boolean, parameters?: SketchPreviewParameters): Formula {
+  const unsupported = () => new Error("Unsupported preview formula");
+  if (typeof source !== "string" || source.length > 512) throw unsupported();
+  const input = source.trim();
+  const token = /\s*(\d+(?:\.\d*)?(?:[eE][+-]?\d+)?|\.\d+(?:[eE][+-]?\d+)?|[A-Za-z_]\w*|[+*/(),-])/y;
+  const tokens: string[] = [];
+  while (token.lastIndex < input.length) {
+    const match = token.exec(input);
+    if (!match || tokens.length === 128) throw unsupported();
+    tokens.push(match[1]);
+  }
+  let position = 0;
+  const peek = () => tokens[position];
+  const next = () => tokens[position++];
+  const consume = (value: string) => {
+    if (next() !== value) throw unsupported();
+  };
+  const literal = (value: number): Formula => {
+    const unit = peek();
+    if (unit === "deg" || unit === "rad") {
+      next();
+      return formulaConstant("angle", value * (unit === "deg" ? RADIANS_PER_DEGREE : 1));
+    }
+    if (unit && Object.hasOwn(LENGTH_UNIT_MM, unit)) {
+      next();
+      return formulaConstant("length", value * LENGTH_UNIT_MM[unit as LengthUnit]);
+    }
+    return formulaConstant("scalar", value);
+  };
+  const call = (name: string): Formula => {
+    consume("(");
+    const x = expression();
+    if (name === "min" || name === "max" || name === "pow" || name === "atan2") {
+      consume(",");
+      const y = expression();
+      consume(")");
+      if (x.dimension !== y.dimension || (name === "pow" && x.dimension !== "scalar")) throw unsupported();
+      const fn = name === "min" ? Math.min : name === "max" ? Math.max : name === "pow" ? Math.pow : Math.atan2;
+      return { dimension: name === "atan2" ? "angle" : x.dimension, at: (t) => checkedFormulaValue(fn(x.at(t), y.at(t))) };
+    }
+    consume(")");
+    const trig = TRIG_FUNCTIONS.get(name);
+    if (trig && x.dimension !== "length") return { dimension: "scalar", at: (t) => checkedFormulaValue(trig(x.at(t))) };
+    if (name === "abs") return { dimension: x.dimension, at: (t) => Math.abs(x.at(t)) };
+    const scalarFn = SCALAR_FUNCTIONS.get(name);
+    if (scalarFn && x.dimension === "scalar") return { dimension: "scalar", at: (t) => checkedFormulaValue(scalarFn(x.at(t))) };
+    throw unsupported();
+  };
+  function primary(): Formula {
+    const item = next();
+    if (item === "+" || item === "-") {
+      const operand = primary();
+      return item === "+" ? operand : { dimension: operand.dimension, at: (t) => -operand.at(t) };
+    }
+    if (item === "(") {
+      const inner = expression();
+      consume(")");
+      return inner;
+    }
+    if (!item) throw unsupported();
+    if (/^[.\d]/.test(item)) return literal(Number(item));
+    if (!/^[A-Za-z_]/.test(item)) throw unsupported();
+    if (peek() === "(") return call(item);
+    if (item === "pi" || item === "PI") return literal(Math.PI);
+    if (item === "tau" || item === "TAU") return literal(TURN);
+    if (item === local) {
+      if (!allowLocal) throw unsupported();
+      return { dimension: "scalar", at: (t) => t };
+    }
+    const value = previewParam(parameters, item);
+    if (value?.type === "int" || value?.type === "scalar") return formulaConstant("scalar", value.value);
+    const quantity = value?.type === "quantity" ? previewQuantity(value.value) : undefined;
+    if (quantity) return formulaConstant(...quantity);
+    throw unsupported();
+  }
+  const precedence = (op: string) => op === "*" || op === "/" ? 2 : op === "+" || op === "-" ? 1 : 0;
+  function expression(minimum = 1): Formula {
+    let result = primary();
+    while (precedence(peek()) >= minimum) {
+      const op = next();
+      const left = result;
+      const right = expression(precedence(op) + 1);
+      const a = left.dimension;
+      const b = right.dimension;
+      const dimension = op === "+" || op === "-" ? (a === b ? a : undefined)
+        : op === "*" ? (a === "scalar" ? b : b === "scalar" ? a : undefined)
+        : b === "scalar" ? a : a === b ? "scalar" : undefined;
+      if (!dimension) throw unsupported();
+      const apply = (x: number, y: number) => op === "+" ? x + y : op === "-" ? x - y : op === "*" ? x * y : x / y;
+      result = { dimension, at: (t) => checkedFormulaValue(apply(left.at(t), right.at(t))) };
+    }
+    return result;
+  }
+  const result = expression();
+  if (position !== tokens.length) throw unsupported();
+  return result;
+}
+
+function sampledChordDistance(point: readonly number[], a: readonly number[], b: readonly number[]): number {
+  const chord = b.map((end, i) => end - a[i]);
+  const offset = point.map((value, i) => value - a[i]);
+  const length = Math.hypot(...chord);
+  if (length === 0) return Math.hypot(...offset);
+  if (!Number.isFinite(length)) return NaN;
+  const unit = chord.map((value) => value / length);
+  const along = Math.max(0, Math.min(length, unit.reduce((sum, value, i) => sum + value * offset[i], 0)));
+  return Math.hypot(...offset.map((value, i) => value - along * unit[i]));
+}
+
+export function sampleParametricCurvePreview(input: ParametricCurveInput, expressions: readonly [string, string],
+  parameters?: SketchPreviewParameters): readonly Vec2[] | null;
+export function sampleParametricCurvePreview(input: ParametricCurveInput, expressions: readonly [string, string, string],
+  parameters?: SketchPreviewParameters): readonly Vec3[] | null;
+export function sampleParametricCurvePreview(input: ParametricCurveInput, expressions: readonly string[],
+  parameters?: SketchPreviewParameters): readonly (readonly number[])[] | null {
+  const local = input.t_param ?? "t";
+  const tolerance = input.chord_tolerance_mm ?? 0.01;
+  const budget = input.max_samples ?? 1024;
+  if (typeof local !== "string" || !local.trim() || (expressions.length !== 2 && expressions.length !== 3) ||
+      !Number.isInteger(budget) || budget < 17 || budget > 1024 || !Number.isFinite(tolerance) ||
+      tolerance < 1e-5 || tolerance > 1) return null;
+  try {
+    const bound = (source: string) => {
+      const formula = compilePreviewFormula(source, local, false, parameters);
+      if (formula.dimension === "length") throw new Error("Expected a scalar or angle bound");
+      return formula.at(0);
+    };
+    const start = bound(input.t_min);
+    const end = bound(input.t_max);
+    if (start >= end) return null;
+    const coordinates = expressions.map((source) => compilePreviewFormula(source, local, true, parameters));
+    if (coordinates.some(({ dimension }) => dimension === "angle")) return null;
+    const station = (t: number) => ({ t, point: coordinates.map((formula) => formula.at(t)) });
+    type Station = ReturnType<typeof station>;
+    const intervals = Math.min(32, Math.max(16, Math.floor(budget / 2)));
+    const width = end - start;
+    const samples = Array.from({ length: intervals + 1 }, (_, i) => {
+      if (i === 0) return station(start);
+      if (i === intervals) return station(end);
+      const fraction = i / intervals;
+      return station(Number.isFinite(width) ? start + width * fraction : start * (1 - fraction) + end * fraction);
+    });
+    // Check midpoint error like the Rust sampler, but draw a polyline, not an interpolated spline.
+    let frontier: [Station, Station][] = samples.slice(1).map((right, i) => [samples[i], right]);
+    while (frontier.length > 0) {
+      const next: [Station, Station][] = [];
+      for (const [a, b] of frontier) {
+        const width = b.t - a.t;
+        const midpoint = Number.isFinite(width) ? a.t + width / 2 : a.t / 2 + b.t / 2;
+        if (!(a.t < midpoint && midpoint < b.t)) return null;
+        const mid = station(midpoint);
+        const error = sampledChordDistance(mid.point, a.point, b.point);
+        if (!Number.isFinite(error)) return null;
+        if (error > tolerance) {
+          if (samples.length >= budget) return null;
+          samples.push(mid);
+          next.push([a, mid], [mid, b]);
+        }
+      }
+      frontier = next;
+    }
+    const points = samples.sort((a, b) => a.t - b.t).map(({ point }) => point);
+    const gap = (a: readonly number[], b: readonly number[]) => Math.hypot(...a.map((value, i) => value - b[i]));
+    if (input.closed) {
+      const last = points.length - 1;
+      if (gap(points[0], points[last]) > EPSILON_MM) return null;
+      points[last] = points[0];
+    }
+    // Match the evaluator's minimum number of distinct spline stations.
+    const distinct: (readonly number[])[] = [];
+    for (const point of points) {
+      if (distinct.length === 0 || gap(point, distinct[distinct.length - 1]) >= EPSILON_MM) distinct.push(point);
+    }
+    if (input.closed) {
+      while (distinct.length > 1 && gap(distinct[0], distinct[distinct.length - 1]) < EPSILON_MM) distinct.pop();
+    }
+    return distinct.length >= (input.closed ? 3 : 2) ? points : null;
+  } catch {
+    return null;
+  }
+}
 
 function evalCatmullRom(a: Vec2, b: Vec2, c: Vec2, d: Vec2, t: number): Vec2 {
   const coord = (axis: 0 | 1) => {
@@ -227,7 +464,33 @@ function sampleOpenSpline(entity: Extract<SketchEntity2D, { kind: "spline" }>): 
   return sampled;
 }
 
-export function sketchShape(entity: SketchEntity2D): SketchShape | null {
+function sampleEllipse(entity: Extract<SketchEntity2D, { kind: "ellipse" }>): readonly Vec2[] | null {
+  const { center_mm: [x, y], rx_mm: rx, ry_mm: ry, rotation_deg = 0, start_angle_deg, end_angle_deg } = entity;
+  if (![x, y, rx, ry, rotation_deg].every(Number.isFinite) || rx <= 0 || ry <= 0) return null;
+  const hasAngles = start_angle_deg != null || end_angle_deg != null;
+  if (hasAngles && (start_angle_deg == null || end_angle_deg == null || start_angle_deg === end_angle_deg ||
+    !Number.isFinite(start_angle_deg) || !Number.isFinite(end_angle_deg))) return null;
+  const start = (start_angle_deg ?? 0) * RADIANS_PER_DEGREE;
+  const span = positiveSweep((end_angle_deg ?? 360) * RADIANS_PER_DEGREE - start);
+  const full = !hasAngles || span <= 1e-12 || TURN - span <= 1e-12;
+  const requested = entity.segments;
+  const segments = requested != null && Number.isFinite(requested) && (!full || requested > 0)
+    ? Math.min(512, Math.max(12, Math.round(requested))) : 48;
+  const rotation = rotation_deg * RADIANS_PER_DEGREE;
+  const cos = Math.cos(rotation);
+  const sin = Math.sin(rotation);
+  const points = Array.from({ length: full ? segments : segments + 1 }, (_, i): Vec2 => {
+    const theta = full ? TURN * i / segments : start + span * i / segments;
+    const u = rx * Math.cos(theta);
+    const v = ry * Math.sin(theta);
+    return [x + cos * u - sin * v, y + sin * u + cos * v];
+  });
+  if (!points.every((point) => point.every(Number.isFinite))) return null;
+  if (full) points.push(points[0]);
+  return points;
+}
+
+export function sketchShape(entity: SketchEntity2D, parameters?: SketchPreviewParameters): SketchShape | null {
   switch (entity.kind) {
     case "point": return { kind: "point", point: entity.position_mm };
     case "line": return { kind: "polyline", points: [entity.start_mm, entity.end_mm] };
@@ -241,18 +504,16 @@ export function sketchShape(entity: SketchEntity2D): SketchShape | null {
       const start = angle(center, entity.start_mm);
       const end = angle(center, entity.end_mm);
       const sweep = entity.ccw === false ? -positiveSweep(start - end) : positiveSweep(end - start);
-      return { kind: "curve", center, radius: distance(center, entity.start_mm), start, sweep };
+      return { kind: "curve", center, radius: distance(center, entity.start_mm), start, sweep,
+        endpoints: [entity.start_mm, entity.end_mm] };
     }
     case "ellipse": {
-      const { center_mm: [x, y], rx_mm: rx, ry_mm: ry } = entity;
-      if (![x, y, rx, ry].every(Number.isFinite) || rx <= 0 || ry <= 0) return null;
-      const requested = entity.segments ?? 0;
-      const segments = Number.isFinite(requested) && requested > 0 ? Math.min(512, Math.max(12, Math.round(requested))) : 48;
-      const points = Array.from({ length: segments }, (_, i): Vec2 => {
-        const theta = TURN * i / segments;
-        return [x + rx * Math.cos(theta), y + ry * Math.sin(theta)];
-      });
-      return { kind: "polyline", points: [...points, points[0]] };
+      const points = sampleEllipse(entity);
+      return points ? { kind: "polyline", points } : null;
+    }
+    case "parametric_curve": {
+      const points = sampleParametricCurvePreview(entity, [entity.x_expr, entity.y_expr], parameters);
+      return points ? { kind: "polyline", points } : null;
     }
     case "spline": {
       if (entity.control_points_mm.some((point) => !point.every(Number.isFinite))) return null;
@@ -261,6 +522,122 @@ export function sketchShape(entity: SketchEntity2D): SketchShape | null {
     }
     case "spline_blob": return null;
   }
+}
+
+const MAX_SKETCH_PATTERN_COPIES = 256;
+
+export interface SketchPatternCopy {
+  readonly patternId: string;
+  readonly sourceEntityId: string;
+  /** Zero is the original, editable seed; copies start at one. */
+  readonly placementIndex: number;
+  readonly shape: SketchShape;
+}
+
+interface PatternPlacement {
+  readonly angle: number;
+  readonly mapPoint: (point: Vec2) => Vec2;
+}
+
+function patternCount(input: IntInput, parameters?: SketchPreviewParameters): number | undefined {
+  const param = input.source === "param" ? previewParam(parameters, input.param_id) : undefined;
+  const count = input.source === "literal" ? input.value : param?.type === "int" ? param.value : undefined;
+  return count !== undefined && Number.isInteger(count) && count >= 1 && count <= MAX_SKETCH_PATTERN_COPIES ? count : undefined;
+}
+
+function patternDimension(input: SketchDimValue, expected: "length" | "angle", parameters?: SketchPreviewParameters): number | undefined {
+  const param = input.binding === "param" ? previewParam(parameters, input.param_id) : undefined;
+  const value = input.binding === "literal" ? previewQuantity(input) : param?.type === "quantity" ? previewQuantity(param.value) : undefined;
+  return value?.[0] === expected && Number.isFinite(value[1]) ? value[1] : undefined;
+}
+
+function patternLinearAxis(axis: SketchLinearPatternAxis2D, parameters?: SketchPreviewParameters) {
+  const [x, y] = axis.direction;
+  const norm = Math.hypot(x, y);
+  const count = patternCount(axis.count, parameters);
+  const spacing = patternDimension(axis.spacing, "length", parameters);
+  if (!Number.isFinite(norm) || norm <= 1e-12 || count === undefined || spacing === undefined) return null;
+  const step: Vec2 = [x / norm * spacing, y / norm * spacing];
+  return { step, count };
+}
+
+function patternPlacements(pattern: SketchPattern2D, parameters?: SketchPreviewParameters): readonly PatternPlacement[] {
+  if (pattern.kind === "linear") {
+    const primary = patternLinearAxis(pattern, parameters);
+    const secondary = pattern.second_direction ? patternLinearAxis(pattern.second_direction, parameters) : { count: 1, step: [0, 0] };
+    if (!primary || !secondary || primary.count * secondary.count > MAX_SKETCH_PATTERN_COPIES) return [];
+    const placements: PatternPlacement[] = [];
+    for (let row = 0; row < secondary.count; row += 1) {
+      for (let column = 0; column < primary.count; column += 1) {
+        const dx = column * primary.step[0] + row * secondary.step[0];
+        const dy = column * primary.step[1] + row * secondary.step[1];
+        if (!Number.isFinite(dx) || !Number.isFinite(dy)) return [];
+        placements.push({ angle: 0, mapPoint: ([x, y]) => [x + dx, y + dy] });
+      }
+    }
+    return placements;
+  }
+  const count = patternCount(pattern.count, parameters);
+  const angle = patternDimension(pattern.total_angle, "angle", parameters);
+  if (count === undefined || angle === undefined || !pattern.center_mm.every(Number.isFinite)) return [];
+  const [cx, cy] = pattern.center_mm;
+  const step = angle / Math.max(1, count - (pattern.include_end ? 1 : 0));
+  return Array.from({ length: count }, (_, i) => {
+    const radians = i * step;
+    const cos = Math.cos(radians);
+    const sin = Math.sin(radians);
+    return {
+      angle: radians,
+      mapPoint: ([x, y]: Vec2): Vec2 => radians === 0 ? [x, y] : [
+        cx + cos * (x - cx) - sin * (y - cy),
+        cy + sin * (x - cx) + cos * (y - cy),
+      ],
+    };
+  });
+}
+
+function placedSketchShape(shape: SketchShape, { angle, mapPoint }: PatternPlacement): SketchShape | null {
+  const finite = (point: Vec2) => point.every(Number.isFinite);
+  if (shape.kind === "point") {
+    const point = mapPoint(shape.point);
+    return finite(point) ? { kind: "point", point } : null;
+  }
+  if (shape.kind === "polyline") {
+    const points = shape.points.map(mapPoint);
+    return points.every(finite) ? { kind: "polyline", points } : null;
+  }
+  const center = mapPoint(shape.center);
+  const start = shape.start + angle;
+  if (!finite(center) || ![shape.radius, start, shape.sweep].every(Number.isFinite)) return null;
+  if (!shape.endpoints) return { ...shape, center, start };
+  const endpoints = [mapPoint(shape.endpoints[0]), mapPoint(shape.endpoints[1])] as const;
+  return endpoints.every(finite) ? { ...shape, center, start, endpoints } : null;
+}
+
+/** Display-only placements; they are never entities and carry no editable IDs. */
+export function sketchPatternCopies(entities: readonly SketchEntity2D[], patterns?: readonly SketchPattern2D[],
+  parameters?: SketchPreviewParameters): readonly SketchPatternCopy[] {
+  if (!patterns?.length) return [];
+  const seeds = new Map(entities.map((entity) => [entity.id, entity]));
+  const shapes = new Map<string, SketchShape | null>();
+  const copies: SketchPatternCopy[] = [];
+  for (const pattern of patterns) {
+    const placements = patternPlacements(pattern, parameters);
+    const sourceIds = [...new Set(pattern.source_entity_ids)];
+    if (placements.length <= 1 || sourceIds.some((id) => !seeds.has(id))) continue;
+    const sourceShapes = sourceIds.flatMap((id) => {
+      if (!shapes.has(id)) shapes.set(id, sketchShape(seeds.get(id)!, parameters));
+      const shape = shapes.get(id);
+      return shape ? [{ id, shape }] : [];
+    });
+    for (let i = 1; i < placements.length; i += 1) {
+      for (const seed of sourceShapes) {
+        const shape = placedSketchShape(seed.shape, placements[i]);
+        if (shape) copies.push({ patternId: pattern.id, sourceEntityId: seed.id, placementIndex: i, shape });
+      }
+    }
+  }
+  return copies;
 }
 
 function segmentDistance(point: Vec2, a: Vec2, b: Vec2): number {
@@ -294,11 +671,12 @@ export function hitTestSketchEntity(
   point: Vec2,
   entities: readonly SketchEntity2D[],
   toleranceMm: number,
+  parameters?: SketchPreviewParameters,
 ): SketchEntity2D | null {
   let best = toleranceMm;
   let hit: SketchEntity2D | null = null;
   for (const entity of entities) {
-    const shape = sketchShape(entity);
+    const shape = sketchShape(entity, parameters);
     if (!shape) continue;
     const gap = shapeDistance(shape, point);
     if (gap <= best) {
@@ -341,6 +719,7 @@ export function getSketchControls(entity: SketchEntity2D): readonly SketchContro
       ];
     }
     case "ellipse":
+    case "parametric_curve":
     case "spline":
     case "spline_blob": return [];
   }
@@ -354,6 +733,7 @@ export function getSketchConstraintKinds(entity: SketchEntity2D): readonly Sketc
     case "point":
     case "rectangle": return ["coincident"];
     case "ellipse":
+    case "parametric_curve":
     case "spline":
     case "spline_blob": return [];
   }
@@ -485,6 +865,7 @@ export function editSketchControl(
       return dimensioned ? resizeSketchEntity(next, sizeOf(entity)) : next;
     }
     case "ellipse":
+    case "parametric_curve":
     case "spline":
     case "spline_blob": return entity;
   }
@@ -591,6 +972,7 @@ export function deleteSketchEntity(data: SketchCanvasData, entityId: string): Sk
     entities: data.entities.filter((entity) => entity.id !== entityId),
     constraints: data.constraints.filter((constraint) => !constraintReferencesEntity(constraint, entityId)),
     ...(data.profiles && { profiles: data.profiles.filter((profile) => !profile.entity_ids.includes(entityId)) }),
+    ...(data.patterns && { patterns: data.patterns.filter((pattern) => !pattern.source_entity_ids.includes(entityId)) }),
   };
 }
 

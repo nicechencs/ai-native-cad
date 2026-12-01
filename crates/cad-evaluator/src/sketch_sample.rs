@@ -1,6 +1,307 @@
+use std::{collections::BTreeMap, thread};
+
 use cad_gcs::{EdgeId, PointId, SketchGeom, SketchSystem};
+use cad_ir::{
+    CompiledScalarExpr, Dimension, FormulaValue, IrValue, MAX_PARAMETRIC_CURVE_SAMPLES,
+    ParameterDef, parse_formula_with_local,
+};
 use cad_kernel_occt::SketchPlane;
 use cad_math::tolerance::ZERO_LENGTH_SQ_EPSILON;
+
+const DEFAULT_PARAMETRIC_CHORD_TOLERANCE_MM: f64 = 0.01;
+const MIN_PARAMETRIC_INTERVALS: usize = 16;
+const MAX_INITIAL_PARAMETRIC_INTERVALS: usize = 32;
+// Curve evaluation can itself run inside a parallel graph wavefront.
+const DEFAULT_MAX_PARAMETRIC_WORKERS: usize = 4;
+
+/// Ordered formula samples (both endpoints included) and derivatives with respect
+/// to the original parameter, before any normalization or spline interpolation.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct ParametricSamples<const D: usize> {
+    pub(crate) points: Vec<[f64; D]>,
+    pub(crate) start_tangent: [f64; D],
+    pub(crate) end_tangent: [f64; D],
+}
+
+pub(crate) fn sample_parametric_curve<const D: usize>(
+    t_param: &str,
+    t_min: &str,
+    t_max: &str,
+    coordinate_exprs: [&str; D],
+    chord_tolerance_mm: Option<f64>,
+    max_samples: Option<u32>,
+    params: &BTreeMap<String, ParameterDef>,
+) -> Result<ParametricSamples<D>, String> {
+    let workers = thread::available_parallelism()
+        .map(usize::from)
+        .unwrap_or(1)
+        .min(DEFAULT_MAX_PARAMETRIC_WORKERS);
+    sample_parametric_curve_with_workers(
+        t_param,
+        t_min,
+        t_max,
+        coordinate_exprs,
+        chord_tolerance_mm,
+        max_samples,
+        params,
+        workers,
+    )
+}
+
+/// Sample 2D or 3D formulas using at most `worker_count` workers (zero means one).
+/// Parameters must already contain their resolved graph values. Bounds are scalars
+/// or angles in radians; coordinates are lengths or scalars interpreted as mm.
+/// The cap counts retained points, not midpoint probes. Each retained chord passes
+/// a midpoint check; this is not a global error bound for arbitrary formulas.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn sample_parametric_curve_with_workers<const D: usize>(
+    t_param: &str,
+    t_min: &str,
+    t_max: &str,
+    coordinate_exprs: [&str; D],
+    chord_tolerance_mm: Option<f64>,
+    max_samples: Option<u32>,
+    params: &BTreeMap<String, ParameterDef>,
+    worker_count: usize,
+) -> Result<ParametricSamples<D>, String> {
+    const AXES: [&str; 3] = ["x_expr", "y_expr", "z_expr"];
+    if !(2..=3).contains(&D) {
+        return Err("parametric curve requires two or three coordinate expressions".into());
+    }
+    if t_param.trim().is_empty() {
+        return Err("parametric curve t_param cannot be empty".into());
+    }
+    let tolerance = chord_tolerance_mm.unwrap_or(DEFAULT_PARAMETRIC_CHORD_TOLERANCE_MM);
+    if !tolerance.is_finite() || tolerance <= 0.0 {
+        return Err("parametric curve chord tolerance must be finite and positive".into());
+    }
+    let max_samples = max_samples.unwrap_or(MAX_PARAMETRIC_CURVE_SAMPLES);
+    if max_samples > MAX_PARAMETRIC_CURVE_SAMPLES {
+        return Err(format!(
+            "parametric curve max_samples must not exceed {MAX_PARAMETRIC_CURVE_SAMPLES}"
+        ));
+    }
+    let budget = max_samples as usize;
+    if budget <= MIN_PARAMETRIC_INTERVALS {
+        return Err(format!(
+            "parametric curve max_samples={budget} is insufficient: at least {} samples are required for the initial grid",
+            MIN_PARAMETRIC_INTERVALS + 1
+        ));
+    }
+
+    let bound = |name, source| {
+        let program = compile_curve_formula(name, source, t_param, params, false)?;
+        if !matches!(program.dimension(), Dimension::Scalar | Dimension::Angle) {
+            return Err(format!(
+                "parametric curve {name} must be scalar or angle, got {}",
+                program.dimension().as_str()
+            ));
+        }
+        program
+            .eval(0.0)
+            .map_err(|err| format!("parametric curve {name}: {err}"))
+    };
+    let start = bound("t_min", t_min)?;
+    let end = bound("t_max", t_max)?;
+    if !start.is_finite() || !end.is_finite() || start >= end {
+        return Err("parametric curve bounds must be finite with t_min < t_max".into());
+    }
+    let programs = coordinate_exprs
+        .into_iter()
+        .zip(AXES)
+        .map(|(source, name)| {
+            let program = compile_curve_formula(name, source, t_param, params, true)?;
+            if !matches!(program.dimension(), Dimension::Scalar | Dimension::Length) {
+                return Err(format!(
+                    "parametric curve {name} must be scalar or length, got {}",
+                    program.dimension().as_str()
+                ));
+            }
+            Ok((name, program))
+        })
+        .collect::<Result<Vec<_>, String>>()?;
+    let point_at = |t| {
+        let mut point = [0.0; D];
+        for (slot, (axis, program)) in point.iter_mut().zip(&programs) {
+            *slot = program
+                .eval(t)
+                .map_err(|err| format!("parametric curve {axis} at t={t}: {err}"))?;
+        }
+        Ok::<_, String>(CurveStation { t, point })
+    };
+    let derivative_at = |t| {
+        let mut tangent = [0.0; D];
+        for (slot, (axis, program)) in tangent.iter_mut().zip(&programs) {
+            *slot = program
+                .eval_with_deriv(t)
+                .map_err(|err| format!("parametric curve {axis} derivative at t={t}: {err}"))?
+                .1;
+        }
+        Ok::<_, String>(tangent)
+    };
+
+    // Leave room for adaptive insertions when possible. A fixed minimum grid
+    // avoids accepting the entire domain solely from its midpoint.
+    let intervals = (budget / 2).clamp(MIN_PARAMETRIC_INTERVALS, MAX_INITIAL_PARAMETRIC_INTERVALS);
+    let width = end - start;
+    let seed_parameters: Vec<_> = (0..=intervals)
+        .map(|i| {
+            let fraction = i as f64 / intervals as f64;
+            if i == 0 {
+                start
+            } else if i == intervals {
+                end
+            } else if width.is_finite() {
+                start + fraction * width
+            } else {
+                start * (1.0 - fraction) + end * fraction
+            }
+        })
+        .collect();
+    if seed_parameters.windows(2).any(|pair| pair[0] >= pair[1]) {
+        return Err("parametric curve bounds do not admit a distinct initial grid".into());
+    }
+    let mut stations = ordered_parallel_map(&seed_parameters, worker_count, |&t| point_at(t))
+        .into_iter()
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut frontier: Vec<_> = stations.windows(2).map(|pair| (pair[0], pair[1])).collect();
+    while !frontier.is_empty() {
+        let probes = ordered_parallel_map(&frontier, worker_count, |&(a, b)| {
+            let t = a.t.midpoint(b.t);
+            if t <= a.t || t >= b.t {
+                return Err(format!(
+                    "parametric curve interval [{}, {}] cannot be subdivided at float precision",
+                    a.t, b.t
+                ));
+            }
+            let mid = point_at(t)?;
+            let deviation = midpoint_chord_distance(mid.point, a.point, b.point);
+            if !deviation.is_finite() {
+                return Err(format!(
+                    "parametric curve chord error is nonfinite at t={t}"
+                ));
+            }
+            Ok((deviation, mid))
+        });
+        // Refinement decisions and budget accounting always follow parameter
+        // order, not worker completion order.
+        let mut next = Vec::new();
+        for ((a, b), probe) in frontier.into_iter().zip(probes) {
+            let (deviation, mid) = probe?;
+            if deviation > tolerance {
+                if stations.len() == budget {
+                    return Err(format!(
+                        "parametric curve max_samples={budget} is insufficient for chord tolerance {tolerance} mm (error {deviation} mm at t={})",
+                        mid.t
+                    ));
+                }
+                stations.push(mid);
+                next.extend([(a, mid), (mid, b)]);
+            }
+        }
+        frontier = next;
+    }
+    stations.sort_unstable_by(|a, b| a.t.total_cmp(&b.t));
+    Ok(ParametricSamples {
+        points: stations.into_iter().map(|station| station.point).collect(),
+        start_tangent: derivative_at(start)?,
+        end_tangent: derivative_at(end)?,
+    })
+}
+
+fn compile_curve_formula(
+    name: &str,
+    source: &str,
+    local: &str,
+    params: &BTreeMap<String, ParameterDef>,
+    allow_local: bool,
+) -> Result<CompiledScalarExpr, String> {
+    let expr = parse_formula_with_local(source, local)
+        .map_err(|err| format!("parametric curve {name}: {err}"))?;
+    let mut bindings = BTreeMap::new();
+    for id in expr.referenced_params() {
+        if id.0 == local {
+            if !allow_local {
+                return Err(format!(
+                    "parametric curve {name} cannot reference its local parameter `{local}`"
+                ));
+            }
+            continue;
+        }
+        let value = match params.get(&id.0).map(|param| &param.value) {
+            Some(IrValue::Quantity(q)) => FormulaValue::Quantity(*q),
+            Some(IrValue::Scalar(value)) => FormulaValue::Scalar(*value),
+            Some(IrValue::Int(value)) => FormulaValue::Scalar(*value as f64),
+            Some(_) => return Err(format!("parametric curve {name}: `{id}` is not numeric")),
+            None => return Err(format!("parametric curve {name}: unknown parameter `{id}`")),
+        };
+        bindings.insert(id, value);
+    }
+    CompiledScalarExpr::compile(&expr, local, &bindings)
+        .map_err(|err| format!("parametric curve {name}: {err}"))
+}
+
+#[derive(Clone, Copy)]
+struct CurveStation<const D: usize> {
+    t: f64,
+    point: [f64; D],
+}
+
+fn midpoint_chord_distance<const D: usize>(point: [f64; D], a: [f64; D], b: [f64; D]) -> f64 {
+    let chord: [f64; D] = std::array::from_fn(|i| b[i] - a[i]);
+    let offset: [f64; D] = std::array::from_fn(|i| point[i] - a[i]);
+    let length = chord.into_iter().fold(0.0, f64::hypot);
+    if length == 0.0 {
+        return offset.into_iter().fold(0.0, f64::hypot);
+    }
+    if !length.is_finite() {
+        return f64::NAN;
+    }
+    let unit = chord.map(|component| component / length);
+    let along = unit
+        .iter()
+        .zip(offset)
+        .map(|(u, v)| u * v)
+        .sum::<f64>()
+        .clamp(0.0, length);
+    (0..D)
+        .map(|i| offset[i] - along * unit[i])
+        .fold(0.0, f64::hypot)
+}
+
+pub(crate) fn ordered_parallel_map<T: Sync, U: Send>(
+    items: &[T],
+    worker_count: usize,
+    map: impl Fn(&T) -> U + Sync,
+) -> Vec<U> {
+    // Clamp oversized explicit requests to a reasonable bound and avoid starting
+    // workers for tiny batches near the end of refinement.
+    let workers = worker_count.min(32).min(items.len().div_ceil(8));
+    if workers <= 1 {
+        return items.iter().map(map).collect();
+    }
+    let mut chunks = items.chunks(items.len().div_ceil(workers));
+    let first = chunks.next().expect("parallel batch is not empty");
+    thread::scope(|scope| {
+        let run = |chunk: &[T]| chunk.iter().map(&map).collect::<Vec<_>>();
+        let tasks: Vec<_> = chunks
+            .map(|chunk| {
+                thread::Builder::new()
+                    .spawn_scoped(scope, move || run(chunk))
+                    .map_err(|_| run(chunk))
+            })
+            .collect();
+        let mut output = Vec::with_capacity(items.len());
+        output.extend(first.iter().map(&map));
+        for task in tasks {
+            output.extend(match task {
+                Ok(handle) => handle.join().expect("parametric curve worker panicked"),
+                Err(chunk) => chunk,
+            });
+        }
+        output
+    })
+}
 
 fn dot(a: [f64; 3], b: [f64; 3]) -> f64 {
     a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
@@ -255,7 +556,7 @@ pub fn sample_closed_spline_polygon(
     Ok(sampled)
 }
 
-fn segments_intersect_2d(a: [f64; 2], b: [f64; 2], c: [f64; 2], d: [f64; 2]) -> bool {
+pub(crate) fn segments_intersect_2d(a: [f64; 2], b: [f64; 2], c: [f64; 2], d: [f64; 2]) -> bool {
     let eps = 1e-8;
     if a[0].max(b[0]) + eps < c[0].min(d[0])
         || c[0].max(d[0]) + eps < a[0].min(b[0])
@@ -434,4 +735,3 @@ pub fn sample_spline3d_path(
 
     Ok(sampled)
 }
-

@@ -33,7 +33,13 @@ import type {
   DrawingDiffDimensionItem,
   DrawingDiffOverlayInput,
 } from "../features/drawing/drawingDiffModel.ts";
-import { sanitizeDrawingSvg, type AssociativeDrawingSheetData } from "../features/drawing/drawingSheetModel.ts";
+import {
+  sanitizeDrawingSvg,
+  type AssociativeDrawingSheetData,
+  type AutoDimDetailLevel,
+  type DimLayoutLock,
+  type FlatPatternDrawingMode,
+} from "../features/drawing/drawingSheetModel.ts";
 import { isCancelledDrawingExportError, type AuthoritativeDrawingExport } from "../features/drawing/svgToPdf.ts";
 import { clipToSection, generateFallbackDrawingSvg, handleRange, normalizePolyline } from "../utils/studioHelpers.ts";
 import { createAssemblyRenderer } from "../utils/assemblyRenderer.ts";
@@ -135,6 +141,30 @@ import {
 export type { ViewPreset };
 
 type Point2D = readonly [number, number];
+
+type RenderedViewportBackend = ViewportRenderBackendStatus["backend"] | "assembly-gpu";
+
+function describeViewportFrame(
+  backend: RenderedViewportBackend,
+  preferred: ViewportRenderBackendStatus,
+  cadWebglRenderFailed: boolean,
+) {
+  if (backend === "canvas2d-fallback" && cadWebglRenderFailed) {
+    return { backend, label: "Canvas 2D Fallback", reason: "WebGL2 渲染失败，已切换到 Canvas 2D。" };
+  }
+  if (backend === preferred.backend) return { backend, label: preferred.label, reason: preferred.reason };
+
+  const reason = preferred.backend === "webgpu-cms2"
+    ? "WebGPU did not render the current frame"
+    : "The preferred renderer did not draw the current frame";
+  const labels = {
+    "webgpu-cms2": "WebGPU · CMS2",
+    "webgl2-fallback": "WebGL2 Fallback",
+    "assembly-gpu": "Assembly GPU",
+    "canvas2d-fallback": "Canvas 2D Fallback",
+  };
+  return { backend, label: labels[backend], reason };
+}
 
 type RulerSelection =
   | { readonly kind: "circle"; readonly first: CirclePick; readonly second?: CirclePick }
@@ -248,6 +278,16 @@ export interface CenterViewportProps {
   readonly renderingSavedSheet?: boolean;
   readonly onRenderSavedSheet?: (sheetId: string) => void | Promise<void>;
   readonly onExitSavedSheet?: () => void;
+  readonly autoDraftingSheet?: boolean;
+  readonly autoDraftStale?: boolean;
+  readonly onAutoDraftDrawing?: (options: {
+    readonly dimLevel: AutoDimDetailLevel;
+    readonly autoSection: boolean;
+    readonly flatPatternMode?: FlatPatternDrawingMode;
+    readonly assemblyBalloons?: boolean;
+  }) => void | Promise<void>;
+  readonly onRefreshDrawing?: (drawingJson: string) => void | Promise<void>;
+  readonly onToggleDimensionLock?: (dimensionId: string, nextLock: DimLayoutLock) => void | Promise<void>;
   readonly loadAuthoritativeDrawingSvg?: AuthoritativeDrawingExport["loadAuthoritativeDrawingSvg"];
   readonly exportAuthoritativeDrawingPdf?: AuthoritativeDrawingExport["exportAuthoritativeDrawingPdf"];
   readonly onRegisterExportCancel?: (cancel: () => void) => () => void;
@@ -926,6 +966,11 @@ export function CenterViewport({
   renderingSavedSheet = false,
   onRenderSavedSheet,
   onExitSavedSheet,
+  autoDraftingSheet = false,
+  autoDraftStale = false,
+  onAutoDraftDrawing,
+  onRefreshDrawing,
+  onToggleDimensionLock,
   loadAuthoritativeDrawingSvg,
   exportAuthoritativeDrawingPdf,
   onRegisterExportCancel,
@@ -992,14 +1037,14 @@ export function CenterViewport({
   const [webgpuProbeSettled, setWebgpuProbeSettled] = useState(false);
   const cadWebglCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const cadWebglRendererRef = useRef<CadWebglRenderer | null>(null);
-  const cadWebglFrameRef = useRef(false);
   const [cadWebglReady, setCadWebglReady] = useState<boolean | null>(null);
   const [cadWebglUnavailable, setCadWebglUnavailable] = useState(false);
   const [cadWebglFailedScene, setCadWebglFailedScene] = useState<SceneMeshPayload | null>(null);
   const cadWebglRenderFailed = cadWebglFailedScene === sceneMesh;
   const assemblyCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const assemblyRendererRef = useRef<Extract<ReturnType<typeof createAssemblyRenderer>, { status: "ready" }>["renderer"] | null>(null);
-  const assemblyFrameRef = useRef(false);
+  const activeRenderBackendRef = useRef<RenderedViewportBackend | null>(null);
+  const [activeRenderBackend, setActiveRenderBackend] = useState<RenderedViewportBackend | null>(null);
   const [graphicsRevision, setGraphicsRevision] = useState(0);
   const projectedTrisRef = useRef<readonly ProjectedTriangle[]>([]);
   const projectedEdgesRef = useRef<readonly ProjectedEdgeSegment[]>([]);
@@ -1513,7 +1558,7 @@ export function CenterViewport({
     !webgpuDeviceLost &&
     !webgpuProbeSettled;
 
-  const renderBackendStatus = useMemo(
+  const preferredRenderBackend = useMemo(
     () =>
       selectViewportRenderBackend({
         compactScene,
@@ -1524,15 +1569,17 @@ export function CenterViewport({
         webgpuInitPending,
         cadWebglUnavailable: cadWebglUnavailable || cadWebglRenderFailed,
         displayState: resolvedDisplay,
-        lastFrameStats: cms2LastPlanRef.current?.stats ?? null,
       }),
-    [compactScene, resolvedDisplay, webgpuCapability, webgpuDeviceLost, webgpuDeviceLostReason, webgpuInitPending, webgpuRendererReady, cadWebglUnavailable, cadWebglRenderFailed, graphicsRevision],
+    [compactScene, resolvedDisplay, webgpuCapability, webgpuDeviceLost, webgpuDeviceLostReason, webgpuInitPending, webgpuRendererReady, cadWebglUnavailable, cadWebglRenderFailed],
   );
-
-  useEffect(() => {
-    onRenderBackendChange?.(renderBackendStatus);
-  }, [onRenderBackendChange, renderBackendStatus]);
-
+  const renderBackendStatus = useMemo(
+    () => ({
+      ...preferredRenderBackend,
+      ...(activeRenderBackend && describeViewportFrame(activeRenderBackend, preferredRenderBackend, cadWebglRenderFailed)),
+    }),
+    [activeRenderBackend, preferredRenderBackend, cadWebglRenderFailed],
+  );
+  // Renderer initialization still follows the capability and display policy.
   const shouldUseCadWebgl = renderBackendStatus.shouldUseCadWebgl;
 
   useEffect(() => {
@@ -1556,7 +1603,6 @@ export function CenterViewport({
     cadWebglRendererRef.current = renderer;
     return () => {
       cadWebglRendererRef.current = null;
-      cadWebglFrameRef.current = false;
       renderer.dispose();
     };
   }, [shouldUseCadWebgl, viewportTab, modelViewportActive]);
@@ -1583,7 +1629,6 @@ export function CenterViewport({
     assemblyRendererRef.current = renderer;
     return () => {
       assemblyRendererRef.current = null;
-      assemblyFrameRef.current = false;
       renderer.dispose();
     };
   }, [assemblyViewportActive, cadWebglReady, shouldUseCadWebgl]);
@@ -1799,6 +1844,14 @@ export function CenterViewport({
     sectionFlip,
   ]);
 
+  const cancelCms2Hover = useCallback(() => {
+    const hover = cms2HoverRef.current;
+    hover.requestId += 1;
+    hover.pending = null;
+    if (hover.frame !== null) cancelAnimationFrame(hover.frame);
+    hover.frame = null;
+  }, []);
+
   useEffect(() => {
     const canvas = canvasRef.current;
     const cms2WebgpuCanvas = cms2WebgpuCanvasRef.current;
@@ -1827,7 +1880,7 @@ export function CenterViewport({
     let cms2WebgpuFrame = false;
     const cms2Renderer = cms2WebgpuRendererRef.current;
     cms2WebgpuFrameRef.current = null;
-    if (renderBackendStatus.backend === "webgpu-cms2" && cms2Renderer && compactScene) {
+    if (preferredRenderBackend.backend === "webgpu-cms2" && cms2Renderer && compactScene) {
       const cms2Camera: Cms2CameraState = {
         yaw: camera.yaw,
         pitch: camera.pitch,
@@ -1899,7 +1952,6 @@ export function CenterViewport({
       );
       if (!cadGpuFrame) setCadWebglFailedScene(sceneMesh);
     }
-    cadWebglFrameRef.current = cadGpuFrame;
     if (cadWebglCanvas) cadWebglCanvas.style.visibility = cadGpuFrame ? "visible" : "hidden";
 
     const renderer = assemblyRendererRef.current;
@@ -1923,10 +1975,13 @@ export function CenterViewport({
       });
       gpuFrame = renderer.render().status === "ready";
     }
-    assemblyFrameRef.current = gpuFrame;
     if (assemblyCanvas) assemblyCanvas.style.visibility = gpuFrame ? "visible" : "hidden";
 
-    const anyGpuFrame = cms2WebgpuFrame || cadGpuFrame || gpuFrame;
+    const frameBackend: RenderedViewportBackend = cms2WebgpuFrame ? "webgpu-cms2"
+      : cadGpuFrame ? "webgl2-fallback"
+      : gpuFrame ? "assembly-gpu"
+      : "canvas2d-fallback";
+    const anyGpuFrame = frameBackend !== "canvas2d-fallback";
 
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     ctx.clearRect(0, 0, width, height);
@@ -2405,6 +2460,15 @@ export function CenterViewport({
       ctx.arc(origin[0], origin[1], 2.2, 0, Math.PI * 2);
       ctx.fill();
     }
+
+    if (activeRenderBackendRef.current !== frameBackend) {
+      if (activeRenderBackendRef.current === "webgpu-cms2") {
+        cancelCms2Hover();
+        cms2PickRequestIdRef.current += 1;
+      }
+      activeRenderBackendRef.current = frameBackend;
+      setActiveRenderBackend(frameBackend);
+    }
   }, [
     modelViewportActive,
     viewportSize,
@@ -2448,8 +2512,18 @@ export function CenterViewport({
     compactScene,
     changePreview,
     wboitOverlays,
-    renderBackendStatus.backend,
+    preferredRenderBackend.backend,
+    cancelCms2Hover,
   ]);
+
+  useEffect(() => {
+    if (!modelViewportActive || !activeRenderBackend || activeRenderBackendRef.current !== activeRenderBackend) return;
+    onRenderBackendChange?.({
+      ...renderBackendStatus,
+      backend: activeRenderBackend === "assembly-gpu" ? "webgl2-fallback" : activeRenderBackend,
+      lastFrameStats: activeRenderBackend === "webgpu-cms2" ? cms2LastPlanRef.current?.stats ?? null : null,
+    });
+  }, [modelViewportActive, onRenderBackendChange, activeRenderBackend, renderBackendStatus, graphicsRevision]);
 
   const commitParameter = (handle: EditHandle, nextVal: number) => {
     setDraftValues((prev) => ({ ...prev, [handle.handle_id]: nextVal }));
@@ -2547,7 +2621,7 @@ export function CenterViewport({
 
   const collectQuickPickCandidates = useCallback(
     (px: number, py: number): readonly QuickPickCandidate[] => {
-      if (cadWebglFrameRef.current || cms2WebgpuFrameRef.current) {
+      if (activeRenderBackendRef.current !== "canvas2d-fallback") {
         ensurePickProjection(viewportSize.width, viewportSize.height);
       }
       const candidates: QuickPickCandidate[] = [];
@@ -2631,14 +2705,6 @@ export function CenterViewport({
       setMiniToolbarPos(null);
     }
   }, [dashboardActive, measurementMode, selectedTarget]);
-
-  const cancelCms2Hover = useCallback(() => {
-    const hover = cms2HoverRef.current;
-    hover.requestId += 1;
-    hover.pending = null;
-    if (hover.frame !== null) cancelAnimationFrame(hover.frame);
-    hover.frame = null;
-  }, []);
 
   useLayoutEffect(() => cancelCms2Hover, [
     cancelCms2Hover, camera, compactScene, sceneMesh, viewportSize, selectionFilter,
@@ -2814,8 +2880,9 @@ export function CenterViewport({
       }
 
       // Hover pre-highlight respecting active selection filter
-      if (!measurementMode && !assemblyFrameRef.current && rect && rect.width > 0 && rect.height > 0) {
-        const frame = cms2WebgpuFrameRef.current;
+      const frameBackend = activeRenderBackendRef.current;
+      if (!measurementMode && frameBackend !== "assembly-gpu" && rect && rect.width > 0 && rect.height > 0) {
+        const frame = frameBackend === "webgpu-cms2" ? cms2WebgpuFrameRef.current : null;
         if (frame && compactScene) {
           const pickMode = selectionFilter === "edge" ? "edge" : selectionFilter === "all" ? "all" : "face";
           const options: PickCompactSceneOptions = {
@@ -2850,7 +2917,7 @@ export function CenterViewport({
           scheduleCms2Hover();
           return;
         }
-        if (cadWebglFrameRef.current) {
+        if (frameBackend !== "canvas2d-fallback") {
           ensurePickProjection(viewportSize.width, viewportSize.height);
         }
         if (selectionFilter === "all" || selectionFilter === "edge") {
@@ -2958,7 +3025,7 @@ export function CenterViewport({
   };
 
   const finishBoxSelect = (rect: { readonly startX: number; readonly startY: number; readonly endX: number; readonly endY: number }, additive: boolean) => {
-    if (cadWebglFrameRef.current || cms2WebgpuFrameRef.current) {
+    if (activeRenderBackendRef.current !== "canvas2d-fallback") {
       ensurePickProjection(viewportSize.width, viewportSize.height);
     }
     const mode = resolveBoxSelectMode(rect.startX, rect.endX);
@@ -3259,14 +3326,15 @@ export function CenterViewport({
       return;
     }
 
-    if (cadWebglFrameRef.current || cms2WebgpuFrameRef.current) {
+    const frameBackend = activeRenderBackendRef.current;
+    if (frameBackend !== "canvas2d-fallback" && frameBackend !== "assembly-gpu") {
       ensurePickProjection(viewportSize.width, viewportSize.height);
     }
 
     // Direct 3D Edge Picking when not measuring (respects selectionFilter & multi-select)
     if (!measurementMode && (selectionFilter === "all" || selectionFilter === "edge")) {
       const edgeTol = selectionFilter === "edge" ? 9 : 6;
-      const edgeSegments = assemblyFrameRef.current
+      const edgeSegments = frameBackend === "assembly-gpu"
         ? projectEdges(viewportSize.width / 2, viewportSize.height / 2 + 12)
         : projectedEdgesRef.current;
       const hitEdge = pickProjectedEdge(edgeSegments, px, py, edgeTol);
@@ -3280,7 +3348,7 @@ export function CenterViewport({
       }
     }
 
-    const tris = assemblyFrameRef.current
+    const tris = frameBackend === "assembly-gpu"
       ? projectTriangles(viewportSize.width / 2, viewportSize.height / 2 + 12, [px, py])
       : projectedTrisRef.current;
     for (let i = tris.length - 1; i >= 0; i -= 1) {
@@ -3590,8 +3658,13 @@ export function CenterViewport({
                 selectedSavedSheetId={savedDrawingSheet?.sheetId ?? null}
                 renderingSavedSheet={renderingSavedSheet}
                 isShowingSavedSheet={Boolean(savedDrawingSheet)}
+                autoDrafting={autoDraftingSheet}
+                autoDraftStale={autoDraftStale}
                 onRenderSavedSheet={onRenderSavedSheet}
                 onExitSavedSheet={onExitSavedSheet}
+                onAutoDraftDrawing={onAutoDraftDrawing}
+                onRefreshDrawing={onRefreshDrawing}
+                onToggleDimensionLock={onToggleDimensionLock}
                 onSelectTopoRef={selectDrawingTopoRef}
                 onExportSvg={() => {
                   if (savedDrawingSheet?.svgMarkup) {
@@ -3764,14 +3837,12 @@ export function CenterViewport({
           </section>
         )}
 
-        {modelViewportActive && (
+        {modelViewportActive && activeRenderBackend && (
           <div className="viewport-backend-chip">
             <span
               className="badge badge-backend"
               data-render-backend={renderBackendStatus.backend}
-              title={cadWebglRenderFailed && renderBackendStatus.backend === "canvas2d-fallback"
-                ? "WebGL2 渲染失败，已切换到 Canvas 2D。"
-                : renderBackendStatus.reason}
+              title={renderBackendStatus.reason}
             >
               {renderBackendStatus.label}
             </span>

@@ -4,7 +4,70 @@ use std::collections::BTreeSet;
 
 use serde::{Deserialize, Serialize};
 
-use crate::{BlobHandle, IrError, IrType, NodeId, ParamId, Quantity, TopoRefExpr, wire};
+use crate::feature_spec::serialize_opt_number;
+use crate::formula::parse_formula;
+use crate::{BlobHandle, IntInput, IrError, IrType, NodeId, ParamId, Quantity, TopoRefExpr, wire};
+
+/// Maximum literal copy count for each axis of a sketch pattern.
+pub const MAX_SKETCH_PATTERN_COPIES: u32 = 256;
+/// Maximum sample budget for a 2D or 3D parametric curve.
+pub const MAX_PARAMETRIC_CURVE_SAMPLES: u32 = 1024;
+
+pub(crate) fn default_curve_param() -> String {
+    "t".to_owned()
+}
+
+pub(crate) fn collect_curve_params(
+    t_param: &str,
+    expressions: &[&str],
+    out: &mut BTreeSet<ParamId>,
+) {
+    let local = ParamId::from(t_param);
+    for source in expressions {
+        if let Ok(expr) = parse_formula(&local, source) {
+            out.extend(expr.referenced_params_excluding(t_param));
+        }
+    }
+}
+
+pub(crate) fn validate_parametric_curve(
+    node_id: &NodeId,
+    t_param: &str,
+    expressions: &[(&str, &str)],
+    chord_tolerance_mm: Option<f64>,
+    max_samples: Option<u32>,
+) -> Result<(), IrError> {
+    let invalid = |message| IrError::InvalidFeatureSpec {
+        node_id: node_id.clone(),
+        message,
+    };
+    if t_param.trim().is_empty() {
+        return Err(invalid(
+            "parametric curve t_param cannot be empty".to_owned(),
+        ));
+    }
+    if let Some(tolerance) = chord_tolerance_mm {
+        if !tolerance.is_finite() {
+            return Err(IrError::NonFiniteNumber);
+        }
+        if !(1e-5..=1.0).contains(&tolerance) {
+            return Err(invalid(
+                "parametric curve chord_tolerance_mm must be in 1e-5..=1.0".to_owned(),
+            ));
+        }
+    }
+    if max_samples.is_some_and(|samples| !(4..=MAX_PARAMETRIC_CURVE_SAMPLES).contains(&samples)) {
+        return Err(invalid(format!(
+            "parametric curve max_samples must be in 4..={MAX_PARAMETRIC_CURVE_SAMPLES}"
+        )));
+    }
+    let local = ParamId::from(t_param);
+    for (field, source) in expressions {
+        parse_formula(&local, source)
+            .map_err(|err| invalid(format!("parametric curve {field}: {err}")))?;
+    }
+    Ok(())
+}
 
 /// Stable entity identifier inside a [`StructuredSketch2D`].
 pub type SketchEntityId = String;
@@ -213,6 +276,48 @@ impl SketchPlaneSpec {
         }
     }
 
+    pub(crate) fn validate(&self, node_id: &NodeId) -> Result<(), IrError> {
+        match self {
+            SketchPlaneSpec::Datum { offset, .. } => {
+                if let Some(dim) = offset {
+                    dim.validate_expected_type(node_id, IrType::Length, "sketch plane offset")?;
+                }
+            }
+            SketchPlaneSpec::FaceRef { face, offset } => {
+                if face.trim().is_empty() {
+                    return Err(IrError::InvalidFeatureSpec {
+                        node_id: node_id.clone(),
+                        message: "sketch face_ref cannot be empty".to_owned(),
+                    });
+                }
+                if let Some(dim) = offset {
+                    dim.validate_expected_type(node_id, IrType::Length, "sketch plane offset")?;
+                }
+            }
+            SketchPlaneSpec::FrameRef { .. } | SketchPlaneSpec::PlaneRef { .. } => {
+                self.validate_frame_ref(node_id)?
+            }
+            SketchPlaneSpec::Custom {
+                origin_mm,
+                normal,
+                x_axis,
+            } => {
+                check_finite_vec3(origin_mm)?;
+                check_finite_vec3(normal)?;
+                if normal.iter().all(|v| *v == 0.0) {
+                    return Err(IrError::InvalidFeatureSpec {
+                        node_id: node_id.clone(),
+                        message: "sketch custom plane normal cannot be zero".to_owned(),
+                    });
+                }
+                if let Some(x) = x_axis {
+                    check_finite_vec3(x)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn validate_frame_ref(&self, node_id: &NodeId) -> Result<(), IrError> {
         match self {
             Self::FrameRef { frame, offset } => {
@@ -310,6 +415,20 @@ pub enum SketchEntity2D {
         rx_mm: f64,
         #[serde(serialize_with = "wire::number")]
         ry_mm: f64,
+        #[serde(default, serialize_with = "wire::number")]
+        rotation_deg: f64,
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            serialize_with = "serialize_opt_number"
+        )]
+        start_angle_deg: Option<f64>,
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            serialize_with = "serialize_opt_number"
+        )]
+        end_angle_deg: Option<f64>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         segments: Option<u32>,
         #[serde(default)]
@@ -326,6 +445,27 @@ pub enum SketchEntity2D {
         #[serde(default)]
         construction: bool,
     },
+    ParametricCurve {
+        id: SketchEntityId,
+        #[serde(default = "default_curve_param")]
+        t_param: String,
+        t_min: String,
+        t_max: String,
+        x_expr: String,
+        y_expr: String,
+        #[serde(default)]
+        closed: bool,
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            serialize_with = "serialize_opt_number"
+        )]
+        chord_tolerance_mm: Option<f64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_samples: Option<u32>,
+        #[serde(default)]
+        construction: bool,
+    },
 }
 
 impl SketchEntity2D {
@@ -338,7 +478,8 @@ impl SketchEntity2D {
             | Self::Rectangle { id, .. }
             | Self::SplineBlob { id, .. }
             | Self::Ellipse { id, .. }
-            | Self::Spline { id, .. } => id,
+            | Self::Spline { id, .. }
+            | Self::ParametricCurve { id, .. } => id,
         }
     }
 }
@@ -544,6 +685,122 @@ mod constraint_dimension {
     }
 }
 
+/// Secondary axis of a linear sketch pattern.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SketchLinearPatternAxis2D {
+    #[serde(serialize_with = "serialize_vec2")]
+    pub direction: [f64; 2],
+    pub count: IntInput,
+    pub spacing: SketchDimValue,
+}
+
+/// A repeated set of sketch entities defined by a polar or linear array.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum SketchPattern2D {
+    Polar {
+        id: String,
+        source_entity_ids: Vec<SketchEntityId>,
+        #[serde(serialize_with = "serialize_vec2")]
+        center_mm: [f64; 2],
+        count: IntInput,
+        total_angle: SketchDimValue,
+        #[serde(default)]
+        include_end: bool,
+        #[serde(default)]
+        join_into_closed_loop: bool,
+    },
+    Linear {
+        id: String,
+        source_entity_ids: Vec<SketchEntityId>,
+        #[serde(serialize_with = "serialize_vec2")]
+        direction: [f64; 2],
+        count: IntInput,
+        spacing: SketchDimValue,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        second_direction: Option<SketchLinearPatternAxis2D>,
+    },
+}
+
+impl SketchPattern2D {
+    fn sources(&self) -> (&str, &[SketchEntityId]) {
+        match self {
+            Self::Polar {
+                id,
+                source_entity_ids,
+                ..
+            }
+            | Self::Linear {
+                id,
+                source_entity_ids,
+                ..
+            } => (id, source_entity_ids),
+        }
+    }
+
+    fn dimensions(
+        &self,
+    ) -> impl Iterator<Item = (&IntInput, &SketchDimValue, IrType, &'static str)> {
+        let (primary, secondary) = match self {
+            Self::Polar {
+                count, total_angle, ..
+            } => ((count, total_angle, IrType::Angle, "total_angle"), None),
+            Self::Linear {
+                count,
+                spacing,
+                second_direction,
+                ..
+            } => (
+                (count, spacing, IrType::Length, "spacing"),
+                second_direction.as_ref().map(|axis| {
+                    (
+                        &axis.count,
+                        &axis.spacing,
+                        IrType::Length,
+                        "second_direction.spacing",
+                    )
+                }),
+            ),
+        };
+        std::iter::once(primary).chain(secondary)
+    }
+
+    fn validate(&self, node_id: &NodeId) -> Result<(), IrError> {
+        let (id, _) = self.sources();
+        match self {
+            Self::Polar { center_mm, .. } => check_finite_vec2(center_mm)?,
+            Self::Linear {
+                direction,
+                second_direction,
+                ..
+            } => {
+                check_pattern_direction(node_id, direction)?;
+                if let Some(axis) = second_direction {
+                    check_pattern_direction(node_id, &axis.direction)?;
+                }
+            }
+        }
+        for (count, dim, expected, field) in self.dimensions() {
+            count.validate_range(
+                node_id,
+                "sketch pattern count",
+                1..=i64::from(MAX_SKETCH_PATTERN_COPIES),
+            )?;
+            if dim.is_driven() {
+                return Err(IrError::InvalidFeatureSpec {
+                    node_id: node_id.clone(),
+                    message: format!(
+                        "sketch pattern `{id}` {field} must be a literal or parameter binding"
+                    ),
+                });
+            }
+            dim.validate_expected_type(node_id, expected, field)?;
+        }
+        Ok(())
+    }
+}
+
 /// First-class 2D parametric sketch document payload.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -557,6 +814,8 @@ pub struct StructuredSketch2D {
     pub constraints: Vec<SketchConstraint2D>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub remaining_dof: Option<u32>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub patterns: Vec<SketchPattern2D>,
 }
 
 impl StructuredSketch2D {
@@ -568,10 +827,11 @@ impl StructuredSketch2D {
             profiles: Vec::new(),
             constraints: Vec::new(),
             remaining_dof: None,
+            patterns: Vec::new(),
         }
     }
 
-    /// Collect all [`ParamId`]s driving the plane offset or dimensional constraints.
+    /// Collect all graph parameters driving the sketch.
     pub fn referenced_params(&self) -> BTreeSet<ParamId> {
         let mut params = BTreeSet::new();
         params.extend(self.plane.referenced_param().cloned());
@@ -580,7 +840,31 @@ impl StructuredSketch2D {
                 params.insert(id.clone());
             }
         }
+        for entity in &self.entities {
+            if let SketchEntity2D::ParametricCurve {
+                t_param,
+                t_min,
+                t_max,
+                x_expr,
+                y_expr,
+                ..
+            } = entity
+            {
+                collect_curve_params(t_param, &[t_min, t_max, x_expr, y_expr], &mut params);
+            }
+        }
+        for (count, dim, _, _) in self.patterns.iter().flat_map(SketchPattern2D::dimensions) {
+            count.collect_param(&mut params);
+            params.extend(dim.referenced_param().cloned());
+        }
         params
+    }
+
+    pub(crate) fn pattern_counts(&self) -> impl Iterator<Item = &IntInput> {
+        self.patterns
+            .iter()
+            .flat_map(SketchPattern2D::dimensions)
+            .map(|(count, _, _, _)| count)
     }
 
     /// Collect all [`BlobHandle`]s referenced by `SplineBlob` entities.
@@ -597,44 +881,7 @@ impl StructuredSketch2D {
     /// Validate structural integrity, finite coordinates, unique IDs, and
     /// constraint/profile references inside this sketch.
     pub fn validate(&self, node_id: &NodeId) -> Result<(), IrError> {
-        match &self.plane {
-            SketchPlaneSpec::Datum { offset, .. } => {
-                if let Some(dim) = offset {
-                    dim.validate_expected_type(node_id, IrType::Length, "sketch plane offset")?;
-                }
-            }
-            SketchPlaneSpec::FaceRef { face, offset } => {
-                if face.trim().is_empty() {
-                    return Err(IrError::InvalidFeatureSpec {
-                        node_id: node_id.clone(),
-                        message: "sketch face_ref cannot be empty".to_owned(),
-                    });
-                }
-                if let Some(dim) = offset {
-                    dim.validate_expected_type(node_id, IrType::Length, "sketch plane offset")?;
-                }
-            }
-            SketchPlaneSpec::FrameRef { .. } | SketchPlaneSpec::PlaneRef { .. } => {
-                self.plane.validate_frame_ref(node_id)?
-            }
-            SketchPlaneSpec::Custom {
-                origin_mm,
-                normal,
-                x_axis,
-            } => {
-                check_finite_vec3(origin_mm)?;
-                check_finite_vec3(normal)?;
-                if normal.iter().all(|v| *v == 0.0) {
-                    return Err(IrError::InvalidFeatureSpec {
-                        node_id: node_id.clone(),
-                        message: "sketch custom plane normal cannot be zero".to_owned(),
-                    });
-                }
-                if let Some(x) = x_axis {
-                    check_finite_vec3(x)?;
-                }
-            }
-        }
+        self.plane.validate(node_id)?;
 
         let mut entity_ids = BTreeSet::new();
         for entity in &self.entities {
@@ -710,10 +957,18 @@ impl StructuredSketch2D {
                     center_mm,
                     rx_mm,
                     ry_mm,
+                    rotation_deg,
+                    start_angle_deg,
+                    end_angle_deg,
                     ..
                 } => {
                     check_finite_vec2(center_mm)?;
-                    if !rx_mm.is_finite() || !ry_mm.is_finite() {
+                    if !rx_mm.is_finite()
+                        || !ry_mm.is_finite()
+                        || !rotation_deg.is_finite()
+                        || start_angle_deg.is_some_and(|angle| !angle.is_finite())
+                        || end_angle_deg.is_some_and(|angle| !angle.is_finite())
+                    {
                         return Err(IrError::NonFiniteNumber);
                     }
                     if *rx_mm <= 0.0 || *ry_mm <= 0.0 {
@@ -722,7 +977,40 @@ impl StructuredSketch2D {
                             message: format!("ellipse `{id}` semi-axes must be positive"),
                         });
                     }
+                    match (start_angle_deg, end_angle_deg) {
+                        (None, None) => {}
+                        (Some(start), Some(end)) if start != end => {}
+                        _ => {
+                            return Err(IrError::InvalidFeatureSpec {
+                                node_id: node_id.clone(),
+                                message: format!(
+                                    "ellipse `{id}` requires two distinct arc angles when either is set"
+                                ),
+                            });
+                        }
+                    }
                 }
+                SketchEntity2D::ParametricCurve {
+                    t_param,
+                    t_min,
+                    t_max,
+                    x_expr,
+                    y_expr,
+                    chord_tolerance_mm,
+                    max_samples,
+                    ..
+                } => validate_parametric_curve(
+                    node_id,
+                    t_param,
+                    &[
+                        ("t_min", t_min),
+                        ("t_max", t_max),
+                        ("x_expr", x_expr),
+                        ("y_expr", y_expr),
+                    ],
+                    *chord_tolerance_mm,
+                    *max_samples,
+                )?,
                 SketchEntity2D::Spline {
                     control_points_mm,
                     closed,
@@ -742,6 +1030,32 @@ impl StructuredSketch2D {
                     }
                 }
             }
+        }
+
+        let mut pattern_ids = BTreeSet::new();
+        for pattern in &self.patterns {
+            let (id, source_entity_ids) = pattern.sources();
+            if id.trim().is_empty() {
+                return Err(IrError::EmptyId {
+                    entity: "sketch_pattern",
+                });
+            }
+            if !pattern_ids.insert(id) {
+                return Err(IrError::DuplicateId {
+                    entity: "sketch_pattern",
+                    id: id.to_owned(),
+                });
+            }
+            if source_entity_ids.is_empty() {
+                return Err(IrError::InvalidFeatureSpec {
+                    node_id: node_id.clone(),
+                    message: format!("sketch pattern `{id}` requires at least one source entity"),
+                });
+            }
+            for eid in source_entity_ids {
+                check_entity_exists(node_id, &entity_ids, eid)?;
+            }
+            pattern.validate(node_id)?;
         }
 
         let mut profile_ids = BTreeSet::new();
@@ -862,6 +1176,17 @@ fn check_finite_vec2(v: &[f64; 2]) -> Result<(), IrError> {
     } else {
         Err(IrError::NonFiniteNumber)
     }
+}
+
+fn check_pattern_direction(node_id: &NodeId, direction: &[f64; 2]) -> Result<(), IrError> {
+    check_finite_vec2(direction)?;
+    if direction.iter().all(|v| *v == 0.0) {
+        return Err(IrError::InvalidFeatureSpec {
+            node_id: node_id.clone(),
+            message: "sketch pattern direction cannot be zero".to_owned(),
+        });
+    }
+    Ok(())
 }
 
 fn check_finite_vec3(v: &[f64; 3]) -> Result<(), IrError> {

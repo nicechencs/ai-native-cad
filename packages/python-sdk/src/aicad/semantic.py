@@ -17,8 +17,8 @@ from dataclasses import dataclass, field
 from numbers import Real
 from typing import Any
 
-from aicad.curves import decode_spline_blob, encode_spline_blob, sha256_hex
-from aicad.graph import GraphBuilder, ir_quantity
+from aicad.curves import _parametric_curve_fields, decode_spline_blob, encode_spline_blob, sha256_hex
+from aicad.graph import GraphBuilder, ir_node_ref, ir_quantity
 from aicad.spatial import CoordFrame3D, Mat4
 from aicad.units import Quantity, deg, mm
 
@@ -26,11 +26,38 @@ from aicad.units import Quantity, deg, mm
 _ORIGIN = (0.0, 0.0, 0.0)
 _Z_AXIS = (0.0, 0.0, 1.0)
 _NEG_Z_AXIS = (0.0, 0.0, -1.0)
+_X_AXIS = (1.0, 0.0, 0.0)
+_MECHANICAL_LENGTHS = {
+    "create_primitive_sphere": ("radius",),
+    "create_primitive_torus": ("major_radius", "minor_radius"),
+    "create_spur_gear": ("module", "face_width", "backlash", "bore_diameter", "hub_diameter", "hub_length"),
+    "create_helical_gear": ("module", "face_width", "backlash", "bore_diameter"),
+    "create_keyway_bore": ("shaft_diameter", "custom_width", "custom_depth"),
+    "create_helical_spring": ("wire_diameter", "mean_diameter", "free_length"),
+    "split_body": (),
+}
+_MECHANICAL_ANGLES = {
+    "create_spur_gear": ("pressure_angle",),
+    "create_helical_gear": ("pressure_angle", "helix_angle"),
+}
+_GEAR_COMMANDS = {"create_spur_gear", "create_helical_gear"}
 _AXIS_DEFAULTS = {"axis_origin_mm": list(_ORIGIN), "axis_direction": list(_Z_AXIS)}
 _COMMAND_DEFAULTS: dict[str, dict[str, Any]] = {
     "create_primitive_box": {"origin_mm": list(_ORIGIN)},
     "create_primitive_cylinder": {"origin_mm": list(_ORIGIN), "axis": list(_Z_AXIS)},
     "revolve_sketch": _AXIS_DEFAULTS,
+    "create_primitive_sphere": {"origin_mm": list(_ORIGIN)},
+    "create_primitive_torus": {"origin_mm": list(_ORIGIN), "axis": list(_Z_AXIS)},
+    "create_spur_gear": {"origin_mm": list(_ORIGIN), "axis": list(_Z_AXIS), "keyway": False},
+    "create_helical_gear": {"origin_mm": list(_ORIGIN), "axis": list(_Z_AXIS), "keyway": False},
+    "create_keyway_bore": {
+        "origin_mm": list(_ORIGIN), "axis": list(_NEG_Z_AXIS), "key_direction": list(_X_AXIS),
+        "standard_din6885": True,
+    },
+    "create_helical_spring": {
+        "origin_mm": list(_ORIGIN), "axis": list(_Z_AXIS), "end_style": "closed_ground", "left_handed": False,
+    },
+    "split_body": {"keep_positive": True},
     "create_hole": {"origin_mm": list(_ORIGIN), "axis": list(_NEG_Z_AXIS)},
     "insert_component": {
         "translation_mm": list(_ORIGIN),
@@ -160,6 +187,9 @@ _FEATURE_COMMANDS = {
     "transform_solid": "transform",
     "create_primitive_box": "box",
     "create_primitive_cylinder": "cylinder",
+    **{command: command.removeprefix("create_") for command in _MECHANICAL_LENGTHS},
+    "create_primitive_sphere": "sphere",
+    "create_primitive_torus": "torus",
     "extrude_sketch": "extrude",
     "revolve_sketch": "revolve",
     "sweep_profile": "sweep",
@@ -237,6 +267,132 @@ def circle_entity(
         "radius_mm": radius,
         "construction": construction,
     }
+
+
+def ellipse_entity(
+    entity_id: str,
+    center_mm: Sequence[float],
+    rx_mm: float,
+    ry_mm: float,
+    *,
+    rotation_deg: float = 0.0,
+    start_angle_deg: float | None = None,
+    end_angle_deg: float | None = None,
+    segments: int | None = None,
+    construction: bool = False,
+) -> dict[str, Any]:
+    """Create an ellipse or an elliptical arc when both angles are supplied."""
+    _flag(construction, "construction")
+    entity = {
+        "kind": "ellipse",
+        "id": _entity_id(entity_id),
+        "center_mm": _vec2(center_mm),
+        "rx_mm": _positive_num(rx_mm, "rx_mm"),
+        "ry_mm": _positive_num(ry_mm, "ry_mm"),
+        "rotation_deg": _num(rotation_deg, "rotation_deg"),
+        "construction": construction,
+    }
+    if start_angle_deg is not None or end_angle_deg is not None:
+        if start_angle_deg is None or end_angle_deg is None or start_angle_deg == end_angle_deg:
+            raise ValueError("ellipse requires two distinct arc angles when either is set")
+        entity["start_angle_deg"] = _num(start_angle_deg, "start_angle_deg")
+        entity["end_angle_deg"] = _num(end_angle_deg, "end_angle_deg")
+    if segments is not None:
+        entity["segments"] = _sketch_segment_count(segments, "segments")
+    return entity
+
+
+def parametric_curve_entity(
+    entity_id: str,
+    t_min: str,
+    t_max: str,
+    x_expr: str,
+    y_expr: str,
+    *,
+    t_param: str = "t",
+    closed: bool = False,
+    chord_tolerance_mm: float | None = None,
+    max_samples: int | None = None,
+    construction: bool = False,
+) -> dict[str, Any]:
+    """Create a 2D formula curve with string expressions for bounds and coordinates."""
+    _flag(construction, "construction")
+    fields = _parametric_curve_fields({
+        "t_param": t_param, "t_min": t_min, "t_max": t_max, "x_expr": x_expr, "y_expr": y_expr,
+        "closed": closed, "chord_tolerance_mm": chord_tolerance_mm, "max_samples": max_samples,
+    }, spatial=False)
+    return {
+        "kind": "parametric_curve", "id": _entity_id(entity_id), **fields,
+        "construction": construction,
+    }
+
+
+def polar_sketch_pattern(
+    pattern_id: str,
+    source_entity_ids: Sequence[str],
+    center_mm: Sequence[float],
+    count: Any,
+    total_angle: Any,
+    *,
+    include_end: bool = False,
+    join_into_closed_loop: bool = False,
+) -> dict[str, Any]:
+    """Repeat source entities around a center. Numeric angles are degrees."""
+    _flag(include_end, "include_end")
+    _flag(join_into_closed_loop, "join_into_closed_loop")
+    return {
+        "kind": "polar",
+        "id": _entity_id(pattern_id),
+        "source_entity_ids": _pattern_source_ids(source_entity_ids),
+        "center_mm": _vec2(center_mm),
+        "count": _count_input(count, maximum=256),
+        "total_angle": _sketch_dim(total_angle, "angle"),
+        "include_end": include_end,
+        "join_into_closed_loop": join_into_closed_loop,
+    }
+
+
+def linear_sketch_pattern(
+    pattern_id: str,
+    source_entity_ids: Sequence[str],
+    direction: Sequence[float],
+    count: Any,
+    spacing: Any,
+    *,
+    second_direction: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Repeat source entities along one axis or a grid with a second axis."""
+    pattern = {
+        "kind": "linear",
+        "id": _entity_id(pattern_id),
+        "source_entity_ids": _pattern_source_ids(source_entity_ids),
+        **_sketch_pattern_axis(direction, count, spacing),
+    }
+    if second_direction is not None:
+        pattern["second_direction"] = _sketch_pattern_axis(**second_direction)
+    return pattern
+
+
+def extrude_depth_blind(distance: Any) -> dict[str, Any]:
+    """Extrude by a length, a parameter name, or a wire-format DimInput."""
+    return {"mode": "blind", "distance": _dimension_input(distance, "length")}
+
+
+def extrude_depth_through_all() -> dict[str, Any]:
+    """Extrude through the target body."""
+    return {"mode": "through_all"}
+
+
+def extrude_depth_up_to_next() -> dict[str, Any]:
+    """Extrude to the next face of the target body."""
+    return {"mode": "up_to_next"}
+
+
+def extrude_depth_up_to_face(face: str) -> dict[str, Any]:
+    """Extrude to a face selected by a topology reference expression."""
+    if not _text(face, "face").strip():
+        raise ValueError("face cannot be empty")
+    return {"mode": "up_to_face", "face": face}
 
 
 def rectangle_entity(
@@ -732,6 +888,34 @@ class SemanticModelBuilder:
         self._ingest({"command": "create_curve_3d", "args": args})
         return identifier
 
+    def create_parametric_curve_3d(
+        self,
+        name: str,
+        t_min: str,
+        t_max: str,
+        x_expr: str,
+        y_expr: str,
+        z_expr: str,
+        *,
+        t_param: str = "t",
+        closed: bool = False,
+        chord_tolerance_mm: float | None = None,
+        max_samples: int | None = None,
+        parent_frame: str | None = None,
+        node_id: str | None = None,
+    ) -> str:
+        """Create a 3D formula curve in world or parent-frame coordinates."""
+        return self.create_curve_3d(
+            name,
+            {
+                "kind": "parametric", "t_param": t_param, "t_min": t_min, "t_max": t_max,
+                "x_expr": x_expr, "y_expr": y_expr, "z_expr": z_expr, "closed": closed,
+                "chord_tolerance_mm": chord_tolerance_mm, "max_samples": max_samples,
+            },
+            parent_frame=parent_frame,
+            node_id=node_id,
+        )
+
     def create_spline_3d(
         self,
         name: str,
@@ -814,6 +998,7 @@ class SemanticModelBuilder:
         entities: Sequence[Mapping[str, Any]] | None = None,
         profiles: Sequence[Mapping[str, Any]] | None = None,
         constraints: Sequence[Mapping[str, Any]] | None = None,
+        patterns: Sequence[Mapping[str, Any]] | None = None,
     ) -> str:
         """Sketch on ``xy``, ``xz``, ``yz``, or a plane object."""
         identifier = self._allocate(name, node_id, "sketch")
@@ -828,6 +1013,8 @@ class SemanticModelBuilder:
             args["profiles"] = profiles
         if constraints:
             args["constraints"] = constraints
+        if patterns:
+            args["patterns"] = patterns
         self._ingest({"command": "create_sketch", "args": args})
         return identifier
 
@@ -837,6 +1024,7 @@ class SemanticModelBuilder:
         sketch: str,
         distance: Any,
         *,
+        depth_spec: Mapping[str, Any] | None = None,
         node_id: str | None = None,
         direction: Sequence[float] | None = None,
         symmetric: bool = False,
@@ -855,6 +1043,8 @@ class SemanticModelBuilder:
         }
         if direction is not None:
             args["direction"] = _direction(direction, "extrude direction")
+        if depth_spec is not None:
+            args["depth_spec"] = depth_spec
         args["symmetric"] = symmetric
         args["operation"] = _body_op(operation)
         if target is not None:
@@ -1069,6 +1259,7 @@ class SemanticModelBuilder:
         *,
         node_id: str | None = None,
         edges: Sequence[str] | None = None,
+        end_radius: Any = None,
     ) -> str:
         """Round edges of a solid. A numeric radius is millimetres."""
         identifier = self._allocate(name, node_id, "fillet")
@@ -1082,6 +1273,8 @@ class SemanticModelBuilder:
         if selectors:
             args["edges"] = selectors
         args["radius"] = self._dim(radius, "length")
+        if end_radius is not None:
+            args["end_radius"] = end_radius
         self._ingest({"command": "fillet_edges", "args": args})
         return identifier
 
@@ -1664,12 +1857,115 @@ class SemanticModelBuilder:
         )
 
     @_semantic_command
+    def create_primitive_sphere(
+        self, name: str, radius: Any, *, node_id: str | None = None,
+        origin_mm: Sequence[float] = _ORIGIN,
+    ) -> str:
+        """Create a sphere centered at ``origin_mm``."""
+        return self._create_mechanical_feature(
+            "create_primitive_sphere", name, node_id, radius=radius, origin_mm=origin_mm,
+        )
+
+    @_semantic_command
+    def create_primitive_torus(
+        self, name: str, major_radius: Any, minor_radius: Any, *, node_id: str | None = None,
+        origin_mm: Sequence[float] = _ORIGIN, axis: Sequence[float] = _Z_AXIS,
+    ) -> str:
+        """Create a torus from a major radius and a tube radius."""
+        return self._create_mechanical_feature(
+            "create_primitive_torus", name, node_id, major_radius=major_radius,
+            minor_radius=minor_radius, origin_mm=origin_mm, axis=axis,
+        )
+
+    @_semantic_command
+    def create_spur_gear(
+        self, name: str, module: Any, teeth: Any, face_width: Any, *,
+        pressure_angle: Any = None, profile_shift_x: float | None = None,
+        backlash: Any = None, bore_diameter: Any = None, keyway: bool = False,
+        hub_diameter: Any = None, hub_length: Any = None,
+        origin_mm: Sequence[float] = _ORIGIN, axis: Sequence[float] = _Z_AXIS,
+        node_id: str | None = None,
+    ) -> str:
+        """Create an external involute spur gear with optional bore, keyway, and hub."""
+        return self._create_mechanical_feature(
+            "create_spur_gear", name, node_id, module=module, teeth=teeth, face_width=face_width,
+            pressure_angle=pressure_angle, profile_shift_x=profile_shift_x, backlash=backlash,
+            bore_diameter=bore_diameter, keyway=keyway, hub_diameter=hub_diameter,
+            hub_length=hub_length, origin_mm=origin_mm, axis=axis,
+        )
+
+    @_semantic_command
+    def create_helical_gear(
+        self, name: str, module: Any, teeth: Any, face_width: Any, helix_angle: Any, *,
+        pressure_angle: Any = None, profile_shift_x: float | None = None,
+        backlash: Any = None, bore_diameter: Any = None, keyway: bool = False,
+        origin_mm: Sequence[float] = _ORIGIN, axis: Sequence[float] = _Z_AXIS,
+        node_id: str | None = None,
+    ) -> str:
+        """Create a helical involute gear. Module and pressure angle use the normal system."""
+        return self._create_mechanical_feature(
+            "create_helical_gear", name, node_id, module=module, teeth=teeth, face_width=face_width,
+            helix_angle=helix_angle, pressure_angle=pressure_angle, profile_shift_x=profile_shift_x,
+            backlash=backlash, bore_diameter=bore_diameter, keyway=keyway, origin_mm=origin_mm, axis=axis,
+        )
+
+    @_semantic_command
+    def create_keyway_bore(
+        self, name: str, solid: str, shaft_diameter: Any, depth: Any = "through_all", *,
+        origin_mm: Sequence[float] = _ORIGIN, axis: Sequence[float] = _NEG_Z_AXIS,
+        key_direction: Sequence[float] = _X_AXIS, standard_din6885: bool = True,
+        custom_width: Any = None, custom_depth: Any = None, node_id: str | None = None,
+    ) -> str:
+        """Cut a keyed bore using DIN 6885-A or explicit keyway width and radial depth."""
+        return self._create_mechanical_feature(
+            "create_keyway_bore", name, node_id, solid=solid, shaft_diameter=shaft_diameter,
+            depth="through_all" if depth is None else depth, origin_mm=origin_mm, axis=axis,
+            key_direction=key_direction,
+            standard_din6885=standard_din6885, custom_width=custom_width, custom_depth=custom_depth,
+        )
+
+    @_semantic_command
+    def create_helical_spring(
+        self, name: str, wire_diameter: Any, mean_diameter: Any, active_coils: float,
+        free_length: Any, *, end_style: str = "closed_ground", left_handed: bool = False,
+        origin_mm: Sequence[float] = _ORIGIN, axis: Sequence[float] = _Z_AXIS,
+        node_id: str | None = None,
+    ) -> str:
+        """Create a helical compression spring with nominal DIN 2095 geometry."""
+        return self._create_mechanical_feature(
+            "create_helical_spring", name, node_id, wire_diameter=wire_diameter,
+            mean_diameter=mean_diameter, active_coils=active_coils, free_length=free_length,
+            end_style=end_style, left_handed=left_handed, origin_mm=origin_mm, axis=axis,
+        )
+
+    @_semantic_command
+    def split_body(
+        self, name: str, solid: str, *, plane: str | Mapping[str, Any] | None = None,
+        tool_solid: str | None = None, keep_positive: bool = True, node_id: str | None = None,
+    ) -> str:
+        """Split a solid with exactly one of a plane or a tool solid."""
+        return self._create_mechanical_feature(
+            "split_body", name, node_id, solid=solid, plane=plane,
+            tool_solid=tool_solid, keep_positive=keep_positive,
+        )
+
+    def _create_mechanical_feature(
+        self, command: str, name: str, node_id: str | None, **fields: Any,
+    ) -> str:
+        identifier = self._allocate(name, node_id, _FEATURE_COMMANDS[command])
+        args = {"node_id": identifier, "name": name}
+        args.update({key: value for key, value in fields.items() if value is not None})
+        self._ingest({"command": command, "args": args})
+        return identifier
+
+    @_semantic_command
     def extrude_sketch(
         self,
         name: str,
         sketch: str,
         distance: Any,
         *,
+        depth_spec: Mapping[str, Any] | None = None,
         node_id: str | None = None,
         direction: Sequence[float] | None = None,
         symmetric: bool = False,
@@ -1677,6 +1973,7 @@ class SemanticModelBuilder:
         target: str | None = None,
     ) -> str:
         """Extrude a sketch. Same command as :meth:`extrude`."""
+        depth_options = {} if depth_spec is None else {"depth_spec": depth_spec}
         return self.extrude(
             name,
             sketch,
@@ -1686,6 +1983,7 @@ class SemanticModelBuilder:
             symmetric=symmetric,
             operation=operation,
             target=target,
+            **depth_options,
         )
 
     @_semantic_command
@@ -1770,9 +2068,11 @@ class SemanticModelBuilder:
         *,
         node_id: str | None = None,
         edges: Sequence[str] | None = None,
+        end_radius: Any = None,
     ) -> str:
         """Fillet edges. Same command as :meth:`fillet`."""
-        return self.fillet(name, solid, radius, node_id=node_id, edges=edges)
+        radius_options = {} if end_radius is None else {"end_radius": end_radius}
+        return self.fillet(name, solid, radius, node_id=node_id, edges=edges, **radius_options)
 
     @_semantic_command
     def chamfer_edges(
@@ -2736,6 +3036,21 @@ class SemanticModelBuilder:
                 offset = plane["offset"]
                 if isinstance(offset, Mapping) and offset.get("binding") == "param":
                     self._require_param(offset["param_id"], "length")
+        if command_name in _MECHANICAL_LENGTHS:
+            self._normalize_mechanical_args(command_name, args)
+        if command_name == "extrude_sketch" and args.get("depth_spec") is not None:
+            depth = args["depth_spec"]
+            if not isinstance(depth, Mapping):
+                raise TypeError("depth_spec must be a mapping")
+            mode = depth.get("mode")
+            if mode == "blind":
+                args["depth_spec"] = {"mode": mode, "distance": self._dim(depth["distance"], "length")}
+            elif mode == "up_to_face":
+                args["depth_spec"] = extrude_depth_up_to_face(depth["face"])
+            elif mode not in ("through_all", "up_to_next"):
+                raise ValueError(f"unknown extrude depth mode {mode!r}")
+        if command_name == "fillet_edges" and args.get("end_radius") is not None:
+            args["end_radius"] = self._dim(args["end_radius"], "length")
         if command_name == "create_sketch":
             entities = _normalize_entities(args.get("entities"))
             if "entities" in args:
@@ -2744,6 +3059,9 @@ class SemanticModelBuilder:
                 args["profiles"] = _normalize_profiles(args["profiles"], entities)
             if "constraints" in args:
                 args["constraints"] = _normalize_constraints(args["constraints"], entities)
+            if "patterns" in args:
+                args["patterns"] = _normalize_patterns(args["patterns"], entities)
+                self._check_sketch_pattern_bindings(args["patterns"])
         if command_name in {"create_sheet_metal_base_flange", "add_sheet_metal_flange", "add_sheet_metal_curl"}:
             if args.get("relief") is not None:
                 args["relief"] = _normalize_sheet_metal_relief(args["relief"])
@@ -2759,6 +3077,87 @@ class SemanticModelBuilder:
         self.nodes[node.id] = node
         self.outline.append(node.id)
         self.commands.append(command)
+
+    def _normalize_mechanical_args(self, command: str, args: dict[str, Any]) -> None:
+        for key, default in _COMMAND_DEFAULTS[command].items():
+            args.setdefault(key, default)
+        for field in _MECHANICAL_LENGTHS[command]:
+            if args.get(field) is not None:
+                args[field] = self._dim(args[field], "length")
+        for field in _MECHANICAL_ANGLES.get(command, ()):
+            if args.get(field) is not None:
+                args[field] = self._dim(args[field], "angle")
+        if "origin_mm" in args:
+            args["origin_mm"] = _vec3(args["origin_mm"])
+        if "axis" in args:
+            args["axis"] = _direction(args["axis"], "axis")
+        if command in _GEAR_COMMANDS:
+            _flag(args["keyway"], "keyway")
+            teeth = _count_input(args["teeth"], maximum=0xFFFFFFFF)
+            self._check_count_binding(teeth)
+            args["teeth"] = teeth
+            if args.get("profile_shift_x") is not None:
+                args["profile_shift_x"] = _num(args["profile_shift_x"], "profile_shift_x")
+        elif command == "create_keyway_bore":
+            self._require_node(args["solid"], "solid")
+            _flag(args["standard_din6885"], "standard_din6885")
+            if not args["standard_din6885"] and any(
+                args.get(field) is None for field in ("custom_width", "custom_depth")
+            ):
+                raise ValueError("custom keyway requires custom_width and custom_depth")
+            args["key_direction"] = _direction(args["key_direction"], "key_direction")
+            args["depth"] = self._hole_depth(args["depth"])
+        elif command == "create_helical_spring":
+            _flag(args["left_handed"], "left_handed")
+            args["active_coils"] = _positive_num(args["active_coils"], "active_coils")
+            if args["end_style"] not in ("open", "closed", "closed_ground"):
+                raise ValueError("end_style must be open, closed, or closed_ground")
+        elif command == "create_primitive_torus":
+            major, minor = args["major_radius"], args["minor_radius"]
+            if major["source"] == minor["source"] == "literal":
+                major_mm = Quantity("length", major["value"], major["unit"]).canonical_value()
+                minor_mm = Quantity("length", minor["value"], minor["unit"]).canonical_value()
+                if major_mm <= minor_mm:
+                    raise ValueError("torus major_radius must exceed minor_radius")
+        elif command == "split_body":
+            self._require_node(args["solid"], "solid")
+            _flag(args["keep_positive"], "keep_positive")
+            plane, tool = args.get("plane"), args.get("tool_solid")
+            if (plane is None) == (tool is None):
+                raise ValueError("split_body requires exactly one of plane or tool_solid")
+            if tool is not None:
+                self._require_node(tool, "solid")
+                if tool == args["solid"]:
+                    raise ValueError("split_body requires a distinct tool_solid")
+            else:
+                args["plane"] = _plane(plane)
+                if args["plane"]["kind"] == "frame_ref":
+                    self._require_node(args["plane"]["frame"], "frame")
+                elif args["plane"]["kind"] == "plane_ref":
+                    self._require_node(args["plane"]["plane"], "plane")
+                offset = args["plane"].get("offset")
+                if isinstance(offset, Mapping) and offset.get("binding") == "param":
+                    self._require_param(offset["param_id"], "length")
+
+    def _check_count_binding(self, count: Mapping[str, Any]) -> None:
+        if count["source"] == "param":
+            self._require_param(count["param_id"], "int")
+        elif count["source"] == "node_output":
+            self._require_node(count["node_id"], "int")
+
+    def _check_sketch_pattern_bindings(self, patterns: Sequence[Mapping[str, Any]]) -> None:
+        for pattern in patterns:
+            if pattern["kind"] == "polar":
+                axes = [(pattern, "total_angle", "angle")]
+            else:
+                axes = [(pattern, "spacing", "length")]
+                if "second_direction" in pattern:
+                    axes.append((pattern["second_direction"], "spacing", "length"))
+            for axis, field, dimension in axes:
+                self._check_count_binding(axis["count"])
+                dim = axis[field]
+                if dim["binding"] == "param":
+                    self._require_param(dim["param_id"], dimension)
 
     def _check_feature_refs(self, command: dict[str, Any], node: _LiveNode) -> None:
         command_name = command["command"]
@@ -3111,6 +3510,9 @@ class SemanticModelBuilder:
                 if samples is not None
                 else None,
             )
+        elif kind == "parametric":
+            spec.update(chord_tolerance_mm=None, max_samples=None)
+            spec.update(_parametric_curve_fields(definition, spatial=True))
         else:
             raise ValueError(f"unknown curve_3d kind {kind!r}")
         return _checked_curve_spec(definition, spec)
@@ -3519,6 +3921,29 @@ def _materialize_feature(
             "axis": _vec3_ir(spec["axis"]),
         }
         return _feature_node(node_id, name, "primitive_cylinder", "solid", spec, inputs)
+    if command_name in _MECHANICAL_LENGTHS:
+        feature = command_name.removeprefix("create_")
+        spec = {"feature": feature, **{
+            key: value for key, value in args.items()
+            if key not in {"node_id", "name"} and value is not None
+        }}
+        inputs = {
+            field: _dim_ir(args[field])
+            for field in (*_MECHANICAL_LENGTHS[command_name], *_MECHANICAL_ANGLES.get(command_name, ()))
+            if args.get(field) is not None
+        }
+        if command_name in _GEAR_COMMANDS:
+            inputs["teeth"] = _int_ir(args["teeth"])
+        if "solid" in args:
+            inputs["solid"] = _node_ref(args["solid"])
+        if command_name == "create_keyway_bore" and args["depth"]["kind"] == "blind":
+            inputs["depth"] = _dim_ir(args["depth"]["depth"])
+        if command_name == "split_body":
+            if args.get("plane") is not None:
+                inputs.update(_plane_ports(args["plane"]))
+            if args.get("tool_solid") is not None:
+                inputs["tool_solid"] = _node_ref(args["tool_solid"])
+        return _feature_node(node_id, name, "std_lib_call", "solid", spec, inputs)
     if command_name == "create_sketch":
         entities = list(args.get("entities", []))
         profiles = list(args.get("profiles", []))
@@ -3530,6 +3955,8 @@ def _materialize_feature(
             "profiles": profiles,
             "constraints": constraints,
         }
+        if args.get("patterns"):
+            spec["patterns"] = args["patterns"]
         return _feature_node(node_id, name, "sketch_2d", "sketch", spec, _sketch_ports(spec))
     if command_name == "extrude_sketch":
         spec = {
@@ -3544,6 +3971,10 @@ def _materialize_feature(
         if "target" in args:
             spec["target"] = args["target"]
         inputs = {"sketch": _node_ref(args["sketch"]), "distance": _dim_ir(args["distance"])}
+        if (depth := args.get("depth_spec")) is not None:
+            spec["depth_spec"] = depth
+            if depth["mode"] == "blind":
+                inputs["depth_distance"] = _dim_ir(depth["distance"])
         if "direction" in args:
             inputs["direction"] = _vec3_ir(args["direction"])
         if "target" in args:
@@ -3634,6 +4065,9 @@ def _materialize_feature(
             "edges": _topo_list(edges),
             "radius": _dim_ir(args["radius"]),
         }
+        if (end_radius := args.get("end_radius")) is not None:
+            spec["end_radius"] = end_radius
+            inputs["end_radius"] = _dim_ir(end_radius)
         return _feature_node(node_id, name, "fillet", "solid", spec, inputs)
     if command_name == "chamfer_edges":
         edges = list(args.get("edges", []))
@@ -4716,30 +5150,39 @@ def _normalize_entities(entities: Sequence[Mapping[str, Any]] | None) -> list[di
                 closed=bool(entity.get("closed", False)),
                 construction=bool(entity.get("construction", False)),
             )
-        elif kind in {"ellipse", "spline"}:
+        elif kind == "ellipse":
+            item = ellipse_entity(
+                entity_id, entity["center_mm"], entity["rx_mm"], entity["ry_mm"],
+                rotation_deg=entity.get("rotation_deg", 0.0),
+                start_angle_deg=entity.get("start_angle_deg"), end_angle_deg=entity.get("end_angle_deg"),
+                segments=entity.get("segments"), construction=entity.get("construction", False),
+            )
+            if "rotation_deg" not in entity:
+                item.pop("rotation_deg")
+        elif kind == "parametric_curve":
             construction = entity.get("construction", False)
             _flag(construction, "construction")
-            item = {"kind": kind, "id": entity_id, "construction": construction}
-            if kind == "ellipse":
-                item.update(
-                    center_mm=_vec2(entity["center_mm"]),
-                    rx_mm=_positive_num(entity["rx_mm"], "rx_mm"),
-                    ry_mm=_positive_num(entity["ry_mm"], "ry_mm"),
-                )
-                segment_field = "segments"
-            else:
-                closed = entity.get("closed", False)
-                _flag(closed, "closed")
-                points = entity["control_points_mm"]
-                if isinstance(points, (str, bytes)) or not isinstance(points, Sequence):
-                    raise TypeError("control_points_mm must be a list of 2D points")
-                minimum = 3 if closed else 2
-                if len(points) < minimum:
-                    raise ValueError(f"spline requires at least {minimum} control points")
-                item.update(control_points_mm=[_vec2(point) for point in points], closed=closed)
-                segment_field = "segments_per_span"
-            if (segments := entity.get(segment_field)) is not None:
-                item[segment_field] = _sketch_segment_count(segments, segment_field)
+            item = {
+                "kind": kind, "id": entity_id, **_parametric_curve_fields(entity, spatial=False),
+                "construction": construction,
+            }
+        elif kind == "spline":
+            construction = entity.get("construction", False)
+            closed = entity.get("closed", False)
+            _flag(construction, "construction")
+            _flag(closed, "closed")
+            points = entity["control_points_mm"]
+            if isinstance(points, (str, bytes)) or not isinstance(points, Sequence):
+                raise TypeError("control_points_mm must be a list of 2D points")
+            minimum = 3 if closed else 2
+            if len(points) < minimum:
+                raise ValueError(f"spline requires at least {minimum} control points")
+            item = {
+                "kind": kind, "id": entity_id, "construction": construction,
+                "control_points_mm": [_vec2(point) for point in points], "closed": closed,
+            }
+            if (segments := entity.get("segments_per_span")) is not None:
+                item["segments_per_span"] = _sketch_segment_count(segments, "segments_per_span")
         else:
             raise ValueError(f"unknown sketch entity kind {kind!r}")
         normalized.append(item)
@@ -4847,6 +5290,80 @@ def _point_ref(value: Any, known: set[str]) -> dict[str, str]:
     raise TypeError("sketch point reference must be an entity id or an object")
 
 
+def _pattern_source_ids(values: Sequence[str]) -> list[str]:
+    if isinstance(values, (str, bytes)) or not isinstance(values, Sequence) or not values:
+        raise ValueError("source_entity_ids must be a non-empty sequence of entity ids")
+    return [_entity_id(value) for value in values]
+
+
+def _count_input(value: Any, *, maximum: int) -> dict[str, Any]:
+    if isinstance(value, str):
+        return {"source": "param", "param_id": _parameter_name(value)}
+    if isinstance(value, Mapping):
+        source = value.get("source")
+        if source == "param":
+            return {"source": source, "param_id": _parameter_name(value["param_id"])}
+        if source == "node_output":
+            return {"source": source, **ir_node_ref(value["node_id"], port=value.get("port", "out"))["value"]}
+        if source != "literal":
+            raise ValueError(f"unknown count source {source!r}")
+        value = value["value"]
+    if type(value) is not int or not 1 <= value <= maximum:
+        raise ValueError(f"count must be an integer in 1..={maximum}")
+    return {"source": "literal", "value": value}
+
+
+def _sketch_pattern_axis(direction: Sequence[float], count: Any, spacing: Any) -> dict[str, Any]:
+    direction = _vec2(direction)
+    if not any(direction):
+        raise ValueError("sketch pattern direction must be nonzero")
+    return {"direction": direction, "count": _count_input(count, maximum=256),
+            "spacing": _sketch_dim(spacing, "length")}
+
+
+def _normalize_patterns(
+    patterns: Sequence[Mapping[str, Any]], entities: Sequence[Mapping[str, Any]],
+) -> list[dict[str, Any]]:
+    if isinstance(patterns, (str, bytes)) or not isinstance(patterns, Sequence):
+        raise TypeError("patterns must be a sequence of sketch pattern objects")
+    known = {entity["id"] for entity in entities}
+    seen: set[str] = set()
+    normalized = []
+    for pattern in patterns:
+        if not isinstance(pattern, Mapping):
+            raise TypeError("sketch pattern must be a mapping")
+        fields = dict(pattern)
+        kind = fields.pop("kind")
+        fields["pattern_id"] = fields.pop("id")
+        if kind == "polar":
+            item = polar_sketch_pattern(**fields)
+        elif kind == "linear":
+            item = linear_sketch_pattern(**fields)
+        else:
+            raise ValueError(f"unknown sketch pattern kind {kind!r}")
+        if item["id"] in seen:
+            raise ValueError(f"duplicate sketch pattern {item['id']!r}")
+        seen.add(item["id"])
+        for source in item["source_entity_ids"]:
+            _known_entity(source, known)
+        normalized.append(item)
+    return normalized
+
+
+def _dimension_input(value: Any, dimension: str) -> dict[str, Any]:
+    if isinstance(value, str):
+        return {"source": "param", "param_id": _parameter_name(value)}
+    if isinstance(value, Mapping):
+        source = value.get("source")
+        if source == "param":
+            return {"source": source, "param_id": _parameter_name(value["param_id"])}
+        if source == "node_output":
+            return {"source": source, **ir_node_ref(value["node_id"], port=value.get("port", "out"))["value"]}
+        if source == "literal":
+            return _literal_dim(value, dimension)
+    return {"source": "literal", **_coerce_quantity(value, dimension).to_json()}
+
+
 def _sketch_dim(value: Any, dimension: str) -> dict[str, Any]:
     if isinstance(value, str):
         if _PARAM_NAME.fullmatch(value) is None:
@@ -4949,18 +5466,30 @@ def _next_sketch_spec(spec: Mapping[str, Any], command: Mapping[str, Any]) -> di
         constraints = _merge_sketch_constraints(constraints, incoming, bool(args.get("replace")))
     else:
         raise ValueError(f"unknown sketch update {command['command']!r}")
-    return {
+    updated = {
         "feature": "sketch_2d",
         "plane": copy.deepcopy(spec["plane"]),
         "entities": entities,
         "profiles": _normalize_profiles(profiles, entities),
         "constraints": _normalize_constraints(constraints, entities),
     }
+    if spec.get("patterns"):
+        updated["patterns"] = _normalize_patterns(spec["patterns"], entities)
+    return updated
 
 
 def _sketch_ports(spec: Mapping[str, Any]) -> dict[str, Any]:
     entities = spec.get("entities", [])
     inputs = _plane_ports(spec["plane"])
+    count_refs = []
+    for pattern in spec.get("patterns", []):
+        axes = (pattern, pattern["second_direction"]) if "second_direction" in pattern else (pattern,)
+        for axis in axes:
+            count = axis["count"]
+            if count["source"] == "node_output":
+                count_refs.append(_int_ir(count))
+    if count_refs:
+        inputs["pattern_counts"] = {"type": "list", "value": count_refs}
     handles = [entity["blob"] for entity in entities if entity.get("kind") == "spline_blob"]
     if handles:
         inputs["blobs"] = {
@@ -4983,6 +5512,12 @@ def _tree_mentions_param(value: Any, name: str) -> bool:
             return True
         if value.get("binding") == "param" and value.get("param_id") == name:
             return True
+        if value.get("kind") in ("parametric", "parametric_curve") and name != value.get("t_param", "t"):
+            for field in ("t_min", "t_max", "x_expr", "y_expr", "z_expr"):
+                expression = value.get(field)
+                if isinstance(expression, str) and name not in _FORMULA_WORDS:
+                    if any(match.group() == name for match in _IDENT.finditer(expression)):
+                        return True
         return any(_tree_mentions_param(child, name) for child in value.values())
     if isinstance(value, list):
         return any(_tree_mentions_param(child, name) for child in value)

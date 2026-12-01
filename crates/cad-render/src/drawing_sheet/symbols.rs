@@ -70,6 +70,13 @@ pub(super) fn render_overlay(scene: &mut VectorSheet, overlay: &DrawingOverlay, 
         } => {
             let label = item_number.to_string();
             let radius = (text_width(&label, SIZE) * 0.5 + 1.2).max(3.3);
+            let ordered = route(&points, at);
+            if let Some(&anchor) = ordered.first()
+                && length(sub(anchor, at)) > radius + 1.5
+            {
+                // GB/T 4458.2: filled termination dot on the pointed component surface.
+                scene.circle(BALLOON, anchor, 0.65, true);
+            }
             leader(
                 scene,
                 BALLOON,

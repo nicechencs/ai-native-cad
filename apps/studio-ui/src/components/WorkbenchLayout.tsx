@@ -491,6 +491,7 @@ export function WorkbenchLayout({
     handleSaveAiProfiles, handleSelectAiProfile, handleResetAiProfiles, handleTestAiConnection,
     aiGenerating, aiFeedback, aiUndoRevision, aiProgressSteps, aiThread, drawingDiffBundle, diffBundleStale,
     markDrawingDiffStale, savedDrawingSheetIds, renderedSavedSheet, renderingSavedSheet, handleRenderSavedSheet,
+    autoDraftingSheet, autoDraftStale, handleAutoDraftDrawing, handleRefreshDrawing, handleToggleDimensionLock,
     clearRenderedSavedSheet, handleClearAiThread,
     handleCancelAi, handleAiGenerate,
   } = documentState;
@@ -1817,6 +1818,11 @@ export function WorkbenchLayout({
             renderingSavedSheet={renderingSavedSheet}
             onRenderSavedSheet={handleRenderSavedSheet}
             onExitSavedSheet={clearRenderedSavedSheet}
+            autoDraftingSheet={autoDraftingSheet}
+            autoDraftStale={autoDraftStale}
+            onAutoDraftDrawing={handleAutoDraftDrawing}
+            onRefreshDrawing={handleRefreshDrawing}
+            onToggleDimensionLock={handleToggleDimensionLock}
             onRequestFixDimension={(item, prompt) => {
               if (diffBundleStale) return;
               setAiGenMode("edit");

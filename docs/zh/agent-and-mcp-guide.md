@@ -55,9 +55,9 @@ Loopback HTTP 在自己的进程中打开 `--project` 指定的工程，不会�
 | `cad_sync_kcl_view` | `cad-cli project emit-kcl` / 同步 | 导出或替换 `.kcl 2.0` 代码视图并更新到当前分支 |
 | `cad_verify_and_render` | `cad-cli verify` | 运行五级验证（含 GPU 加速的可制造性/干涉/体素检查修复提示；网关本身不生成 PNG，故 `render.status` 恒为 `"UNKNOWN"`、`render.images` 为 `[]`；传 `branches` 可并发验证多候选分支） |
 | `cad_branch_control` | `cad-cli project branch` | `list`、`diff`、`request_review`、`commit_preview`、`discard_preview`、`undo`、`redo`（按分支跨进程持久化 SQLite `oplog`/`redo` 栈，前向新修改会清空同分支 `redo`，为空时返回 `E_NOTHING_TO_REDO`） |
-| `cad_export_artifacts` | `cad-cli build` | 在工作区沙箱内导出 `STEP`、`3MF`、`DXF` 或 `SVG`（越界路径报 `E_PATH_ESCAPE`） |
+| `cad_export_artifacts` | `cad-cli build` / `drawing auto-draft` / `drawing refresh` | 在工作区沙箱内导出 `STEP`、`3MF`、`DXF`、`SVG`，或通过 `gbt_svg`/`gbt_dxf`/`gbt_pdf`/`gbt_drawing_json` 与可选 `drawing_options` 自动生成/刷新带关联标注与审计报告（`auto_dim_report` / `refresh_report`）的 GB/T 工程图（越界路径报 `E_PATH_ESCAPE`） |
 
-**按需读取的 `aicad://` 资源**：`aicad://schema/semantic-commands`（列出 38 个 Semantic API 命令，含 `create_datum_plane` / `create_curve_3d`）、`aicad://schema/feature/<kind>`（含 `create_datum_plane` / `create_curve_3d` / `create_sheet_metal_base_flange` / `add_sheet_metal_flange` / `add_sheet_metal_curl`）、`aicad://stdlib/fasteners`、`aicad://stdlib/bearings`、`aicad://stdlib/iso286`、`aicad://stdlib/materials`、`aicad://stdlib/profiles`（列举 18 种基础 T/V 槽铝型材 `1020`–`2040-V`，其余封槽与圆弧变体由标准库接口与 Python SDK 动态解析）、`aicad://stdlib/sheet-metal`（K 因子与弯曲余量表）及 `aicad://diagnostics/catalog`。
+**按需读取的 `aicad://` 资源**：`aicad://schema/semantic-commands`（列出 38 个 Semantic API 命令，含 `create_datum_plane` / `create_curve_3d`）、`aicad://schema/feature/<kind>`（含 `create_datum_plane` / `create_curve_3d` / `create_sheet_metal_base_flange` / `add_sheet_metal_flange` / `add_sheet_metal_curl`）、`aicad://schema/drawing-auto-dim`（2D 工程图自动标注策略、详细度与关联刷新参数说明）、`aicad://stdlib/fasteners`、`aicad://stdlib/bearings`、`aicad://stdlib/iso286`、`aicad://stdlib/materials`、`aicad://stdlib/profiles`（列举 18 种基础 T/V 槽铝型材 `1020`–`2040-V`，其余封槽与圆弧变体由标准库接口与 Python SDK 动态解析）、`aicad://stdlib/sheet-metal`（K 因子与弯曲余量表）及 `aicad://diagnostics/catalog`。
 
 ---
 

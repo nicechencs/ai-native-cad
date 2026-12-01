@@ -16,6 +16,7 @@ and tagging architecture) via `--collect-bundles` before uploading to GitHub Rel
 from __future__ import annotations
 
 import argparse
+import importlib.util
 import json
 import math
 import os
@@ -33,6 +34,7 @@ try:
 except ModuleNotFoundError:
     raise SystemExit("stage-tauri-bundle.py requires Python 3.11 or later") from None
 
+REPO_ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_GITHUB_REPO = "nicechencs/ai-native-cad"
 SEMVER_RE = re.compile(r"^[0-9]+\.[0-9]+\.[0-9]+(?:[-+][0-9A-Za-z.-]+)*$")
 TARGET_OS_ARCH_MAP = {
@@ -122,6 +124,32 @@ def resolve_cad_cli(
     )
 
 
+_NATIVE_BRIDGE_MAGICS: dict[str, tuple[bytes, ...]] = {
+    "windows": (b"MZ",),
+    "linux": (b"\x7fELF",),
+    "macos": (
+        b"\xcf\xfa\xed\xfe",
+        b"\xfe\xed\xfa\xcf",
+        b"\xce\xfa\xed\xfe",
+        b"\xfe\xed\xfa\xce",
+        b"\xca\xfe\xba\xbe",
+        b"\xbe\xba\xfe\xca",
+    ),
+}
+
+
+def _load_sync_occt_module():
+    sync_script = Path(__file__).with_name("sync-occt-runtime.py")
+    if not sync_script.is_file():
+        return None
+    spec = importlib.util.spec_from_file_location("_stage_sync_occt_runtime", sync_script)
+    if spec is None or spec.loader is None:
+        return None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
 def resolve_occt_libraries(
     repo_root: Path,
     profile: str,
@@ -196,6 +224,27 @@ def resolve_occt_libraries(
         raise FileNotFoundError(
             f"OCCT bridge library {bridge_name} not found. Build cpp/occt-bridge or set OCCT_BRIDGE_LIB_DIR."
         )
+
+    try:
+        head = bridge_path.read_bytes()[:4]
+    except OSError:
+        head = b""
+    is_native_binary = any(head.startswith(magic) for magic in _NATIVE_BRIDGE_MAGICS.get(target_os, ()))
+    if is_native_binary:
+        sync_mod = _load_sync_occt_module()
+        if sync_mod is not None:
+            closure_dirs: list[Path] = []
+            for d in (bridge_path.parent, *runtime_dirs):
+                if d not in closure_dirs:
+                    closure_dirs.append(d)
+            closure = sync_mod.collect_runtime_libraries(bridge_path.parent, closure_dirs, target_os)
+            closure_libs = [
+                p
+                for p in closure
+                if (p.name.lower() != bridge_name.lower() if target_os == "windows" else p.name != bridge_name)
+            ]
+            if closure_libs:
+                return bridge_path, closure_libs
 
     runtime_libs: list[Path] = []
     seen_names: set[str] = {bridge_name.lower()}
@@ -685,6 +734,16 @@ def stage_tauri_bundle(
         "/releases/latest/download/latest.json"
     )
     resolved_pubkey = pubkey.strip()
+    if not resolved_pubkey:
+        base_tauri_conf = tauri_dir / "tauri.conf.json"
+        if base_tauri_conf.is_file():
+            try:
+                base_cfg = json.loads(base_tauri_conf.read_text(encoding="utf-8"))
+                resolved_pubkey = str(
+                    base_cfg.get("plugins", {}).get("updater", {}).get("pubkey", "")
+                ).strip()
+            except Exception:
+                resolved_pubkey = ""
 
     bundle_cfg: dict = {
         "active": True,
@@ -743,10 +802,12 @@ def stage_tauri_bundle(
 
 
 _BUNDLE_SMOKE_CODE = """
+import json
 import sys
 from pathlib import Path
 
-root, cli = (Path(arg) for arg in sys.argv[1:3])
+root = Path(sys.argv[1]).resolve()
+cli = Path(sys.argv[2])
 bundled_python = sys.argv[3] == "bundled"
 deps = root / "python-deps"
 if not bundled_python:
@@ -754,15 +815,28 @@ if not bundled_python:
         root / "services/cad-agent/src", root / "packages/python-sdk/src", deps,
     )]
 
-import aicad
-from aicad import EngineeringDocument, RuntimeSession, mm
-from cad_agent import drawing_pdf
-from cad_agent.stdlib_digest import default_materials_path, load_material_records
+def require_bundled_module(module, directory):
+    origin = getattr(module, "__file__", None)
+    assert origin and Path(origin).resolve().is_relative_to(directory), (
+        f"{module.__name__} was imported from outside the relocated bundle"
+    )
 
-for mod in (aicad, drawing_pdf):
-    assert Path(mod.__file__).resolve().is_relative_to(root), mod.__name__
-assert default_materials_path() == (root / "schemas/materials.json"), "Wrong material catalog"
-assert load_material_records(), "Empty material catalog"
+
+import aicad
+import cad_agent
+
+for mod in (aicad, cad_agent):
+    require_bundled_module(mod, root)
+
+from aicad import EngineeringDocument, RuntimeSession, mm
+from cad_agent import drawing_pdf, stdlib_digest
+
+for mod in (drawing_pdf, stdlib_digest):
+    require_bundled_module(mod, root)
+assert stdlib_digest.default_materials_path().resolve() == root / "schemas/materials.json", "Wrong material catalog"
+material_id = "Al-6061-T6"
+materials = json.loads(stdlib_digest.build_stdlib_digest(material_id))["materials"]
+assert any(row["id"] == material_id for row in materials), "Bundled material lookup failed"
 
 if bundled_python or deps.is_dir():
     import fitz
@@ -770,7 +844,7 @@ if bundled_python or deps.is_dir():
 
     site_root = root / "python" if bundled_python else deps
     for mod in (fitz, PIL):
-        assert Path(mod.__file__).resolve().is_relative_to(site_root), mod.__name__
+        require_bundled_module(mod, site_root)
     if bundled_python:
         with fitz.open() as pdf:
             pdf.new_page(width=72, height=72).insert_text((10, 20), "aicad-smoke")
@@ -785,8 +859,52 @@ with RuntimeSession(work / "smoke.aicad", workspace=work, cad_cli_bin=cli,
                     headless=True, use_daemon=False) as session:
     assert session.apply(doc.to_commands())["created_nodes"] == ["box_1"]
     report = session.verify()["report"]
+l2_status = report["layers"].get("L2_interfaces_constraints")
+assert l2_status == "PASS", f"Expected L2 PASS, got {l2_status}"
 assert report["overall_status"] in ("PASS", "UNKNOWN"), report
 """
+
+
+def _smoke_environment(work: Path, libraries: Path, source_roots: tuple[Path, ...]) -> dict[str, str]:
+    env = os.environ.copy()
+    tool_roots = tuple(
+        Path(strip_verbatim_prefix(env[key])).resolve()
+        for key in ("VIRTUAL_ENV", "CONDA_PREFIX", "CARGO_HOME", "RUSTUP_HOME")
+        if env.get(key, "").strip()
+    )
+    if sys.prefix != sys.base_prefix:
+        tool_roots += (Path(sys.prefix).resolve(),)
+    for key in (
+        "PYTHONPATH", "PYTHONHOME", "VIRTUAL_ENV", "CONDA_PREFIX", "CARGO", "CARGO_HOME",
+        "CARGO_TARGET_DIR", "RUSTUP_HOME", "CAD_CLI_BIN", "AICAD_MATERIALS_PATH", "AICAD_REPO_ROOT",
+        "OCCT_BRIDGE_LIB_DIR", "OCCT_ROOT", "OCCT_RUNTIME_BIN_DIR", "LD_LIBRARY_PATH", "LD_PRELOAD",
+        "DYLD_LIBRARY_PATH", "DYLD_FALLBACK_LIBRARY_PATH", "DYLD_INSERT_LIBRARIES",
+    ):
+        env.pop(key, None)
+
+    if os.name == "nt":
+        # Keep Windows DLL lookup limited to the staged libraries and system directory.
+        system_dir = Path(os.environ["SystemRoot"]) / "System32"
+        env["PATH"] = os.pathsep.join((str(libraries), str(system_dir)))
+    else:
+        clean_path = []
+        for entry in env.get("PATH", "").split(os.pathsep):
+            path = Path(entry)
+            if not path.is_absolute():
+                continue
+            resolved = path.resolve()
+            if any(path.is_relative_to(root) or resolved.is_relative_to(root)
+                   for root in (*source_roots, *tool_roots)):
+                continue
+            if (path.parent / "pyvenv.cfg").is_file() or (path.parent / "conda-meta").is_dir():
+                continue
+            clean_path.append(entry)
+        env["PATH"] = os.pathsep.join(clean_path)
+        loader_path = "DYLD_LIBRARY_PATH" if sys.platform == "darwin" else "LD_LIBRARY_PATH"
+        env[loader_path] = str(libraries)
+
+    env.update(TEMP=str(work), TMP=str(work), TMPDIR=str(work), AICAD_LOG_DIR=str(work / "logs"))
+    return env
 
 
 def smoke_bundle(
@@ -796,36 +914,44 @@ def smoke_bundle(
     with_python: bool | None,
     library_dir: Path | None = None,
     kcl_examples: Iterable[Path] = (),
+    repo_root: Path = REPO_ROOT,
 ) -> None:
-    """Exercise staged runtime resources from an empty working directory."""
+    """Exercise a relocated copy of the staged runtime outside the checkout."""
+    repo_root = repo_root.resolve()
     bundle = bundle.resolve()
     library_dir = library_dir.resolve() if library_dir is not None else bundle
     windows = os.name == "nt"
-    cli = bundle / ("cad-cli.exe" if windows else "cad-cli")
-    if not cli.is_file():
-        raise FileNotFoundError(f"Missing staged {cli.name}")
-    python_dir = bundle / "python"
-    bundled_py = python_dir / ("python.exe" if windows else "bin/python3")
-    if not windows and not bundled_py.is_file():
-        bundled_py = python_dir / "bin/python"
-    bundled_python = with_python if with_python is not None else bundled_py.is_file()
-    if bundled_python and not bundled_py.is_file():
+    cli_name = "cad-cli.exe" if windows else "cad-cli"
+    if not (bundle / cli_name).is_file():
+        raise FileNotFoundError(f"Missing staged {cli_name}")
+    python_path = Path("python/python.exe" if windows else "python/bin/python3")
+    if not windows and not (bundle / python_path).is_file():
+        python_path = Path("python/bin/python")
+    bundled_python = with_python if with_python is not None else (bundle / python_path).is_file()
+    if bundled_python and not (bundle / python_path).is_file():
         raise FileNotFoundError("Missing staged standalone Python executable")
-    python = bundled_py if bundled_python else Path(sys.executable)
 
-    env = os.environ.copy()
-    for key in ("AICAD_MATERIALS_PATH", "AICAD_REPO_ROOT", "OCCT_BRIDGE_LIB_DIR"):
-        env.pop(key, None)
-    if windows:
-        system_dir = Path(os.environ["SystemRoot"]) / "System32"
-        env["PATH"] = os.pathsep.join((str(library_dir), str(system_dir)))
-    else:
-        loader_path = "DYLD_LIBRARY_PATH" if sys.platform == "darwin" else "LD_LIBRARY_PATH"
-        env[loader_path] = str(library_dir)
+    source_roots = (repo_root, REPO_ROOT, bundle, library_dir)
+    temp_base = next(
+        (base for base in (Path(tempfile.gettempdir()).resolve(), repo_root.parent)
+         if not any(base.is_relative_to(root) for root in source_roots)),
+        None,
+    )
+    if temp_base is None:
+        raise RuntimeError("No temporary directory available outside the repository and staged bundle")
 
-    with tempfile.TemporaryDirectory(prefix="aicad-bundle-smoke-") as neutral_dir:
-        work = Path(neutral_dir)
-        env["AICAD_LOG_DIR"] = str(work / "logs")
+    with tempfile.TemporaryDirectory(prefix="aicad-bundle-smoke-", dir=temp_base) as neutral_dir:
+        work = Path(neutral_dir).resolve()
+        relocated = work / "bundle"
+        shutil.copytree(bundle, relocated)
+        if library_dir.is_relative_to(bundle):
+            libraries = relocated / library_dir.relative_to(bundle)
+        else:
+            libraries = work / "lib"
+            shutil.copytree(library_dir, libraries)
+        cli = relocated / cli_name
+        python = relocated / python_path if bundled_python else Path(sys.executable)
+        env = _smoke_environment(work, libraries, source_roots)
 
         def run(*argv: str) -> str:
             result = subprocess.run(
@@ -842,8 +968,9 @@ def smoke_bundle(
         doctor = json.loads(run(str(cli), "doctor-agent", "--json"))
         if doctor.get("status") != "ok" or (with_occt and not doctor["kernel"]["authoritative"]):
             raise RuntimeError(f"Staged cad-cli doctor-agent failed: {doctor}")
-        run(str(python), "-I", "-B", "-X", "utf8", "-c", _BUNDLE_SMOKE_CODE,
-            str(bundle), str(cli), "bundled" if bundled_python else "host")
+        python_flags = ("-I",) if bundled_python else ("-I", "-S")
+        run(str(python), *python_flags, "-B", "-X", "utf8", "-c", _BUNDLE_SMOKE_CODE,
+            str(relocated), str(cli), "bundled" if bundled_python else "host")
         run(str(cli), "project", "emit-kcl", "smoke.aicad", "--out", "smoke.kcl", "--json")
         result = json.loads(run(str(cli), "check", "smoke.kcl", "--json"))
         metrics = result["metrics"]
@@ -913,7 +1040,7 @@ def collect_tauri_bundles(
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Stage assets and config for Tauri v2 release installers.")
-    parser.add_argument("--repo-root", type=Path, default=Path(__file__).resolve().parent.parent)
+    parser.add_argument("--repo-root", type=Path, default=REPO_ROOT)
     parser.add_argument("--platform", default=None, help="Target OS: windows, macos, linux (default: host)")
     parser.add_argument("--profile", choices=("release", "debug"), default="release")
     parser.add_argument("--with-occt", dest="with_occt", action="store_true", default=True)
@@ -1023,6 +1150,7 @@ def main(argv: list[str] | None = None) -> int:
             with_python=args.with_python,
             library_dir=args.smoke_library_dir,
             kcl_examples=args.smoke_kcl,
+            repo_root=args.repo_root,
         )
         print(f"Verified staged runtime: {args.smoke_bundle.name}")
         return 0

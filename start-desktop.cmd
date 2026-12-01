@@ -2,7 +2,7 @@
 setlocal EnableExtensions
 cd /d "%~dp0"
 
-rem Launch the newest packaged desktop workbench. DLLs sit next to the exe.
+rem Launch the newest packaged desktop EXE from dist\build or dist\release.
 rem If that package is missing, build it with "pnpm package", then launch.
 rem An existing package is started as-is and is not rebuilt.
 rem Messages stay ASCII here. Cmd reads this file with the system code page,
@@ -40,11 +40,10 @@ exit /b 0
 :find_exe
 set "EXE="
 set "DIR="
-for /f "delims=" %%D in ('dir /b /ad /o-d "dist\release\ai-native-cad-v*-windows-x64" 2^>nul') do (
-  if not defined EXE if exist "dist\release\%%D\ai-native-cad-desktop.exe" (
-    set "DIR=%~dp0dist\release\%%D"
-    set "EXE=%~dp0dist\release\%%D\ai-native-cad-desktop.exe"
-  )
+set "PACKAGE_EXE=ai-native-cad-v*-windows-x64\ai-native-cad-desktop.exe"
+for /f "delims=" %%F in ('call "%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -Command "Get-ChildItem -File -Path 'dist\build\%PACKAGE_EXE%', 'dist\release\%PACKAGE_EXE%' -ErrorAction SilentlyContinue | Sort-Object LastWriteTimeUtc -Descending | Select-Object -First 1 | ForEach-Object { Resolve-Path -Relative -LiteralPath $_.FullName }"') do (
+  set "DIR=%%~dpF."
+  set "EXE=%%~fF"
 )
 exit /b 0
 

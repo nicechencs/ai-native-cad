@@ -312,6 +312,7 @@ export function parseCommandLine(input: string): ParsedCommandLine {
       if (fmt === "svg" || fmt === "drawing") return { kind: "command", commandId: "export.drawing" };
       if (fmt === "3mf") return { kind: "command", commandId: "export.3mf" };
       if (fmt === "mesh" || fmt === "json") return { kind: "command", commandId: "export.mesh" };
+      // Web-only formats (IGES, URDF, USDA) are selected in the export dialog.
       return { kind: "command", commandId: "panel.openExport" };
     }
 
@@ -372,6 +373,7 @@ export const COMMAND_LINE_SUGGESTIONS: readonly {
   { syntax: "nav nx / sw / web", description: "切换鼠标导航预设（NX/Creo · SW · Web）" },
   { syntax: "regen", description: "重新编译并运行 L0-L4 工程验证（Ctrl+G）" },
   { syntax: "export step / dxf / svg", description: "导出当前模型工程文件" },
+  { syntax: "export iges / urdf / usda", description: "打开导出交付件弹窗，在网页工作台选择 IGES、URDF 或 OpenUSD" },
   { syntax: "settings", description: "打开设置中心（外观、鼠标习惯、AI 与高级选项）" },
   { syntax: "/ai 加 4 个 M4 螺纹孔", description: "直接向 AI 助手发送增量修改指令" },
   { syntax: "/ai new 铝合金传感器支架", description: "使用 AI 从零生成新零件" },

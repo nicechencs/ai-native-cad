@@ -564,28 +564,31 @@ impl CsgNode {
                 }
             }
             CsgNode::Occt { volume_mm3, .. } => *volume_mm3,
-            CsgNode::Subtract { base, tools }
-                if matches!(base.as_ref(), CsgNode::Box { .. })
-                    && matches!(tools.as_slice(), [CsgNode::Transform { child, .. }] if child.full_axial_profile().is_some()) =>
-            {
-                let tool = &tools[0];
-                let stock = base.bbox();
-                let cut = tool.bbox();
-                let tol = cad_math::tolerance::LINEAR_TOLERANCE_MM;
-                if (0..3)
-                    .all(|i| cut.min[i] >= stock.min[i] - tol && cut.max[i] <= stock.max[i] + tol)
-                {
-                    return (base.compute_volume() - tool.compute_volume()).max(0.0);
-                }
-                self.estimate_boolean_volume()
-            }
-            // Cell-center estimate, not an exact Boolean volume. The 64³
-            // lattice is approximate; scripts/geometry derives the tier-1
-            // parts in closed form and compares those with OCCT mass
-            // properties. Do not treat this value as an exact oracle.
             CsgNode::Union(_) => self.compute_union_volume(),
-            CsgNode::Subtract { .. } => self.estimate_boolean_volume(),
+            CsgNode::Subtract { .. } => self
+                .exact_subtraction_volume()
+                .unwrap_or_else(|| self.estimate_boolean_volume()),
         }
+    }
+
+    pub(crate) fn exact_subtraction_volume(&self) -> Option<f64> {
+        let Self::Subtract { base, tools } = self else {
+            return None;
+        };
+        // The revolved cutter used for countersinks has a closed-form volume
+        // that can be removed in full when its envelope fits inside the box.
+        let [tool @ Self::Transform { child, .. }] = tools.as_slice() else {
+            return None;
+        };
+        if !matches!(base.as_ref(), Self::Box { .. }) || child.full_axial_profile().is_none() {
+            return None;
+        }
+        let stock = base.bbox();
+        let cut = tool.bbox();
+        let tol = cad_math::tolerance::LINEAR_TOLERANCE_MM;
+        (0..3)
+            .all(|i| cut.min[i] >= stock.min[i] - tol && cut.max[i] <= stock.max[i] + tol)
+            .then(|| (base.compute_volume() - tool.compute_volume()).max(0.0))
     }
 
     fn compute_union_volume(&self) -> f64 {
@@ -885,14 +888,25 @@ fn mesh_contains(p: [f64; 3], bbox: &BBox3, triangles: &[[[f64; 3]; 3]]) -> bool
 }
 
 fn closed_mesh_volume(triangles: &[[[f64; 3]; 3]]) -> f64 {
-    let mut sum6 = 0.0;
-    for [a, b, c] in triangles {
-        let cx = b[1] * c[2] - b[2] * c[1];
-        let cy = b[2] * c[0] - b[0] * c[2];
-        let cz = b[0] * c[1] - b[1] * c[0];
-        sum6 += a[0] * cx + a[1] * cy + a[2] * cz;
-    }
-    (sum6 / 6.0).abs()
+    signed_mesh_volume(triangles.iter().copied()).abs()
+}
+
+pub(crate) fn signed_mesh_volume(triangles: impl IntoIterator<Item = [[f64; 3]; 3]>) -> f64 {
+    use cad_math::{cross3, dot3, sub3};
+
+    let mut triangles = triangles.into_iter().peekable();
+    let Some(&[origin, _, _]) = triangles.peek() else {
+        return 0.0;
+    };
+    // The sum on a closed boundary is independent of the reference point.
+    // A local origin avoids cancellation under large translations.
+    triangles
+        .map(|tri| {
+            let [a, b, c] = tri.map(|p| sub3(p, origin));
+            dot3(cross3(a, b), c)
+        })
+        .sum::<f64>()
+        / 6.0
 }
 
 fn point_in_closed_mesh_ray_x(p: [f64; 3], triangles: &[[[f64; 3]; 3]]) -> bool {

@@ -128,25 +128,26 @@ class DaemonTimeoutError(CadDaemonError, TimeoutError):
 
 
 class _RequestDeadline:
-    def __init__(self, deadline: float) -> None:
-        self.deadline = deadline
+    def __init__(self, timeout: float) -> None:
+        self._deadline = time.monotonic() + timeout
         self._lock = Lock()
         self._write_started = False
 
     def remaining(self) -> float:
-        return max(0.0, self.deadline - time.monotonic())
+        return max(0.0, self._deadline - time.monotonic())
 
     def begin_write(self, method: str) -> None:
         with self._lock:
-            if not self.remaining():
-                raise DaemonTimeoutError(f"cad-cli daemon timed out before writing {method}")
-            self._write_started = True
+            if self.remaining():
+                self._write_started = True
+                return
+        raise self.timeout_error(method)
 
-    def timeout_error(self, method: str) -> DaemonTimeoutError:
+    def timeout_error(self, method: str, *, message: str | None = None) -> DaemonTimeoutError:
         with self._lock:
             phase = "after starting to write" if self._write_started else "before writing"
             return DaemonTimeoutError(
-                f"cad-cli daemon timed out {phase} {method}",
+                message or f"cad-cli daemon timed out {phase} {method}",
                 uncertain_outcome=self._write_started,
             )
 
@@ -250,9 +251,9 @@ class CadDaemonClient:
             force_kill = False
             try:
                 if proc.poll() is None:
-                    deadline = time.monotonic() + _SHUTDOWN_TIMEOUT_SECONDS
-                    self._run_exchange(proc, "shutdown", None, deadline)
-                    proc.wait(timeout=max(0.0, deadline - time.monotonic()))
+                    budget = _RequestDeadline(_SHUTDOWN_TIMEOUT_SECONDS)
+                    self._run_exchange(proc, "shutdown", None, budget)
+                    proc.wait(timeout=budget.remaining())
             except (DaemonTimeoutError, subprocess.TimeoutExpired):
                 force_kill = True
             except CadDaemonError:
@@ -271,7 +272,7 @@ class CadDaemonClient:
         effective_timeout = (
             self._timeout if timeout is _UNSET else _validate_timeout(timeout)  # type: ignore[arg-type]
         )
-        deadline = None if effective_timeout is None else time.monotonic() + effective_timeout
+        budget = None if effective_timeout is None else _RequestDeadline(effective_timeout)
         is_idempotent_branch_list = (
             method == "branch_op" and isinstance(params, dict) and params.get("action") == "list"
         )
@@ -294,12 +295,14 @@ class CadDaemonClient:
             raise DaemonTimeoutError(msg)
         try:
             while True:
-                if deadline is not None and deadline - time.monotonic() <= 0.0:
-                    msg = f"Timed out after {effective_timeout:.3f}s before {method}"
+                if budget is not None and not budget.remaining():
+                    exc = budget.timeout_error(
+                        method, message=f"Timed out after {effective_timeout:.3f}s before {method}"
+                    )
                     _emit_sdk_event(
                         "error",
                         method,
-                        msg,
+                        str(exc),
                         component="cad-sdk.daemon",
                         trace_id=self._trace_id() if self._trace_id is not None else None,
                         code="R011_IPC_FAILED",
@@ -307,15 +310,20 @@ class CadDaemonClient:
                         path=self.workspace_root,
                         workspace_root=self.workspace_root,
                     )
-                    raise DaemonTimeoutError(msg)
+                    raise exc
                 if self._proc is None:
-                    self.start()
+                    try:
+                        self.start()
+                    except CadDaemonError as exc:
+                        if budget is not None and not budget.remaining():
+                            raise budget.timeout_error(method) from exc
+                        raise
                 proc = self._proc
                 assert proc is not None
                 try:
-                    if deadline is None:
+                    if budget is None:
                         return self._exchange(proc, method, params)
-                    return self._run_exchange(proc, method, params, deadline)
+                    return self._run_exchange(proc, method, params, budget)
                 except DaemonTimeoutError as exc:
                     self._stop_process(proc, force_kill=True)
                     _emit_sdk_event(
@@ -413,12 +421,14 @@ class CadDaemonClient:
         if self._trace_id is not None:
             request["trace_id"] = self._trace_id()
         line = json.dumps(request, ensure_ascii=False, allow_nan=False).encode("utf-8") + b"\n"
-        assert proc.stdin is not None
-        if (deadline := _request_deadline.get()) is not None:
-            deadline.begin_write(method)
+        stdin = proc.stdin
+        if stdin is None or getattr(stdin, "closed", False):
+            raise _DaemonDisconnected(f"cad-cli daemon stdin closed before {method}")
+        if (budget := _request_deadline.get()) is not None:
+            budget.begin_write(method)
         try:
-            proc.stdin.write(line)
-            proc.stdin.flush()
+            stdin.write(line)
+            stdin.flush()
         except (OSError, ValueError) as exc:
             raise _DaemonDisconnected(
                 f"Could not send {method} to cad-cli daemon: {exc}", uncertain_outcome=True
@@ -430,9 +440,8 @@ class CadDaemonClient:
         proc: subprocess.Popen[bytes],
         method: str,
         params: dict[str, Any] | None,
-        deadline: float,
+        budget: _RequestDeadline,
     ) -> dict[str, Any]:
-        budget = _RequestDeadline(deadline)
         if not budget.remaining():
             raise budget.timeout_error(method)
         done = Event()

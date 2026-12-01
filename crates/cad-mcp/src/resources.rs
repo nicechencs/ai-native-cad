@@ -8,18 +8,19 @@ use std::collections::BTreeMap;
 use cad_api::{
     AddDesignAssertion, AddMate, AddSheetMetalCurl, AddSheetMetalFlange, BooleanOpKind,
     BooleanSolids, ChamferEdges, ComponentSourceSpec, CreateCurve3D, CreateDatumFrame,
-    CreateDatumPlane, CreateDatumPoint, CreateHole, CreatePrimitiveBox, CreatePrimitiveCylinder,
-    CreateSheetMetalBaseFlange, CreateSketch, Curve3DDef, DatumFrameDef, DatumPlane,
-    DatumPlaneDef, DeleteNode, DesignAssertionKind, DesignContract, DimInput,
-    DirectFaceEditCommand, DirectFaceEditOp, DraftFaces, ExtrudeSketch, FastenerClearance,
-    FastenerHoleStandard, FeatureBodyOp, FilletEdges, FlangeHoleSpec, HoleDefinition,
-    HoleDepthSpec, HoleProfileSpec, InsertComponent, IntInput, LoftSections, MateKindSpec,
-    MirrorFeature, PatternDefinition, PatternFeature, Point3Input, RemoveParameter, RenameNode,
+    CreateDatumPlane, CreateDatumPoint, CreateHelicalGear, CreateHelicalSpring, CreateHole,
+    CreateKeywayBore, CreatePrimitiveBox, CreatePrimitiveCylinder, CreatePrimitiveSphere,
+    CreatePrimitiveTorus, CreateSheetMetalBaseFlange, CreateSketch, CreateSpurGear, Curve3DDef,
+    DatumFrameDef, DatumPlane, DatumPlaneDef, DeleteNode, DesignAssertionKind, DesignContract,
+    DimInput, DirectFaceEditCommand, DirectFaceEditOp, DraftFaces, ExtrudeSketch,
+    FastenerClearance, FastenerHoleStandard, FeatureBodyOp, FilletEdges, FlangeHoleSpec,
+    HoleDefinition, HoleDepthSpec, HoleProfileSpec, InsertComponent, IntInput, LoftSections,
+    MateKindSpec, MirrorFeature, PatternDefinition, PatternFeature, RemoveParameter, RenameNode,
     ReorderFeature, RevolveSketch, SemanticCommand, SetDesignContract, SetFeatureInput,
     SetNodeSuppressed, SheetMetalBendPosition, SheetMetalBendSide, SheetMetalReliefKind,
-    SheetMetalReliefSpec, ShellSolid, SketchPlaneSpec, SweepPathInput, SweepProfile,
-    TagTopologyCommand, TransformSolid, TransformSpec, UpsertParameter, UpsertSketchConstraints,
-    UpsertSketchEntities,
+    SheetMetalReliefSpec, ShellSolid, SketchDimValue, SketchEntity2D, SketchPattern2D,
+    SketchPlaneSpec, SplitBody, SweepPathInput, SweepProfile, TagTopologyCommand, TransformSolid,
+    TransformSpec, UpsertParameter, UpsertSketchConstraints, UpsertSketchEntities,
 };
 use cad_stdlib::{
     ClearanceClass, build_extrusion_cross_section, compute_bend_allowance, default_k_factor,
@@ -39,6 +40,7 @@ const ISO_BANDS: &[&str] = &[
 ];
 const ISO_STEPS_MM: [f64; 10] = [3.0, 6.0, 10.0, 18.0, 30.0, 50.0, 80.0, 120.0, 180.0, 250.0];
 
+// Keep the base list stable for clients that read the original command index.
 const COMMANDS: &[&str] = &[
     "upsert_parameter",
     "set_feature_input",
@@ -80,6 +82,16 @@ const COMMANDS: &[&str] = &[
     "add_sheet_metal_curl",
 ];
 
+const ADR21_COMMANDS: &[&str] = &[
+    "create_spur_gear",
+    "create_helical_gear",
+    "create_keyway_bore",
+    "create_helical_spring",
+    "create_primitive_sphere",
+    "create_primitive_torus",
+    "split_body",
+];
+
 const FEATURE_ALIASES: &[(&str, &str)] = &[
     ("StdFastenerHole", "std_fastener_hole"),
     ("std_fastener_hole", "std_fastener_hole"),
@@ -109,7 +121,72 @@ const FEATURE_ALIASES: &[(&str, &str)] = &[
     ("SheetMetalCurl", "add_sheet_metal_curl"),
     ("sheet_metal_curl", "add_sheet_metal_curl"),
     ("sheet_metal", "create_sheet_metal_base_flange"),
+    ("SpurGear", "create_spur_gear"),
+    ("spur_gear", "create_spur_gear"),
+    ("HelicalGear", "create_helical_gear"),
+    ("helical_gear", "create_helical_gear"),
+    ("KeywayBore", "create_keyway_bore"),
+    ("keyway_bore", "create_keyway_bore"),
+    ("HelicalSpring", "create_helical_spring"),
+    ("helical_spring", "create_helical_spring"),
+    ("PrimitiveSphere", "create_primitive_sphere"),
+    ("primitive_sphere", "create_primitive_sphere"),
+    ("PrimitiveTorus", "create_primitive_torus"),
+    ("primitive_torus", "create_primitive_torus"),
+    ("SplitBody", "split_body"),
 ];
+
+fn gears() -> Result<Value, cad_stdlib::StdLibError> {
+    use cad_stdlib::gears::{SpurGearInput, compute_spur_gear};
+    let pinion = SpurGearInput {
+        module_mm: 2.0,
+        teeth: 20,
+        ..SpurGearInput::default()
+    };
+    let wheel = SpurGearInput {
+        teeth: 40,
+        ..pinion
+    };
+    Ok(json!({
+        "commands": ["create_spur_gear", "create_helical_gear"],
+        "guidance": "Use equal normal module and pressure angle. Parallel-axis helical gears require opposite hands with equal helix angle magnitude.",
+        "pinion": compute_spur_gear(&pinion)?,
+        "wheel": compute_spur_gear(&wheel)?,
+    }))
+}
+
+fn keyways() -> Result<Value, cad_stdlib::StdLibError> {
+    let examples = [12.0, 20.0, 30.0]
+        .into_iter()
+        .map(cad_stdlib::keyways::lookup_din6885_keyway)
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(json!({
+        "command": "create_keyway_bore",
+        "standard": "DIN 6885",
+        "examples": examples,
+    }))
+}
+
+fn springs() -> Result<Value, cad_stdlib::StdLibError> {
+    use cad_stdlib::springs::{HelicalSpringInput, SpringEndStyle, compute_helical_spring};
+    let input = HelicalSpringInput {
+        wire_diameter_mm: 2.0,
+        mean_diameter_mm: 16.0,
+        active_coils: 6.0,
+        free_length_mm: 36.0,
+        end_style: SpringEndStyle::ClosedGround,
+    };
+    Ok(json!({
+        "command": "create_helical_spring",
+        "end_styles": [SpringEndStyle::Open, SpringEndStyle::Closed, SpringEndStyle::ClosedGround],
+        "example_input": input,
+        "nominal_geometry": compute_helical_spring(&input)?,
+    }))
+}
+
+fn feature_commands() -> impl Iterator<Item = &'static str> {
+    COMMANDS.iter().chain(ADR21_COMMANDS).copied()
+}
 
 pub fn list_resources() -> Value {
     let mut resources = vec![
@@ -149,12 +226,32 @@ pub fn list_resources() -> Value {
             "Sheet-metal bend allowance, bend deduction, and air-bend K-factor guidance from cad-stdlib.",
         ),
         resource(
+            "aicad://stdlib/gears",
+            "gears",
+            "ISO 53 normal-system gear geometry and mesh audits.",
+        ),
+        resource(
+            "aicad://stdlib/keyways",
+            "keyways",
+            "DIN 6885 key and hub keyseat dimensions.",
+        ),
+        resource(
+            "aicad://stdlib/springs",
+            "springs",
+            "Nominal helical compression spring geometry.",
+        ),
+        resource(
             "aicad://diagnostics/catalog",
             "diagnostics",
             "Recovery playbook for stable error codes.",
         ),
+        resource(
+            "aicad://schema/drawing-auto-dim",
+            "drawing-auto-dim",
+            "Auto-dimensioned GB/T drawing export options, quality audit report, and associative refresh contract.",
+        ),
     ];
-    for kind in COMMANDS {
+    for kind in feature_commands() {
         resources.push(resource(
             &format!("aicad://schema/feature/{kind}"),
             kind,
@@ -180,7 +277,11 @@ pub fn read_resource(uri: &str) -> Result<Value, GatewayError> {
         "aicad://stdlib/materials" => materials().map_err(GatewayError::from)?,
         "aicad://stdlib/profiles" => profiles().map_err(GatewayError::from)?,
         "aicad://stdlib/sheet-metal" => sheet_metal().map_err(GatewayError::from)?,
+        "aicad://stdlib/gears" => gears().map_err(GatewayError::from)?,
+        "aicad://stdlib/keyways" => keyways().map_err(GatewayError::from)?,
+        "aicad://stdlib/springs" => springs().map_err(GatewayError::from)?,
         "aicad://diagnostics/catalog" => diagnostics(),
+        "aicad://schema/drawing-auto-dim" => drawing_auto_dim(),
         other => feature_resource(other)?,
     };
     let text = serde_json::to_string(&body).unwrap_or_else(|_| "{}".to_owned());
@@ -210,6 +311,7 @@ fn semantic_commands() -> Value {
             "param": {"source": "param", "param_id": "width"},
         },
         "commands": COMMANDS,
+        "extensions": { "adr21": { "commands": ADR21_COMMANDS } },
         "aliases": FEATURE_ALIASES.iter().map(|(alias, _)| alias).collect::<Vec<_>>(),
         "example_uri": "aicad://schema/feature/create_primitive_box",
         "minimal_example": serde_json::to_value(example_command("create_primitive_box")).ok(),
@@ -228,16 +330,33 @@ fn feature_resource(uri: &str) -> Result<Value, GatewayError> {
     })?;
     let example = example_command(resolved);
     let command = example.command_name();
+    let note = match command {
+        "create_sketch" => {
+            "Use kind: parametric_curve for a formula-driven 2D entity. Use patterns with kind: linear or kind: polar to repeat source entity IDs. Ellipses accept rotation_deg and paired start_angle_deg/end_angle_deg for an arc. Omit both angles for a full ellipse."
+        }
+        "extrude_sketch" => {
+            r#"Keep the required distance field. depth_spec overrides that legacy blind distance and accepts {"mode":"blind","distance":<DimInput>}, {"mode":"through_all"}, {"mode":"up_to_next"}, or {"mode":"up_to_face","face":<topology reference>}. Supply the target solid for through_all or up_to_next."#
+        }
+        "fillet_edges" => {
+            "Supply a length in end_radius for a radius that varies from radius at the start of the edge. Omit end_radius for a constant radius. Variable-radius fillets require native OCCT."
+        }
+        "create_curve_3d" => {
+            "Kind parametric evaluates x_expr, y_expr, and z_expr over t_min to t_max using t_param. Coordinates accept lengths or scalar values in millimeters. chord_tolerance_mm and max_samples control sampling. Other kinds are spline_interpolate, polyline, and helix."
+        }
+        _ => {
+            "Copy the example into cad_apply_commands.commands. Read aicad://stdlib/ for catalog values."
+        }
+    };
     Ok(json!({
         "kind": kind,
         "command": command,
         "example": example,
-        "note": "Copy `example` into cad_apply_commands.commands. Do not invent catalog numbers; read aicad://stdlib/.",
+        "note": note,
     }))
 }
 
 fn resolve_kind(kind: &str) -> Option<&'static str> {
-    if let Some(found) = COMMANDS.iter().copied().find(|item| *item == kind) {
+    if let Some(found) = feature_commands().find(|item| *item == kind) {
         return Some(found);
     }
     FEATURE_ALIASES
@@ -276,9 +395,49 @@ fn example_command(kind: &str) -> SemanticCommand {
             node_id: Some("plate_sketch".into()),
             name: "Plate sketch".into(),
             plane: SketchPlaneSpec::datum(DatumPlane::Xy),
-            entities: Vec::new(),
+            entities: vec![
+                SketchEntity2D::Rectangle {
+                    id: "plate_outline".into(),
+                    origin_mm: [0.0, 0.0],
+                    width_mm: 80.0,
+                    height_mm: 40.0,
+                    centered: false,
+                    construction: false,
+                },
+                SketchEntity2D::Ellipse {
+                    id: "layout_arc".into(),
+                    center_mm: [10.0, 10.0],
+                    rx_mm: 5.0,
+                    ry_mm: 3.0,
+                    rotation_deg: 30.0,
+                    start_angle_deg: Some(0.0),
+                    end_angle_deg: Some(90.0),
+                    segments: None,
+                    construction: true,
+                },
+                SketchEntity2D::ParametricCurve {
+                    id: "layout_curve".into(),
+                    t_param: "t".into(),
+                    t_min: "0".into(),
+                    t_max: "1".into(),
+                    x_expr: "10 mm * t".into(),
+                    y_expr: "5 mm * t * t".into(),
+                    closed: false,
+                    chord_tolerance_mm: Some(0.05),
+                    max_samples: None,
+                    construction: true,
+                },
+            ],
             profiles: Vec::new(),
             constraints: Vec::new(),
+            patterns: vec![SketchPattern2D::Linear {
+                id: "layout_array".into(),
+                source_entity_ids: vec!["layout_arc".into()],
+                direction: [1.0, 0.0],
+                count: IntInput::Literal { value: 3 },
+                spacing: SketchDimValue::mm(15.0).expect("spacing"),
+                second_direction: None,
+            }],
         }),
         "upsert_sketch_entities" => {
             SemanticCommand::UpsertSketchEntities(UpsertSketchEntities {
@@ -312,6 +471,86 @@ fn example_command(kind: &str) -> SemanticCommand {
                 axis: [0.0, 0.0, 1.0],
             })
         }
+        "create_spur_gear" => SemanticCommand::CreateSpurGear(CreateSpurGear {
+            node_id: Some("pinion".into()),
+            name: "Pinion".into(),
+            module: mm(2.0),
+            teeth: IntInput::Literal { value: 20 },
+            face_width: mm(10.0),
+            pressure_angle: Some(deg(20.0)),
+            profile_shift_x: None,
+            backlash: None,
+            bore_diameter: None,
+            keyway: false,
+            hub_diameter: None,
+            hub_length: None,
+            origin_mm: [0.0; 3],
+            axis: [0.0, 0.0, 1.0],
+        }),
+        "create_helical_gear" => SemanticCommand::CreateHelicalGear(CreateHelicalGear {
+            node_id: Some("helical_gear".into()),
+            name: "Helical gear".into(),
+            module: mm(2.0),
+            teeth: IntInput::Literal { value: 40 },
+            face_width: mm(12.0),
+            helix_angle: deg(15.0),
+            pressure_angle: Some(deg(20.0)),
+            profile_shift_x: None,
+            backlash: None,
+            bore_diameter: None,
+            keyway: false,
+            origin_mm: [0.0; 3],
+            axis: [0.0, 0.0, 1.0],
+        }),
+        "create_keyway_bore" => SemanticCommand::CreateKeywayBore(CreateKeywayBore {
+            node_id: Some("keyed_pinion".into()),
+            name: "Keyed pinion".into(),
+            solid: "pinion".into(),
+            origin_mm: [0.0, 0.0, 10.0],
+            axis: [0.0, 0.0, -1.0],
+            key_direction: [1.0, 0.0, 0.0],
+            shaft_diameter: mm(12.0),
+            depth: HoleDepthSpec::ThroughAll,
+            standard_din6885: true,
+            custom_width: None,
+            custom_depth: None,
+        }),
+        "create_helical_spring" => SemanticCommand::CreateHelicalSpring(CreateHelicalSpring {
+            node_id: Some("spring".into()),
+            name: "Compression spring".into(),
+            wire_diameter: mm(2.0),
+            mean_diameter: mm(16.0),
+            active_coils: 6.0,
+            free_length: mm(36.0),
+            end_style: "closed_ground".into(),
+            left_handed: false,
+            origin_mm: [0.0; 3],
+            axis: [0.0, 0.0, 1.0],
+        }),
+        "create_primitive_sphere" => {
+            SemanticCommand::CreatePrimitiveSphere(CreatePrimitiveSphere {
+                node_id: Some("ball".into()),
+                name: "Ball".into(),
+                radius: mm(10.0),
+                origin_mm: [0.0; 3],
+            })
+        }
+        "create_primitive_torus" => SemanticCommand::CreatePrimitiveTorus(CreatePrimitiveTorus {
+            node_id: Some("ring".into()),
+            name: "Ring".into(),
+            major_radius: mm(20.0),
+            minor_radius: mm(3.0),
+            origin_mm: [0.0; 3],
+            axis: [0.0, 0.0, 1.0],
+        }),
+        "split_body" => SemanticCommand::SplitBody(SplitBody {
+            node_id: Some("hemisphere".into()),
+            name: "Hemisphere".into(),
+            solid: "ball".into(),
+            plane: Some(SketchPlaneSpec::datum(DatumPlane::Xy)),
+            tool_solid: None,
+            keep_positive: true,
+        }),
         "create_datum_point" => SemanticCommand::CreateDatumPoint(CreateDatumPoint {
             node_id: Some("datum_point_a".into()),
             name: "Datum point A".into(),
@@ -338,16 +577,16 @@ fn example_command(kind: &str) -> SemanticCommand {
         "create_curve_3d" => SemanticCommand::CreateCurve3D(CreateCurve3D {
             node_id: Some("curve_3d_a".into()),
             name: "Curve 3D A".into(),
-            definition: Curve3DDef::SplineInterpolate {
-                points: vec![
-                    Point3Input::literal([0.0, 0.0, 0.0]),
-                    Point3Input::literal([10.0, 5.0, 4.0]),
-                    Point3Input::literal([20.0, 0.0, 10.0]),
-                ],
+            definition: Curve3DDef::Parametric {
+                t_param: "t".into(),
+                t_min: "0".into(),
+                t_max: "1".into(),
+                x_expr: "20 mm * t".into(),
+                y_expr: "5 mm * t * t".into(),
+                z_expr: "10 mm * t".into(),
                 closed: false,
-                start_tangent: None,
-                end_tangent: None,
-                samples_per_span: None,
+                chord_tolerance_mm: Some(0.05),
+                max_samples: None,
             },
             parent_frame: None,
         }),
@@ -366,6 +605,7 @@ fn example_command(kind: &str) -> SemanticCommand {
             name: "Plate".into(),
             sketch: "plate_sketch".into(),
             distance: mm(8.0),
+            depth_spec: Some(cad_api::ExtrudeDepthSpec::Blind { distance: mm(8.0) }),
             direction: None,
             symmetric: false,
             operation: FeatureBodyOp::NewBody,
@@ -436,6 +676,7 @@ fn example_command(kind: &str) -> SemanticCommand {
             solid: "plate".into(),
             edges: Vec::new(),
             radius: mm(1.0),
+            end_radius: Some(mm(2.0)),
         }),
         "chamfer_edges" => SemanticCommand::ChamferEdges(ChamferEdges {
             node_id: Some("chamfer".into()),
@@ -734,6 +975,59 @@ fn sheet_metal() -> Result<Value, cad_stdlib::StdLibError> {
         },
         "guidance": "Air-bend starting K-factors and unit-thickness 90-degree bend allowances from cad-stdlib. Query aicad://stdlib/materials for material densities; prefer create_sheet_metal_base_flange -> add_sheet_metal_flange -> add_sheet_metal_curl with rectangular or obround reliefs.",
     }))
+}
+
+fn drawing_auto_dim() -> Value {
+    json!({
+        "tool": "cad_export_artifacts",
+        "formats": ["gbt_svg", "gbt_dxf", "gbt_pdf", "gbt_drawing_json"],
+        "drawing_options": {
+            "paper_size": "A4 | A3 (default) | A2 | A1 | A0",
+            "scale": "Optional paper_mm / model_mm override (auto-fit if omitted)",
+            "title": "Optional title block part name",
+            "drawing_number": "Optional drawing number",
+            "material": "Optional material label",
+            "dim_level": "envelope | essential (default) | full",
+            "dim_style": "auto (default) | baseline | chain",
+            "auto_section": "bool: convert front/right to Section A-A when internal features are occluded",
+            "allow_hidden_dims": "bool: allow hidden-line dimensions if no visible view exists",
+            "group_patterns": "bool (default true): fold repeated holes/fillets/chamfers into N× callouts",
+            "flat_pattern_mode": "auto (default) | combined | flat_only | disabled (sheet-metal flat pattern + bend table)",
+            "include_bend_table": "bool (default true): emit GB/T bend process table above title block for sheet metal",
+            "assembly_balloons": "bool (default true): emit GB/T 4458.2 crossing-free balloons for multi-component assemblies",
+            "include_bom_table": "bool (default true): emit GB/T 10609.2 BOM table above title block for assemblies",
+            "refresh_drawing_path": "Optional workspace-relative GbtDrawingDocument JSON to refresh instead of re-drafting"
+        },
+        "example_auto_draft": {
+            "format": "gbt_svg",
+            "path": "out/part.gbt.svg",
+            "drawing_options": {
+                "paper_size": "A3",
+                "dim_level": "essential",
+                "auto_section": true
+            }
+        },
+        "example_refresh": {
+            "format": "gbt_drawing_json",
+            "path": "out/part.drawing.json",
+            "drawing_options": {
+                "refresh_drawing_path": "out/part.drawing.json"
+            }
+        },
+        "quality_audit_fields": [
+            "auto_dim_report.overlap_count",
+            "auto_dim_report.out_of_sheet_count",
+            "auto_dim_report.dangling_count",
+            "auto_dim_report.bend_line_dim_count",
+            "auto_dim_report.bend_table_row_count",
+            "auto_dim_report.bom_item_count",
+            "auto_dim_report.balloon_count",
+            "auto_dim_report.balloon_crossing_count",
+            "auto_dim_report.occluded_component_count",
+            "auto_dim_report.section_suggestions",
+            "auto_dim_report.omitted_requirements"
+        ]
+    })
 }
 
 fn diagnostics() -> Value {

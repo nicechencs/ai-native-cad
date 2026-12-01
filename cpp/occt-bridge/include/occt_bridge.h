@@ -327,6 +327,9 @@ OCCT_BRIDGE_API int32_t occt_bridge_export_step(
     uint64_t handle,
     const char* path_utf8);
 
+// Export the stored shape as IGES B-Rep in millimeters. Returns 0 on success.
+OCCT_BRIDGE_API int32_t occt_bridge_export_iges(uint64_t handle, const char* path);
+
 // Same STEP export with a UTF-8 product name for the root shape.
 OCCT_BRIDGE_API int32_t occt_bridge_export_step_named(
     uint64_t handle, const char* path_utf8, const char* name_utf8);
@@ -464,6 +467,25 @@ typedef struct OcctHlrPolyline {
     int32_t hidden;
 } OcctHlrPolyline;
 
+typedef enum OcctHlrCurveKind {
+    OCCT_HLR_CURVE_POLYLINE = 0,
+    OCCT_HLR_CURVE_LINE = 1,
+    OCCT_HLR_CURVE_CIRCLE = 2,
+    OCCT_HLR_CURVE_ARC = 3
+} OcctHlrCurveKind;
+
+typedef struct OcctHlrAnalyticCurve {
+    int32_t kind;            // OcctHlrCurveKind
+    int32_t hidden;          // 0 = visible, 1 = hidden
+    int32_t is_silhouette;   // 0 = sharp edge, 1 = outline/silhouette
+    uint32_t polyline_index; // index into OcctHlrResult.polylines / OcctSectionHlrResult.hlr_polylines
+    double p0[2];            // line start or circle/arc center
+    double p1[2];            // line end (LINE only)
+    double radius;           // circle/arc radius in mm
+    double start_rad;        // arc start angle (CCW radians in view XY)
+    double end_rad;          // arc end angle (CCW radians in view XY, end_rad > start_rad)
+} OcctHlrAnalyticCurve;
+
 typedef struct OcctHlrResult {
     const OcctHlrPoint* points;
     const OcctHlrPolyline* polylines;
@@ -480,6 +502,12 @@ OCCT_BRIDGE_API int32_t occt_bridge_compute_hlr(
     uint64_t handle, const double toward_eye[3], const double view_x[3],
     double deflection_mm, OcctHlrResult* out);
 OCCT_BRIDGE_API void occt_bridge_free_hlr(OcctHlrResult* result);
+
+// Query exact analytic curves (lines, circles, circular arcs) extracted alongside
+// polylines during occt_bridge_compute_hlr or occt_bridge_compute_section_hlr.
+// The returned buffer remains valid until free_hlr / free_section_hlr is called.
+OCCT_BRIDGE_API uint32_t occt_bridge_hlr_analytic_curves(
+    const OcctHlrResult* result, const OcctHlrAnalyticCurve** out_curves);
 
 typedef struct OcctSectionLoop {
     uint32_t point_offset;
@@ -509,6 +537,8 @@ OCCT_BRIDGE_API int32_t occt_bridge_compute_section_hlr(
     uint64_t handle, const double plane_origin_mm[3], const double plane_normal[3],
     const double view_x[3], double deflection_mm, int32_t section_only, OcctSectionHlrResult* out);
 OCCT_BRIDGE_API void occt_bridge_free_section_hlr(OcctSectionHlrResult* result);
+OCCT_BRIDGE_API uint32_t occt_bridge_section_hlr_analytic_curves(
+    const OcctSectionHlrResult* result, const OcctHlrAnalyticCurve** out_curves);
 
 // The freeform functions return a caller-owned handle, or zero on failure or
 // when the OCCT backend is unavailable.
@@ -596,6 +626,8 @@ OCCT_BRIDGE_API int32_t occt_bridge_get_last_history(
 //   kind = 0 (Line):   (u0, v0) -> (u1, v1)
 //   kind = 1 (Arc):    circular arc from (u0, v0) through midpoint (u_mid, v_mid) to (u1, v1)
 //   kind = 2 (Circle): full circle centered at (u0, v0) with radius = u1; ccw = (v1 >= 0.0)
+//   kind = 3 (EllipseArc): reserved indexes aux->ellipses; (u0, v0) and (u1, v1) are the exact endpoints
+//   kind = 4 (BSpline2D): reserved indexes aux->bsplines; (u0, v0) and (u1, v1) are the exact endpoints
 typedef struct OcctProfileSegment2D {
     int32_t kind;
     int32_t reserved;
@@ -607,6 +639,49 @@ typedef struct OcctProfileSegment2D {
     double v_mid;
 } OcctProfileSegment2D;
 
+// The angles are in the original (rx, ry) frame, before rotation about the center.
+// A full ellipse is the only segment of its loop.
+typedef struct OcctEllipse2DDesc {
+    double center_u;
+    double center_v;
+    double rx;
+    double ry;
+    double rotation_rad;
+    double start_rad;
+    double end_rad;
+    int32_t full_ellipse;
+    int32_t ccw;
+} OcctEllipse2DDesc;
+
+// Poles are interleaved (u, v) pairs. Offsets are element indices, not byte offsets.
+// The double buffer holds poles, weights (if rational), and distinct knots.
+// The int buffer holds one multiplicity per knot. A closed (periodic) spline
+// is the only segment of its loop.
+typedef struct OcctBSpline2DDesc {
+    int32_t degree;
+    int32_t closed;
+    int32_t rational;
+    int32_t pole_offset;
+    int32_t pole_count;
+    int32_t weight_offset;
+    int32_t knot_offset;
+    int32_t mult_offset;
+    int32_t knot_count;
+} OcctBSpline2DDesc;
+
+// Shared by all segments of the call, including all sections of a loft.
+// May be NULL when the input uses only kinds 0..2.
+typedef struct OcctProfileAuxBuffer {
+    const double* doubles;
+    int32_t double_count;
+    const int32_t* ints;
+    int32_t int_count;
+    const OcctEllipse2DDesc* ellipses;
+    int32_t ellipse_count;
+    const OcctBSpline2DDesc* bsplines;
+    int32_t bspline_count;
+} OcctProfileAuxBuffer;
+
 OCCT_BRIDGE_API uint64_t occt_bridge_extrude_profile(
     int32_t plane_code,
     const OcctProfileSegment2D* segments,
@@ -617,6 +692,17 @@ OCCT_BRIDGE_API uint64_t occt_bridge_extrude_profile(
     double offset_mm,
     double height,
     int32_t symmetric);
+OCCT_BRIDGE_API uint64_t occt_bridge_extrude_profile_ex(
+    int32_t plane_code,
+    const OcctProfileSegment2D* segments,
+    int32_t total_segment_count,
+    const int32_t* loop_segment_counts,
+    const int32_t* loop_is_outer,
+    int32_t loop_count,
+    double offset_mm,
+    double height,
+    int32_t symmetric,
+    const OcctProfileAuxBuffer* aux);
 
 // Each frame defines an origin, normal and local X direction in world space.
 // Local Y is normal cross X. Each profile is one ordered closed loop.
@@ -629,6 +715,10 @@ typedef struct OcctProfileFrame3D {
 OCCT_BRIDGE_API uint64_t occt_bridge_revolve_profile(
     const OcctProfileFrame3D* frame, const OcctProfileSegment2D* segments,
     int32_t segment_count, const double axis_origin[3], const double axis_dir[3], double angle_deg);
+OCCT_BRIDGE_API uint64_t occt_bridge_revolve_profile_ex(
+    const OcctProfileFrame3D* frame, const OcctProfileSegment2D* segments,
+    int32_t segment_count, const double axis_origin[3], const double axis_dir[3], double angle_deg,
+    const OcctProfileAuxBuffer* aux);
 OCCT_BRIDGE_API uint64_t occt_bridge_sweep_profile(
     const OcctProfileFrame3D* frame, const OcctProfileSegment2D* segments,
     int32_t segment_count, const double* path_xyz, int32_t path_count);
@@ -681,6 +771,16 @@ OCCT_BRIDGE_API uint64_t occt_bridge_sweep_profile_loops(
     int32_t loop_count,
     const double* path_xyz,
     int32_t path_count);
+OCCT_BRIDGE_API uint64_t occt_bridge_sweep_profile_loops_ex(
+    const OcctProfileFrame3D* frame,
+    const OcctProfileSegment2D* segments,
+    int32_t total_segment_count,
+    const int32_t* loop_segment_counts,
+    const int32_t* loop_is_outer,
+    int32_t loop_count,
+    const double* path_xyz,
+    int32_t path_count,
+    const OcctProfileAuxBuffer* aux);
 
 OCCT_BRIDGE_API uint64_t occt_bridge_sweep_curve_profile_loops(
     const OcctProfileFrame3D* frame,
@@ -698,6 +798,23 @@ OCCT_BRIDGE_API uint64_t occt_bridge_sweep_curve_profile_loops(
     int32_t has_end_tangent,
     const double* end_tangent,
     int32_t keep_normal);
+OCCT_BRIDGE_API uint64_t occt_bridge_sweep_curve_profile_loops_ex(
+    const OcctProfileFrame3D* frame,
+    const OcctProfileSegment2D* segments,
+    int32_t total_segment_count,
+    const int32_t* loop_segment_counts,
+    const int32_t* loop_is_outer,
+    int32_t loop_count,
+    int32_t curve_kind,
+    const double* path_xyz,
+    int32_t path_count,
+    int32_t closed,
+    int32_t has_start_tangent,
+    const double* start_tangent,
+    int32_t has_end_tangent,
+    const double* end_tangent,
+    int32_t keep_normal,
+    const OcctProfileAuxBuffer* aux);
 
 OCCT_BRIDGE_API uint64_t occt_bridge_loft_profiles_loops(
     int32_t section_count,
@@ -709,6 +826,17 @@ OCCT_BRIDGE_API uint64_t occt_bridge_loft_profiles_loops(
     const OcctProfileSegment2D* segments,
     int32_t total_segment_count,
     int32_t ruled);
+OCCT_BRIDGE_API uint64_t occt_bridge_loft_profiles_loops_ex(
+    int32_t section_count,
+    const OcctProfileFrame3D* frames,
+    const int32_t* section_loop_counts,
+    const int32_t* loop_segment_counts,
+    const int32_t* loop_is_outer,
+    int32_t total_loop_count,
+    const OcctProfileSegment2D* segments,
+    int32_t total_segment_count,
+    int32_t ruled,
+    const OcctProfileAuxBuffer* aux);
 
 // Solid / body recognition descriptor returned by occt_bridge_inspect_solids.
 // topology_kind: 0 = ClosedSolid, 1 = OpenShell, 2 = FreeFaceGroup.

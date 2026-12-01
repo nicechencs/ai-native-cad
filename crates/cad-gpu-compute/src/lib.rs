@@ -3,6 +3,7 @@
 #![forbid(unsafe_code)]
 
 pub mod backend;
+pub mod deviation;
 pub mod dfm_gate;
 pub mod dfm_raybeam;
 pub mod interference;
@@ -17,6 +18,10 @@ pub mod voxel_fea;
 pub mod wgpu_runner;
 
 pub use backend::{GpuComputeBackend, GpuComputeError, ResidentCacheStats};
+pub use deviation::{
+    DeviationConfig, DeviationReport, DeviationSamplePoint, FaceDeviationMetrics,
+    analyze_mesh_deviation, analyze_mesh_deviation_with_backend,
+};
 pub use dfm_gate::{
     DfmAnalysisRequest, DfmGateSummary, DfmRepairHint, DfmRepairKind, run_dfm_gate,
     run_dfm_gate_with_backend,
@@ -33,11 +38,12 @@ pub use keepout::{
     KeepOutReport, KeepOutShape, KeepOutViolation, KeepOutZone, check_keepout_zones,
     detect_mesh_interference_pairs,
 };
-pub use lbvh::{Aabb3, GpuLbvhNode, LbvhTree, RayHit, TriRef};
+pub use lbvh::{Aabb3, ClosestPointHit, GpuLbvhNode, LbvhTree, RayHit, TriRef};
 pub use morton::morton_3d;
 pub use roi::{Df32, Df32Vec3, RoiAnchor, two_prod, two_sum};
 pub use shaders::{
-    DF32_WGSL_LIB, LBVH_BROADPHASE_WGSL, MORTON_WGSL, RAYBEAM_DFM_WGSL, VOXEL_FEA_WGSL,
+    DF32_WGSL_LIB, LBVH_BROADPHASE_WGSL, MORTON_WGSL, RAYBEAM_DFM_WGSL, SURFACE_DEVIATION_WGSL,
+    VOXEL_FEA_WGSL,
 };
 pub use tlas_blas::{BlasPrototype, TlasInstance, TlasScene};
 pub use voxel_fea::{

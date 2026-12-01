@@ -1,6 +1,6 @@
 [package]
 name = "ai-native-cad-desktop"
-version = "0.1.0"
+version = "0.1.2"
 edition = "2024"
 description = "Tauri v2 desktop host shell for AI-Native CAD Studio Workbench"
 license = "LGPL-2.1-or-later"
@@ -40,6 +40,7 @@ tauri = { version = "2", features = [] }
 cad-observe = { path = "../../../crates/cad-observe", features = ["sink"] }
 
 [target.'cfg(not(any(target_os = "android", target_os = "ios")))'.dependencies]
+tauri-plugin-single-instance = "2"
 tauri-plugin-updater = "2"
 
 [dev-dependencies]

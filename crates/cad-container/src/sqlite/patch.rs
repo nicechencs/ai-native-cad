@@ -8,21 +8,22 @@ use cad_ir::{
     BlobHandle, CanonicalGraph, ExternalRefId, GraphPatch, IrError, NodeId, ParamId, PatchOp,
     compute_dirty_node_merkle_hashes, validate_graph,
 };
-use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 
 use crate::{
-    ContainerError,
+    ContainerError, DocumentKind,
     blobs::{checked_blob_path, compute_sha256_hex},
 };
 
 use super::{
-    OplogActor, OplogEntry, SqliteContainer,
+    CommittedBranchSnapshot, OplogActor, OplogEntry, SqliteContainer,
     blobs::blob_kind_str,
-    branches::{active_branch_from_conn, ensure_branch_exists},
+    branches::{active_branch_from_conn, branch_head_from_conn, ensure_branch_exists},
     commit_with_cancel,
     project_io::{
         ensure_redo_stack_table, load_branch_graph_from_conn, load_stored_branch_graph,
-        redo_stack_table_exists, upsert_external_ref_row, upsert_node_row, upsert_parameter_row,
+        publish_clean_snapshot, redo_stack_table_exists, set_document_kind_in_tx,
+        stage_clean_snapshot, upsert_external_ref_row, upsert_node_row, upsert_parameter_row,
         verification_reports_table_exists,
     },
     unix_now_ms,
@@ -138,30 +139,75 @@ impl SqliteContainer {
 
         let branch_name = resolve_branch_in_tx(&tx, branch_opt)?;
 
-        let old_head_seq: i64 = tx.query_row(
-            "SELECT head_seq FROM branches WHERE branch_name = ?1",
-            params![branch_name],
-            |row| row.get(0),
-        )?;
-        let actual_seq = u64::try_from(old_head_seq).unwrap_or(0);
-        if let Some(expected) = expected_seq
-            && expected != actual_seq
-        {
-            return Err(ContainerError::RevisionConflict {
-                expected,
-                actual: actual_seq,
-            });
-        }
-
-        let entry = apply_patch_in_tx(&tx, &branch_name, old_head_seq, patch, actor)?;
-        ensure_redo_stack_table(&tx)?;
-        tx.execute(
-            "DELETE FROM redo_stack WHERE branch_name = ?1",
-            params![branch_name],
-        )?;
+        let old_head_seq = branch_head_from_conn(&tx, &branch_name)?;
+        check_expected_seq(old_head_seq, expected_seq)?;
+        let entry = apply_forward_patch_in_tx(&tx, &branch_name, old_head_seq, patch, actor)?;
 
         commit_with_cancel(tx, cancel_check)?;
         Ok(entry)
+    }
+
+    /// Save on the active branch, checking both CAS coordinates under the write lock.
+    /// An empty patch captures the same receipt without adding an oplog entry.
+    /// If requested, stage a standalone database from this transaction before committing.
+    pub fn apply_patch_snapshot(
+        &mut self,
+        patch: &GraphPatch,
+        expected_branch: Option<&str>,
+        expected_seq: Option<u64>,
+        document_kind: Option<DocumentKind>,
+        out_snapshot: Option<&Path>,
+    ) -> Result<CommittedBranchSnapshot, ContainerError> {
+        let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+        let branch = checked_active_branch(&tx, expected_branch)?;
+        let old_head_seq = branch_head_from_conn(&tx, &branch)?;
+        check_expected_seq(old_head_seq, expected_seq)?;
+        let entry = if patch.ops.is_empty() {
+            None
+        } else {
+            Some(apply_forward_patch_in_tx(
+                &tx,
+                &branch,
+                old_head_seq,
+                patch,
+                OplogActor::HumanGui,
+            )?)
+        };
+        if let Some(kind) = document_kind {
+            set_document_kind_in_tx(&tx, kind)?;
+        }
+        self.commit_document_snapshot(tx, entry, out_snapshot)
+    }
+
+    /// Undo the active branch tip and capture the resulting graph and history atomically.
+    pub fn undo_latest_snapshot(
+        &mut self,
+        expected_branch: Option<&str>,
+        expected_seq: Option<u64>,
+        out_snapshot: Option<&Path>,
+    ) -> Result<CommittedBranchSnapshot, ContainerError> {
+        let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+        let branch = checked_active_branch(&tx, expected_branch)?;
+        let history = self.branch_undo_history(&branch)?;
+        check_expected_seq(history.head_seq, expected_seq)?;
+        if !history.can_undo {
+            return Err(ContainerError::NothingToUndo(branch));
+        }
+        let (entry, _) = undo_latest_in_tx(&tx, &branch, expected_seq)?;
+        self.commit_document_snapshot(tx, Some(entry), out_snapshot)
+    }
+
+    fn commit_document_snapshot(
+        &self,
+        tx: Transaction<'_>,
+        entry: Option<OplogEntry>,
+        out_snapshot: Option<&Path>,
+    ) -> Result<CommittedBranchSnapshot, ContainerError> {
+        let receipt = self.read_document_snapshot(entry)?;
+        let export = stage_clean_snapshot(&tx, out_snapshot)?;
+        commit_with_cancel(tx, None)?;
+        publish_clean_snapshot(export, out_snapshot)?;
+        Ok(receipt)
     }
 
     /// Undo the latest `oplog` commit on `branch_opt` (or active branch), pushing it onto `redo_stack`.
@@ -194,85 +240,9 @@ impl SqliteContainer {
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let branch_name = resolve_branch_in_tx(&tx, branch_opt)?;
 
-        let (head_seq, base_seq): (i64, Option<i64>) = tx.query_row(
-            "SELECT head_seq, base_seq FROM branches WHERE branch_name = ?1",
-            params![branch_name],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )?;
-        let actual_seq = u64::try_from(head_seq).unwrap_or(0);
-        if let Some(expected) = expected_seq
-            && expected != actual_seq
-        {
-            return Err(ContainerError::RevisionConflict {
-                expected,
-                actual: actual_seq,
-            });
-        }
-
-        if head_seq <= base_seq.unwrap_or(0) {
-            return Err(ContainerError::NothingToUndo(branch_name));
-        }
-
-        struct TipOplogRow {
-            seq: i64,
-            parent_seq: Option<i64>,
-            patch_id: String,
-            actor: String,
-            description: String,
-            patch_json: String,
-            outputs_merkle: String,
-            created_at_ms: i64,
-        }
-
-        let tip_row: Option<TipOplogRow> = tx
-            .query_row(
-                "SELECT seq, parent_seq, patch_id, actor, description, patch_json, outputs_merkle, created_at_ms
-                 FROM oplog
-                 WHERE branch_name = ?1 AND seq = ?2",
-                params![branch_name, head_seq],
-                |row| {
-                    Ok(TipOplogRow {
-                        seq: row.get(0)?,
-                        parent_seq: row.get(1)?,
-                        patch_id: row.get(2)?,
-                        actor: row.get(3)?,
-                        description: row.get(4)?,
-                        patch_json: row.get(5)?,
-                        outputs_merkle: row.get(6)?,
-                        created_at_ms: row.get(7)?,
-                    })
-                },
-            )
-            .optional()?;
-        let Some(TipOplogRow {
-            seq,
-            parent_seq,
-            patch_id,
-            actor: actor_str,
-            description,
-            patch_json,
-            outputs_merkle,
-            created_at_ms,
-        }) = tip_row
-        else {
-            return Err(ContainerError::NothingToUndo(branch_name));
-        };
-
-        let undone_entry = OplogEntry {
-            seq,
-            branch_name: branch_name.clone(),
-            parent_seq,
-            patch_id,
-            actor: OplogActor::parse(&actor_str),
-            description,
-            patch: serde_json::from_str(&patch_json)?,
-            outputs_merkle,
-            created_at_ms,
-        };
-        let target_seq = parent_seq.unwrap_or(0);
-        let restored_graph = rollback_branch_to_seq_in_tx(&tx, &branch_name, target_seq)?;
+        let result = undo_latest_in_tx(&tx, &branch_name, expected_seq)?;
         tx.commit()?;
-        Ok((undone_entry, restored_graph))
+        Ok(result)
     }
 
     /// Re-apply the most recently undone entry from `redo_stack` on `branch_opt` (or active branch),
@@ -455,6 +425,118 @@ impl SqliteContainer {
         tx.commit()?;
         Ok(graph)
     }
+}
+
+fn undo_latest_in_tx(
+    tx: &Connection,
+    branch_name: &str,
+    expected_seq: Option<u64>,
+) -> Result<(OplogEntry, CanonicalGraph), ContainerError> {
+    let (head_seq, base_seq): (i64, Option<i64>) = tx.query_row(
+        "SELECT head_seq, base_seq FROM branches WHERE branch_name = ?1",
+        params![branch_name],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    check_expected_seq(head_seq, expected_seq)?;
+
+    if head_seq <= base_seq.unwrap_or(0) {
+        return Err(ContainerError::NothingToUndo(branch_name.to_owned()));
+    }
+
+    struct TipOplogRow {
+        seq: i64,
+        parent_seq: Option<i64>,
+        patch_id: String,
+        actor: String,
+        description: String,
+        patch_json: String,
+        outputs_merkle: String,
+        created_at_ms: i64,
+    }
+
+    let tip_row: Option<TipOplogRow> = tx
+        .query_row(
+            "SELECT seq, parent_seq, patch_id, actor, description, patch_json, outputs_merkle, created_at_ms
+             FROM oplog
+             WHERE branch_name = ?1 AND seq = ?2",
+            params![branch_name, head_seq],
+            |row| {
+                Ok(TipOplogRow {
+                    seq: row.get(0)?,
+                    parent_seq: row.get(1)?,
+                    patch_id: row.get(2)?,
+                    actor: row.get(3)?,
+                    description: row.get(4)?,
+                    patch_json: row.get(5)?,
+                    outputs_merkle: row.get(6)?,
+                    created_at_ms: row.get(7)?,
+                })
+            },
+        )
+        .optional()?;
+    let Some(TipOplogRow {
+        seq,
+        parent_seq,
+        patch_id,
+        actor: actor_str,
+        description,
+        patch_json,
+        outputs_merkle,
+        created_at_ms,
+    }) = tip_row
+    else {
+        return Err(ContainerError::NothingToUndo(branch_name.to_owned()));
+    };
+
+    let undone_entry = OplogEntry {
+        seq,
+        branch_name: branch_name.to_owned(),
+        parent_seq,
+        patch_id,
+        actor: OplogActor::parse(&actor_str),
+        description,
+        patch: serde_json::from_str(&patch_json)?,
+        outputs_merkle,
+        created_at_ms,
+    };
+    let target_seq = parent_seq.unwrap_or(0);
+    let restored_graph = rollback_branch_to_seq_in_tx(tx, branch_name, target_seq)?;
+    Ok((undone_entry, restored_graph))
+}
+
+fn checked_active_branch(
+    conn: &Connection,
+    expected: Option<&str>,
+) -> Result<String, ContainerError> {
+    let actual = active_branch_from_conn(conn)?;
+    if let Some(expected) = expected.filter(|expected| *expected != actual) {
+        return Err(ContainerError::ActiveBranchConflict {
+            expected: expected.to_owned(),
+            actual,
+        });
+    }
+    Ok(actual)
+}
+
+fn check_expected_seq(head: i64, expected: Option<u64>) -> Result<(), ContainerError> {
+    let actual = u64::try_from(head).unwrap_or(0);
+    if let Some(expected) = expected.filter(|expected| *expected != actual) {
+        return Err(ContainerError::RevisionConflict { expected, actual });
+    }
+    Ok(())
+}
+
+fn apply_forward_patch_in_tx(
+    tx: &Connection,
+    branch: &str,
+    head: i64,
+    patch: &GraphPatch,
+    actor: OplogActor,
+) -> Result<OplogEntry, ContainerError> {
+    let entry = apply_patch_in_tx(tx, branch, head, patch, actor)?;
+    ensure_redo_stack_table(tx)?;
+    tx.execute("DELETE FROM redo_stack WHERE branch_name = ?1", [branch])?;
+    Ok(entry)
 }
 
 fn resolve_branch_in_tx(

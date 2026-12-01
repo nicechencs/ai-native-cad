@@ -10,11 +10,32 @@
  * `ambiguous` is the dangling case whose anchor matched more than one face or edge.
  */
 
+import type {
+  AutoDimDetailLevel,
+  AutoDimReportDto,
+  AutoDimSectionSuggestionDto,
+  DimLayoutLock,
+  DimOriginKind,
+  FlatPatternDrawingMode,
+  RefreshDrawingReportDto,
+} from "../../../../../packages/workbench-shared/src/projectTypes.ts";
+
+export type {
+  AutoDimDetailLevel,
+  AutoDimReportDto,
+  AutoDimSectionSuggestionDto,
+  DimLayoutLock,
+  DimOriginKind,
+  FlatPatternDrawingMode,
+  RefreshDrawingReportDto,
+};
+
 /** Projected view on a drawing sheet. `section_aa` is the A-A section. */
 export type DrawingViewKind =
   | "front" | "top" | "right" | "iso" | "section_aa"
   | "left" | "bottom" | "back" | "auxiliary"
-  | "half_section" | "stepped_section" | "local_section" | "removed_section" | "detail";
+  | "half_section" | "stepped_section" | "local_section" | "removed_section" | "detail"
+  | "flat_pattern";
 
 /** Whether a callout is still tied to the current 3D model. */
 export type DimensionBindingStatus = "resolved" | "dangling" | "ambiguous";
@@ -37,6 +58,8 @@ export interface DrawingDimensionItem {
   readonly topoRefId: string;
   readonly view: DrawingViewKind;
   readonly viewId?: string;
+  readonly origin?: DimOriginKind;
+  readonly layoutLock?: DimLayoutLock;
 }
 
 /** Sheet payload the preview can render without calling the kernel. */
@@ -52,6 +75,12 @@ export interface AssociativeDrawingSheetData {
   readonly dimensions: readonly DrawingDimensionItem[];
   readonly summaryNotes?: readonly string[];
   readonly titleBlockMeta?: Readonly<Record<string, string>>;
+  /** Serialized `GbtDrawingDocument` JSON enabling associative refresh and lock persistence. */
+  readonly drawingJson?: string;
+  /** Structured quality/coverage report from the latest auto-dimensioning pass. */
+  readonly autoDimReport?: AutoDimReportDto;
+  /** Structured summary from the latest associative refresh pass. */
+  readonly refreshReport?: RefreshDrawingReportDto;
 }
 
 /** Active view filter: `"all"`, a `DrawingViewKind`, or a specific `viewInstances` ID. */
@@ -215,6 +244,133 @@ export function filterDrawingDimensions(
 export function sanitizeDrawingSvg(rawSvg: string): string {
   if (rawSvg === "") return "";
   return stripDangerousAttributes(stripScriptElements(rawSvg));
+}
+
+const DIM_ORIGIN_LABELS: Readonly<Record<DimOriginKind, string>> = {
+  auto_envelope: "自动外形",
+  auto_parametric: "参数化",
+  auto_brep: "B-Rep",
+  projected_pmi: "3D PMI",
+  manual: "手动",
+  ai_agent: "AI",
+};
+
+const DIM_LAYOUT_LOCK_LABELS: Readonly<Record<DimLayoutLock, string>> = {
+  unlocked: "自动",
+  text_position_locked: "文字锁定",
+  view_locked: "视图锁定",
+  fully_locked: "已锁定",
+  suppressed: "已隐藏",
+};
+
+export function formatDimOriginLabel(origin: DimOriginKind | undefined): string {
+  if (!origin) return "";
+  return DIM_ORIGIN_LABELS[origin] ?? origin;
+}
+
+export function formatDimLayoutLockLabel(lock: DimLayoutLock | undefined): string {
+  if (!lock) return "";
+  return DIM_LAYOUT_LOCK_LABELS[lock] ?? lock;
+}
+
+export function isDimLocked(lock: DimLayoutLock | undefined): boolean {
+  return lock === "fully_locked" || lock === "text_position_locked" || lock === "view_locked";
+}
+
+export function isDimSuppressed(lock: DimLayoutLock | undefined): boolean {
+  return lock === "suppressed";
+}
+
+export function toggleDimLockTarget(current: DimLayoutLock | undefined): DimLayoutLock {
+  return isDimLocked(current) ? "unlocked" : "fully_locked";
+}
+
+export function toggleDimSuppressTarget(current: DimLayoutLock | undefined): DimLayoutLock {
+  return isDimSuppressed(current) ? "unlocked" : "suppressed";
+}
+
+/**
+ * Update `binding.layout_lock` on a specific dimension inside serialized `GbtDrawingDocument` JSON.
+ * Returns the updated JSON string, or `null` if the document cannot be parsed or the dimension lacks a binding.
+ */
+export function applyDimensionLockToDrawingJson(
+  drawingJson: string,
+  dimensionId: string,
+  nextLock: DimLayoutLock,
+): string | null {
+  if (!drawingJson.trim() || !dimensionId.trim()) return null;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(drawingJson);
+  } catch {
+    return null;
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
+  const doc = parsed as { explicit_dimensions?: unknown };
+  if (!Array.isArray(doc.explicit_dimensions)) return null;
+  let updated = false;
+  for (const entry of doc.explicit_dimensions) {
+    if (!entry || typeof entry !== "object" || Array.isArray(entry)) continue;
+    const dim = entry as { id?: unknown; binding?: unknown };
+    if (dim.id !== dimensionId) continue;
+    if (!dim.binding || typeof dim.binding !== "object" || Array.isArray(dim.binding)) {
+      return null;
+    }
+    (dim.binding as Record<string, unknown>).layout_lock = nextLock;
+    updated = true;
+    break;
+  }
+  if (!updated) return null;
+  return JSON.stringify(doc, null, 2);
+}
+
+/** Compact audit summary derived from `AutoDimReportDto`. */
+export function summarizeAutoDimAudit(report: AutoDimReportDto): {
+  readonly healthy: boolean;
+  readonly label: string;
+  readonly breakdownLabel: string;
+  readonly sectionSuggestionCount: number;
+} {
+  const balloonCrossings = report.balloon_crossing_count ?? 0;
+  const healthy =
+    report.overlap_count === 0
+    && report.out_of_sheet_count === 0
+    && report.hidden_line_dim_count === 0
+    && report.dangling_count === 0
+    && balloonCrossings === 0;
+  const label = `自动标注 ${report.total_generated} 项 · 重叠 ${report.overlap_count} / 越界 ${report.out_of_sheet_count} / 虚线 ${report.hidden_line_dim_count}`;
+  const parts: string[] = [];
+  if (report.envelope_count > 0) parts.push(`外形 ${report.envelope_count}`);
+  if (report.parametric_count > 0) parts.push(`参数化 ${report.parametric_count}`);
+  if (report.brep_count > 0) parts.push(`B-Rep ${report.brep_count}`);
+  if (report.pmi_projected_count > 0) parts.push(`3D PMI ${report.pmi_projected_count}`);
+  if ((report.bend_line_dim_count ?? 0) > 0) parts.push(`折弯标注 ${report.bend_line_dim_count}`);
+  if ((report.bend_table_row_count ?? 0) > 0) parts.push(`折弯表 ${report.bend_table_row_count} 行`);
+  if ((report.bom_item_count ?? 0) > 0) {
+    parts.push(`BOM ${report.bom_item_count} 项 · 球标 ${report.balloon_count ?? 0}（交叉 ${balloonCrossings}）`);
+  }
+  return {
+    healthy,
+    label,
+    breakdownLabel: parts.join(" · "),
+    sectionSuggestionCount: report.section_suggestions?.length ?? 0,
+  };
+}
+
+/** Compact summary derived from `RefreshDrawingReportDto`. */
+export function summarizeRefreshReport(report: RefreshDrawingReportDto): {
+  readonly healthy: boolean;
+  readonly label: string;
+} {
+  const danglingTotal = report.dangling + (report.ambiguous ?? 0);
+  const parts = [`更新 ${report.updated}`];
+  if (report.preserved_locked > 0) parts.push(`保留锁定 ${report.preserved_locked}`);
+  if (report.suppressed > 0) parts.push(`隐藏 ${report.suppressed}`);
+  if (danglingTotal > 0) parts.push(`悬空 ${danglingTotal}`);
+  return {
+    healthy: danglingTotal === 0,
+    label: `关联刷新：${parts.join(" · ")}`,
+  };
 }
 
 function clampDrawingZoom(value: number): number {

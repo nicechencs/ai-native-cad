@@ -31,7 +31,8 @@ mod types;
 pub use patch::{apply_patch_in_place, apply_patch_in_place_with_expected_seq};
 pub use types::{
     BranchInfo, BranchPurpose, BranchStatus, BranchUndoHistory, BundledRefEntry,
-    NodeBrepCacheEntry, OplogActor, OplogEntry, ProjectSnapshot, PromotionOptions, RedoEntry,
+    CommittedBranchSnapshot, NodeBrepCacheEntry, OplogActor, OplogEntry, ProjectSnapshot,
+    PromotionOptions, RedoEntry,
 };
 
 pub(crate) use blobs::{read_raw_blob_by_sha256, stream_blob_by_sha256};
@@ -328,6 +329,27 @@ impl StagedSqlite {
         }
     }
 
+    fn check_new_target(path: &Path) -> Result<(), ContainerError> {
+        for suffix in ["", "-wal", "-shm", "-journal"] {
+            if optional_symlink_meta(&sidecar_path(path, suffix))?.is_some() {
+                return Err(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    "SQLite output or its journal sidecar already exists",
+                )
+                .into());
+            }
+        }
+        Ok(())
+    }
+
+    fn publish_new(self, path: &Path) -> Result<(), ContainerError> {
+        Self::check_new_target(path)?;
+        // Expose the complete file in one operation, without replacing a target
+        // created by another process after the existence check.
+        publish_without_replacing(&self.0, path)?;
+        Ok(())
+    }
+
     fn publish(
         self,
         path: &Path,
@@ -360,6 +382,54 @@ impl StagedSqlite {
         fs::rename(&self.0, &target)?;
         Ok((target, identity))
     }
+}
+
+#[cfg(not(windows))]
+fn publish_without_replacing(source: &Path, target: &Path) -> io::Result<()> {
+    fs::hard_link(source, target)
+}
+
+#[cfg(windows)]
+#[allow(unsafe_code)]
+fn publish_without_replacing(source: &Path, target: &Path) -> io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn MoveFileExW(source: *const u16, target: *const u16, flags: u32) -> i32;
+    }
+
+    let name = target.file_name().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "missing SQLite output filename",
+        )
+    })?;
+    let parent = target
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let source = fs::canonicalize(source)?;
+    let target = fs::canonicalize(parent)?.join(name);
+    let wide = |path: &Path| -> io::Result<Vec<u16>> {
+        let mut w: Vec<_> = path.as_os_str().encode_wide().collect();
+        if w.contains(&0) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "NUL in SQLite output path",
+            ));
+        }
+        w.push(0);
+        Ok(w)
+    };
+    let source = wide(&source)?;
+    let target = wide(&target)?;
+    // SAFETY: Both arguments are live, NUL-terminated UTF-16 paths. Flags=0
+    // disallows replacing an existing file or silently copying between volumes.
+    if unsafe { MoveFileExW(source.as_ptr(), target.as_ptr(), 0) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
 }
 
 impl Drop for StagedSqlite {

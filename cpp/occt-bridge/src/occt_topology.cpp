@@ -20,7 +20,10 @@
 #include <TopoDS_Edge.hxx>
 #include <TopoDS_Face.hxx>
 #include <TopoDS_Vertex.hxx>
+#include <gp_Ax3.hxx>
+#include <gp_Dir.hxx>
 #include <gp_Pnt.hxx>
+#include <gp_Trsf.hxx>
 #include <gp_XYZ.hxx>
 
 #include <algorithm>
@@ -98,6 +101,20 @@ bool finite(const gp_XYZ& xyz) {
 
 std::optional<double> bounded_axis_parameter(const TopoDS_Face& face, const BRepAdaptor_Surface& surface,
                                               const gp_XYZ& location, const gp_XYZ& direction) {
+    // Bound the trimmed geometry along the axis, including extrema between seam vertices.
+    gp_Trsf to_axis;
+    to_axis.SetTransformation(gp_Ax3(gp_Pnt(location), gp_Dir(direction)));
+    Bnd_Box axis_bounds;
+    BRepBndLib::AddOptimal(face.Moved(TopLoc_Location(to_axis)), axis_bounds,
+                           Standard_False, Standard_False);
+    if (!axis_bounds.IsVoid()) {
+        if (axis_bounds.IsOpenZmin() || axis_bounds.IsOpenZmax()) return std::nullopt;
+        const double lo = axis_bounds.CornerMin().Z();
+        const double hi = axis_bounds.CornerMax().Z();
+        if (!std::isfinite(lo) || !std::isfinite(hi)) return std::nullopt;
+        return std::midpoint(lo, hi);
+    }
+
     double t_min = std::numeric_limits<double>::infinity();
     double t_max = -t_min;
     const auto include = [&](const gp_Pnt& p) {

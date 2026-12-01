@@ -73,6 +73,8 @@
 #include <GProp_GProps.hxx>
 #include <IFSelect_ReturnStatus.hxx>
 #include <IGESCAFControl_Reader.hxx>
+#include <IGESControl_Controller.hxx>
+#include <IGESControl_Writer.hxx>
 #include <IGESData_GlobalSection.hxx>
 #include <IGESData_IGESModel.hxx>
 #include <IGESData_IGESEntity.hxx>
@@ -2138,12 +2140,26 @@ void merge_history(Handle(BRepTools_History)& history, const Handle(BRepTools_Hi
 template <typename Operation>
 BooleanResult build_boolean(const TopoDS_Shape& base, const TopTools_ListOfShape& tools) {
     constexpr bool is_cut = std::is_same_v<Operation, BRepAlgoAPI_Cut>;
+    constexpr bool is_fuse = std::is_same_v<Operation, BRepAlgoAPI_Fuse>;
+    constexpr double max_fuse_fuzzy = 1.0e-4;
+    bool prefer_single_solid = false;
+    if constexpr (is_fuse) {
+        if (tools.Extent() == 1 && count_subshapes(base, TopAbs_SOLID) == 1 &&
+            count_subshapes(tools.First(), TopAbs_SOLID) == 1) {
+            Bnd_Box base_box, tool_box;
+            BRepBndLib::AddOptimal(base, base_box, Standard_False, Standard_False);
+            BRepBndLib::AddOptimal(tools.First(), tool_box, Standard_False, Standard_False);
+            base_box.Enlarge(max_fuse_fuzzy);
+            prefer_single_solid = !base_box.IsOut(tool_box);
+        }
+    }
     BooleanResult best;
     const auto try_fuzzy = [&](const TopoDS_Shape& argument, bool recovering,
                                const Handle(BRepTools_History)& prior) {
         TopTools_ListOfShape arguments;
         arguments.Append(argument);
-        for (double fuzzy : {0.0, 1.0e-6, 1.0e-5, 5.0e-5}) {
+        for (double fuzzy : {0.0, 1.0e-6, 1.0e-5, 5.0e-5, max_fuse_fuzzy}) {
+            if (!is_fuse && fuzzy == max_fuse_fuzzy) break;
             Operation boolean;
             boolean.SetArguments(arguments);
             boolean.SetTools(tools);
@@ -2161,43 +2177,49 @@ BooleanResult build_boolean(const TopoDS_Shape& base, const TopTools_ListOfShape
                 continue;
             }
 
-            const auto consider = [&] {
-                const auto& shape = boolean.Shape();
-                if (shape.IsNull()) return;
-                BooleanQuality quality = BooleanQuality::raw;
-                if ((is_cut && is_empty_cut(shape)) || is_clean_boolean_result(shape)) {
-                    quality = BooleanQuality::clean;
-                } else if (is_valid_solid(shape)) {
-                    quality = BooleanQuality::valid;
+            const auto quality_of = [&](const TopoDS_Shape& shape) {
+                if (shape.IsNull()) return BooleanQuality::missing;
+                // Overlapping boxes are only a hint. Keep a valid disjoint union
+                // if no tolerance produces a clean single solid.
+                const bool split = prefer_single_solid && count_subshapes(shape, TopAbs_SOLID) > 1;
+                if ((is_cut && is_empty_cut(shape)) || (!split && is_clean_boolean_result(shape))) {
+                    return BooleanQuality::clean;
                 }
-                if (quality <= best.quality) return;
+                return is_valid_solid(shape) ? BooleanQuality::valid : BooleanQuality::raw;
+            };
+            const auto save = [&](BooleanQuality quality, bool copy_history) {
                 auto history = boolean.History();
-                if (recovering) {
-                    // SimplifyResult can update the operation history in place.
+                if (recovering || copy_history) {
                     Handle(BRepTools_History) composed;
                     merge_history(composed, prior);
                     merge_history(composed, history);
                     history = composed;
                 }
-                best = {shape, history, quality, {}};
+                best = {boolean.Shape(), history, quality, {}};
             };
-            consider();
-            if (best.quality == BooleanQuality::clean) return;
-            if constexpr (is_cut) {
-                if (recovering) {
-                    try {
-                        boolean.SimplifyResult(Standard_True, Standard_True, Precision::Angular());
-                        consider();
-                    } catch (const Standard_Failure&) {
-                        // Simplification is optional and can fail on poor Boolean output.
+            const auto raw_quality = quality_of(boolean.Shape());
+            // Preserve the face layout of an already clean, exact Boolean.
+            const bool simplify = (is_fuse && (raw_quality != BooleanQuality::clean || fuzzy > 0.0 || recovering)) ||
+                                  (is_cut && recovering && raw_quality != BooleanQuality::clean);
+            const bool saved_raw = raw_quality > best.quality;
+            if (saved_raw) save(raw_quality, simplify);
+            if (simplify) {
+                try {
+                    boolean.SimplifyResult(Standard_True, Standard_True, Precision::Angular());
+                    const auto simplified_quality = quality_of(boolean.Shape());
+                    if (simplified_quality > best.quality ||
+                        (saved_raw && simplified_quality == best.quality)) {
+                        save(simplified_quality, false);
                     }
-                    if (best.quality == BooleanQuality::clean) return;
+                } catch (const Standard_Failure&) {
+                    // Keep the raw candidate if simplification fails.
                 }
             }
+            if (best.quality == BooleanQuality::clean) return;
         }
     };
     try_fuzzy(base, false, {});
-    if constexpr (is_cut) {
+    if constexpr (is_cut || is_fuse) {
         if (best.quality != BooleanQuality::clean) {
             try {
                 ShapeUpgrade_UnifySameDomain unify(base, Standard_True, Standard_True, Standard_False);
@@ -4044,6 +4066,29 @@ int32_t occt_bridge_export_step(uint64_t handle, const char* path_utf8) {
     return export_step_impl(error, handle, path_utf8, nullptr);
 }
 
+int32_t occt_bridge_export_iges(uint64_t handle, const char* path) {
+    const BridgeError error("export_iges");
+    if (!path || !*path) return error.fail(-1, "Missing IGES output path");
+    try {
+        ActiveOcctOpGuard op_guard;
+        TopoDS_Shape shape;
+        if (!get_shape(handle, shape)) return error.fail(-2, "Invalid shape handle");
+
+        // STEP and IGES share process-wide exchange settings and messengers.
+        std::lock_guard<std::mutex> exchange_lock(g_step_io_mutex);
+        const QuietExchangeTranslation quiet;
+        IGESControl_Controller::Init();
+        IGESControl_Writer writer("MM", 1); // Mode 1 writes B-Rep solids.
+        if (!writer.AddShape(shape)) {
+            return error.fail(-3, quiet.format_failure("OCCT could not transfer the shape for IGES export"));
+        }
+        writer.ComputeModel();
+        return writer.Write(path) ? OCCT_OK : error.fail(-4, "Could not write IGES output file");
+    } catch (...) {
+        return error.exception(-3);
+    }
+}
+
 int32_t occt_bridge_volume_centroid(uint64_t handle, double out_mm[3]) {
     const BridgeError error("volume_centroid");
     if (!out_mm) return error.fail(-1, "Missing centroid output");
@@ -5145,6 +5190,11 @@ int32_t occt_bridge_export_step(uint64_t handle, const char* path_utf8) {
     return export_step_impl(error, handle, path_utf8, nullptr);
 }
 
+int32_t occt_bridge_export_iges(uint64_t, const char*) {
+    const BridgeError error("export_iges");
+    return error.fail(-4, "OCCT backend not enabled");
+}
+
 int32_t occt_bridge_volume_centroid(uint64_t, double out_mm[3]) {
     const BridgeError error("volume_centroid");
     if (!out_mm) return error.fail(-1, "Missing centroid output");
@@ -5325,6 +5375,17 @@ void occt_bridge_free_hlr(OcctHlrResult* result) {
 #endif
 }
 
+uint32_t occt_bridge_hlr_analytic_curves(const OcctHlrResult* result,
+                                         const OcctHlrAnalyticCurve** out_curves) {
+    if (out_curves) *out_curves = nullptr;
+    if (!result) return 0;
+#if defined(AI_NATIVE_CAD_HAS_OCCT)
+    return occt_hlr::analytic_curves(*result, out_curves);
+#else
+    return 0;
+#endif
+}
+
 int32_t occt_bridge_compute_section_hlr(
     uint64_t handle, const double plane_origin_mm[3], const double plane_normal[3],
     const double view_x[3], double deflection_mm, int32_t section_only, OcctSectionHlrResult* out) {
@@ -5369,6 +5430,17 @@ void occt_bridge_free_section_hlr(OcctSectionHlrResult* result) {
     occt_hlr::release_section(*result);
 #else
     *result = {};
+#endif
+}
+
+uint32_t occt_bridge_section_hlr_analytic_curves(const OcctSectionHlrResult* result,
+                                                 const OcctHlrAnalyticCurve** out_curves) {
+    if (out_curves) *out_curves = nullptr;
+    if (!result) return 0;
+#if defined(AI_NATIVE_CAD_HAS_OCCT)
+    return occt_hlr::section_analytic_curves(*result, out_curves);
+#else
+    return 0;
 #endif
 }
 

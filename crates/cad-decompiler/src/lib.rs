@@ -7,11 +7,12 @@ pub mod aag;
 mod occt;
 pub mod recognize;
 pub mod reconstruct;
+pub mod similarity;
 pub mod sketch_profile;
 
 pub use aag::{
-    AagEdge, AagFace, AagSurfaceKind, AttributedAdjacencyGraph, CylinderAttributes, EdgeConvexity,
-    PlaneAttributes,
+    AagEdge, AagFace, AagSurfaceKind, AttributedAdjacencyGraph, ConeAttributes, CylinderAttributes,
+    EdgeConvexity, PlaneAttributes, SphereAttributes, TorusAttributes,
 };
 pub use recognize::{
     BaseStock, BossFeature, DefaultFeatureRecognizer, DressUpHint, DressUpHintKind,
@@ -20,8 +21,14 @@ pub use recognize::{
 };
 pub use reconstruct::{
     DecompileError, DecompileOptions, DecompileOutput, DecompileReport, DecompileStatus,
-    VerificationMethod, decompile_solid, decompile_solid_with_recognizer,
+    SurfaceDeviationSummary, VerificationMethod, decompile_solid, decompile_solid_with_recognizer,
     reconstruct_canonical_graph, save_decompiled_project, verify_decompilation,
+};
+pub use similarity::{
+    AlignmentMode, AlignmentResult, ComparisonVerdict, DescriptorSimilarity, FaceDiffEntry,
+    FaceDiffKind, FaceDiffSummary, FeatureSignature, SimilarityMatch, SolidComparisonOptions,
+    SolidComparisonReport, SolidDescriptor, SolidSimilarityIndex, VolumetricComparison,
+    VolumetricMethod, align_solids, compare_solids, descriptor_similarity,
 };
 pub use sketch_profile::{CircularRim, PlanarRim, RecoveredSketchProfile, recover_sketch_profile};
 

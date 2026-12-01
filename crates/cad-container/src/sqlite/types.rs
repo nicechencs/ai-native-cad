@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 use cad_ir::{CanonicalGraph, GraphPatch};
 use serde::{Deserialize, Serialize};
 
-use crate::KernelFingerprint;
+use crate::{ContainerManifest, KernelFingerprint};
 
 /// Purpose classification for lightweight container branches.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -94,6 +94,19 @@ pub struct BranchUndoHistory {
     pub head_seq: i64,
     pub can_undo: bool,
     pub target_seq: Option<i64>,
+}
+
+/// Receipt captured before releasing the SQLite transaction that saved or undid the graph.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CommittedBranchSnapshot {
+    /// The new oplog entry on save, or the removed entry on undo. No-op saves have no entry.
+    pub entry: Option<OplogEntry>,
+    pub graph: CanonicalGraph,
+    pub branch: String,
+    pub history: BranchUndoHistory,
+    pub oplog_len: u64,
+    pub manifest: ContainerManifest,
+    pub kcl_view: Option<String>,
 }
 
 /// Additional controls for atomic branch promotion.

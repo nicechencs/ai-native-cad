@@ -8,6 +8,7 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
+import * as zlib from "node:zlib";
 import {
   parameterFromDimension,
   projectParameterIntoKcl,
@@ -20,7 +21,7 @@ import {
 } from "./src/utils/studioHelpers.ts";
 
 import { envForCadCli, isCadCliBinary } from "./src/sync/cadCliSpawnEnv.mjs";
-import { createRuntimeLogSink, emitRuntimeEvent, RUNTIME_TRACE_ID_PATTERN } from "./runtime-log-sink.mjs";
+import { createRuntimeLogSink, emitRuntimeEvent, redactInlinePaths, RUNTIME_TRACE_ID_PATTERN } from "./runtime-log-sink.mjs";
 import { createAiRoutes, sanitizeTextSecrets, sanitizeValueSecrets } from "./server/aiRoutes.mjs";
 import { buildDemoSessionSeed, createCadpackRoutes } from "./server/cadpackRoutes.mjs";
 import { createDaemonBridge } from "./server/daemonBridge.mjs";
@@ -105,6 +106,16 @@ const HOST = process.env.HOST || "127.0.0.1";
 const PORT = Number.parseInt(process.env.PORT || "5173", 10);
 
 const cliCapabilityCache = new Map();
+const STUDIO_WEB_EXPORT_ARTIFACTS = {
+  iges: { file: "output.iges", field: "igesContent", flag: "--out-iges", cap: "hasOutIges", encoding: "utf8" },
+  urdf: { file: "output.urdf.zip", field: "urdfBase64", flag: "--out-urdf-zip", cap: "hasOutUrdfZip", encoding: "base64" },
+  usda: { file: "output.usda", field: "usdaContent", flag: "--out-usda", cap: "hasOutUsda", encoding: "utf8" },
+};
+
+function sanitizeExportMessage(text) {
+  return sanitizeTextSecrets(redactInlinePaths(String(text ?? "")));
+}
+const MAX_WEB_EXPORT_BYTES = 128 * 1024 * 1024;
 const MAX_ASSET_BYTES = 32 * 1024 * 1024;
 const MAX_MESH_WORKSPACE_ASSET_BYTES = 128 * 1024 * 1024;
 const MAX_WORKSPACE_ASSET_BYTES = 2 * 1024 * 1024 * 1024;
@@ -441,7 +452,7 @@ async function detectCliCapabilities(cliBin, runner = null) {
     const r2 = await exec(cliBin, ["build", "--help"]);
     buildHelp = `${r2.stdout ?? ""}\n${r2.stderr ?? ""}`;
   } catch {
-    // Ignore build help probe failure
+    // Ignore help probe failure
   }
 
   const caps = {
@@ -450,6 +461,9 @@ async function detectCliCapabilities(cliBin, runner = null) {
     hasOutDxf: buildHelp.includes("--out-dxf"),
     hasOutDrawing: buildHelp.includes("--out-drawing"),
     hasOut3mf: buildHelp.includes("--out-3mf"),
+    hasOutIges: buildHelp.includes("--out-iges"),
+    hasOutUrdfZip: buildHelp.includes("--out-urdf-zip"),
+    hasOutUsda: buildHelp.includes("--out-usda"),
     hasComponent: buildHelp.includes("--component"),
     hasRequireAuthoritativeStep: buildHelp.includes("--require-authoritative-step"),
     hasLsp: /\blsp\b/.test(rootHelp),
@@ -460,13 +474,11 @@ async function detectCliCapabilities(cliBin, runner = null) {
   return caps;
 }
 
-async function detectProjectSaveGraphSupport(cliBin) {
-  if (!cliBin) return false;
+async function detectProjectSaveCapabilities(cliBin) {
+  if (!cliBin) return { graph: false, snapshot: false };
   const cacheKey = `${cliBin}:project-save-document:${statSync(cliBin).mtimeMs}`;
   const cached = cliCapabilityCache.get(cacheKey);
-  if (typeof cached === "boolean") {
-    return cached;
-  }
+  if (cached) return cached;
   let helpText = "";
   try {
     const res = await execFileAsync(cliBin, ["project", "save-document", "--help"]);
@@ -474,9 +486,12 @@ async function detectProjectSaveGraphSupport(cliBin) {
   } catch {
     // Ignore help probe failure
   }
-  const hasGraph = helpText.includes("--graph");
-  cliCapabilityCache.set(cacheKey, hasGraph);
-  return hasGraph;
+  const capabilities = {
+    graph: helpText.includes("--graph"),
+    snapshot: helpText.includes("--out-snapshot"),
+  };
+  cliCapabilityCache.set(cacheKey, capabilities);
+  return capabilities;
 }
 
 async function collectKclExamples() {
@@ -782,7 +797,14 @@ async function runCadCliBuild(fileName, source, workspaceRoot, componentId, prev
   }
   if (signal?.aborted) throw clientAbortError();
 
+  const exportKind = normalizeExportKindForLog(options?.exportKind);
+  const webArtifact = exportKind ? STUDIO_WEB_EXPORT_ARTIFACTS[exportKind] : undefined;
   const caps = await detectCliCapabilities(cliBin, cadCliRunner);
+  if (webArtifact && !caps[webArtifact.cap]) {
+    const err = new Error(`This cad-cli build does not support ${exportKind.toUpperCase()} export (${webArtifact.flag}).`);
+    err.statusCode = 501;
+    throw err;
+  }
   if (componentId && !caps.hasComponent) {
     const err = new Error("This cad-cli build does not support component export (--component).");
     err.statusCode = 501;
@@ -799,16 +821,19 @@ async function runCadCliBuild(fileName, source, workspaceRoot, componentId, prev
   const dxfPath = path.join(tmpDir, "output.dxf");
   const drawingPath = path.join(tmpDir, "drawing.svg");
   const threemfPath = path.join(tmpDir, "output.3mf");
+  const webArtifactPath = webArtifact ? path.join(tmpDir, webArtifact.file) : null;
 
   try {
     await fs.writeFile(kclPath, source, "utf8");
     await fs.mkdir(viewsDir, { recursive: true });
 
-    const useCms2 = Boolean(wantCms2 && previewOnly && caps.hasOutCms2 && !hasCustomRunner);
+    const useCms2 = Boolean(wantCms2 && previewOnly && !webArtifact && caps.hasOutCms2 && !hasCustomRunner);
     const args = useCms2
       ? ["build", kclPath, "--workspace-root", workspaceRoot, "--out-cms2", cms2Path]
       : ["build", kclPath, "--workspace-root", workspaceRoot, "--out-mesh", meshPath];
-    if (!previewOnly) {
+    if (webArtifact) {
+      args.push(webArtifact.flag, webArtifactPath);
+    } else if (!previewOnly) {
       args.push("--out-step", stepPath, "--out-views", viewsDir);
       if (caps.hasOutDxf) args.push("--out-dxf", dxfPath);
       if (caps.hasOutDrawing) args.push("--out-drawing", drawingPath);
@@ -851,10 +876,14 @@ async function runCadCliBuild(fileName, source, workspaceRoot, componentId, prev
     let transportError = null;
     try {
       diagnosticsReport = JSON.parse(stdout);
+      if (webArtifact && !["ok", "error"].includes(diagnosticsReport?.status)) {
+        throw new Error("Invalid export diagnostics");
+      }
     } catch {
       // Transport/process failure: report it as such instead of a fake source diagnostic.
+      const rawMessage = String(stderr || stdout || "cad-cli failed without JSON output");
       transportError = {
-        message: String(stderr || stdout || "cad-cli failed without JSON output").slice(0, 2000),
+        message: (webArtifact ? sanitizeExportMessage(rawMessage) : rawMessage).slice(0, 2000),
         exit_code: exitCode,
       };
       diagnosticsReport = {
@@ -878,6 +907,48 @@ async function runCadCliBuild(fileName, source, workspaceRoot, componentId, prev
           face_count: 0,
           edge_count: 0,
         },
+      };
+    }
+
+    if (webArtifact) {
+      const label = exportKind.toUpperCase();
+      const nonAuthoritativeIges = exportKind === "iges" && diagnosticsReport.metrics?.kernel_authoritative === false;
+      const diagnostics = (Array.isArray(diagnosticsReport.diagnostics) ? diagnosticsReport.diagnostics : [])
+        .map((item) => typeof item?.message === "string" ? { ...item, message: sanitizeExportMessage(item.message) } : item);
+      const content = !nonAuthoritativeIges && diagnosticsReport.status === "ok" && exitCode === 0
+        ? await fs.readFile(webArtifactPath, { encoding: webArtifact.encoding, signal: signal ?? undefined }).catch((error) => {
+            if (isClientAbort(signal, error)) throw clientAbortError();
+            if (error.code !== "ENOENT") throw httpError(500, `无法读取 ${label} 导出文件。`);
+            return "";
+          })
+        : "";
+      if (signal?.aborted) throw clientAbortError();
+      const ok = Boolean(content.trim());
+      if (!ok && !diagnostics.some((item) => item?.severity === "error")) {
+        diagnostics.push({
+          code: "E401_EXPORT_FAILED",
+          severity: "error",
+          message: nonAuthoritativeIges ? "IGES 导出需要精确 OCCT 实体；解析预览内核不支持此格式。" : `cad-cli 未生成可下载的 ${label} 文件。`,
+          span: null,
+        });
+      }
+      const status = ok ? "ok" : "error";
+      return {
+        ok,
+        status,
+        exitCode,
+        file: sanitizeExportMessage(fileName || kclName),
+        componentId: componentId || null,
+        diagnostics: {
+          ...diagnosticsReport,
+          file: sanitizeExportMessage(fileName || kclName),
+          status,
+          diagnostics,
+        },
+        ...(transportError
+          ? { transport_error: transportError.message, trace_id: currentTraceId(), code: "R011_IPC_FAILED" }
+          : {}),
+        [webArtifact.field]: ok ? content : "",
       };
     }
 
@@ -1286,13 +1357,28 @@ async function withProjectWriteLock(absPath, task) {
   }
 }
 
+function projectRevisionConflict(message, payload) {
+  const code = "E409_REVISION_CONFLICT";
+  const error = message.includes(code) ? message : `${code}: ${message}`;
+  return Object.assign(httpError(409, error), { payload: { ...payload, code, error } });
+}
+
+function projectExpectedBranch(body) {
+  const expected = body?.expected_branch ?? body?.expectedBranch ?? body?.branch;
+  if (expected === undefined) return undefined;
+  if (body?.branch !== undefined && body.branch !== expected) {
+    throw projectRevisionConflict("branch and expected_branch disagree");
+  }
+  return requireSafeBranchName(expected, "expected_branch");
+}
+
 async function runProjectCasCli(cliRunner, args) {
   try {
     return await cliRunner(args, true);
   } catch (err) {
     const msg = err?.payload?.message ?? err?.payload?.error ?? (err instanceof Error ? err.message : String(err));
     if (typeof msg === "string" && (msg.includes("E409_REVISION_CONFLICT") || /revision conflict/i.test(msg))) {
-      throw Object.assign(httpError(409, msg), { payload: err?.payload });
+      throw projectRevisionConflict(msg, err?.payload);
     }
     throw err;
   }
@@ -1422,7 +1508,9 @@ async function runProjectPreviewBranchOp(root, body, action, mcpToolRunner = nul
     throw httpError(400, `Cannot run '${action}' on protected branch 'main'`);
   }
   const expectedRevision = optionalNonNegativeInt(body?.expected_revision, "expected_revision", undefined, Number.MAX_SAFE_INTEGER);
-  const [result] = await aiRoutes.runMcpToolCalls({
+  const branchRevision = optionalNonNegativeInt(body?.branch_revision, "branch_revision", undefined, Number.MAX_SAFE_INTEGER);
+  const mainRevision = optionalNonNegativeInt(body?.main_revision, "main_revision", undefined, Number.MAX_SAFE_INTEGER);
+  const run = () => aiRoutes.runMcpToolCalls({
     workspaceRoot: root,
     projectPath: absPath,
     runner: mcpToolRunner,
@@ -1433,10 +1521,13 @@ async function runProjectPreviewBranchOp(root, body, action, mcpToolRunner = nul
           action,
           branch: branchName,
           ...(expectedRevision !== undefined ? { expected_revision: expectedRevision } : {}),
+          ...(branchRevision !== undefined ? { expected_branch_revision: branchRevision } : {}),
+          ...(mainRevision !== undefined ? { expected_main_revision: mainRevision } : {}),
         },
       },
     ],
   });
+  const [result] = await (action === "diff" ? run() : withProjectWriteLock(absPath, run));
   return {
     ok: true,
     action,
@@ -1477,7 +1568,8 @@ async function runProjectBranch(root, body, cliRunner = runProjectCli, mcpToolRu
   }
   if (action === "checkout") {
     const branchName = requireSafeBranchName(body?.branchName, "branchName");
-    return cliRunner(["project", "branch", absPath, "checkout", branchName, "--json"], true);
+    return withProjectWriteLock(absPath, () =>
+      cliRunner(["project", "branch", absPath, "checkout", branchName, "--json"], true));
   }
   const toSeq = optionalNonNegativeInt(body?.toSeq, "toSeq", undefined, Number.MAX_SAFE_INTEGER);
   if (toSeq === undefined) {
@@ -1487,7 +1579,7 @@ async function runProjectBranch(root, body, cliRunner = runProjectCli, mcpToolRu
   if (body.branchName != null) {
     args.push("--branch", requireSafeBranchName(body.branchName, "branchName"));
   }
-  return cliRunner([...args, "--json"], true);
+  return withProjectWriteLock(absPath, () => cliRunner([...args, "--json"], true));
 }
 
 async function runProjectSliceContext(root, body, cliRunner = runProjectCli) {
@@ -1627,7 +1719,19 @@ async function runProjectOpenAicad(root, body, cliRunner = runProjectCli, { undo
     let opened = await cliRunner(openArgs, true);
     let restoredRevision;
     if (undo) {
-      restoredRevision = projectDocumentHistory(opened.history)?.previous_seq;
+      const history = projectDocumentHistory(opened.history);
+      const expectedBranch = projectExpectedBranch(body);
+      if (expectedBranch !== undefined && expectedBranch !== history?.branch) {
+        throw projectRevisionConflict(`expected branch '${expectedBranch}', found '${history?.branch ?? "unknown"}'`);
+      }
+      const expectedSeq = optionalNonNegativeInt(
+        body?.expected_seq ?? body?.expectedSeq,
+        "expected_seq", history?.head_seq ?? undefined, Number.MAX_SAFE_INTEGER,
+      );
+      if (expectedSeq !== undefined && expectedSeq !== history?.head_seq) {
+        throw projectRevisionConflict(`expected sequence ${expectedSeq}, found ${history?.head_seq ?? "unknown"}`);
+      }
+      restoredRevision = history?.previous_seq;
       if (!Number.isSafeInteger(restoredRevision) || restoredRevision < 0) {
         throw httpError(422, "No container modeling history to undo");
       }
@@ -1639,10 +1743,6 @@ async function runProjectOpenAicad(root, body, cliRunner = runProjectCli, { undo
         "--to-seq",
         String(restoredRevision),
       ];
-      const expectedSeq = optionalNonNegativeInt(
-        body?.expected_seq ?? body?.expectedSeq,
-        "expected_seq", opened.history?.head_seq ?? undefined, Number.MAX_SAFE_INTEGER,
-      );
       if (expectedSeq !== undefined) rollbackArgs.push("--expected-seq", String(expectedSeq));
       rollbackArgs.push("--json");
       await runProjectCasCli(cliRunner, rollbackArgs);
@@ -1661,7 +1761,7 @@ async function runProjectOpenAicad(root, body, cliRunner = runProjectCli, { undo
   return undo ? withProjectWriteLock(absPath, execute) : execute();
 }
 
-async function runProjectSaveAicad(workspaceRoot, body, cliRunner, supportsProjectSaveGraph) {
+async function runProjectSaveAicad(workspaceRoot, body, cliRunner, { supportsProjectSaveGraph, supportsProjectSaveSnapshot }) {
   const rawProjectPath = typeof body?.project_path === "string" ? body.project_path.trim() : "";
   if (!rawProjectPath) {
     throw httpError(400, "Expected non-empty 'project_path'");
@@ -1688,6 +1788,7 @@ async function runProjectSaveAicad(workspaceRoot, body, cliRunner, supportsProje
     undefined,
     Number.MAX_SAFE_INTEGER,
   );
+  const expectedBranch = projectExpectedBranch(body);
   const traceId = (typeof body?.trace_id === "string" && body.trace_id.trim()) || currentTraceId() || undefined;
   if (hasGraph && !await supportsProjectSaveGraph()) {
     throw httpError(501, "The configured cad-cli does not support atomic `project save-document --graph`. Upgrade or rebuild cad-cli before saving graph edits.");
@@ -1699,8 +1800,12 @@ async function runProjectSaveAicad(workspaceRoot, body, cliRunner, supportsProje
   if (documentId !== undefined && documentId !== normalizedProjectPath) {
     throw httpError(409, "Save does not target the requested document");
   }
+  const snapshotSupported = await supportsProjectSaveSnapshot();
   return withProjectWriteLock(absPath, async () => {
     await fs.mkdir(path.dirname(absPath), { recursive: true });
+    const existing = snapshotSupported ? await fs.stat(absPath).catch((error) => {
+      if (error?.code !== "ENOENT") throw error;
+    }) : undefined;
 
     const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "cad-studio-save-aicad-"));
     try {
@@ -1718,17 +1823,19 @@ async function runProjectSaveAicad(workspaceRoot, body, cliRunner, supportsProje
       if (expectedSeq !== undefined) {
         args.push("--expected-seq", String(expectedSeq));
       }
+      if (expectedBranch !== undefined) args.push("--expected-branch", expectedBranch);
+      const snapshotPath = snapshotSupported && !existing?.isDirectory()
+        ? path.join(tmpDir, "snapshot.aicad") : undefined;
+      if (snapshotPath) args.push("--out-snapshot", snapshotPath);
       args.push("--json");
       const saved = await runProjectCasCli(cliRunner, args);
 
       let contentsBase64;
-      try {
-        const stat = await fs.stat(absPath);
-        if (stat.isFile() && stat.size <= MAX_WEB_AICAD_IMPORT_BYTES) {
-          contentsBase64 = (await fs.readFile(absPath)).toString("base64");
+      if (snapshotPath) {
+        const stat = await fs.stat(snapshotPath);
+        if (stat.size <= MAX_WEB_AICAD_IMPORT_BYTES) {
+          contentsBase64 = (await fs.readFile(snapshotPath)).toString("base64");
         }
-      } catch {
-        // Directory-backed projects omit inline single-file download bytes.
       }
       return {
         ...saved,
@@ -1746,6 +1853,216 @@ async function runProjectSaveAicad(workspaceRoot, body, cliRunner, supportsProje
       await fs.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
     }
   });
+}
+
+async function runDrawingAutoDraft(root, body, cliRunner = runProjectCli) {
+  const source = typeof body?.source === "string" ? body.source : "";
+  if (!source.trim()) {
+    throw httpError(400, "Expected non-empty 'source'");
+  }
+  const fileName = typeof body?.fileName === "string" && body.fileName.trim()
+    ? path.basename(body.fileName.trim()).replace(/[^a-zA-Z0-9._-]/g, "_")
+    : "model.kcl";
+  const paperSize = typeof body?.paperSize === "string" && /^(A0|A1|A2|A3|A4)$/i.test(body.paperSize.trim())
+    ? body.paperSize.trim().toUpperCase()
+    : "A3";
+  const dimLevel = typeof body?.dimLevel === "string" && /^(envelope|essential|full)$/i.test(body.dimLevel.trim())
+    ? body.dimLevel.trim().toLowerCase()
+    : "essential";
+  const dimStyle = typeof body?.dimStyle === "string" && /^(auto|baseline|chain)$/i.test(body.dimStyle.trim())
+    ? body.dimStyle.trim().toLowerCase()
+    : "auto";
+  const autoSection = body?.autoSection === true;
+  const allowHiddenDims = body?.allowHiddenDims === true;
+  const groupPatterns = body?.groupPatterns !== false;
+  const rawFlatMode = typeof body?.flatPatternMode === "string" ? body.flatPatternMode.trim().toLowerCase() : "auto";
+  const flatPatternCliArg = rawFlatMode === "combined"
+    ? "combined"
+    : rawFlatMode === "flat_only" || rawFlatMode === "flat-only"
+      ? "flat-only"
+      : rawFlatMode === "disabled" || rawFlatMode === "off"
+        ? "off"
+        : "auto";
+  const includeBendTable = body?.includeBendTable !== false;
+  const assemblyBalloons = body?.assemblyBalloons !== false;
+  const includeBomTable = body?.includeBomTable !== false;
+  const existingDrawingJson = typeof body?.existingDrawingJson === "string" && body.existingDrawingJson.trim()
+    ? body.existingDrawingJson.trim()
+    : null;
+
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "cad-studio-auto-draft-"));
+  const kclFile = path.join(tmpDir, fileName.endsWith(".kcl") ? fileName : `${fileName}.kcl`);
+  const drawingFile = path.join(tmpDir, "sheet.drawing.json");
+  const reportFile = path.join(tmpDir, "sheet.report.json");
+  const svgFile = path.join(tmpDir, "sheet.svg");
+  try {
+    await fs.writeFile(kclFile, source, "utf8");
+    let autoDimReport;
+    let refreshReport;
+    if (existingDrawingJson) {
+      await fs.writeFile(drawingFile, existingDrawingJson, "utf8");
+      const refreshOut = await cliRunner([
+        "drawing", "refresh", kclFile,
+        "--drawing", drawingFile,
+        "--out", drawingFile,
+        "--json",
+      ], true);
+      refreshReport = refreshOut?.refresh_report;
+    } else {
+      const draftArgs = [
+        "drawing", "auto-draft", kclFile,
+        "--out", drawingFile,
+        "--paper", paperSize,
+        "--dim-level", dimLevel,
+        "--dim-style", dimStyle,
+        "--dim-report", reportFile,
+        "--json",
+      ];
+      if (autoSection) draftArgs.push("--auto-section");
+      if (allowHiddenDims) draftArgs.push("--allow-hidden-dims");
+      if (!groupPatterns) draftArgs.push("--no-group-patterns");
+      draftArgs.push("--flat-pattern", flatPatternCliArg);
+      if (!includeBendTable) draftArgs.push("--no-bend-table");
+      if (!assemblyBalloons) draftArgs.push("--no-balloons");
+      if (!includeBomTable) draftArgs.push("--no-bom");
+      const draftOut = await cliRunner(draftArgs, true);
+      autoDimReport = draftOut?.auto_dim_report;
+      if (!autoDimReport && existsSync(reportFile)) {
+        autoDimReport = JSON.parse(await fs.readFile(reportFile, "utf8"));
+      }
+    }
+
+    await cliRunner([
+      "drawing", "render", kclFile,
+      "--drawing", drawingFile,
+      "--workspace-root", root,
+      "--out-svg", svgFile,
+      "--json",
+    ], true);
+
+    const svg = await fs.readFile(svgFile, "utf8");
+    const drawingJson = await fs.readFile(drawingFile, "utf8");
+    const doc = JSON.parse(drawingJson);
+    const views = extractDrawingViewsMeta(doc);
+    const dimensions = extractDrawingDimensionsMeta(doc, views);
+    const titleBlock = doc?.gbt_title_block;
+    const titleBlockMeta = {};
+    if (doc?.base?.paper_size) titleBlockMeta.paper_size = String(doc.base.paper_size);
+    if (titleBlock && typeof titleBlock === "object") {
+      for (const k of ["organization", "part_name", "drawing_number", "material", "stage", "scale", "designer"]) {
+        if (typeof titleBlock[k] === "string" && titleBlock[k].trim()) {
+          titleBlockMeta[k] = titleBlock[k].trim();
+        }
+      }
+    }
+    const summaryNotes = Array.isArray(doc?.technical_notes?.notes)
+      ? doc.technical_notes.notes.map((n) => String(n))
+      : [];
+    const scaleLabel = typeof titleBlock?.scale === "string" && titleBlock.scale.trim()
+      ? titleBlock.scale.trim()
+      : "1:1";
+    const resolvedCount = dimensions.filter((d) => d.status === "resolved").length;
+    const danglingCount = dimensions.length - resolvedCount;
+
+    return {
+      status: "ok",
+      sheet_id: typeof doc?.base?.sheet_id === "string" ? doc.base.sheet_id : "sheet-1",
+      title: typeof doc?.base?.title === "string" && doc.base.title.trim() ? doc.base.title : fileName,
+      paper_size: typeof doc?.base?.paper_size === "string" ? doc.base.paper_size : paperSize,
+      scale_label: scaleLabel,
+      svg,
+      drawing_json: drawingJson,
+      resolved_dimensions: resolvedCount,
+      dangling_dimensions: danglingCount,
+      views,
+      dimensions,
+      ...(Object.keys(titleBlockMeta).length > 0 ? { title_block_meta: titleBlockMeta } : {}),
+      ...(summaryNotes.length > 0 ? { summary_notes: summaryNotes } : {}),
+      ...(autoDimReport ? { auto_dim_report: autoDimReport } : {}),
+      ...(refreshReport ? { refresh_report: refreshReport } : {}),
+    };
+  } finally {
+    await fs.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
+  }
+}
+
+function extractDrawingViewsMeta(doc) {
+  const views = [];
+  for (const v of Array.isArray(doc?.base?.views) ? doc.base.views : []) {
+    const kindObj = v?.kind;
+    const rawKind = typeof kindObj === "string" ? kindObj : kindObj?.kind;
+    let kind = "front";
+    let label = String(v?.view_id ?? "front");
+    if (rawKind === "front") { kind = "front"; label = "主视"; }
+    else if (rawKind === "top") { kind = "top"; label = "俯视"; }
+    else if (rawKind === "right") { kind = "right"; label = "右视"; }
+    else if (rawKind === "isometric") { kind = "iso"; label = "轴测"; }
+    else if (rawKind === "section") {
+      kind = "section_aa";
+      const lbl = typeof kindObj?.label === "string" && kindObj.label.trim() ? kindObj.label.trim() : "A-A";
+      label = `剖面 ${lbl}`;
+    } else if (rawKind === "detail") { kind = "detail"; label = "局部放大"; }
+    views.push({ id: String(v?.view_id ?? kind), kind, label });
+  }
+  if (doc?.flat_pattern && typeof doc.flat_pattern === "object") {
+    const fpId = typeof doc.flat_pattern.view_id === "string" && doc.flat_pattern.view_id.trim()
+      ? doc.flat_pattern.view_id.trim()
+      : "flat_pattern";
+    const fpLabel = typeof doc.flat_pattern.label === "string" && doc.flat_pattern.label.trim()
+      ? doc.flat_pattern.label.trim()
+      : "展开图";
+    views.push({ id: fpId, kind: "flat_pattern", label: fpLabel });
+  }
+  return views;
+}
+
+function extractDrawingDimensionsMeta(doc, views) {
+  const viewKindById = new Map(views.map((v) => [v.id, v.kind]));
+  const defaultView = views[0]?.kind ?? "front";
+  const out = [];
+  for (const exp of Array.isArray(doc?.explicit_dimensions) ? doc.explicit_dimensions : []) {
+    const binding = exp?.binding;
+    const rawStatus = binding?.state?.status;
+    const status = rawStatus === "dangling" ? "dangling" : rawStatus === "ambiguous" ? "ambiguous" : "resolved";
+    const firstAnchor = Array.isArray(binding?.anchors) ? binding.anchors[0] : null;
+    const topoRefId = typeof firstAnchor?.Lineage?.ref_id === "string"
+      ? firstAnchor.Lineage.ref_id
+      : typeof firstAnchor?.SemanticTag === "string"
+        ? firstAnchor.SemanticTag
+        : "";
+    const nominal = typeof exp?.nominal === "number" && Number.isFinite(exp.nominal) ? exp.nominal : 0;
+    const formattedNum = Math.abs(nominal - Math.round(nominal)) <= 1e-6
+      ? String(Math.round(nominal))
+      : String(Number(nominal.toFixed(2)));
+    const label = typeof exp?.nominal_text === "string" && exp.nominal_text.trim()
+      ? exp.nominal_text.trim()
+      : `${exp?.prefix ?? ""}${formattedNum}${exp?.suffix ?? ""}`;
+    const tol = exp?.tolerance;
+    let toleranceText = "";
+    if (tol?.kind === "symmetric" && typeof tol.plus_minus_mm === "number") {
+      toleranceText = `±${tol.plus_minus_mm}`;
+    } else if (tol?.kind === "limits" && typeof tol.upper_mm === "number" && typeof tol.lower_mm === "number") {
+      toleranceText = `${tol.upper_mm >= 0 ? "+" : ""}${tol.upper_mm}/${tol.lower_mm >= 0 ? "+" : ""}${tol.lower_mm}`;
+    } else if (tol?.kind === "iso_fit" && typeof tol.code === "string") {
+      toleranceText = tol.code;
+    } else if (tol?.kind === "reference") {
+      toleranceText = "REF";
+    }
+    const viewId = typeof exp?.view_id === "string" ? exp.view_id : undefined;
+    out.push({
+      id: String(exp?.id ?? ""),
+      label,
+      nominalMm: nominal,
+      toleranceText,
+      status,
+      topoRefId,
+      view: (viewId && viewKindById.get(viewId)) || defaultView,
+      ...(viewId ? { viewId } : {}),
+      ...(typeof binding?.origin === "string" ? { origin: binding.origin } : {}),
+      ...(typeof binding?.layout_lock === "string" ? { layoutLock: binding.layout_lock } : {}),
+    });
+  }
+  return out;
 }
 
 async function runProjectRenderDrawing(root, body, cliRunner = runProjectCli) {
@@ -1888,7 +2205,7 @@ async function emitCompileGraph(graph, cliRunner, signal) {
   }
 }
 
-const KNOWN_EXPORT_KINDS = new Set(["step", "dxf", "drawing", "3mf", "mesh"]);
+const KNOWN_EXPORT_KINDS = new Set(["step", "dxf", "drawing", "3mf", "mesh", ...Object.keys(STUDIO_WEB_EXPORT_ARTIFACTS)]);
 const KNOWN_ASSET_FORMATS = new Set(["step", "brep", "iges", "stl", "3mf", "obj", "gltf"]);
 const MAX_TRACE_FIELD_CHARS = 128;
 
@@ -2066,8 +2383,12 @@ export function createStudioServer(options = {}) {
   const projectCliRunner = typeof options.projectCliRunner === "function"
     ? options.projectCliRunner
     : runProjectCli;
-  const supportsProjectSaveGraph = () => options.projectSaveGraphSupported ?? (
-    projectCliRunner !== runProjectCli || detectProjectSaveGraphSupport(resolveCadCliBinary())
+  const projectSaveCapabilities = () => detectProjectSaveCapabilities(resolveCadCliBinary());
+  const supportsProjectSaveGraph = async () => options.projectSaveGraphSupported ?? (
+    projectCliRunner !== runProjectCli || (await projectSaveCapabilities()).graph
+  );
+  const supportsProjectSaveSnapshot = async () => options.projectSaveSnapshotSupported ?? (
+    projectCliRunner === runProjectCli && (await projectSaveCapabilities()).snapshot
   );
   const mcpToolRunner = typeof options.mcpToolRunner === "function"
     ? options.mcpToolRunner
@@ -2262,10 +2583,11 @@ export function createStudioServer(options = {}) {
         };
         const body = await readJsonBody(req);
         const fileName = typeof body?.file === "string" ? body.file : "untitled.kcl";
+        const exportKind = normalizeExportKindForLog(body?.exportKind);
+        const webArtifact = exportKind ? STUDIO_WEB_EXPORT_ARTIFACTS[exportKind] : undefined;
         const previewOnly = typeof body?.previewOnly === "boolean"
           ? body.previewOnly
-          : (fromGraph || (typeof body?.source === "string" && /\bimport\s*::\s*mesh\b/.test(body.source)));
-        const exportKind = normalizeExportKindForLog(body?.exportKind);
+          : !webArtifact && (fromGraph || (typeof body?.source === "string" && /\bimport\s*::\s*mesh\b/.test(body.source)));
         const stage = previewOnly ? "preview" : (exportKind ? "export" : "compile");
         const format = stage === "preview" ? "scene-mesh" : (exportKind ?? "kcl");
         traceContext = {
@@ -2275,11 +2597,13 @@ export function createStudioServer(options = {}) {
           format,
           export_kind: exportKind,
         };
-        const inputError = fromGraph
-          ? (!body?.graph || typeof body.graph !== "object" || Array.isArray(body.graph)
-            ? "Expected 'graph' to be a CanonicalGraph object" : null)
-          : (typeof body?.source !== "string" || !body.source.trim()
-            ? "Missing non-empty 'source' field" : null);
+        const inputError = webArtifact && previewOnly
+          ? "The requested export cannot be combined with previewOnly."
+          : fromGraph
+            ? (!body?.graph || typeof body.graph !== "object" || Array.isArray(body.graph)
+              ? "Expected 'graph' to be a CanonicalGraph object" : null)
+            : (typeof body?.source !== "string" || !body.source.trim()
+              ? "Missing non-empty 'source' field" : null);
         if (inputError) {
           logStructuredRouteEvent({
             ...traceContext,
@@ -2461,13 +2785,17 @@ export function createStudioServer(options = {}) {
         || url.pathname === "/api/project/import-aicad"
         || url.pathname === "/api/project/save-aicad"
         || url.pathname === "/api/project/render-drawing"
+        || url.pathname === "/api/drawing/auto-draft"
       )) {
         const maxBytes = url.pathname === "/api/project/import-aicad"
           ? 48 * 1024 * 1024
           : MAX_JSON_BYTES;
         const body = await readJsonBody(req, maxBytes);
         if (url.pathname === "/api/project/save-aicad") {
-          sendJson(res, 200, await runProjectSaveAicad(workspaceRoot, body, projectCliRunner, supportsProjectSaveGraph));
+          sendJson(res, 200, await runProjectSaveAicad(workspaceRoot, body, projectCliRunner, {
+            supportsProjectSaveGraph,
+            supportsProjectSaveSnapshot,
+          }));
           return;
         }
         const root = await workspaceRoot();
@@ -2522,6 +2850,10 @@ export function createStudioServer(options = {}) {
         }
         if (url.pathname === "/api/project/render-drawing") {
           sendJson(res, 200, await runProjectRenderDrawing(root, body, projectCliRunner));
+          return;
+        }
+        if (url.pathname === "/api/drawing/auto-draft") {
+          sendJson(res, 200, await runDrawingAutoDraft(root, body, projectCliRunner));
           return;
         }
         sendJson(res, 200, await runProjectPackAndGo(root, body, projectCliRunner));

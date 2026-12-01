@@ -11,7 +11,7 @@ from __future__ import annotations
 import hashlib
 import math
 import struct
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from numbers import Real
 
 SPLINE_BLOB_MAGIC = b"SPLN"
@@ -30,6 +30,32 @@ def _real(value: object, label: str) -> float:
     if not math.isfinite(number):
         raise ValueError(f"{label} must be finite")
     return 0.0 if number == 0.0 else number
+
+
+def _parametric_curve_fields(source: Mapping[str, object], *, spatial: bool) -> dict:
+    """Normalize the fields shared by sketch and spatial formula curves."""
+    fields = {"t_param": source.get("t_param", "t")}
+    names = ("t_min", "t_max", "x_expr", "y_expr", "z_expr") if spatial else (
+        "t_min", "t_max", "x_expr", "y_expr"
+    )
+    fields.update({name: source.get(name) for name in names})
+    for name, value in fields.items():
+        if not isinstance(value, str) or not value.strip():
+            raise ValueError(f"{name} must be a non-empty string")
+    closed = source.get("closed", False)
+    if not isinstance(closed, bool):
+        raise TypeError("closed must be a boolean")
+    fields["closed"] = closed
+    if (tolerance := source.get("chord_tolerance_mm")) is not None:
+        tolerance = _real(tolerance, "chord_tolerance_mm")
+        if not 1e-5 <= tolerance <= 1.0:
+            raise ValueError("chord_tolerance_mm must be in 1e-5..=1.0")
+        fields["chord_tolerance_mm"] = tolerance
+    if (samples := source.get("max_samples")) is not None:
+        if type(samples) is not int or not 4 <= samples <= 1024:
+            raise ValueError("max_samples must be an integer in 4..=1024")
+        fields["max_samples"] = samples
+    return fields
 
 
 def _naca_thickness(x: float, thickness: float) -> float:

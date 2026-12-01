@@ -127,6 +127,17 @@ export type DatumPlaneDef =
       readonly up_hint?: Vec3 | null;
     };
 
+export interface ParametricCurveInput {
+  readonly t_param?: string;
+  readonly t_min: string;
+  readonly t_max: string;
+  readonly x_expr: string;
+  readonly y_expr: string;
+  readonly closed?: boolean;
+  readonly chord_tolerance_mm?: number | null;
+  readonly max_samples?: number | null;
+}
+
 export type Curve3DDef =
   | {
       readonly kind: "spline_interpolate";
@@ -149,7 +160,8 @@ export type Curve3DDef =
       readonly origin_mm?: Vec3;
       readonly left_handed?: boolean;
       readonly samples_per_turn?: number | null;
-    };
+    }
+  | (ParametricCurveInput & { readonly kind: "parametric"; readonly z_expr: string });
 
 export type TransformSpec =
   | { readonly mode: "translate_rotate"; readonly translation_mm?: Vec3; readonly rotation_deg?: Vec3 }
@@ -163,6 +175,12 @@ export type TransformSpec =
   | { readonly mode: "frame_to_frame"; readonly from_frame?: string | null; readonly to_frame: string };
 
 export type FeatureBodyOp = "new_body" | "join" | "cut" | "intersect";
+
+export type ExtrudeDepthSpec =
+  | { readonly mode: "blind"; readonly distance: DimInput }
+  | { readonly mode: "through_all" }
+  | { readonly mode: "up_to_next" }
+  | { readonly mode: "up_to_face"; readonly face: string };
 
 export type HoleDepthSpec =
   | { readonly kind: "through_all" }
@@ -326,6 +344,9 @@ export type SketchEntity2D =
       readonly center_mm: Vec2;
       readonly rx_mm: number;
       readonly ry_mm: number;
+      readonly rotation_deg?: number;
+      readonly start_angle_deg?: number | null;
+      readonly end_angle_deg?: number | null;
       readonly segments?: number | null;
       readonly construction?: boolean;
     }
@@ -336,7 +357,38 @@ export type SketchEntity2D =
       readonly closed?: boolean;
       readonly segments_per_span?: number | null;
       readonly construction?: boolean;
-    };
+    }
+  | (ParametricCurveInput & {
+      readonly kind: "parametric_curve";
+      readonly id: string;
+      readonly construction?: boolean;
+    });
+
+export interface SketchLinearPatternAxis2D {
+  readonly direction: Vec2;
+  readonly count: IntInput;
+  readonly spacing: SketchDimValue;
+}
+
+interface SketchPatternSeed2D {
+  readonly id: string;
+  readonly source_entity_ids: readonly string[];
+}
+
+export type SketchPattern2D = SketchPatternSeed2D & (
+  | {
+      readonly kind: "polar";
+      readonly center_mm: Vec2;
+      readonly count: IntInput;
+      readonly total_angle: SketchDimValue;
+      readonly include_end?: boolean;
+      readonly join_into_closed_loop?: boolean;
+    }
+  | (SketchLinearPatternAxis2D & {
+      readonly kind: "linear";
+      readonly second_direction?: SketchLinearPatternAxis2D | null;
+    })
+);
 
 export interface SketchProfileLoop {
   readonly id: string;
@@ -510,6 +562,7 @@ export interface CreateSketchCommandArgs {
   readonly entities?: readonly SketchEntity2D[];
   readonly profiles?: readonly SketchProfileLoop[];
   readonly constraints?: readonly SketchConstraint2D[];
+  readonly patterns?: readonly SketchPattern2D[];
 }
 
 export interface UpsertSketchEntitiesCommandArgs {
@@ -542,11 +595,81 @@ export interface CreatePrimitiveCylinderCommandArgs {
   readonly axis?: Vec3;
 }
 
+interface NamedFeatureArgs {
+  readonly node_id?: string | null;
+  readonly name: string;
+}
+
+export interface CreatePrimitiveSphereCommandArgs extends NamedFeatureArgs {
+  readonly radius: DimInput;
+  readonly origin_mm?: Vec3;
+}
+
+export interface CreatePrimitiveTorusCommandArgs extends NamedFeatureArgs {
+  readonly major_radius: DimInput;
+  readonly minor_radius: DimInput;
+  readonly origin_mm?: Vec3;
+  readonly axis?: Vec3;
+}
+
+interface GearCommandArgs extends NamedFeatureArgs {
+  readonly module: DimInput;
+  readonly teeth: IntInput;
+  readonly face_width: DimInput;
+  readonly pressure_angle?: DimInput | null;
+  readonly profile_shift_x?: number | null;
+  readonly backlash?: DimInput | null;
+  readonly bore_diameter?: DimInput | null;
+  readonly keyway?: boolean;
+  readonly origin_mm?: Vec3;
+  readonly axis?: Vec3;
+}
+
+export interface CreateSpurGearCommandArgs extends GearCommandArgs {
+  readonly hub_diameter?: DimInput | null;
+  readonly hub_length?: DimInput | null;
+}
+
+export interface CreateHelicalGearCommandArgs extends GearCommandArgs {
+  readonly helix_angle: DimInput;
+}
+
+export interface CreateKeywayBoreCommandArgs extends NamedFeatureArgs {
+  readonly solid: string;
+  readonly origin_mm?: Vec3;
+  readonly axis?: Vec3;
+  readonly key_direction?: Vec3;
+  readonly shaft_diameter: DimInput;
+  readonly depth: HoleDepthSpec;
+  readonly standard_din6885?: boolean;
+  readonly custom_width?: DimInput | null;
+  readonly custom_depth?: DimInput | null;
+}
+
+export interface CreateHelicalSpringCommandArgs extends NamedFeatureArgs {
+  readonly wire_diameter: DimInput;
+  readonly mean_diameter: DimInput;
+  readonly active_coils: number;
+  readonly free_length: DimInput;
+  readonly end_style?: string;
+  readonly left_handed?: boolean;
+  readonly origin_mm?: Vec3;
+  readonly axis?: Vec3;
+}
+
+export interface SplitBodyCommandArgs extends NamedFeatureArgs {
+  readonly solid: string;
+  readonly plane?: SketchPlaneSpec | null;
+  readonly tool_solid?: string | null;
+  readonly keep_positive?: boolean;
+}
+
 export interface ExtrudeSketchCommandArgs {
   readonly node_id?: string | null;
   readonly name: string;
   readonly sketch: string;
   readonly distance: DimInput;
+  readonly depth_spec?: ExtrudeDepthSpec | null;
   readonly direction?: Vec3 | null;
   readonly symmetric?: boolean;
   readonly operation?: FeatureBodyOp;
@@ -601,6 +724,7 @@ export interface FilletEdgesCommandArgs {
   readonly solid: string;
   readonly edges?: readonly string[];
   readonly radius: DimInput;
+  readonly end_radius?: DimInput | null;
 }
 
 export interface ChamferEdgesCommandArgs {
@@ -793,6 +917,13 @@ export type CadApiSemanticCommand =
       readonly command: "create_primitive_cylinder";
       readonly args: CreatePrimitiveCylinderCommandArgs;
     }
+  | { readonly command: "create_primitive_sphere"; readonly args: CreatePrimitiveSphereCommandArgs }
+  | { readonly command: "create_primitive_torus"; readonly args: CreatePrimitiveTorusCommandArgs }
+  | { readonly command: "create_spur_gear"; readonly args: CreateSpurGearCommandArgs }
+  | { readonly command: "create_helical_gear"; readonly args: CreateHelicalGearCommandArgs }
+  | { readonly command: "create_keyway_bore"; readonly args: CreateKeywayBoreCommandArgs }
+  | { readonly command: "create_helical_spring"; readonly args: CreateHelicalSpringCommandArgs }
+  | { readonly command: "split_body"; readonly args: SplitBodyCommandArgs }
   | { readonly command: "extrude_sketch"; readonly args: ExtrudeSketchCommandArgs }
   | { readonly command: "revolve_sketch"; readonly args: RevolveSketchCommandArgs }
   | { readonly command: "sweep_profile"; readonly args: SweepProfileCommandArgs }
@@ -823,6 +954,7 @@ export type CadApiSemanticCommand =
 
 export type CadApiCommandName = CadApiSemanticCommand["command"];
 
+/** Core command palette vocabulary; engineering presets are listed separately. */
 export const CAD_API_COMMAND_NAMES = [
   "upsert_parameter",
   "set_feature_input",
@@ -862,6 +994,11 @@ export const CAD_API_COMMAND_NAMES = [
   "create_sheet_metal_base_flange",
   "add_sheet_metal_flange",
   "add_sheet_metal_curl",
+] as const satisfies readonly CadApiCommandName[];
+
+export const ENGINEERING_CAD_API_COMMAND_NAMES = [
+  "create_primitive_sphere", "create_primitive_torus", "create_spur_gear", "create_helical_gear",
+  "create_keyway_bore", "create_helical_spring", "split_body",
 ] as const satisfies readonly CadApiCommandName[];
 
 /** Convenience helper matching `DimInput::mm` in Rust. */

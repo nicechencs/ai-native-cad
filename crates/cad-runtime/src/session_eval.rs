@@ -3,12 +3,12 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
-use cad_api::{NodeId, NodeRecoveryHint};
+use cad_api::{CanonicalGraph, NodeId, NodeRecoveryHint};
 use cad_evaluator::{
-    CoordFrame3D, EvaluatedCurve3D, GraphEvaluator, MerkleEvalCache, ProjectEvalInput, SolveStatus,
-    snapshot_topology_from_solid,
+    CoordFrame3D, EvaluatedCurve3D, GraphEvaluator, Mat4, MerkleEvalCache, ProjectEvalInput,
+    SheetMetalBodyState, SolveStatus, snapshot_topology_from_solid,
 };
-use cad_ir::{FeatureSpec, KernelFingerprint, NodeKind, NodeState};
+use cad_ir::{ComponentSourceSpec, FeatureSpec, KernelFingerprint, NodeKind, NodeState};
 use cad_kernel_occt::{BBox3, GeometryKernel, SolidShape};
 use cad_topo::TopoSnapshot;
 
@@ -18,10 +18,12 @@ use crate::types::SolidDigest;
 pub(crate) struct EvalProduct {
     pub(crate) digest: SolidDigest,
     pub(crate) solids: BTreeMap<NodeId, SolidShape>,
+    pub(crate) local_component_solids: BTreeMap<NodeId, SolidShape>,
     pub(crate) datum_points: BTreeMap<NodeId, [f64; 3]>,
     pub(crate) datum_frames: BTreeMap<NodeId, CoordFrame3D>,
     pub(crate) datum_planes: BTreeMap<NodeId, CoordFrame3D>,
     pub(crate) curves_3d: BTreeMap<NodeId, EvaluatedCurve3D>,
+    pub(crate) sheet_metal_states: BTreeMap<NodeId, SheetMetalBodyState>,
     pub(crate) snapshot: TopoSnapshot,
     pub(crate) facts: EvalFacts,
 }
@@ -34,6 +36,7 @@ pub(crate) struct EvalFacts {
     pub(crate) experimental: bool,
     pub(crate) fea_declared: bool,
     pub(crate) sketches: Vec<SketchFact>,
+    pub(crate) component_poses: BTreeMap<NodeId, Mat4>,
     pub(crate) mates_converged: Option<bool>,
     pub(crate) conflicting_mates: Vec<String>,
     pub(crate) unsatisfied_mates: usize,
@@ -188,10 +191,26 @@ fn evaluate_graph_with_cache_inner(
         .filter(|(id, item)| {
             matches!(item.status, NodeState::FailedWithRollback { .. })
                 && !graph.nodes.get(id.0.as_str()).is_some_and(|node| {
-                    matches!(
-                        node.try_feature_spec(),
-                        Ok(FeatureSpec::DesignAssertion { .. } | FeatureSpec::TagTopology { .. })
-                    )
+                    match node.try_feature_spec() {
+                        Ok(
+                            FeatureSpec::DesignAssertion { .. } | FeatureSpec::TagTopology { .. },
+                        ) => true,
+                        // Gear pairs are audited at L2 from the solved/rest placement.
+                        Ok(FeatureSpec::MateConstraint {
+                            left,
+                            right,
+                            mate_kind: cad_ir::MateKindSpec::Gear { .. },
+                            ..
+                        }) => {
+                            item.error.as_deref().is_some_and(|error| {
+                                error.contains(
+                                    "gear mate kind is not supported by static mate solver",
+                                )
+                            }) && gear_feature(graph, &left).is_some()
+                                && gear_feature(graph, &right).is_some()
+                        }
+                        _ => false,
+                    }
                 })
         })
         .map(|(id, _)| id.0.clone())
@@ -251,10 +270,12 @@ fn evaluate_graph_with_cache_inner(
     Ok(EvalProduct {
         digest,
         solids: report.output_solids,
+        local_component_solids: report.local_component_solids,
         datum_points: report.datum_points,
         datum_frames: report.datum_frames,
         datum_planes: report.datum_planes,
         curves_3d: report.curves_3d,
+        sheet_metal_states: report.sheet_metal_states,
         snapshot: TopoSnapshot::new(candidates),
         facts: EvalFacts {
             failed_ids,
@@ -263,12 +284,44 @@ fn evaluate_graph_with_cache_inner(
             experimental,
             fea_declared,
             sketches,
+            component_poses: report
+                .component_poses
+                .into_iter()
+                .map(|(id, (origin, rotation))| (id, Mat4::from_pose(origin, rotation)))
+                .collect(),
             mates_converged,
             conflicting_mates,
             unsatisfied_mates,
             total_mates,
         },
     })
+}
+
+/// Follow component sources and operations that preserve the gear axis and pitch geometry.
+pub(crate) fn gear_feature(
+    graph: &CanonicalGraph,
+    start: &NodeId,
+) -> Option<(NodeId, FeatureSpec)> {
+    let mut id = start.clone();
+    let mut visited = BTreeSet::new();
+    while visited.insert(id.clone()) {
+        let node = graph.nodes.get(&id.0)?;
+        if node.state == NodeState::Suppressed {
+            return None;
+        }
+        match node.try_feature_spec().ok()? {
+            spec @ (FeatureSpec::SpurGear { .. } | FeatureSpec::HelicalGear { .. }) => {
+                return Some((id, spec));
+            }
+            FeatureSpec::ComponentInstance {
+                source: ComponentSourceSpec::LocalNode { node_id },
+                ..
+            } => id = node_id,
+            FeatureSpec::KeywayBore { solid, .. } => id = solid,
+            _ => return None,
+        }
+    }
+    None
 }
 
 fn is_experimental(kind: &NodeKind) -> bool {

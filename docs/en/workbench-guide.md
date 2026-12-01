@@ -20,11 +20,12 @@ The Studio Workbench (Web and Desktop) follows the layout conventions of **Sieme
   - For assemblies, a **Virtual Assembly Tree** tab appears automatically (supporting search by `name` and `part_number`, bidirectional 3D viewport selection sync, explode linkage, and `placeholder_envelope` badges).
   - On narrow screens (`< 1280px`), the left and right panels collapse mutually to keep the 3D canvas roomy.
 - **Center 3D / 2D Viewport**:
-  - Includes **ViewCube**, floating **Mini Toolbar**, **QuickPick** for overlapping picks, an **8-way Right-Click Radial Menu** (customizable alongside keyboard shortcuts in Settings), live section planes, an assembly explode slider, and an **Interactive 2D Sketch Canvas** overlay when editing sketches (grid/endpoint snap, vertex drag, constraint badges, live DOF).
+  - Includes **ViewCube**, floating **Mini Toolbar**, **QuickPick** for overlapping picks, an **8-way Right-Click Radial Menu** (customizable alongside keyboard shortcuts in Settings), live section planes, an assembly explode slider, and an **Interactive 2D Sketch Canvas** overlay when editing sketches (grid/endpoint snap, vertex drag, rotated/partial ellipses, `ParametricCurve` preview, read-only dashed `SketchPattern2D` previews, constraint badges, and live DOF).
   - Use the bottom status bar to switch between **3D View** and **Associative 2D Drawing** (with reference overlay diffing, opacity slider, out-of-tolerance filter, one-click AI fix prompts, and direct SVG / DXF / vector PDF exports).
 - **Right Tool Rail**:
   - Collapsed to a slim icon strip by default (keeping at least 78% of the window for the 3D canvas). Expand on demand for the **AI Assistant** or **Properties Inspector** (parameters, provenance Explain, mass/materials, and 5-tier verification).
-  - Exports live in `File → Export`, the `Export & Draw` Ribbon tab, `Ctrl + K`, and the **Export Deliverables** modal.
+  - Exports live in `File → Export`, the `Export & Draw` Ribbon tab, `Ctrl + K`, and the **Export Deliverables** modal (supporting STEP AP242, IGES, 3MF, URDF, OpenUSD `.usda`, DXF, SVG, and PDF).
+- **Desktop Single-Instance Open & Display Guard**: Supports `.aicad` file associations, `--open <project.aicad>`, and `cad-cli open <project.aicad>` routing into the active window (prompting before discarding unsaved edits). Launching the Desktop GUI in headless or isolated Windows WindowStations stops with `R017_NON_INTERACTIVE_DISPLAY` unless `--allow-non-interactive` or `AICAD_ALLOW_NON_INTERACTIVE_GUI=1` is set.
 
 ---
 
@@ -103,8 +104,8 @@ When opening an `.aicad` project in Desktop or Web Studio (connected to `dev-ser
 - **Save and Undo**: Web downloads the `.aicad` snapshot returned by a successful single-file save. Edits made while saving stay in the editor and are not included in that download. Web and Desktop send the last observed container revision for SQLite saves and history undo, so a revision conflict does not silently overwrite a newer commit. Undo handles unsaved edits before rolling back saved modeling history.
 - **Large Workspace Imports**:
   - Direct browser uploads are capped at **32 MiB**.
-  - For files already in your local workspace, open **Import 3D Model** (`Ctrl + I`) and mount by workspace relative path to reference up to **128 MiB** meshes or **2 GiB** exact B-Rep files (`STEP/IGES/BREP`/`.cadpack`) without copying them through browser memory.
-  - For browser assembly sessions, put `<session>.cadpack` under `sessions/` or `assets/` in the workspace. The session streams the assembly tree and loads mesh detail on demand. If a detail tier refers to a missing chunk, selecting that tier reports the missing chunk.
+  - For files already in your local workspace, open **Import 3D Model** (`Ctrl + I`) and mount by workspace-relative path to reference meshes up to **128 MiB** or exact B-Rep files (`STEP/IGES/BREP`) up to **2 GiB** without copying them through browser memory.
+  - A `.cadpack` assembly mesh package streams the assembly tree and loads mesh chunks on demand with hierarchical levels of detail (HLOD). **Mount Handle** accepts workspace-relative paths under `sessions/` or `assets/`, including nested paths such as `assets/assemblies/drive.cadpack`. The browser's **Open in Assembly Tree** action looks up the package by filename. Place the package directly in `sessions/` or `assets/` to open it using that action. Selecting a detail level that references a missing chunk reports which chunk is missing.
   - Open meshes (such as `open_shell.stl`) are limited to preview and measurement and cannot enter exact boolean operations.
 - **2D Profile Wizard**: Click **Import Profile** in the Modeling tab to fit closed 2D outlines from `PNG / JPG / WebP / SVG` images.
 - **Export Deliverables**: Export `STEP AP242`, `3MF`, `DXF` (1:1 XY cut contours), `SVG` / vector `PDF` associative drawings, or `.kcl` source from `File → Export`, the `Export & Draw` tab, `Ctrl + K`, or **Export Deliverables** (use `cad-cli build --component` to export a single assembly part).

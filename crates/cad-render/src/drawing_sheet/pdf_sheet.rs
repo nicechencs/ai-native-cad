@@ -36,6 +36,8 @@ pub fn render_pdf(sheet: &VectorSheet) -> Vec<u8> {
                 }
                 if !*filled {
                     stroke_style(&mut content, layer);
+                } else {
+                    fill_style(&mut content, layer);
                 }
                 let [x, y] = points[0];
                 let _ = writeln!(content, "{x:.6} {y:.6} m");
@@ -58,19 +60,36 @@ pub fn render_pdf(sheet: &VectorSheet) -> Vec<u8> {
                 }
                 if !*filled {
                     stroke_style(&mut content, layer);
+                } else {
+                    fill_style(&mut content, layer);
                 }
                 circle_path(&mut content, *center_mm, *radius_mm);
                 content.push_str(if *filled { "f\n" } else { "S\n" });
             }
+            VectorPrimitive::Arc {
+                layer,
+                center_mm,
+                radius_mm,
+                start_deg,
+                end_deg,
+            } => {
+                if *radius_mm <= 0.0 || *end_deg <= *start_deg {
+                    continue;
+                }
+                stroke_style(&mut content, layer);
+                arc_path(&mut content, *center_mm, *radius_mm, *start_deg, *end_deg);
+                content.push_str("S\n");
+            }
             VectorPrimitive::Text {
+                layer,
                 pos_mm,
                 text,
                 size_mm,
                 anchor,
                 bold,
                 angle_deg,
-                ..
             } => {
+                fill_style(&mut content, layer);
                 write_text(
                     &mut content,
                     &mut fonts,
@@ -88,7 +107,22 @@ pub fn render_pdf(sheet: &VectorSheet) -> Vec<u8> {
     write_pdf(sheet, &content, &fonts)
 }
 
+fn fill_style(out: &mut String, layer: &VectorLayer) {
+    match layer {
+        VectorLayer::DimDangling => out.push_str("0.82 0.14 0.18 rg\n"),
+        VectorLayer::BendUp => out.push_str("0.10 0.50 0.22 rg\n"),
+        VectorLayer::BendDown => out.push_str("0.04 0.41 0.85 rg\n"),
+        _ => out.push_str("0 g\n"),
+    }
+}
+
 fn stroke_style(out: &mut String, layer: &VectorLayer) {
+    match layer {
+        VectorLayer::DimDangling => out.push_str("0.82 0.14 0.18 RG\n"),
+        VectorLayer::BendUp => out.push_str("0.10 0.50 0.22 RG\n"),
+        VectorLayer::BendDown => out.push_str("0.04 0.41 0.85 RG\n"),
+        _ => out.push_str("0 G\n"),
+    }
     let _ = write!(out, "{:.6} w\n[", layer.width_mm());
     for dash in layer.dash_mm() {
         let _ = write!(out, " {dash:.6}");
@@ -109,6 +143,36 @@ fn circle_path(out: &mut String, [x, y]: [f64; 2], r: f64) {
         let _ = writeln!(out, "{a:.6} {b:.6} {c:.6} {d:.6} {e:.6} {f:.6} c");
     }
     out.push_str("h\n");
+}
+
+fn arc_path(out: &mut String, [cx, cy]: [f64; 2], r: f64, start_deg: f64, end_deg: f64) {
+    let total_rad = (end_deg - start_deg).to_radians();
+    let segments = (total_rad / std::f64::consts::FRAC_PI_2).ceil().max(1.0) as usize;
+    let step = total_rad / segments as f64;
+    let k = (4.0 / 3.0) * (step * 0.25).tan();
+    let a_start = start_deg.to_radians();
+    let _ = writeln!(
+        out,
+        "{:.6} {:.6} m",
+        cx + r * a_start.cos(),
+        cy + r * a_start.sin()
+    );
+    for i in 0..segments {
+        let a0 = a_start + step * i as f64;
+        let a1 = a0 + step;
+        let (s0, c0) = a0.sin_cos();
+        let (s1, c1) = a1.sin_cos();
+        let p1x = cx + r * (c0 - k * s0);
+        let p1y = cy + r * (s0 + k * c0);
+        let p2x = cx + r * (c1 + k * s1);
+        let p2y = cy + r * (s1 - k * c1);
+        let ex = cx + r * c1;
+        let ey = cy + r * s1;
+        let _ = writeln!(
+            out,
+            "{p1x:.6} {p1y:.6} {p2x:.6} {p2y:.6} {ex:.6} {ey:.6} c"
+        );
+    }
 }
 
 // Adobe Helvetica metrics for printable ASCII and the WinAnsi 0x80–0x9F mapping.
@@ -626,7 +690,7 @@ pub fn render_svg_to_pdf(svg: &str) -> Result<Vec<u8>, String> {
                 }
                 continue;
             }
-            "polyline" | "polygon" | "circle" | "text" => {}
+            "polyline" | "polygon" | "circle" | "path" | "text" => {}
             _ => return Err(format!("Unexpected drawing SVG element <{}>", tag.name)),
         }
         let layer = tag
@@ -713,7 +777,7 @@ fn svg_primitive(
         ));
     }
     let filled = match tag.get("fill").unwrap_or("none") {
-        "#000" => true,
+        "#000" | "#d1242f" | "#1a7f37" | "#0969da" => true,
         "none" => false,
         _ => return Err("Invalid drawing SVG fill".into()),
     };
@@ -724,6 +788,21 @@ fn svg_primitive(
             radius_mm: attribute_number("r")?,
             filled,
         });
+    }
+    if tag.name == "path" {
+        if let Some(arc_spec) = tag.get("data-arc") {
+            let vals = numbers(arc_spec)?;
+            if vals.len() == 5 {
+                return Ok(VectorPrimitive::Arc {
+                    layer,
+                    center_mm: [vals[0], vals[1]],
+                    radius_mm: vals[2],
+                    start_deg: vals[3],
+                    end_deg: vals[4],
+                });
+            }
+        }
+        return Err("Unsupported drawing SVG <path> element".into());
     }
     let coords = numbers(tag.required("points")?)?;
     let (pairs, remainder) = coords.as_chunks::<2>();

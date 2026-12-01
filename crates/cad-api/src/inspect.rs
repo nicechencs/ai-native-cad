@@ -257,14 +257,15 @@ fn explain_node(
         .nodes
         .get(&node_id.0)
         .ok_or_else(|| SemanticApiError::not_found(format!("node `{node_id}` was not found")))?;
-    let seeds = node
-        .try_feature_spec()
-        .map(|spec| spec.referenced_params().into_iter().collect::<Vec<_>>())
-        .unwrap_or_default();
+    let spec = node.try_feature_spec().ok();
+    let seeds: Vec<_> = spec
+        .iter()
+        .flat_map(FeatureSpec::referenced_params)
+        .collect();
     Ok(EntityExplanation {
         id: node.id.0.clone(),
         display_name: node.name.clone(),
-        feature_node: node.try_feature_spec().is_ok().then(|| node.id.clone()),
+        feature_node: spec.is_some().then(|| node.id.clone()),
         parameter_chain: parameter_chain(graph, &seeds)?,
         upstream_inputs: node_upstream(node),
         topo_refs: node_topo_refs(node),

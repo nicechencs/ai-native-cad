@@ -1,17 +1,20 @@
 //! Read-only engineering standard library.
 //!
-//! Fastener holes, bearing seats, ISO 286 deviations, material constants, and
-//! sheet-metal bend factors. A missing or out-of-range key returns
-//! [`StdLibError`] instead of an invented number.
+//! Fastener holes, bearing seats, ISO 286 deviations, material constants,
+//! sheet-metal bend factors, gears, keyways, and springs. Invalid inputs or
+//! missing catalog entries return [`StdLibError`].
 
 #![forbid(unsafe_code)]
 
 pub mod bearings;
 pub mod electromech;
 pub mod fasteners;
+pub mod gears;
+pub mod keyways;
 pub mod materials;
 pub mod profiles;
 pub mod sheet_metal;
+pub mod springs;
 pub mod tolerances;
 
 pub use bearings::{BearingSpec, lookup_bearing};
@@ -23,6 +26,12 @@ pub use fasteners::{
     ClearanceClass, CounterboreSpec, CountersinkSpec, lookup_iso4762_cbore, lookup_iso10642_csink,
     lookup_metric_tap_drill,
 };
+pub use gears::{
+    GearMeshAudit, InvoluteFlankSamples, SingleToothProfile2D, SpurGearInput, SpurGearSpec,
+    audit_gear_pair_mesh, compute_spur_gear, gear_pair_center_distance_mm,
+    sample_single_tooth_profile,
+};
+pub use keyways::{KeywaySpec, lookup_din6885_keyway};
 pub use materials::{MaterialSpec, list_materials, lookup_material, mass_kg};
 pub use profiles::{
     ExtrusionCrossSection2D, ExtrusionProfileSpec, ProfileEntity2D, ProfileLoopSpec2D,
@@ -30,9 +39,10 @@ pub use profiles::{
     lookup_extrusion_profile,
 };
 pub use sheet_metal::{BendAllowanceResult, compute_bend_allowance, default_k_factor};
+pub use springs::{HelicalSpringInput, HelicalSpringSpec, SpringEndStyle, compute_helical_spring};
 pub use tolerances::{ToleranceDeviation, lookup_iso286};
 
-/// Failure from a catalog lookup or a bend calculation.
+/// Failure from an engineering catalog lookup or calculation.
 #[derive(Debug, Clone, PartialEq, thiserror::Error)]
 #[non_exhaustive]
 pub enum StdLibError {
@@ -67,4 +77,16 @@ pub enum StdLibError {
     /// Thickness, radius, angle, or K-factor cannot form a bend allowance.
     #[error("invalid sheet-metal bend: {0}")]
     InvalidBend(&'static str),
+
+    /// Gear inputs cannot define the requested gear, tooth profile, or mesh audit.
+    #[error("invalid gear: {0}")]
+    InvalidGear(String),
+
+    /// Shaft diameter is outside the parallel keyway catalog.
+    #[error("invalid keyway: {0}")]
+    InvalidKeyway(String),
+
+    /// Spring inputs cannot define a physical helical compression spring.
+    #[error("invalid spring: {0}")]
+    InvalidSpring(String),
 }

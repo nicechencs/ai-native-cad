@@ -69,6 +69,22 @@ pub fn render_dxf(sheet: &VectorSheet) -> String {
                     let _ = write!(out, "30\n0.0\n40\n{radius_mm:.9}\n");
                 }
             }
+            VectorPrimitive::Arc {
+                layer,
+                center_mm,
+                radius_mm,
+                start_deg,
+                end_deg,
+            } => {
+                entity(&mut out, "ARC", layer, "AcDbCircle");
+                write_points(&mut out, &[*center_mm]);
+                let start = start_deg.rem_euclid(360.0);
+                let end = end_deg.rem_euclid(360.0);
+                let _ = write!(
+                    out,
+                    "30\n0.0\n40\n{radius_mm:.9}\n100\nAcDbArc\n50\n{start:.9}\n51\n{end:.9}\n"
+                );
+            }
             VectorPrimitive::Text {
                 layer,
                 pos_mm: [x, y],
@@ -115,30 +131,48 @@ fn is_cjk(character: char) -> bool {
 fn linetype(layer: &VectorLayer) -> &str {
     match layer {
         VectorLayer::Hidden => "DASHED",
+        VectorLayer::BendUp | VectorLayer::BendDown => "BEND_DASH",
         VectorLayer::Center => "CENTER",
         _ => "CONTINUOUS",
     }
 }
 
+fn layer_aci_color(layer: &VectorLayer) -> i16 {
+    match layer {
+        VectorLayer::DimDangling => 1,
+        VectorLayer::BendUp => 3,
+        VectorLayer::BendDown => 5,
+        _ => 7,
+    }
+}
+
 fn write_tables(out: &mut String) {
-    let dashed = VectorLayer::ALL
-        .iter()
-        .filter(|layer| !layer.dash_mm().is_empty());
+    let mut dashed: Vec<(&str, &[f64])> = Vec::new();
+    for layer in &VectorLayer::ALL {
+        let pattern = layer.dash_mm();
+        if pattern.is_empty() {
+            continue;
+        }
+        let name = linetype(layer);
+        if !dashed.iter().any(|(existing, _)| *existing == name) {
+            dashed.push((name, pattern));
+        }
+    }
     let _ = write!(
         out,
         "0\nSECTION\n2\nTABLES\n0\nTABLE\n2\nLTYPE\n70\n{}\n",
-        1 + dashed.clone().count()
+        1 + dashed.len()
     );
     write_linetype(out, "CONTINUOUS", &[]);
-    for layer in dashed {
-        write_linetype(out, linetype(layer), layer.dash_mm());
+    for (name, pattern) in dashed {
+        write_linetype(out, name, pattern);
     }
     let _ = write!(
         out,
         "0\nENDTAB\n0\nTABLE\n2\nLAYER\n70\n{}\n",
         1 + VectorLayer::ALL.len()
     );
-    write_layer(out, "0", "CONTINUOUS", -3);
+    write_layer(out, "0", "CONTINUOUS", -3, 7);
     for layer in &VectorLayer::ALL {
         // DXF stores one of these standard widths in hundredths of a millimetre.
         const LINEWEIGHTS: [i16; 24] = [
@@ -154,7 +188,13 @@ fn write_tables(out: &mut String) {
                     .total_cmp(&(f64::from(*b) - width).abs())
             })
             .unwrap_or(-3);
-        write_layer(out, layer.name(), linetype(layer), weight);
+        write_layer(
+            out,
+            layer.name(),
+            linetype(layer),
+            weight,
+            layer_aci_color(layer),
+        );
     }
     let _ = writeln!(
         out,
@@ -189,10 +229,10 @@ fn write_linetype(out: &mut String, name: &str, pattern: &[f64]) {
     }
 }
 
-fn write_layer(out: &mut String, name: &str, linetype: &str, weight: i16) {
+fn write_layer(out: &mut String, name: &str, linetype: &str, weight: i16, color: i16) {
     let _ = write!(
         out,
-        "0\nLAYER\n100\nAcDbSymbolTableRecord\n100\nAcDbLayerTableRecord\n2\n{name}\n70\n0\n62\n7\n6\n{linetype}\n290\n1\n370\n{weight}\n"
+        "0\nLAYER\n100\nAcDbSymbolTableRecord\n100\nAcDbLayerTableRecord\n2\n{name}\n70\n0\n62\n{color}\n6\n{linetype}\n290\n1\n370\n{weight}\n"
     );
 }
 

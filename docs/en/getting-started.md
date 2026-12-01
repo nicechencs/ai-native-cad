@@ -156,6 +156,7 @@ CAD_STUDIO_API_PROXY=http://127.0.0.1:4173 pnpm dev
 The desktop app runs the Rust engine in-process (including STEP / 3MF / DXF / SVG exports and Live-Attach AI support) and does not need a Node server.
 
 - **Windows x64 one-click build (with OCCT)**: Double-click `build.cmd` in the repository root. It builds the desktop app and `cad-cli.exe` with native OCCT and places binaries, DLLs, and a portable ZIP under `dist/build/`. If prebuilt OCCT is missing, it fetches it using `micromamba` or `conda` on `PATH`; missing build tools stop the build instead of falling back to pure Rust.
+- **Launch the desktop app on Windows**. Double-click `start-desktop.cmd`. It launches the package with the most recently modified EXE across `dist/build/` and `dist/release/`. After editing source files, run `build.cmd` to rebuild the package.
 - **Pure-Rust desktop build** or **portable archive script**:
 
 ```sh

@@ -27,6 +27,22 @@ impl Aabb3 {
             .sum()
     }
 
+    /// Returns the squared Euclidean distance from `point` to this AABB (`0.0` when inside).
+    pub fn point_min_distance_sq(&self, point: [f64; 3]) -> f64 {
+        (0..3)
+            .map(|axis| {
+                let d = if point[axis] < self.min[axis] {
+                    self.min[axis] - point[axis]
+                } else if point[axis] > self.max[axis] {
+                    point[axis] - self.max[axis]
+                } else {
+                    0.0
+                };
+                d * d
+            })
+            .sum()
+    }
+
     /// Pads both ends of each axis by a nonnegative distance.
     pub fn expand(&self, distance: f64) -> Self {
         let distance = distance.max(0.0);
@@ -96,6 +112,18 @@ pub struct RayHit {
     pub face_slot_id: u32,
     /// Distance along the normalized direction, in millimeters.
     pub distance_mm: f64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ClosestPointHit {
+    /// Index of the closest triangle in the original input slice.
+    pub triangle_index: usize,
+    pub instance_id: u32,
+    pub face_slot_id: u32,
+    pub closest_point_mm: [f64; 3],
+    pub distance_mm: f64,
+    /// Signed distance (`+` outside outward normal, `-` inside).
+    pub signed_distance_mm: f64,
 }
 
 /// One node in the 48-byte storage layout shared by both WGSL kernels.
@@ -365,6 +393,115 @@ impl LbvhTree {
             }
             index += 1;
         }
+    }
+
+    /// Finds the closest point on the indexed triangles to `point` using
+    /// branch-and-bound traversal and edge-normal averaging for signed distance.
+    pub fn closest_point(&self, point: [f64; 3]) -> Option<ClosestPointHit> {
+        if self.nodes.is_empty() || !point.into_iter().all(f64::is_finite) {
+            return None;
+        }
+        const TIE_TOL_SQ: f64 = 1.0e-12;
+        let mut stack = Vec::with_capacity(64);
+        stack.push((0usize, self.nodes[0].bounds.point_min_distance_sq(point)));
+
+        let mut best_dist_sq = f64::INFINITY;
+        let mut best_tri_idx = usize::MAX;
+        let mut best_closest = [0.0_f64; 3];
+        let mut tied_normal_sum = [0.0_f64; 3];
+
+        while let Some((idx, lb_sq)) = stack.pop() {
+            if lb_sq > best_dist_sq + TIE_TOL_SQ {
+                continue;
+            }
+            let node = &self.nodes[idx];
+            if let Some(triangle_index) = node.triangle_index {
+                let tri = &self.triangles[triangle_index];
+                let closest = cad_math::distance::closest_point_on_triangle_3d(
+                    point, tri.a, tri.b, tri.c,
+                );
+                let delta = sub(point, closest);
+                let d_sq = dot(delta, delta);
+                if !d_sq.is_finite() {
+                    continue;
+                }
+                let raw_n = cross(sub(tri.b, tri.a), sub(tri.c, tri.a));
+                let n_len = dot(raw_n, raw_n).sqrt();
+                let unit_n = if n_len > 1e-18 && n_len.is_finite() {
+                    [raw_n[0] / n_len, raw_n[1] / n_len, raw_n[2] / n_len]
+                } else {
+                    [0.0; 3]
+                };
+
+                if d_sq + TIE_TOL_SQ < best_dist_sq {
+                    best_dist_sq = d_sq;
+                    best_tri_idx = triangle_index;
+                    best_closest = closest;
+                    tied_normal_sum = unit_n;
+                } else if (d_sq - best_dist_sq).abs() <= TIE_TOL_SQ {
+                    tied_normal_sum = [
+                        tied_normal_sum[0] + unit_n[0],
+                        tied_normal_sum[1] + unit_n[1],
+                        tied_normal_sum[2] + unit_n[2],
+                    ];
+                    if d_sq < best_dist_sq
+                        || ((d_sq - best_dist_sq).abs() <= 1e-18 && triangle_index < best_tri_idx)
+                    {
+                        best_dist_sq = d_sq;
+                        best_tri_idx = triangle_index;
+                        best_closest = closest;
+                    }
+                }
+            } else {
+                let left_idx = idx + 1;
+                let right_idx = self.nodes[left_idx].escape;
+                let left_lb = self.nodes[left_idx].bounds.point_min_distance_sq(point);
+                let right_lb = if right_idx < self.nodes.len() {
+                    self.nodes[right_idx].bounds.point_min_distance_sq(point)
+                } else {
+                    f64::INFINITY
+                };
+                if left_lb < right_lb {
+                    if right_lb <= best_dist_sq + TIE_TOL_SQ {
+                        stack.push((right_idx, right_lb));
+                    }
+                    if left_lb <= best_dist_sq + TIE_TOL_SQ {
+                        stack.push((left_idx, left_lb));
+                    }
+                } else {
+                    if left_lb <= best_dist_sq + TIE_TOL_SQ {
+                        stack.push((left_idx, left_lb));
+                    }
+                    if right_lb <= best_dist_sq + TIE_TOL_SQ {
+                        stack.push((right_idx, right_lb));
+                    }
+                }
+            }
+        }
+
+        if best_tri_idx == usize::MAX {
+            return None;
+        }
+        let tri = &self.triangles[best_tri_idx];
+        let distance_mm = best_dist_sq.sqrt();
+        let delta = sub(point, best_closest);
+        let sign = if distance_mm <= 1e-12 || dot(delta, tied_normal_sum) >= 0.0 {
+            1.0
+        } else {
+            -1.0
+        };
+        Some(ClosestPointHit {
+            triangle_index: best_tri_idx,
+            instance_id: tri.instance_id,
+            face_slot_id: tri.face_slot_id,
+            closest_point_mm: best_closest,
+            distance_mm,
+            signed_distance_mm: if distance_mm <= 1e-12 {
+                0.0
+            } else {
+                sign * distance_mm
+            },
+        })
     }
 }
 

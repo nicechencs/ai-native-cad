@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useId, useRef, useState, type CSSProperties, type PointerEvent } from "react";
+import { useCallback, useEffect, useId, useMemo, useRef, useState, type CSSProperties, type PointerEvent } from "react";
 import type { SketchEntity2D, Vec2 } from "../../types/apiCommands.ts";
 import {
   createSketchEntity,
@@ -14,6 +14,7 @@ import {
   nextSketchEntityId,
   screenToSketch as centeredScreenToSketch,
   SKETCH_DRAW_POINT_COUNT,
+  sketchPatternCopies,
   sketchShape,
   sketchToScreen as centeredSketchToScreen,
   snapSketchPoint,
@@ -23,6 +24,8 @@ import {
   type SketchCanvasData,
   type SketchCanvasView as CenteredSketchView,
   type SketchControl,
+  type SketchPreviewParameters,
+  type SketchShape,
   type SketchSnapOptions,
   type SketchSnapResult,
   type SketchTool,
@@ -31,6 +34,7 @@ import {
 export interface InteractiveSketchCanvasProps extends SketchCanvasData, Pick<SketchSnapOptions,
   "gridStepMm" | "snapToGrid" | "snapToEndpoints"> {
   readonly onChange: (data: SketchCanvasData) => void;
+  readonly parameters?: SketchPreviewParameters;
   readonly onSelectionChange?: (entityId: string | null) => void;
   readonly tool?: SketchTool;
   readonly onToolChange?: (tool: SketchTool) => void;
@@ -41,7 +45,8 @@ const TOOLS: Readonly<Record<SketchTool, string>> = {
   select: "选择", point: "点", line: "直线", rect: "矩形", circle: "圆", arc: "圆弧",
 };
 const ENTITY_LABELS: Readonly<Record<SketchEntity2D["kind"], string>> = {
-  line: "直线", rectangle: "矩形", circle: "圆", arc: "圆弧", point: "点", ellipse: "椭圆", spline: "样条", spline_blob: "样条",
+  line: "直线", rectangle: "矩形", circle: "圆", arc: "圆弧", point: "点", ellipse: "椭圆",
+  parametric_curve: "参数曲线", spline: "样条", spline_blob: "样条",
 };
 const CONSTRAINTS: Readonly<Record<SketchCanvasConstraint, string>> = {
   horizontal: "水平", vertical: "垂直", dimension: "尺寸约束", coincident: "重合",
@@ -105,8 +110,9 @@ export function screenToSketch([x, y]: Vec2, view: SketchCanvasView): Vec2 {
   return centeredScreenToSketch([x - view.offset[0], y - view.offset[1]], view);
 }
 
-function screenPolyline(points: readonly Vec2[], view: SketchCanvasView): string {
-  return points.map((point) => sketchToScreen(point, view).join(",")).join(" ");
+function screenPolyline(points: readonly Vec2[], view: SketchCanvasView): string | undefined {
+  const projected = points.map((point) => sketchToScreen(point, view));
+  return projected.every((point) => point.every(Number.isFinite)) ? projected.map((point) => point.join(",")).join(" ") : undefined;
 }
 
 function SketchGrid({ view, stepMm, palette }: {
@@ -132,25 +138,73 @@ function SketchGrid({ view, stepMm, palette }: {
   );
 }
 
-function SketchMark({ entity, view }: { readonly entity: SketchEntity2D; readonly view: SketchCanvasView }) {
-  const shape = sketchShape(entity);
+function SketchMark({ shape, view }: { readonly shape: SketchShape | null; readonly view: SketchCanvasView }) {
   if (!shape) return null;
-  if (shape.kind === "point") {
-    const [cx, cy] = sketchToScreen(shape.point, view);
-    return <circle cx={cx} cy={cy} r={3} />;
+  if (shape.kind === "polyline") {
+    const points = screenPolyline(shape.points, view);
+    return points ? <polyline points={points} /> : null;
   }
-  if (shape.kind === "polyline") return <polyline points={screenPolyline(shape.points, view)} />;
-  if (!Number.isFinite(shape.radius) || shape.radius <= 0) return null;
-  const radius = shape.radius * view.pixelsPerMm;
-  if (entity.kind !== "arc") {
-    const [cx, cy] = sketchToScreen(shape.center, view);
-    return <circle cx={cx} cy={cy} r={radius} />;
+  const radius = shape.kind === "point" ? 3 : shape.radius * view.pixelsPerMm;
+  if (!Number.isFinite(radius) || radius <= 0) return null;
+  if (shape.kind === "point" || !shape.endpoints) {
+    const [cx, cy] = sketchToScreen(shape.kind === "point" ? shape.point : shape.center, view);
+    return Number.isFinite(cx) && Number.isFinite(cy) ? <circle cx={cx} cy={cy} r={radius} /> : null;
   }
-  const start = sketchToScreen(entity.start_mm, view);
-  const end = sketchToScreen(entity.end_mm, view);
+  const start = sketchToScreen(shape.endpoints[0], view);
+  const end = sketchToScreen(shape.endpoints[1], view);
+  if (!start.every(Number.isFinite) || !end.every(Number.isFinite)) return null;
   const large = Math.abs(shape.sweep) > Math.PI ? 1 : 0;
   const clockwise = shape.sweep < 0 ? 1 : 0;
   return <path d={`M ${start.join(" ")} A ${radius} ${radius} 0 ${large} ${clockwise} ${end.join(" ")}`} />;
+}
+
+function SketchPatternMarks({ copies, view, color }: {
+  readonly copies: ReturnType<typeof sketchPatternCopies>;
+  readonly view: SketchCanvasView;
+  readonly color: string;
+}) {
+  if (!copies.length) return null;
+  return <g aria-hidden="true" pointerEvents="none" stroke={color} strokeWidth={1.5} strokeDasharray="5 4" opacity={0.6}>
+    {copies.map(({ patternId, sourceEntityId, placementIndex, shape }) => (
+      <g key={JSON.stringify([patternId, sourceEntityId, placementIndex])} data-sketch-pattern-copy={patternId}>
+        <SketchMark shape={shape} view={view} />
+      </g>
+    ))}
+  </g>;
+}
+
+/** Inspect a stored sketch without adding an edit path to generated geometry. */
+export function SketchPatternPreview({ entities, patterns, parameters }: Pick<SketchCanvasData, "entities" | "patterns"> & {
+  readonly parameters?: SketchPreviewParameters;
+}) {
+  const shapes = entities.map((entity) => sketchShape(entity, parameters));
+  const copies = sketchPatternCopies(entities, patterns, parameters);
+  if (!copies.length) return <p className="muted-text">当前参数无法预览阵列副本。</p>;
+  let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+  const extend = ([x, y]: Vec2) => {
+    if (!Number.isFinite(x) || !Number.isFinite(y)) return;
+    minX = Math.min(minX, x); minY = Math.min(minY, y);
+    maxX = Math.max(maxX, x); maxY = Math.max(maxY, y);
+  };
+  for (const shape of [...shapes, ...copies.map((copy) => copy.shape)]) {
+    if (shape?.kind === "point") extend(shape.point);
+    else if (shape?.kind === "polyline") shape.points.forEach(extend);
+    else if (shape?.kind === "curve") {
+      const [x, y] = shape.center;
+      extend([x - shape.radius, y - shape.radius]);
+      extend([x + shape.radius, y + shape.radius]);
+    }
+  }
+  const width = 260, height = 140;
+  const pixelsPerMm = Math.min((width - 20) / Math.max(1, maxX - minX), (height - 20) / Math.max(1, maxY - minY));
+  const view: SketchCanvasView = { width, height, pixelsPerMm,
+    offset: [-(minX / 2 + maxX / 2) * pixelsPerMm, (minY / 2 + maxY / 2) * pixelsPerMm] };
+  return <svg role="img" aria-label="草图阵列只读预览（虚线为副本）" viewBox={`0 0 ${width} ${height}`} width="100%">
+    <g stroke="currentColor" fill="none" pointerEvents="none">
+      <SketchPatternMarks copies={copies} view={view} color="currentColor" />
+      {shapes.map((shape, i) => <SketchMark key={entities[i].id} shape={shape} view={view} />)}
+    </g>
+  </svg>;
 }
 
 function NumberField({ label, value, onCommit }: {
@@ -196,7 +250,7 @@ interface SketchDrag {
 }
 
 export function InteractiveSketchCanvas({
-  entities, constraints, profiles, onChange, onSelectionChange, tool: controlledTool, onToolChange,
+  entities, constraints, profiles, patterns, parameters, onChange, onSelectionChange, tool: controlledTool, onToolChange,
   gridStepMm = DEFAULT_SKETCH_GRID_MM, snapToGrid = true, snapToEndpoints = true, theme = "light",
 }: InteractiveSketchCanvasProps) {
   const svgRef = useRef<SVGSVGElement | null>(null);
@@ -216,7 +270,12 @@ export function InteractiveSketchCanvas({
   const [dragPreview, setDragPreview] = useState<SketchEntity2D | null>(null);
   const basePixelsPerMm = Math.max(1, Math.min(5, Math.min(size.width, size.height) / 100));
   const view: SketchCanvasView = { ...size, pixelsPerMm: basePixelsPerMm * camera.zoom, offset: camera.offset };
-  const data = { entities, constraints, ...(profiles && { profiles }) };
+  const data = { entities, constraints, ...(profiles && { profiles }), ...(patterns && { patterns }) };
+  const displayedEntities = useMemo(() => dragPreview
+    ? entities.map((entity) => entity.id === dragPreview.id ? dragPreview : entity) : entities, [entities, dragPreview]);
+  const shapes = useMemo(() => displayedEntities.map((entity) => sketchShape(entity, parameters)), [displayedEntities, parameters]);
+  const copies = useMemo(() => sketchPatternCopies(displayedEntities, patterns, parameters), [displayedEntities, patterns, parameters]);
+  const hasUnavailableCurve = entities.some((entity, index) => entity.kind === "parametric_curve" && !shapes[index]);
   const selected = entities.find((entity) => entity.id === selectedId);
   const dof = estimateSketchDof(entities, constraints);
   const palette = PALETTES[theme];
@@ -327,7 +386,7 @@ export function InteractiveSketchCanvas({
         dragRef.current = { pointerId: event.pointerId, entity: selected, control, start: point };
         event.currentTarget.setPointerCapture?.(event.pointerId);
       } else {
-        selectEntity(hitTestSketchEntity(point, entities, 7 / view.pixelsPerMm)?.id ?? null);
+        selectEntity(hitTestSketchEntity(point, entities, 7 / view.pixelsPerMm, parameters)?.id ?? null);
       }
       return;
     }
@@ -450,15 +509,16 @@ export function InteractiveSketchCanvas({
           <rect width={view.width} height={view.height} fill="transparent" />
           <SketchGrid view={view} stepMm={gridStepMm} palette={palette} />
           <g fill="none" strokeLinecap="round" strokeLinejoin="round" pointerEvents="none">
-            {entities.map((entity) => (
+            <SketchPatternMarks copies={copies} view={view} color={palette.entity} />
+            {entities.map((entity, index) => (
               <g key={entity.id} stroke={entity === selected ? palette.active : palette.entity}
                 strokeWidth={entity === selected ? 2.5 : 1.7} strokeDasharray={entity.construction ? "5 4" : undefined}>
-                <SketchMark entity={dragPreview?.id === entity.id ? dragPreview : entity} view={view} />
+                <SketchMark shape={shapes[index]} view={view} />
               </g>
             ))}
             <g stroke={palette.active} strokeWidth={1.5}>
               {preview ? (
-                <g strokeDasharray="5 4"><SketchMark entity={preview} view={view} /></g>
+                <g strokeDasharray="5 4"><SketchMark shape={sketchShape(preview)} view={view} /></g>
               ) : points.length > 0 ? (
                 <polyline strokeDasharray="5 4" points={screenPolyline(hover ? [...points, hover.point] : points, view)} />
               ) : null}
@@ -495,6 +555,7 @@ export function InteractiveSketchCanvas({
           <span id={promptId} role="status">
             {feedback ?? (tool === "select" ? "选择图元后可编辑控制点" : DRAW_PROMPTS[tool][points.length])}
           </span>
+          {hasUnavailableCurve && <span>部分参数曲线无法预览</span>}
         </div>
         {tool === "select" && selected && (
           <div key={selected.id} aria-label="选中图元属性" role="group" style={CONTROLS_STYLE}>

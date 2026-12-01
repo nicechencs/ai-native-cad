@@ -3,6 +3,10 @@
 //! One process hosts a [`DocumentSession`] over a SQLite `.aicad` file.
 //! Desktop and headless hosts share this crate. Geometry, patches, and history
 //! stay in `cad-api`, `cad-container`, `cad-evaluator`, and `cad-kcl-bridge`.
+//!
+//! [`DocumentSession::export_artifact`] exports native IGES and mesh-based
+//! URDF and OpenUSD simulation assets. Mass properties integrate the closed
+//! export mesh in SI units. Simulation joints describe the evaluated rest pose.
 
 #![forbid(unsafe_code)]
 
@@ -57,6 +61,10 @@ pub use scheduler::{ComputeScheduler, JobError, Priority, SchedulerStats};
 pub use session::{
     DocumentRuntime, DocumentSession, encode_solid_3mf, fast_verification_passes,
     sanitize_branch_component,
+};
+pub use session_export::{
+    SessionDrawingExportOptions, SessionDrawingExportResult, auto_draft_session_drawing,
+    canonical_gbt_drawing_format, export_auto_drawing_artifact, refresh_session_drawing,
 };
 pub use types::{
     Actor, BBoxDelta, BranchDiff, BranchTarget, BranchVerificationOutcome, CameraPose, CancelToken,

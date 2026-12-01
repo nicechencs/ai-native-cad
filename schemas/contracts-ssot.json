@@ -516,6 +516,11 @@
     {
       "code": "R016_IO_ERROR",
       "description": "Runtime process I/O error."
+    },
+    {
+      "code": "R017_NON_INTERACTIVE_DISPLAY",
+      "failure_class": "env_blocked",
+      "description": "Desktop GUI launched in an isolated/non-interactive display session or window station."
     }
   ],
   "telemetry_run_modes": {

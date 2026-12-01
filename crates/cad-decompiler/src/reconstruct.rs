@@ -10,17 +10,20 @@ use cad_container::{
     AicadProject, ContainerError, ContainerManifest, KernelFingerprint, SqliteContainer,
 };
 use cad_evaluator::GraphEvaluator;
+use cad_gpu_compute::{DeviationConfig, TriRef, analyze_mesh_deviation};
 use cad_ir::{
-    BlobKind, BooleanOpKind, CanonicalGraph, DimInput, FeatureSpec, IntInput, IrError, IrNode,
-    IrType, IrValue, LengthUnit, LinearPatternAxisSpec, NodeId, NodeKind, NodeState, ParamId,
-    ParameterDef, Quantity, SketchPlaneSpec, StructuredSketch2D, validate_graph,
+    AngleUnit, BlobKind, BooleanOpKind, CanonicalGraph, DimInput, FeatureSpec, HoleDepthSpec,
+    HoleProfileSpec, IntInput, IrError, IrNode, IrType, IrValue, LengthUnit,
+    LinearPatternAxisSpec, NodeId, NodeKind, NodeState, ParamId, ParameterDef, Quantity,
+    SketchAnchor, SketchConstraint2D, SketchEntity2D, SketchPlaneSpec, SketchPointRef,
+    SketchProfileLoop, StructuredSketch2D, validate_graph,
 };
 use cad_kcl_bridge::{BridgeError, emit_kcl};
 use cad_kernel_occt::{BBox3, CsgNode, GeometryKernel, KernelError, SolidShape};
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    aag::{AttributedAdjacencyGraph, Vec3, add, scale, sub},
+    aag::{AttributedAdjacencyGraph, Vec3, add, cross, ortho_basis, scale, sub},
     recognize::{
         BaseStock, DefaultFeatureRecognizer, DressUpHint, DressUpHintKind, FeatureRecognizer,
         HoleFeature, HoleKind, HolePatternFeature, PatternKind, PocketFeature, RecognitionOptions,
@@ -44,6 +47,9 @@ pub struct DecompileOptions {
     /// Preserve the input as an imported reference alongside independently editable tools.
     #[serde(default)]
     pub allow_hybrid_fallback: bool,
+    /// Optional Hausdorff surface deviation limit in millimetres for `PASS`.
+    #[serde(default)]
+    pub max_hausdorff_mm: Option<f64>,
 }
 
 impl Default for DecompileOptions {
@@ -55,8 +61,18 @@ impl Default for DecompileOptions {
             max_bbox_delta_mm: 0.05,
             analytic_sampling_resolution: 32,
             allow_hybrid_fallback: false,
+            max_hausdorff_mm: None,
         }
     }
+}
+
+/// Compact bidirectional surface deviation summary embedded in [`DecompileReport`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SurfaceDeviationSummary {
+    pub hausdorff_mm: f64,
+    pub rms_mm: f64,
+    pub p95_mm: f64,
+    pub in_tolerance_ratio: f64,
 }
 
 /// Tri-state zero-trust verification verdict.
@@ -102,6 +118,8 @@ pub struct DecompileReport {
     pub parametric_coverage_ratio: f64,
     pub parameter_count: usize,
     pub node_count: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub surface_deviation: Option<SurfaceDeviationSummary>,
     pub notes: Vec<String>,
 }
 
@@ -241,6 +259,58 @@ pub fn reconstruct_canonical_graph(
         BaseStock::SketchExtrusion {
             profile, height_mm, ..
         } => emit_sketch_extrusion(&mut graph, "base_stock", profile.sketch.clone(), *height_mm)?,
+        BaseStock::BaseRevolve {
+            axis_origin_mm,
+            axis_direction,
+            meridian_profile_mm,
+            angle_deg,
+            ..
+        } => emit_revolve_solid(
+            &mut graph,
+            "base_stock",
+            *axis_origin_mm,
+            *axis_direction,
+            meridian_profile_mm,
+            *angle_deg,
+            Some("base_revolve_angle"),
+        )?,
+        BaseStock::BaseSphere {
+            center_mm,
+            radius_mm,
+            ..
+        } => {
+            add_length_param(&mut graph, "base_radius", *radius_mm)?;
+            let node = IrNode::from_feature_spec(
+                "n_base_stock",
+                "base_stock",
+                FeatureSpec::PrimitiveSphere {
+                    radius: DimInput::param("base_radius"),
+                    origin_mm: round_vec3(*center_mm),
+                },
+            )?;
+            insert_node(&mut graph, node)
+        }
+        BaseStock::BaseTorus {
+            center_mm,
+            axis,
+            major_radius_mm,
+            minor_radius_mm,
+            ..
+        } => {
+            add_length_param(&mut graph, "base_major_radius", *major_radius_mm)?;
+            add_length_param(&mut graph, "base_minor_radius", *minor_radius_mm)?;
+            let node = IrNode::from_feature_spec(
+                "n_base_stock",
+                "base_stock",
+                FeatureSpec::PrimitiveTorus {
+                    major_radius: DimInput::param("base_major_radius"),
+                    minor_radius: DimInput::param("base_minor_radius"),
+                    origin_mm: round_vec3(*center_mm),
+                    axis: round_vec3(*axis),
+                },
+            )?;
+            insert_node(&mut graph, node)
+        }
     };
 
     // 2. Uniform base stock dress-up (corner fillet or chamfer applied prior to boolean features).
@@ -260,6 +330,7 @@ pub fn reconstruct_canonical_graph(
                             solid: current_node,
                             edges: Vec::new(),
                             radius: DimInput::param(param_name),
+                            end_radius: None,
                         },
                     )?;
                     current_node = insert_node(&mut graph, node);
@@ -336,7 +407,33 @@ pub fn reconstruct_canonical_graph(
         current_node = insert_node(&mut graph, sub_node);
     }
 
-    let hole_tools = emit_hole_tools(&mut graph, recognition)?;
+    let mut hole_tools = Vec::new();
+    let mut countersink_holes = Vec::new();
+    let mut countersink_patterns = Vec::new();
+    for (idx, hole) in recognition.holes.iter().enumerate() {
+        let k = idx + 1;
+        if matches!(
+            hole.kind,
+            HoleKind::CountersinkThrough | HoleKind::CountersinkBlind
+        ) {
+            countersink_holes.push((k, hole));
+        } else {
+            let tool_id = emit_hole_tool(&mut graph, &format!("hole_{k}"), hole)?;
+            hole_tools.push(tool_id);
+        }
+    }
+    for (idx, pat) in recognition.hole_patterns.iter().enumerate() {
+        let k = idx + 1;
+        if matches!(
+            pat.seed_hole.kind,
+            HoleKind::CountersinkThrough | HoleKind::CountersinkBlind
+        ) {
+            countersink_patterns.push((k, pat));
+        } else {
+            let pat_id = emit_hole_pattern_tool(&mut graph, k, pat)?;
+            hole_tools.push(pat_id);
+        }
+    }
     if !hole_tools.is_empty() {
         let sub_node = IrNode::from_feature_spec(
             "n_hole_subtract",
@@ -348,6 +445,12 @@ pub fn reconstruct_canonical_graph(
             },
         )?;
         current_node = insert_node(&mut graph, sub_node);
+    }
+    for (k, hole) in countersink_holes {
+        current_node = emit_native_countersink_hole(&mut graph, k, current_node, hole)?;
+    }
+    for (k, pat) in countersink_patterns {
+        current_node = emit_native_countersink_pattern(&mut graph, k, current_node, pat)?;
     }
 
     graph.outputs = vec![current_node];
@@ -471,6 +574,7 @@ fn emit_sketch_extrusion(
         FeatureSpec::Extrude {
             sketch,
             distance: DimInput::param(distance),
+            depth_spec: None,
             direction: None,
             symmetric: false,
             operation: Default::default(),
@@ -544,9 +648,46 @@ fn emit_hole_tool(
     prefix: &str,
     hole: &HoleFeature,
 ) -> Result<NodeId, DecompileError> {
+    let is_through = matches!(
+        hole.kind,
+        HoleKind::ThroughHole | HoleKind::CounterboreThrough | HoleKind::CountersinkThrough
+    );
+    if let (Some(sink_diam), Some(sink_angle)) =
+        (hole.countersink_diameter_mm, hole.countersink_angle_deg)
+    {
+        let shaft_r = 0.5 * hole.diameter_mm;
+        let sink_r = 0.5 * sink_diam;
+        let half_rad = (0.5 * sink_angle).clamp(1.0, 89.0).to_radians();
+        let tan_half = half_rad.tan().max(1e-4);
+        let cone_h = ((sink_r - shaft_r) / tan_half).max(1e-3);
+        let total_h = hole.depth_mm.max(cone_h + 0.05);
+        let top_h = -CUT_OVERSHOOT_MM;
+        let top_r = sink_r + CUT_OVERSHOOT_MM * tan_half;
+        let bottom_h = if is_through {
+            total_h + CUT_OVERSHOOT_MM
+        } else {
+            total_h
+        };
+        let meridian = [
+            [0.0, top_h],
+            [top_r, top_h],
+            [shaft_r, cone_h],
+            [shaft_r, bottom_h],
+            [0.0, bottom_h],
+        ];
+        return emit_revolve_solid(
+            graph,
+            prefix,
+            hole.entry_center_mm,
+            hole.axis,
+            &meridian,
+            360.0,
+            None,
+        );
+    }
+
     let r_param = format!("{prefix}_radius");
     let d_param = format!("{prefix}_depth");
-    let is_through = matches!(hole.kind, HoleKind::ThroughHole | HoleKind::CounterboreThrough);
     let start_origin = sub(hole.entry_center_mm, scale(hole.axis, CUT_OVERSHOOT_MM));
     let shaft_height = if is_through {
         hole.depth_mm + 2.0 * CUT_OVERSHOOT_MM
@@ -600,6 +741,191 @@ fn emit_hole_tool(
     } else {
         Ok(shaft_id)
     }
+}
+
+fn emit_revolve_solid(
+    graph: &mut CanonicalGraph,
+    name: &str,
+    axis_origin_mm: Vec3,
+    axis_direction: Vec3,
+    meridian_profile_mm: &[[f64; 2]],
+    angle_deg: f64,
+    angle_param_name: Option<&str>,
+) -> Result<NodeId, DecompileError> {
+    let (radial_x, _) = ortho_basis(axis_direction);
+    let meridian_normal = cross(radial_x, axis_direction);
+    let mut sketch = StructuredSketch2D::new(SketchPlaneSpec::Custom {
+        origin_mm: round_vec3(axis_origin_mm),
+        normal: round_vec3(meridian_normal),
+        x_axis: Some(round_vec3(radial_x)),
+    });
+    let n = meridian_profile_mm.len();
+    let mut ids = Vec::with_capacity(n);
+    for i in 0..n {
+        let a = meridian_profile_mm[i];
+        let b = meridian_profile_mm[(i + 1) % n];
+        let id = format!("{name}_seg_{}", i + 1);
+        sketch.entities.push(SketchEntity2D::Line {
+            id: id.clone(),
+            start_mm: [round_clean(a[0].max(0.0)), round_clean(a[1])],
+            end_mm: [round_clean(b[0].max(0.0)), round_clean(b[1])],
+            construction: false,
+        });
+        ids.push(id);
+    }
+    for i in 0..n {
+        let a_id = &ids[i];
+        let b_id = &ids[(i + 1) % n];
+        sketch.constraints.push(SketchConstraint2D::Coincident {
+            name: Some(format!("{a_id}_join")),
+            a: SketchPointRef::anchor(a_id.clone(), SketchAnchor::End),
+            b: SketchPointRef::anchor(b_id.clone(), SketchAnchor::Start),
+        });
+    }
+    sketch.profiles.push(SketchProfileLoop {
+        id: "rim_1".to_owned(),
+        entity_ids: ids,
+        is_outer: true,
+    });
+    let sketch_node = IrNode::from_feature_spec(
+        format!("n_{name}_sketch"),
+        format!("{name}_sketch"),
+        FeatureSpec::Sketch2D(sketch),
+    )?;
+    let sketch_id = insert_node(graph, sketch_node);
+    let angle = if let Some(param_name) = angle_param_name {
+        add_angle_param(graph, param_name, angle_deg)?;
+        DimInput::param(param_name)
+    } else {
+        DimInput::deg(round_clean(angle_deg))?
+    };
+    let revolve_node = IrNode::from_feature_spec(
+        format!("n_{name}"),
+        name,
+        FeatureSpec::Revolve {
+            sketch: sketch_id,
+            axis_origin_mm: round_vec3(axis_origin_mm),
+            axis_direction: round_vec3(axis_direction),
+            angle,
+            operation: Default::default(),
+            target: None,
+            axis_frame: None,
+            axis_point: None,
+        },
+    )?;
+    Ok(insert_node(graph, revolve_node))
+}
+
+fn register_countersink_params(
+    graph: &mut CanonicalGraph,
+    prefix: &str,
+    hole: &HoleFeature,
+) -> Result<(String, String, String, Option<String>), DecompileError> {
+    let d_param = format!("{prefix}_diameter");
+    let sink_d_param = format!("{prefix}_csink_diameter");
+    let sink_a_param = format!("{prefix}_csink_angle");
+
+    add_length_param(graph, &d_param, hole.diameter_mm)?;
+    let sink_d = hole
+        .countersink_diameter_mm
+        .unwrap_or(hole.diameter_mm * 1.5)
+        .max(hole.diameter_mm + 0.1);
+    let sink_a = hole.countersink_angle_deg.unwrap_or(90.0).clamp(10.0, 170.0);
+    add_length_param(graph, &sink_d_param, sink_d)?;
+    add_angle_param(graph, &sink_a_param, sink_a)?;
+
+    let depth_param = if hole.kind == HoleKind::CountersinkThrough {
+        None
+    } else {
+        let dp = format!("{prefix}_depth");
+        add_length_param(graph, &dp, hole.depth_mm)?;
+        Some(dp)
+    };
+    Ok((d_param, sink_d_param, sink_a_param, depth_param))
+}
+
+fn emit_countersink_node(
+    graph: &mut CanonicalGraph,
+    node_name: &str,
+    solid: NodeId,
+    origin_mm: Vec3,
+    axis: Vec3,
+    d_param: &str,
+    sink_d_param: &str,
+    sink_a_param: &str,
+    depth_param: Option<&str>,
+) -> Result<NodeId, DecompileError> {
+    let depth = match depth_param {
+        None => HoleDepthSpec::ThroughAll,
+        Some(dp) => HoleDepthSpec::Blind {
+            depth: DimInput::param(dp),
+        },
+    };
+    let node = IrNode::from_feature_spec(
+        format!("n_{node_name}"),
+        node_name,
+        FeatureSpec::Hole {
+            solid,
+            target_face: None,
+            origin_mm: round_vec3(origin_mm),
+            axis: round_vec3(axis),
+            diameter: DimInput::param(d_param),
+            depth,
+            profile: HoleProfileSpec::Countersink {
+                sink_diameter: DimInput::param(sink_d_param),
+                sink_angle: DimInput::param(sink_a_param),
+            },
+        },
+    )?;
+    Ok(insert_node(graph, node))
+}
+
+fn emit_native_countersink_hole(
+    graph: &mut CanonicalGraph,
+    index: usize,
+    solid: NodeId,
+    hole: &HoleFeature,
+) -> Result<NodeId, DecompileError> {
+    let prefix = format!("hole_{index}");
+    let (d_param, sink_d_param, sink_a_param, depth_param) =
+        register_countersink_params(graph, &prefix, hole)?;
+    emit_countersink_node(
+        graph,
+        &prefix,
+        solid,
+        hole.entry_center_mm,
+        hole.axis,
+        &d_param,
+        &sink_d_param,
+        &sink_a_param,
+        depth_param.as_deref(),
+    )
+}
+
+fn emit_native_countersink_pattern(
+    graph: &mut CanonicalGraph,
+    index: usize,
+    mut current: NodeId,
+    pat: &HolePatternFeature,
+) -> Result<NodeId, DecompileError> {
+    let prefix = format!("pattern_{index}");
+    let (d_param, sink_d_param, sink_a_param, depth_param) =
+        register_countersink_params(graph, &prefix, &pat.seed_hole)?;
+    for (inst_idx, origin) in pat.instance_centers_mm.iter().enumerate() {
+        let name = format!("{prefix}_csink_{}", inst_idx + 1);
+        current = emit_countersink_node(
+            graph,
+            &name,
+            current,
+            *origin,
+            pat.seed_hole.axis,
+            &d_param,
+            &sink_d_param,
+            &sink_a_param,
+            depth_param.as_deref(),
+        )?;
+    }
+    Ok(current)
 }
 
 fn emit_hole_pattern_tool(
@@ -847,11 +1173,18 @@ pub fn verify_decompilation(
         };
 
     let unrecognized_face_count = recognition.unrecognized_face_ids.len();
+    let surface_deviation = compute_surface_deviation_summary(reconstructed, original);
+    let hausdorff_exceeded = options.max_hausdorff_mm.is_some_and(|limit| {
+        surface_deviation
+            .as_ref()
+            .is_none_or(|dev| !dev.hausdorff_mm.is_finite() || dev.hausdorff_mm > limit)
+    });
     let status = if !failed_nodes.is_empty()
         || !recon_check.watertight
         || !relative_volume_error.is_finite()
         || relative_volume_error >= options.max_relative_volume_error
         || bbox_max_delta_mm > options.max_bbox_delta_mm
+        || hausdorff_exceeded
     {
         if relative_volume_error >= options.max_relative_volume_error {
             notes.push(format!(
@@ -863,6 +1196,14 @@ pub fn verify_decompilation(
             notes.push(format!(
                 "Bounding-box delta {:.4} mm exceeds threshold {:.4} mm.",
                 bbox_max_delta_mm, options.max_bbox_delta_mm
+            ));
+        }
+        if let (Some(limit), Some(dev)) = (options.max_hausdorff_mm, &surface_deviation)
+            && (!dev.hausdorff_mm.is_finite() || dev.hausdorff_mm > limit)
+        {
+            notes.push(format!(
+                "Surface Hausdorff distance {:.4} mm exceeds threshold {:.4} mm.",
+                dev.hausdorff_mm, limit
             ));
         }
         if !recon_check.watertight {
@@ -911,6 +1252,7 @@ pub fn verify_decompilation(
         parametric_coverage_ratio: coverage_ratio(aag, recognition, false),
         parameter_count: graph.parameters.len(),
         node_count: graph.nodes.len(),
+        surface_deviation,
         notes,
     }
 }
@@ -1021,8 +1363,44 @@ fn failed_report(
         ),
         parameter_count: graph.parameters.len(),
         node_count: graph.nodes.len(),
+        surface_deviation: None,
         notes,
     }
+}
+
+pub(crate) fn solid_to_tri_refs(solid: &SolidShape, instance_id: u32) -> Vec<TriRef> {
+    let mut tris = Vec::new();
+    for (face_idx, face) in solid.faces.iter().enumerate() {
+        let face_slot_id = face_idx as u32;
+        for tri in face.mesh_triangles() {
+            tris.push(TriRef {
+                instance_id,
+                face_slot_id,
+                a: tri[0],
+                b: tri[1],
+                c: tri[2],
+            });
+        }
+    }
+    tris
+}
+
+fn compute_surface_deviation_summary(
+    reconstructed: &SolidShape,
+    original: &SolidShape,
+) -> Option<SurfaceDeviationSummary> {
+    let src_tris = solid_to_tri_refs(reconstructed, 0);
+    let tgt_tris = solid_to_tri_refs(original, 1);
+    if src_tris.is_empty() || tgt_tris.is_empty() {
+        return None;
+    }
+    let report = analyze_mesh_deviation(&src_tris, &tgt_tris, &DeviationConfig::default());
+    Some(SurfaceDeviationSummary {
+        hausdorff_mm: report.hausdorff_mm,
+        rms_mm: report.rms_mm,
+        p95_mm: report.p95_mm,
+        in_tolerance_ratio: report.in_tolerance_ratio,
+    })
 }
 
 fn estimate_lattice_symmetric_difference(
@@ -1108,6 +1486,30 @@ fn surface_centroid(solid: &SolidShape) -> Vec3 {
     let mut area_sum = 0.0;
     let mut weighted = [0.0; 3];
     for f in &solid.faces {
+        for [a, b, c] in f.mesh_triangles() {
+            let ab = sub(b, a);
+            let ac = sub(c, a);
+            let cr = [
+                ab[1] * ac[2] - ab[2] * ac[1],
+                ab[2] * ac[0] - ab[0] * ac[2],
+                ab[0] * ac[1] - ab[1] * ac[0],
+            ];
+            let area = 0.5 * (cr[0] * cr[0] + cr[1] * cr[1] + cr[2] * cr[2]).sqrt();
+            if area.is_finite() && area > 0.0 {
+                let tri_mid = [
+                    (a[0] + b[0] + c[0]) / 3.0,
+                    (a[1] + b[1] + c[1]) / 3.0,
+                    (a[2] + b[2] + c[2]) / 3.0,
+                ];
+                area_sum += area;
+                weighted = add(weighted, scale(tri_mid, area));
+            }
+        }
+    }
+    if area_sum > 1e-12 {
+        return scale(weighted, 1.0 / area_sum);
+    }
+    for f in &solid.faces {
         if f.area_mm2.is_finite() && f.area_mm2 > 0.0 && f.center_hint.iter().all(|v| v.is_finite())
         {
             area_sum += f.area_mm2;
@@ -1134,6 +1536,24 @@ fn add_length_param(
             name: ParamId::from(name),
             ir_type: IrType::Length,
             value: IrValue::Quantity(Quantity::length(clean, LengthUnit::Mm)?),
+            formula: None,
+        },
+    );
+    Ok(())
+}
+
+fn add_angle_param(
+    graph: &mut CanonicalGraph,
+    name: &str,
+    value_deg: f64,
+) -> Result<(), DecompileError> {
+    let clean = round_clean(value_deg);
+    graph.parameters.insert(
+        name.to_owned(),
+        ParameterDef {
+            name: ParamId::from(name),
+            ir_type: IrType::Angle,
+            value: IrValue::Quantity(Quantity::angle(clean, AngleUnit::Deg)?),
             formula: None,
         },
     );

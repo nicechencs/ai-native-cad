@@ -376,34 +376,73 @@ if $with_occt; then
         "cpp/occt-bridge/build/Release" "cpp/occt-bridge/build/RelWithDebInfo"
         "cpp/occt-bridge/build/MinSizeRel" "cpp/occt-bridge/build/Debug"
         "cpp/occt-bridge/build" "${runtime_dirs[@]}")
+    bridge_file=
     for directory in "${bridge_dirs[@]}"; do
         if [[ -n "$directory" && -f "$directory/$bridge_name" ]]; then
-            binary_sources+=("$directory/$bridge_name")
+            bridge_file="$directory/$bridge_name"
             break
         fi
     done
     staged_libs=()
-    shopt -s nullglob
-    for dir in "${runtime_dirs[@]}"; do
-        [[ -d "$dir" ]] || continue
-        for library in "$dir"/$library_glob; do
-            lib_name="${library##*/}"
-            if [[ -f "$library" && "$lib_name" != "$bridge_name" ]]; then
-                already_staged=false
-                for seen in ${staged_libs[@]+"${staged_libs[@]}"}; do
-                    if [[ "$seen" == "$lib_name" ]]; then
-                        already_staged=true
-                        break
-                    fi
-                done
-                if ! $already_staged; then
-                    staged_libs+=("$lib_name")
-                    binary_sources+=("$library")
-                fi
+    closure_used=false
+    if [[ -n "$bridge_file" && "$platform" != windows && -f "$repo_root/scripts/sync-occt-runtime.py" ]]; then
+        sync_py=
+        for cand_py in python3 python; do
+            if command -v "$cand_py" >/dev/null 2>&1; then
+                sync_py="$cand_py"
+                break
             fi
         done
-    done
-    shopt -u nullglob
+        if [[ -n "$sync_py" ]]; then
+            sync_args=(--target-os "$platform" --bridge-dir "${bridge_file%/*}" --print-paths)
+            for dir in "${runtime_dirs[@]}"; do
+                [[ -d "$dir" ]] && sync_args+=(--occt-dir "$dir")
+            done
+            if closure_output=$("$sync_py" -X utf8 "$repo_root/scripts/sync-occt-runtime.py" "${sync_args[@]}" 2>/dev/null); then
+                closure_paths=()
+                while IFS= read -r lib_line; do
+                    [[ -n "$lib_line" && -f "$lib_line" ]] || continue
+                    closure_paths+=("$lib_line")
+                done <<< "$closure_output"
+                if ((${#closure_paths[@]} > 1)); then
+                    for lib_path in "${closure_paths[@]}"; do
+                        lib_name="${lib_path##*/}"
+                        binary_sources+=("$lib_path")
+                        if [[ "$lib_name" != "$bridge_name" ]]; then
+                            staged_libs+=("$lib_name")
+                        fi
+                    done
+                    closure_used=true
+                fi
+            fi
+        fi
+    fi
+    if ! $closure_used; then
+        if [[ -n "$bridge_file" ]]; then
+            binary_sources+=("$bridge_file")
+        fi
+        shopt -s nullglob
+        for dir in "${runtime_dirs[@]}"; do
+            [[ -d "$dir" ]] || continue
+            for library in "$dir"/$library_glob; do
+                lib_name="${library##*/}"
+                if [[ -f "$library" && "$lib_name" != "$bridge_name" ]]; then
+                    already_staged=false
+                    for seen in ${staged_libs[@]+"${staged_libs[@]}"}; do
+                        if [[ "$seen" == "$lib_name" ]]; then
+                            already_staged=true
+                            break
+                        fi
+                    done
+                    if ! $already_staged; then
+                        staged_libs+=("$lib_name")
+                        binary_sources+=("$library")
+                    fi
+                fi
+            done
+        done
+        shopt -u nullglob
+    fi
     bridge_found=false
     for source in "${binary_sources[@]}"; do
         if [[ "${source##*/}" == "$bridge_name" ]]; then

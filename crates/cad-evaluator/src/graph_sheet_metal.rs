@@ -150,12 +150,12 @@ pub(super) fn eval_sheet_metal_base_flange(
             if lp.polygon_2d.len() >= 3 {
                 base_outer_loops_2d.push(lp.polygon_2d);
             }
-        } else if lp.segments.len() == 1
-            && let ProfileSegment2D::Circle { center, radius, .. } = lp.segments[0]
-        {
+        } else if let [ProfileSegment2D::Circle { center, radius, .. }] = lp.segments.as_slice() {
+            // Only circles use the flat-pattern circle channel. Other curves
+            // keep their sampled boundary here and exact geometry in the solid.
             base_hole_circles_2d.push(FlatPatternCircle {
-                center_mm: center,
-                radius_mm: radius,
+                center_mm: *center,
+                radius_mm: *radius,
                 feature_id: inputs.node.id.0.clone(),
             });
         } else if lp.polygon_2d.len() >= 3 {

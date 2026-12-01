@@ -32,6 +32,8 @@ export interface LiveAttachPendingReview {
   readonly project_path?: string;
   readonly branch: string;
   readonly revision: number;
+  readonly branch_revision?: number;
+  readonly main_revision?: number;
   readonly diff: LiveAttachBranchDiff;
   readonly plan_summary?: string;
   readonly candidate_kcl?: string;
@@ -67,6 +69,10 @@ export function parseLiveAttachPendingReview(payload: unknown): LiveAttachPendin
   if (!isRecord(payload)) return null;
   const branch = readText(payload.branch);
   const revision = readRevision(payload.revision);
+  const branchRevision = readRevision(payload.branch_revision);
+  const mainRevision = readRevision(payload.main_revision);
+  if ((payload.branch_revision !== undefined && branchRevision === null)
+    || (payload.main_revision !== undefined && mainRevision === null)) return null;
   const diff = parseDiff(payload.diff);
   if (!branch || revision === null || !diff) return null;
   const planSummary = readText(payload.plan_summary) ?? readText(payload.explanation);
@@ -80,6 +86,8 @@ export function parseLiveAttachPendingReview(payload: unknown): LiveAttachPendin
     ...(projectPath ? { project_path: projectPath } : {}),
     branch,
     revision,
+    ...(branchRevision !== null ? { branch_revision: branchRevision } : {}),
+    ...(mainRevision !== null ? { main_revision: mainRevision } : {}),
     diff,
     ...(planSummary ? { plan_summary: planSummary } : {}),
     ...(candidateKcl ? { candidate_kcl: candidateKcl } : {}),
@@ -96,6 +104,8 @@ export function changePreviewFromPendingReview(review: LiveAttachPendingReview):
     : `相对 ${base} 审阅 ${review.branch}（修订 ${review.revision}）`;
   return {
     previewBranch: review.branch,
+    ...(review.branch_revision !== undefined ? { branchRevision: review.branch_revision } : {}),
+    ...(review.main_revision !== undefined ? { mainRevision: review.main_revision } : {}),
     ...(review.project_path ? { projectPath: review.project_path } : {}),
     ...(review.candidate_kcl ? { candidateSource: review.candidate_kcl } : {}),
     planSummary: review.plan_summary ?? defaultSummary,

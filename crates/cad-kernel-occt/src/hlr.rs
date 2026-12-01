@@ -18,12 +18,42 @@ fn project_native<T>(
     project(&compound).map(Some)
 }
 
+/// Exact 2D analytic geometry for a projected HLR edge when available from OCCT.
+#[derive(Debug, Clone, PartialEq)]
+pub enum HlrAnalyticCurve {
+    Line {
+        p0: [f64; 2],
+        p1: [f64; 2],
+    },
+    Circle {
+        center: [f64; 2],
+        radius: f64,
+    },
+    Arc {
+        center: [f64; 2],
+        radius: f64,
+        start_rad: f64,
+        end_rad: f64,
+    },
+    Polyline(Vec<[f64; 2]>),
+}
+
+/// One projected 2D HLR edge with visibility and silhouette classification.
+#[derive(Debug, Clone, PartialEq)]
+pub struct HlrCurve2D {
+    pub curve: HlrAnalyticCurve,
+    pub hidden: bool,
+    pub is_silhouette: bool,
+}
+
 /// Projected curves in millimetres. Visibility is exact B-Rep HLR; the
-/// resulting visible and hidden curve intervals are sampled for vector export.
-#[derive(Debug, Default, PartialEq)]
+/// resulting visible and hidden curve intervals are sampled for vector export,
+/// and exact analytic descriptors (`curves`) are populated when provided by OCCT.
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct HlrProjection {
     pub visible: Vec<Vec<[f64; 2]>>,
     pub hidden: Vec<Vec<[f64; 2]>>,
+    pub curves: Vec<HlrCurve2D>,
 }
 
 /// Computes an orthographic projection for a native B-Rep or native assembly.
@@ -65,6 +95,7 @@ pub struct SectionHatchLoop {
 pub struct SectionHlrProjection {
     pub visible: Vec<Vec<[f64; 2]>>,
     pub hidden: Vec<Vec<[f64; 2]>>,
+    pub curves: Vec<HlrCurve2D>,
     pub hatch_loops: Vec<SectionHatchLoop>,
 }
 

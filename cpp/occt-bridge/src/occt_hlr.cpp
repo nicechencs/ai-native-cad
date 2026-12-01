@@ -26,6 +26,7 @@
 #include <TopoDS_Wire.hxx>
 #include <gp_Ax2.hxx>
 #include <gp_Ax3.hxx>
+#include <gp_Circ.hxx>
 #include <gp_Pln.hxx>
 
 #include <algorithm>
@@ -37,9 +38,13 @@
 #include <vector>
 
 namespace {
+constexpr double kPi = 3.14159265358979323846;
+constexpr double kTwoPi = 6.28318530717958647692;
+
 struct HlrStorage {
     std::vector<OcctHlrPoint> points;
     std::vector<OcctHlrPolyline> polylines;
+    std::vector<OcctHlrAnalyticCurve> curves;
 };
 
 struct SectionStorage {
@@ -86,11 +91,91 @@ void sample_edge(const TopoDS_Edge& edge, bool reverse, double deflection, const
     }
 }
 
-void append_edges(const TopoDS_Shape& edges, bool hidden, double deflection, HlrStorage& result) {
+double wrap_two_pi(double radians) {
+    double a = std::fmod(radians, kTwoPi);
+    if (a < 0.0) a += kTwoPi;
+    return a;
+}
+
+OcctHlrAnalyticCurve classify_projected_edge(const TopoDS_Edge& edge, bool hidden,
+                                             bool is_silhouette, uint32_t polyline_index) {
+    OcctHlrAnalyticCurve desc{};
+    desc.kind = OCCT_HLR_CURVE_POLYLINE;
+    desc.hidden = hidden ? 1 : 0;
+    desc.is_silhouette = is_silhouette ? 1 : 0;
+    desc.polyline_index = polyline_index;
+
+    const BRepAdaptor_Curve curve(edge);
+    const double u0 = curve.FirstParameter();
+    const double u1 = curve.LastParameter();
+    if (!std::isfinite(u0) || !std::isfinite(u1)) return desc;
+
+    if (curve.GetType() == GeomAbs_Line) {
+        const gp_Pnt a = curve.Value(u0);
+        const gp_Pnt b = curve.Value(u1);
+        if (std::isfinite(a.X()) && std::isfinite(a.Y()) && std::isfinite(b.X()) &&
+            std::isfinite(b.Y())) {
+            desc.kind = OCCT_HLR_CURVE_LINE;
+            desc.p0[0] = a.X();
+            desc.p0[1] = a.Y();
+            desc.p1[0] = b.X();
+            desc.p1[1] = b.Y();
+        }
+        return desc;
+    }
+
+    if (curve.GetType() == GeomAbs_Circle) {
+        const gp_Circ circ = curve.Circle();
+        const double radius = circ.Radius();
+        if (std::isfinite(radius) && radius > Precision::Confusion() &&
+            std::abs(circ.Axis().Direction().Z()) >= 1.0 - 1.0e-5) {
+            const double cx = circ.Location().X();
+            const double cy = circ.Location().Y();
+            if (!std::isfinite(cx) || !std::isfinite(cy)) return desc;
+            const double span = std::abs(u1 - u0);
+            desc.p0[0] = cx;
+            desc.p0[1] = cy;
+            desc.radius = radius;
+            if (span >= kTwoPi - 1.0e-4) {
+                desc.kind = OCCT_HLR_CURVE_CIRCLE;
+                desc.start_rad = 0.0;
+                desc.end_rad = kTwoPi;
+                return desc;
+            }
+            if (span > 1.0e-6) {
+                const gp_Pnt ps = curve.Value(u0);
+                const gp_Pnt pm = curve.Value(0.5 * (u0 + u1));
+                const gp_Pnt pe = curve.Value(u1);
+                const double a0 = std::atan2(ps.Y() - cy, ps.X() - cx);
+                const double am = std::atan2(pm.Y() - cy, pm.X() - cx);
+                const double a1 = std::atan2(pe.Y() - cy, pe.X() - cx);
+                const double ccw_mid = wrap_two_pi(am - a0);
+                const double ccw_end = wrap_two_pi(a1 - a0);
+                if (ccw_end > 1.0e-6 && ccw_mid < ccw_end) {
+                    desc.kind = OCCT_HLR_CURVE_ARC;
+                    desc.start_rad = a0;
+                    desc.end_rad = a0 + ccw_end;
+                } else {
+                    const double ccw_rev = wrap_two_pi(a0 - a1);
+                    if (ccw_rev > 1.0e-6) {
+                        desc.kind = OCCT_HLR_CURVE_ARC;
+                        desc.start_rad = a1;
+                        desc.end_rad = a1 + ccw_rev;
+                    }
+                }
+            }
+        }
+    }
+    return desc;
+}
+
+void append_edges(const TopoDS_Shape& edges, bool hidden, bool is_silhouette, double deflection,
+                  HlrStorage& result) {
     if (edges.IsNull()) return;
     for (TopExp_Explorer ex(edges, TopAbs_EDGE); ex.More(); ex.Next()) {
+        const TopoDS_Edge edge = TopoDS::Edge(ex.Current());
         const size_t offset = result.points.size();
-        sample_edge(TopoDS::Edge(ex.Current()), false, deflection, [&](const gp_Pnt& p) {
+        sample_edge(edge, false, deflection, [&](const gp_Pnt& p) {
             append_point(result.points, offset, {p.X(), p.Y()});
         });
         const auto count = result.points.size() - offset;
@@ -98,7 +183,9 @@ void append_edges(const TopoDS_Shape& edges, bool hidden, double deflection, Hlr
             result.points.resize(offset);
             continue;
         }
+        const auto poly_idx = static_cast<uint32_t>(result.polylines.size());
         result.polylines.push_back({static_cast<uint32_t>(offset), static_cast<uint32_t>(count), hidden});
+        result.curves.push_back(classify_projected_edge(edge, hidden, is_silhouette, poly_idx));
     }
 }
 
@@ -112,10 +199,10 @@ void project_hlr(const TopoDS_Shape& shape, const gp_Ax2& view, double deflectio
     algo->Hide();
     HLRBRep_HLRToShape lines(algo);
     // Sharp and silhouette lines only; exclude seams and surface isoparameters.
-    append_edges(lines.VCompound(), false, deflection, result);
-    append_edges(lines.OutLineVCompound(), false, deflection, result);
-    append_edges(lines.HCompound(), true, deflection, result);
-    append_edges(lines.OutLineHCompound(), true, deflection, result);
+    append_edges(lines.VCompound(), false, false, deflection, result);
+    append_edges(lines.OutLineVCompound(), false, true, deflection, result);
+    append_edges(lines.HCompound(), true, false, deflection, result);
+    append_edges(lines.OutLineHCompound(), true, true, deflection, result);
 }
 
 TopoDS_Shape common(const TopoDS_Shape& body, const TopoDS_Shape& tool) {
@@ -198,6 +285,17 @@ int32_t occt_hlr::compute(const TopoDS_Shape& shape, const double toward_eye[3],
 void occt_hlr::release(OcctHlrResult& out) {
     delete static_cast<HlrStorage*>(out.storage);
     out = {};
+}
+
+uint32_t occt_hlr::analytic_curves(const OcctHlrResult& result,
+                                   const OcctHlrAnalyticCurve** out_curves) {
+    if (out_curves) *out_curves = nullptr;
+    if (!result.storage) return 0;
+    const auto* storage = static_cast<const HlrStorage*>(result.storage);
+    if (out_curves) {
+        *out_curves = storage->curves.empty() ? nullptr : storage->curves.data();
+    }
+    return static_cast<uint32_t>(storage->curves.size());
 }
 
 int32_t occt_hlr::compute_section(const TopoDS_Shape& shape, const double plane_origin_mm[3],
@@ -284,4 +382,15 @@ int32_t occt_hlr::compute_section(const TopoDS_Shape& shape, const double plane_
 void occt_hlr::release_section(OcctSectionHlrResult& out) {
     delete static_cast<SectionStorage*>(out.storage);
     out = {};
+}
+
+uint32_t occt_hlr::section_analytic_curves(const OcctSectionHlrResult& result,
+                                           const OcctHlrAnalyticCurve** out_curves) {
+    if (out_curves) *out_curves = nullptr;
+    if (!result.storage) return 0;
+    const auto* storage = static_cast<const SectionStorage*>(result.storage);
+    if (out_curves) {
+        *out_curves = storage->hlr.curves.empty() ? nullptr : storage->hlr.curves.data();
+    }
+    return static_cast<uint32_t>(storage->hlr.curves.size());
 }

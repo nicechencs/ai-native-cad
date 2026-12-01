@@ -36,7 +36,9 @@ pub use drawing::{
     try_render_drawing_svg_with_metadata,
 };
 pub use drawing_sheet::{
-    DrawingBundle, render_drawing_bundle_with_kernel, render_gbt_sheet_dxf_with_kernel,
+    AutoDraftOptions, AutoDraftOutput, DrawingBundle, RefreshReport,
+    auto_dimension_existing_document, auto_draft_drawing_sheet, refresh_drawing_document,
+    render_drawing_bundle_with_kernel, render_gbt_sheet_dxf_with_kernel,
     render_gbt_sheet_pdf_with_kernel, render_gbt_sheet_svg_with_kernel,
 };
 pub use dxf::{

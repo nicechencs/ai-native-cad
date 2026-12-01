@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet};
 
 use cad_api::{
     CanonicalGraph, ContractDirection, ContractSelector, ContractTarget, ContractTolerance,
@@ -7,21 +7,23 @@ use cad_api::{
 };
 use cad_evaluator::{CoordFrame3D, SolveStatus};
 use cad_ir::{
-    DesignAssertionKind, DimInput, FeatureSpec, IrValue, KernelIdentity, NodeKind, NodeState,
-    TriVerdict, VerificationCheck, VerificationLayer, VerificationReport, resolve_formula_values,
-    validate_graph,
+    DesignAssertionKind, DimInput, FeatureSpec, IntInput, IrValue,
+    KernelIdentity, MateKindSpec, NodeKind, NodeState, ParamId, TriVerdict, VerificationCheck,
+    VerificationLayer, VerificationReport, resolve_formula_values, validate_graph,
 };
 use cad_kernel_occt::{
     BBox3, BRepFace, CsgNode, GeometryKernel, KernelError, OcctImportFormat, OcctImportOptions,
     SolidShape, import_occt_bytes,
 };
-use serde_json::Value;
+use cad_stdlib::gears::{SpurGearInput, SpurGearSpec, audit_gear_pair_mesh, compute_spur_gear};
+use serde_json::{Value, json};
 
 use crate::ai_geometry_queries::{
-    CylindricalKind, PlanarHoleGroup, query_mating_interfaces, query_planar_hole_groups,
+    CylindricalKind, GEOMETRY_TOL_MM, PARALLEL_TOL, PlanarHoleGroup, cylindrical_interface,
+    planar_interfaces,
 };
 use crate::l3_dfm::L3ChecksOutput;
-use crate::session_eval::{EvalFacts, SketchFact};
+use crate::session_eval::{EvalFacts, SketchFact, gear_feature};
 use crate::session_export::{primary_solid, select_solids};
 use crate::types::{SolidDigest, VerificationProfile};
 
@@ -198,6 +200,13 @@ fn is_body(feature: &str) -> bool {
         feature,
         "primitive_box"
             | "primitive_cylinder"
+            | "primitive_sphere"
+            | "primitive_torus"
+            | "spur_gear"
+            | "helical_gear"
+            | "keyway_bore"
+            | "helical_spring"
+            | "split_body"
             | "extrude"
             | "revolve"
             | "sweep"
@@ -248,6 +257,7 @@ fn interface_checks(
     if let Some(check) = mate_check(view) {
         checks.push(check);
     }
+    checks.extend(gear_mesh_checks(view));
     match try_read_design_contract(view.graph) {
         Ok(Some(contract)) => checks.extend(evaluate_design_contract_l2(
             view,
@@ -624,7 +634,6 @@ fn evaluate_interfaces_check(
     let geometry = ContractGeometry::new(view);
     let mut failures = Vec::new();
     let mut unknowns = Vec::new();
-    let mut labels = Vec::new();
     let mut candidates = Vec::new();
     let mut interface_ids = BTreeMap::new();
     for (index, row) in interfaces.into_iter().enumerate() {
@@ -656,31 +665,44 @@ fn evaluate_interfaces_check(
                 Vec::new()
             }
         };
-        labels.push(label);
         candidates.push(options);
     }
 
-    let mut owners = vec![None; geometry.resource_count];
-    let mut bindings = vec![None; candidates.len()];
-    for (slot, options) in candidates.iter().enumerate() {
-        if !options.is_empty()
-            && !assign_feature(
-                slot,
-                &candidates,
-                &geometry.features,
-                &mut owners,
-                &mut bindings,
-            )
-        {
-            failures.push(format!(
-                "{}: matching geometry is already assigned to another interface",
-                labels[slot]
-            ));
-        }
+    let candidates: Vec<_> = candidates.iter().map(Vec::as_slice).collect();
+    let assignment = geometry.assign_interfaces(&candidates);
+    if assignment.is_none() {
+        failures.push(
+            "matching geometry cannot be assigned to all interfaces without reusing physical features"
+                .to_owned(),
+        );
     }
+    let referenced_ids: BTreeSet<_> = mates
+        .iter()
+        .filter_map(|row| row.as_ref().ok())
+        .flat_map(|mate| mate.target.iter().chain(mate.datum_ref.iter()))
+        .filter_map(|target| match target {
+            ContractTarget::Name(id) => Some(id.trim()),
+            ContractTarget::Selector(_) => None,
+        })
+        .collect();
     let matched_interfaces = interface_ids
         .into_iter()
-        .map(|(id, slot)| (id, slot.and_then(|slot| bindings[slot])))
+        .map(|(id, slot)| {
+            let assigned = slot.and_then(|slot| Some((slot, assignment.as_ref()?[slot]?)));
+            let binding = match assigned {
+                Some((slot, feature)) => {
+                    if referenced_ids.contains(id.as_str())
+                        && geometry.has_alternative_binding(slot, feature, &candidates)
+                    {
+                        InterfaceBinding::Ambiguous
+                    } else {
+                        InterfaceBinding::Unique(feature)
+                    }
+                }
+                None => InterfaceBinding::Unbound,
+            };
+            (id, binding)
+        })
         .collect();
     if unknowns.is_empty() {
         verified_attrs.insert("interfaces".to_owned());
@@ -763,64 +785,120 @@ fn contract_rows<T: serde::de::DeserializeOwned>(
     }
 }
 
-// Augment earlier assignments when a later requirement has fewer candidates.
-fn assign_feature(
-    root: usize,
-    candidates: &[Vec<usize>],
+fn assign_features(
+    slots: &mut [usize],
+    candidates: &[&[usize]],
     features: &[ContractFeature<'_>],
-    owners: &mut [Option<(usize, usize)>],
+    occupied: &mut [bool],
     bindings: &mut [Option<usize>],
 ) -> bool {
-    let mut pending = VecDeque::from([root]);
-    let mut predecessor = vec![None; owners.len()];
-    while let Some(slot) = pending.pop_front() {
-        for &feature in &candidates[slot] {
-            let resource = features[feature].resource;
-            if predecessor[resource].is_some() {
-                continue;
-            }
-            predecessor[resource] = Some((slot, feature));
-            if let Some((other, _)) = owners[resource] {
-                pending.push_back(other);
-                continue;
-            }
-            let mut free_resource = resource;
-            while let Some((slot, feature)) = predecessor[free_resource] {
-                owners[free_resource] = Some((slot, feature));
-                let Some(previous) = bindings[slot].replace(feature) else {
-                    return true;
-                };
-                free_resource = features[previous].resource;
-            }
+    let available = |feature: usize, occupied: &[bool]| {
+        features[feature].resources.iter().all(|id| !occupied[id.0])
+    };
+    // Choose the requirement with the fewest currently available candidates.
+    let Some((next, count)) = slots
+        .iter()
+        .enumerate()
+        .map(|(position, &slot)| {
+            let count = candidates[slot]
+                .iter()
+                .filter(|&&feature| available(feature, occupied))
+                .count();
+            (position, count)
+        })
+        .min_by_key(|&(_, count)| count)
+    else {
+        return true;
+    };
+    if count == 0 {
+        return false;
+    }
+    slots.swap(0, next);
+    let (chosen, remaining) = slots.split_at_mut(1);
+    let slot = chosen[0];
+    let mut tried = BTreeSet::new();
+    for &feature in candidates[slot] {
+        let resources = features[feature].resources.as_slice();
+        // Candidates with the same occupied holes lead to the same remaining search.
+        if !available(feature, occupied) || !tried.insert(resources) {
+            continue;
+        }
+        for id in resources {
+            occupied[id.0] = true;
+        }
+        bindings[slot] = Some(feature);
+        if assign_features(remaining, candidates, features, occupied, bindings) {
+            return true;
+        }
+        for id in resources {
+            occupied[id.0] = false;
         }
     }
+    bindings[slot] = None;
     false
 }
 
-fn same_coaxial_hole_group(a: &PlanarHoleGroup, b: &PlanarHoleGroup) -> bool {
-    if (a.hole_radius_mm - b.hole_radius_mm).abs() > 1.0e-3
-        || a.hole_centers_mm.len() != b.hole_centers_mm.len()
-        || a.pitch_circle_radius_mm.is_some() != b.pitch_circle_radius_mm.is_some()
-        || axis_angle(a.axis, b.axis, true) > 0.1
-    {
-        return false;
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct PhysicalResourceId(usize);
+
+impl PhysicalResourceId {
+    fn allocate(count: &mut usize) -> Self {
+        let id = Self(*count);
+        *count += 1;
+        id
     }
-    let mut used = vec![false; b.hole_centers_mm.len()];
-    a.hole_centers_mm.iter().all(|&ca| {
-        let Some(pos) = b.hole_centers_mm.iter().enumerate().position(|(idx, &cb)| {
-            !used[idx] && norm3(cross3(sub3(ca, cb), a.axis)) <= 1.0e-2
-        }) else {
-            return false;
-        };
-        used[pos] = true;
-        true
-    })
+}
+
+struct PhysicalHole {
+    axis: Support,
+    radius_mm: f64,
+    resource: PhysicalResourceId,
+}
+
+impl PhysicalHole {
+    fn resource(
+        holes: &mut Vec<Self>,
+        axis: Support,
+        radius_mm: f64,
+        count: &mut usize,
+    ) -> PhysicalResourceId {
+        // The line comparison ignores the axial position and rim normal sign.
+        if let Some(hole) = holes.iter().find(|hole| {
+            (hole.radius_mm - radius_mm).abs() <= GEOMETRY_TOL_MM && hole.axis.is_coaxial(axis)
+        }) {
+            return hole.resource;
+        }
+        let resource = PhysicalResourceId::allocate(count);
+        holes.push(Self {
+            axis,
+            radius_mm,
+            resource,
+        });
+        resource
+    }
+}
+
+#[derive(Clone, Copy)]
+enum InterfaceBinding {
+    Unique(usize),
+    Ambiguous,
+    Unbound,
 }
 
 #[derive(Clone, Copy)]
 struct Support {
     origin: [f64; 3],
     direction: [f64; 3],
+}
+
+impl Support {
+    fn is_parallel_to(self, other: Self) -> bool {
+        norm3(cross3(self.direction, other.direction)) <= PARALLEL_TOL
+    }
+
+    fn is_coaxial(self, other: Self) -> bool {
+        self.is_parallel_to(other) && axis_offset(self, other) <= GEOMETRY_TOL_MM
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -836,7 +914,19 @@ struct ContractFeature<'a> {
     datum: DatumGeometry,
     cylinder: Option<(CylindricalKind, f64)>,
     pattern: Option<PlanarHoleGroup>,
-    resource: usize,
+    resources: Vec<PhysicalResourceId>,
+}
+
+impl ContractFeature<'_> {
+    fn same_mating_geometry(&self, other: &Self) -> bool {
+        // Radial clearance also depends on the cylinder kind and radius.
+        let same_cylinder = match (self.cylinder, other.cylinder) {
+            (Some((a, ra)), Some((b, rb))) => a == b && (ra - rb).abs() <= GEOMETRY_TOL_MM,
+            (None, None) => true,
+            _ => false,
+        };
+        same_cylinder && self.datum.is_equivalent_to(other.datum)
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -867,69 +957,83 @@ impl<'a, 'v> ContractGeometry<'a, 'v> {
     fn new(view: &'v VerifyView<'a>) -> Self {
         let bodies = select_solids(view.graph, view.output_solids, None, None).unwrap_or_default();
         let mut features: Vec<ContractFeature<'a>> = Vec::new();
-        let mut resource_count = 0usize;
-        let mut next_resource = || {
-            let id = resource_count;
-            resource_count += 1;
-            id
-        };
+        let mut resource_count = 0;
         for (body, (_, solid)) in bodies.iter().enumerate() {
-            let summary = query_mating_interfaces(solid);
-            let faces: BTreeMap<_, _> = solid
-                .faces
-                .iter()
-                .map(|face| (face.face_id.as_str(), face))
-                .collect();
-            for plane in summary.planar_datums {
-                let resource = next_resource();
+            let mut physical_holes = Vec::new();
+            // Use the cylinder's surface geometry as the representative, when available.
+            for face in &solid.faces {
+                let Some(cylinder) = cylindrical_interface(face) else {
+                    continue;
+                };
+                let axis = Support {
+                    origin: cylinder.origin_mm,
+                    direction: cylinder.axis,
+                };
+                let resource = if cylinder.kind == CylindricalKind::Bore {
+                    PhysicalHole::resource(
+                        &mut physical_holes,
+                        axis,
+                        cylinder.radius_mm,
+                        &mut resource_count,
+                    )
+                } else {
+                    PhysicalResourceId::allocate(&mut resource_count)
+                };
                 features.push(ContractFeature {
                     body,
-                    face: faces[plane.face_id.as_str()],
+                    face,
+                    datum: DatumGeometry::Axis(axis),
+                    cylinder: Some((cylinder.kind, cylinder.radius_mm)),
+                    pattern: None,
+                    resources: vec![resource],
+                });
+            }
+            for face in &solid.faces {
+                let Some((plane, groups)) = planar_interfaces(face) else {
+                    continue;
+                };
+                features.push(ContractFeature {
+                    body,
+                    face,
                     datum: DatumGeometry::Plane(Support {
                         origin: plane.origin_mm,
                         direction: plane.normal,
                     }),
                     cylinder: None,
                     pattern: None,
-                    resource,
+                    resources: vec![PhysicalResourceId::allocate(&mut resource_count)],
                 });
-            }
-            for cylinder in summary.cylindrical_interfaces {
-                let resource = next_resource();
-                features.push(ContractFeature {
-                    body,
-                    face: faces[cylinder.face_id.as_str()],
-                    datum: DatumGeometry::Axis(Support {
-                        origin: cylinder.origin_mm,
-                        direction: cylinder.axis,
-                    }),
-                    cylinder: Some((cylinder.kind, cylinder.radius_mm)),
-                    pattern: None,
-                    resource,
-                });
-            }
-            for group in query_planar_hole_groups(solid) {
-                let resource = features
-                    .iter()
-                    .find(|existing| {
-                        existing.body == body
-                            && existing
-                                .pattern
-                                .as_ref()
-                                .is_some_and(|prev| same_coaxial_hole_group(prev, &group))
-                    })
-                    .map_or_else(&mut next_resource, |existing| existing.resource);
-                features.push(ContractFeature {
-                    body,
-                    face: faces[group.face_id.as_str()],
-                    datum: DatumGeometry::Axis(Support {
-                        origin: group.center_mm,
-                        direction: group.axis,
-                    }),
-                    cylinder: None,
-                    pattern: Some(group),
-                    resource,
-                });
+                for group in groups {
+                    let mut resources: Vec<_> = group
+                        .holes
+                        .iter()
+                        .map(|hole| {
+                            let axis = Support {
+                                origin: hole.center_mm,
+                                direction: group.axis,
+                            };
+                            PhysicalHole::resource(
+                                &mut physical_holes,
+                                axis,
+                                hole.radius_mm,
+                                &mut resource_count,
+                            )
+                        })
+                        .collect();
+                    resources.sort_unstable();
+                    resources.dedup();
+                    features.push(ContractFeature {
+                        body,
+                        face,
+                        datum: DatumGeometry::Axis(Support {
+                            origin: group.center_mm,
+                            direction: group.axis,
+                        }),
+                        cylinder: None,
+                        pattern: Some(group),
+                        resources,
+                    });
+                }
             }
         }
         Self {
@@ -938,6 +1042,61 @@ impl<'a, 'v> ContractGeometry<'a, 'v> {
             features,
             resource_count,
         }
+    }
+
+    fn assign_interfaces(&self, candidates: &[&[usize]]) -> Option<Vec<Option<usize>>> {
+        // Empty rows already have their own failure or unknown diagnostic.
+        let mut slots: Vec<_> = (0..candidates.len())
+            .filter(|&slot| !candidates[slot].is_empty())
+            .collect();
+        let mut occupied = vec![false; self.resource_count];
+        // Reject overclaims that exceed the union of all candidate resources.
+        let mut required = 0;
+        for &slot in &slots {
+            let mut fewest = usize::MAX;
+            for &feature in candidates[slot] {
+                let resources = &self.features[feature].resources;
+                fewest = fewest.min(resources.len());
+                for id in resources {
+                    occupied[id.0] = true;
+                }
+            }
+            required += fewest;
+        }
+        if required > occupied.iter().filter(|&&used| used).count() {
+            return None;
+        }
+        occupied.fill(false);
+        let mut bindings = vec![None; candidates.len()];
+        assign_features(
+            &mut slots,
+            candidates,
+            &self.features,
+            &mut occupied,
+            &mut bindings,
+        )
+        .then_some(bindings)
+    }
+
+    fn has_alternative_binding(
+        &self,
+        slot: usize,
+        feature: usize,
+        candidates: &[&[usize]],
+    ) -> bool {
+        let selected = &self.features[feature];
+        let alternatives: Vec<_> = candidates[slot]
+            .iter()
+            .copied()
+            .filter(|&other| !selected.same_mating_geometry(&self.features[other]))
+            .collect();
+        if alternatives.is_empty() {
+            return false;
+        }
+        // One more search detects any feasible change to this datum without enumerating solutions.
+        let mut restricted = candidates.to_vec();
+        restricted[slot] = &alternatives;
+        self.assign_interfaces(&restricted).is_some()
     }
 
     fn scope(&self, target: Option<&ContractTarget>) -> Result<Vec<Scope<'a>>, String> {
@@ -1073,15 +1232,21 @@ impl<'a, 'v> ContractGeometry<'a, 'v> {
     fn reference(
         &self,
         target: &ContractTarget,
-        interfaces: &BTreeMap<String, Option<usize>>,
+        interfaces: &BTreeMap<String, InterfaceBinding>,
         accepts: impl Fn(DatumGeometry) -> bool,
     ) -> Result<Endpoint, String> {
         if let ContractTarget::Name(label) = target
             && let Some(binding) = interfaces.get(label.trim())
         {
-            let index = binding
-                .ok_or_else(|| format!("interface `{label}` has no unique verified binding"))?;
-            return Ok(self.endpoint(index));
+            return match *binding {
+                InterfaceBinding::Unique(index) => Ok(self.endpoint(index)),
+                InterfaceBinding::Ambiguous => Err(format!(
+                    "interface `{label}` matches multiple candidate features; specify target.face_id or datum_ref"
+                )),
+                InterfaceBinding::Unbound => Err(format!(
+                    "interface `{label}` has no unique verified binding"
+                )),
+            };
         }
         if let Some(endpoint) = self.named_datum(target)? {
             return Ok(endpoint);
@@ -1302,7 +1467,7 @@ fn interface_candidates(
                 "bolt_pattern" => {
                     feature.pattern.as_ref().is_some_and(|pattern| {
                         spec.count
-                            .is_none_or(|count| count == pattern.hole_centers_mm.len())
+                            .is_none_or(|count| count == feature.resources.len())
                             && diameter_matches(pattern.hole_radius_mm)
                             && match spec.pitch_circle_diameter_mm {
                                 Some(pitch) => pattern
@@ -1343,7 +1508,7 @@ fn interface_candidates(
 fn evaluate_mate_pair(
     geometry: &ContractGeometry<'_, '_>,
     spec: &MatingSpec,
-    interfaces: &BTreeMap<String, Option<usize>>,
+    interfaces: &BTreeMap<String, InterfaceBinding>,
     used_pairs: &mut BTreeSet<(String, String, String)>,
 ) -> Result<Option<String>, String> {
     let kind = match spec.kind.trim().to_ascii_lowercase().as_str() {
@@ -1519,7 +1684,7 @@ fn distance_mismatch(
 fn whole_body(
     geometry: &ContractGeometry<'_, '_>,
     target: &ContractTarget,
-    interfaces: &BTreeMap<String, Option<usize>>,
+    interfaces: &BTreeMap<String, InterfaceBinding>,
 ) -> Option<usize> {
     if matches!(target, ContractTarget::Name(id) if interfaces.contains_key(id.trim())) {
         return None;
@@ -1552,6 +1717,22 @@ fn reserve_pair(
 }
 
 impl DatumGeometry {
+    fn is_equivalent_to(self, other: Self) -> bool {
+        match (self, other) {
+            (Self::Point(a), Self::Point(b)) => norm3(sub3(a, b)) <= GEOMETRY_TOL_MM,
+            (Self::Axis(a), Self::Axis(b)) => a.is_coaxial(b),
+            (Self::Plane(a), Self::Plane(b)) => {
+                let delta = sub3(a.origin, b.origin);
+                a.is_parallel_to(b)
+                    && dot3(delta, a.direction)
+                        .abs()
+                        .max(dot3(delta, b.direction).abs())
+                        <= GEOMETRY_TOL_MM
+            }
+            _ => false,
+        }
+    }
+
     fn direction(self) -> Option<[f64; 3]> {
         match self {
             Self::Axis(support) | Self::Plane(support) => Some(support.direction),
@@ -2096,6 +2277,227 @@ fn sketch_check(sketch: &SketchFact) -> VerificationCheck {
         )
         .with_evidence("remaining_dof", sketch.remaining_dof)
     }
+}
+
+fn gear_mesh_checks(view: &VerifyView<'_>) -> Vec<VerificationCheck> {
+    let mut values = None;
+    let mut checks = Vec::new();
+    for node in view
+        .graph
+        .nodes
+        .values()
+        .filter(|node| node.kind == NodeKind::AssemblyMate && node.state != NodeState::Suppressed)
+    {
+        let Ok(FeatureSpec::MateConstraint {
+            left,
+            right,
+            mate_kind: MateKindSpec::Gear { ratio },
+            ..
+        }) = node.try_feature_spec()
+        else {
+            continue;
+        };
+        let (Some((left_source, left_spec)), Some((right_source, right_spec))) = (
+            gear_feature(view.graph, &left),
+            gear_feature(view.graph, &right),
+        ) else {
+            continue;
+        };
+        let values = values
+            .get_or_insert_with(|| resolve_formula_values(view.graph).map(|(_, values)| values));
+        let result = (|| {
+            let values = values.as_ref().map_err(|err| err.to_string())?;
+            let (a, a_center, a_axis) =
+                evaluated_gear(view, &left, &left_source, left_spec, values)?;
+            let (b, b_center, b_axis) =
+                evaluated_gear(view, &right, &right_source, right_spec, values)?;
+            let delta: [f64; 3] = std::array::from_fn(|i| b_center[i] - a_center[i]);
+            let along_axis = dot3(delta, a_axis);
+            let transverse = std::array::from_fn(|i| delta[i] - along_axis * a_axis[i]);
+            let distance = dot3(transverse, transverse).sqrt();
+            let parallel = dot3(a_axis, b_axis).abs() >= 1.0 - PARALLEL_TOL;
+            let audit = audit_gear_pair_mesh(&a, &b, distance, GEOMETRY_TOL_MM)
+                .map_err(|err| err.to_string())?;
+            Ok::<_, String>((audit, distance, parallel))
+        })();
+        let check = match result {
+            Ok((audit, distance, parallel)) => {
+                let mut hints = Vec::new();
+                if !audit.normal_modules_match {
+                    hints.push("Set both gears to the same normal module.");
+                }
+                if !audit.pressure_angles_match {
+                    hints.push("Set both gears to the same normal pressure angle.");
+                }
+                if !audit.helix_angles_match {
+                    hints.push(
+                        "Use two spur gears or opposite helix hands with equal angle magnitude.",
+                    );
+                }
+                if !parallel {
+                    hints.push("Align the two gear axes in parallel.");
+                }
+                let distance_hint;
+                if !audit.center_distance_within_tolerance {
+                    distance_hint = format!(
+                        "Set the transverse center distance to {:.6} mm (tolerance ±{GEOMETRY_TOL_MM} mm).",
+                        audit.nominal_center_distance_mm
+                    );
+                    hints.push(&distance_hint);
+                }
+                let (status, message) = if hints.is_empty() {
+                    (
+                        TriVerdict::Pass,
+                        "Gear geometry is compatible at the evaluated center distance".into(),
+                    )
+                } else {
+                    (TriVerdict::Fail, hints.join(" "))
+                };
+                VerificationCheck::new(
+                    "L2_GEAR_MESH",
+                    VerificationLayer::L2InterfacesConstraints,
+                    status,
+                    message,
+                )
+                .with_evidence("audit", json!(audit))
+                .with_evidence("actual_center_distance_mm", distance)
+                .with_evidence("center_distance_tolerance_mm", GEOMETRY_TOL_MM)
+                .with_evidence("axes_parallel", parallel)
+                .with_evidence("remediation", json!(hints))
+            }
+            Err(error) => VerificationCheck::new(
+                "L2_GEAR_MESH",
+                VerificationLayer::L2InterfacesConstraints,
+                TriVerdict::Fail,
+                error,
+            )
+            .with_evidence(
+                "remediation",
+                json!([
+                    "Ensure both gears evaluate with valid parameters and distinct parallel axes."
+                ]),
+            ),
+        };
+        checks.push(
+            check
+                .with_evidence("mate_node_id", node.id.0.as_str())
+                .with_evidence("left_node_id", left.0.as_str())
+                .with_evidence("right_node_id", right.0.as_str())
+                .with_evidence("declared_ratio", ratio),
+        );
+    }
+    checks
+}
+
+fn evaluated_gear(
+    view: &VerifyView<'_>,
+    endpoint: &NodeId,
+    source: &NodeId,
+    spec: FeatureSpec,
+    values: &BTreeMap<ParamId, IrValue>,
+) -> Result<(SpurGearSpec, [f64; 3], [f64; 3]), String> {
+    for id in [endpoint, source] {
+        if view.eval_facts.node_states.get(&id.0) != Some(&NodeState::Valid) {
+            return Err(format!(
+                "Gear endpoint or source `{id}` did not evaluate successfully"
+            ));
+        }
+    }
+    let helix = match &spec {
+        FeatureSpec::HelicalGear { helix_angle, .. } => Some(helix_angle.clone()),
+        _ => None,
+    };
+    let (FeatureSpec::SpurGear {
+        module,
+        teeth,
+        pressure_angle,
+        profile_shift_x,
+        backlash,
+        origin_mm,
+        axis,
+        ..
+    }
+    | FeatureSpec::HelicalGear {
+        module,
+        teeth,
+        pressure_angle,
+        profile_shift_x,
+        backlash,
+        origin_mm,
+        axis,
+        ..
+    }) = spec
+    else {
+        return Err("Expected a spur or helical gear".into());
+    };
+    let lookup = |param: &ParamId| {
+        values
+            .get(param)
+            .or_else(|| view.graph.parameters.get(&param.0).map(|p| &p.value))
+    };
+    let node_value = |node: &NodeId| match &view.graph.nodes.get(&node.0)?.kind {
+        NodeKind::ParameterRef { param_id } => lookup(param_id),
+        _ => None,
+    };
+    let dimension = |dim: &DimInput| match dim {
+        DimInput::Literal(quantity) => Ok(quantity.canonical_value()),
+        other => {
+            let value = match other {
+                DimInput::Param { param_id } => lookup(param_id),
+                DimInput::NodeOutput { node_id, .. } => node_value(node_id),
+                DimInput::Literal(_) => unreachable!(),
+            };
+            match value {
+                Some(IrValue::Quantity(quantity)) => Ok(quantity.canonical_value()),
+                _ => Err("Gear dimension did not resolve to a quantity".to_owned()),
+            }
+        }
+    };
+    let teeth = match teeth {
+        IntInput::Literal { value } => Some(IrValue::Int(value)),
+        IntInput::Param { param_id } => lookup(&param_id).cloned(),
+        IntInput::NodeOutput { node_id, .. } => node_value(&node_id).cloned(),
+    };
+    let Some(IrValue::Int(teeth)) = teeth else {
+        return Err("Gear tooth count did not resolve to an integer".into());
+    };
+    let teeth = u32::try_from(teeth).map_err(|_| "Gear tooth count is out of range")?;
+    let defaults = SpurGearInput::default();
+    let gear = compute_spur_gear(&SpurGearInput {
+        module_mm: dimension(&module)?,
+        teeth,
+        pressure_angle_deg: pressure_angle
+            .as_ref()
+            .map(dimension)
+            .transpose()?
+            .unwrap_or(defaults.pressure_angle_deg),
+        backlash_mm: backlash
+            .as_ref()
+            .map(dimension)
+            .transpose()?
+            .unwrap_or_default(),
+        helix_angle_deg: helix
+            .as_ref()
+            .map(dimension)
+            .transpose()?
+            .unwrap_or_default(),
+        profile_shift_x: profile_shift_x.unwrap_or_default(),
+        ..defaults
+    })
+    .map_err(|err| err.to_string())?;
+    let pose = view
+        .eval_facts
+        .component_poses
+        .get(endpoint)
+        .copied()
+        .unwrap_or_else(cad_evaluator::Mat4::identity);
+    let axis = pose.transform_vector(axis);
+    let length = dot3(axis, axis).sqrt();
+    Ok((
+        gear,
+        pose.transform_point(origin_mm),
+        axis.map(|value| value / length),
+    ))
 }
 
 fn mate_check(view: &VerifyView<'_>) -> Option<VerificationCheck> {

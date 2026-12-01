@@ -8,11 +8,18 @@ import type {
   DatumFrameDef,
   DatumPlaneDef,
   Point3Input,
+  SketchEntity2D,
+  SketchPattern2D,
   Vec3,
 } from "../../types/apiCommands.ts";
 import type { CanonicalGraph, GraphPatch, IrNode, IrValue, ParameterDef } from "../../types/graphIr.ts";
+import {
+  ENGINEERING_FEATURE_TITLES, engineeringNumberFields, EXTRUDE_DEPTH_LABELS, isEngineeringFeatureKind,
+  PARAMETRIC_CURVE_FIELDS, parametricCurveValidationError,
+} from "../../core/modeling/featureDashboardModel.ts";
 import { buildUpdateParameterPatch } from "./graphPatchBuilder.ts";
 import { formatIrValueText } from "./explainModel.ts";
+import { SketchPatternPreview } from "../sketch/InteractiveSketchCanvas.tsx";
 
 export interface FeaturePropertyInspectorProps {
   readonly graph: CanonicalGraph;
@@ -59,6 +66,7 @@ export function FeaturePropertyInspector({
       </button>
       <DatumCurveSpecSection node={node} onEmitPatch={onEmitPatch} />
       <FeatureSummarySection graph={graph} node={node} />
+      {node.kind.kind === "sketch_2d" && <SketchPatternSpecSection node={node} parameters={graph.parameters} />}
       <h4 className="explain-heading">参数</h4>
       {parameters.length === 0 ? (
         <p className="workbench-panel-empty">当前特征图没有参数。</p>
@@ -347,6 +355,15 @@ function parseRawFeatureSpec(node: IrNode): Record<string, unknown> | null {
   }
 }
 
+function SketchPatternSpecSection({ node, parameters }: { readonly node: IrNode; readonly parameters: CanonicalGraph["parameters"] }) {
+  const spec = parseRawFeatureSpec(node);
+  if (!Array.isArray(spec?.entities) || !Array.isArray(spec.patterns) || !spec.patterns.length) return null;
+  return <section className="datum-spec-inspector" aria-label="草图阵列">
+    <h4 className="explain-heading">草图阵列</h4>
+    <SketchPatternPreview entities={spec.entities as SketchEntity2D[]} patterns={spec.patterns as SketchPattern2D[]} parameters={parameters} />
+  </section>;
+}
+
 function nodeDisplayLabel(graph: CanonicalGraph, id: string): string {
   const target = graph.nodes[id];
   return target && target.name && target.name !== id ? `${target.name} (${id})` : id;
@@ -387,6 +404,68 @@ function stringList(raw: unknown): string[] {
   return Array.isArray(raw) ? raw.filter((item): item is string => typeof item === "string" && item.length > 0) : [];
 }
 
+export function buildAdr21InspectorSummary(graph: CanonicalGraph, node: IrNode): { title: string; details: readonly string[] } | null {
+  const kind = node.kind.kind;
+  const spec = parseRawFeatureSpec(node);
+  const details: string[] = [];
+  if (kind === "extrude") {
+    const depth = spec?.depth_spec as { mode?: unknown; distance?: unknown; face?: unknown } | undefined;
+    const mode = depth?.mode;
+    const label = typeof mode === "string" && Object.hasOwn(EXTRUDE_DEPTH_LABELS, mode)
+      ? EXTRUDE_DEPTH_LABELS[mode as keyof typeof EXTRUDE_DEPTH_LABELS] : EXTRUDE_DEPTH_LABELS.blind;
+    details.push(`终止方式: ${label}`);
+    const distance = formatSpecDim(depth?.distance ?? spec?.distance, node.inputs.distance);
+    if (label === EXTRUDE_DEPTH_LABELS.blind && distance) details.push(`距离: ${distance}`);
+    if (mode === "up_to_face" && typeof depth?.face === "string") details.push(`终止面: ${depth.face}`);
+    return { title: "拉伸规格", details };
+  }
+  if (kind === "fillet") {
+    const start = formatSpecDim(spec?.radius, node.inputs.radius);
+    const end = formatSpecDim(spec?.end_radius, node.inputs.end_radius);
+    details.push(`半径方式: ${end ? "可变半径" : "固定半径"}`);
+    if (start) details.push(`起始半径: ${start}`);
+    if (end) details.push(`末端半径: ${end}`);
+    return { title: "圆角规格", details };
+  }
+  const feature = spec?.feature;
+  if (kind !== "std_lib_call" || !spec || !isEngineeringFeatureKind(feature)) return null;
+  for (const [field, [label]] of engineeringNumberFields(feature)) {
+    const raw = spec[field];
+    const value = typeof raw === "number" ? String(raw) : formatSpecDim(raw, node.inputs[field]);
+    if (value) details.push(`${label.replace("（0 为无）", "")}: ${value}`);
+  }
+  const solid = typeof spec.solid === "string" ? spec.solid : extractNodeRefId(node.inputs.solid);
+  if (solid) details.push(`目标: ${nodeDisplayLabel(graph, solid)}`);
+  if (feature === "split_body") {
+    const plane = spec.plane as { kind?: unknown; plane?: unknown; frame?: unknown; face?: unknown; offset?: unknown } | undefined;
+    if (typeof spec.tool_solid === "string") details.push(`工具实体: ${nodeDisplayLabel(graph, spec.tool_solid)}`);
+    else if (plane && typeof plane.kind === "string") {
+      const source = plane.kind === "datum" && typeof plane.plane === "string" ? plane.plane.toUpperCase()
+        : typeof plane.plane === "string" ? nodeDisplayLabel(graph, plane.plane)
+        : typeof plane.frame === "string" ? nodeDisplayLabel(graph, plane.frame)
+        : typeof plane.face === "string" ? plane.face : "自定义";
+      details.push(`分割平面: ${source}`);
+    }
+    details.push(typeof spec.tool_solid === "string"
+      ? `保留: ${spec.keep_positive === false ? "外部" : "内部"}`
+      : `保留: ${spec.keep_positive === false ? "负侧" : "正侧"}`);
+  }
+  if (feature === "keyway_bore") {
+    const depth = spec.depth as { kind?: unknown; depth?: unknown } | undefined;
+    details.push(`键槽: ${spec.standard_din6885 === false ? "自定义" : "DIN 6885"}`);
+    if (depth?.kind === "through_all") details.push("孔深: 贯穿");
+    else if (depth?.kind === "blind") details.push(`盲孔深度: ${formatSpecDim(depth.depth, undefined) ?? "未指定"}`);
+  }
+  if (feature === "spur_gear" || feature === "helical_gear") {
+    details.push(`轴孔键槽: ${spec.keyway === true ? "有" : "无"}`);
+  }
+  if (feature === "helical_spring") {
+    details.push(`旋向: ${spec.left_handed === true ? "左旋" : "右旋"}`);
+    details.push(`端部: ${spec.end_style === "open" ? "开放" : spec.end_style === "closed" ? "并紧" : "并紧磨平"}`);
+  }
+  return { title: ENGINEERING_FEATURE_TITLES[feature], details };
+}
+
 function FeatureSummarySection({
   graph,
   node,
@@ -395,6 +474,8 @@ function FeatureSummarySection({
   readonly node: IrNode;
 }) {
   const kind = node.kind.kind;
+  const adr21 = buildAdr21InspectorSummary(graph, node);
+  if (adr21) return <FeatureSummary title={adr21.title} details={adr21.details} />;
   if (!DETAIL_FEATURE_KINDS.has(kind)) return null;
   const spec = parseRawFeatureSpec(node);
   const details: string[] = [];
@@ -448,6 +529,10 @@ function FeatureSummarySection({
     if (axisPoint) details.push(`轴基准点: ${nodeDisplayLabel(graph, axisPoint)}`);
   }
 
+  return <FeatureSummary title={title} details={details} />;
+}
+
+function FeatureSummary({ title, details }: { readonly title: string; readonly details: readonly string[] }) {
   return (
     <section className="datum-spec-inspector" aria-label="特征规格摘要">
       <h4 className="explain-heading">{title}</h4>
@@ -695,6 +780,10 @@ function DatumCurveSpecSection({
               </label>
             </>
           )}
+          {spec.definition.kind === "parametric" && (
+            <ParametricInspectorFields key={`${node.id}:${JSON.stringify(spec.definition)}`} definition={spec.definition}
+              onCommit={(definition) => emitSpec({ ...spec, definition })} />
+          )}
           {spec.definition.kind === "helix" && (
             <>
               {spec.definition.radius.source === "literal" && (
@@ -766,6 +855,28 @@ function DatumCurveSpecSection({
       )}
     </section>
   );
+}
+
+function ParametricInspectorFields({ definition, onCommit }: {
+  readonly definition: Extract<Curve3DDef, { kind: "parametric" }>;
+  readonly onCommit: (definition: Extract<Curve3DDef, { kind: "parametric" }>) => void;
+}) {
+  const [draft, setDraft] = useState(definition);
+  const error = parametricCurveValidationError(draft);
+  return <>
+    {(Object.keys(PARAMETRIC_CURVE_FIELDS) as (keyof typeof PARAMETRIC_CURVE_FIELDS)[]).map((field) => (
+      <label className="ai-config-field" key={field}>
+        <span>{PARAMETRIC_CURVE_FIELDS[field]}</span>
+        <input value={draft[field] ?? "t"} onChange={(event) => setDraft({ ...draft, [field]: event.target.value })} />
+      </label>
+    ))}
+    <label className="fd-check-inline">
+      <input type="checkbox" checked={Boolean(draft.closed)} onChange={(event) => setDraft({ ...draft, closed: event.target.checked })} /> 闭合曲线
+    </label>
+    {error && <p role="status">{error}</p>}
+    <button type="button" className="tool-btn is-compact" disabled={Boolean(error) || draft === definition}
+      onClick={() => onCommit(draft)}>应用曲线规格</button>
+  </>;
 }
 
 function Vec3SpecFields({

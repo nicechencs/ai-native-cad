@@ -2,8 +2,8 @@ use std::collections::{BTreeMap, HashMap};
 
 use cad_ir::{
     DatumPlane, FeatureSpec, IrType, IrValue, NodeId, Quantity, SketchAnchor, SketchConstraint2D,
-    SketchDimValue, SketchEntity2D, SketchPlaneSpec, SketchPointRef, SketchProfileLoop,
-    StructuredSketch2D,
+    SketchDimValue, SketchEntity2D, SketchLinearPatternAxis2D, SketchPattern2D, SketchPlaneSpec,
+    SketchPointRef, SketchProfileLoop, StructuredSketch2D,
 };
 
 use super::{Inputs, Lowering};
@@ -71,6 +71,7 @@ impl Lowering {
         let mut entities: Vec<SketchEntity2D> = Vec::new();
         let mut profiles: Vec<SketchProfileLoop> = Vec::new();
         let mut constraints: Vec<SketchConstraint2D> = Vec::new();
+        let mut patterns = Vec::new();
         let mut anchor_tangents: Vec<AnchorTangentSpec> = Vec::new();
         let mut unspecified_ccw_arcs: Vec<String> = Vec::new();
         let mut open_path_ids: Option<Vec<String>> = None;
@@ -162,7 +163,7 @@ impl Lowering {
                     let center_mm = if let Some(center) = args.get("center") {
                         self.as_vec2_length(center)?
                     } else if let Some(raw_r) = radius_val {
-                        let r = self.as_length_mm(raw_r)?;
+                        let r = self.length_mm(raw_r)?;
                         if !r.is_finite() || r <= 0.0 {
                             return None;
                         }
@@ -228,13 +229,13 @@ impl Lowering {
                         None => [0.0, 0.0],
                     };
                     let radius_mm = if let Some(r) = args.get("radius").or_else(|| args.get("r")) {
-                        self.as_length_mm(r)?
+                        self.length_mm(r)?
                     } else if let Some(d) = args
                         .get("diameter")
                         .or_else(|| args.get("d"))
                         .or_else(|| args.get("1"))
                     {
-                        0.5 * self.as_length_mm(d)?
+                        0.5 * self.length_mm(d)?
                     } else {
                         return None;
                     };
@@ -259,18 +260,28 @@ impl Lowering {
                     if !rx_mm.is_finite() || !ry_mm.is_finite() || rx_mm <= 0.0 || ry_mm <= 0.0 {
                         return None;
                     }
-                    let segments = args
-                        .get("segments")
-                        .and_then(|v| self.as_u32_opt(v));
+                    let segments = args.get("segments").and_then(|v| self.as_u32_opt(v));
+                    let (rotation_deg, start_angle_deg, end_angle_deg) =
+                        self.ellipse_angles(args)?;
                     entities.push(SketchEntity2D::Ellipse {
                         id: entity_id.clone(),
                         center_mm,
                         rx_mm,
                         ry_mm,
+                        rotation_deg,
+                        start_angle_deg,
+                        end_angle_deg,
                         segments,
                         construction: false,
                     });
                     local_ids.insert(index as i64, entity_id);
+                }
+                "parametric_curve" => {
+                    entities.push(self.parametric_sketch_entity(entity_id.clone(), args)?);
+                    local_ids.insert(index as i64, entity_id);
+                }
+                "sketch_pattern" => {
+                    patterns.push(self.sketch_pattern(entity_id, args, &local_ids)?);
                 }
                 "spline" => {
                     let closed = match args.get("closed").map(|v| self.nominal(v)) {
@@ -536,6 +547,7 @@ impl Lowering {
             entities,
             profiles,
             constraints,
+            patterns,
             remaining_dof: None,
         };
         FeatureSpec::Sketch2D(sketch.clone())
@@ -548,6 +560,137 @@ impl Lowering {
         })
     }
 
+    fn parametric_sketch_entity(&self, id: String, args: &Inputs) -> Option<SketchEntity2D> {
+        let fields = ["t_min", "t_max", "x_expr", "y_expr"];
+        let optional = [
+            "t_param",
+            "closed",
+            "chord_tolerance_mm",
+            "max_samples",
+            "construction",
+        ];
+        let args = sketch_arguments(args, &fields, &optional)?;
+        let text = |name| self.feature_text(args.get(name)?);
+        Some(SketchEntity2D::ParametricCurve {
+            id,
+            t_param: optional_arg(&args, "t_param", |v| self.feature_text(v))?
+                .unwrap_or_else(|| "t".to_owned()),
+            t_min: text("t_min")?,
+            t_max: text("t_max")?,
+            x_expr: text("x_expr")?,
+            y_expr: text("y_expr")?,
+            closed: optional_arg(&args, "closed", |v| self.feature_bool(v))?.unwrap_or(false),
+            chord_tolerance_mm: optional_arg(&args, "chord_tolerance_mm", |v| self.length_mm(v))?,
+            max_samples: optional_arg(&args, "max_samples", |v| self.curve_sample_count(v))?,
+            construction: optional_arg(&args, "construction", |v| self.feature_bool(v))?
+                .unwrap_or(false),
+        })
+    }
+
+    fn sketch_pattern(
+        &self,
+        id: String,
+        args: &Inputs,
+        local_ids: &HashMap<i64, String>,
+    ) -> Option<SketchPattern2D> {
+        let kind = self.feature_text(args.get("kind").or_else(|| args.get("0"))?)?;
+        let optional: &[&str] = match kind.as_str() {
+            "polar" => &[
+                "center",
+                "total_angle",
+                "include_end",
+                "join_into_closed_loop",
+            ],
+            "linear" => &["direction", "spacing", "second_direction"],
+            _ => return None,
+        };
+        let args = sketch_arguments(args, &["kind", "sources", "count"], optional)?;
+        let IrValue::List(sources) = args.get("sources")? else {
+            return None;
+        };
+        let source_entity_ids = sources
+            .iter()
+            .map(|value| {
+                if let Some(index) = local_index(value) {
+                    local_ids.get(&index).cloned()
+                } else {
+                    self.feature_text(value)
+                }
+            })
+            .collect::<Option<Vec<_>>>()?;
+        let count = self.int_input_from_value(args.get("count")?)?;
+        match kind.as_str() {
+            "polar" => Some(SketchPattern2D::Polar {
+                id,
+                source_entity_ids,
+                count,
+                center_mm: optional_arg(&args, "center", |v| self.as_vec2_length(v))?
+                    .unwrap_or([0.0; 2]),
+                total_angle: self.as_sketch_dim(args.get("total_angle")?, IrType::Angle)?,
+                include_end: optional_arg(&args, "include_end", |v| self.feature_bool(v))?
+                    .unwrap_or(false),
+                join_into_closed_loop: optional_arg(&args, "join_into_closed_loop", |v| {
+                    self.feature_bool(v)
+                })?
+                .unwrap_or(false),
+            }),
+            "linear" => Some(SketchPattern2D::Linear {
+                id,
+                source_entity_ids,
+                count,
+                direction: self.sketch_direction(args.get("direction")?)?,
+                spacing: self.as_sketch_dim(args.get("spacing")?, IrType::Length)?,
+                second_direction: optional_arg(&args, "second_direction", |v| {
+                    self.sketch_pattern_axis(v)
+                })?,
+            }),
+            _ => None,
+        }
+    }
+
+    fn sketch_pattern_axis(&self, value: &IrValue) -> Option<SketchLinearPatternAxis2D> {
+        let IrValue::Map(call) = value else {
+            return None;
+        };
+        let IrValue::String(op) = call.get("operation")? else {
+            return None;
+        };
+        let IrValue::Map(args) = call.get("arguments")? else {
+            return None;
+        };
+        if op != "axis" {
+            return None;
+        }
+        let args = sketch_arguments(args, &["direction", "count", "spacing"], &[])?;
+        Some(SketchLinearPatternAxis2D {
+            direction: self.sketch_direction(args.get("direction")?)?,
+            count: self.int_input_from_value(args.get("count")?)?,
+            spacing: self.as_sketch_dim(args.get("spacing")?, IrType::Length)?,
+        })
+    }
+
+    fn sketch_direction(&self, value: &IrValue) -> Option<[f64; 2]> {
+        let IrValue::List(items) = self.nominal(value) else {
+            return None;
+        };
+        let [x, y] = items.as_slice() else {
+            return None;
+        };
+        Some([self.feature_scalar(x)?, self.feature_scalar(y)?])
+    }
+
+    pub(super) fn ellipse_angles(&self, args: &Inputs) -> Option<(f64, Option<f64>, Option<f64>)> {
+        let angle = |value: &IrValue| match self.nominal(value) {
+            IrValue::Quantity(q) if q.ir_type() == IrType::Angle => Some(q.canonical_value()),
+            _ => self.feature_scalar(value),
+        };
+        Some((
+            optional_arg(args, "rotation", angle)?.unwrap_or(0.0),
+            optional_arg(args, "start_angle", angle)?,
+            optional_arg(args, "end_angle", angle)?,
+        ))
+    }
+
     fn as_u32_opt(&self, value: &IrValue) -> Option<u32> {
         match self.nominal(value) {
             IrValue::Int(v) if *v > 0 => u32::try_from(*v).ok(),
@@ -556,19 +699,10 @@ impl Lowering {
         }
     }
 
-    fn as_length_mm(&self, value: &IrValue) -> Option<f64> {
-        match self.nominal(value) {
-            IrValue::Quantity(q) if q.ir_type() == IrType::Length => Some(q.canonical_value()),
-            IrValue::Scalar(x) => Some(*x),
-            IrValue::Int(x) => Some(*x as f64),
-            _ => None,
-        }
-    }
-
     fn arg_length_opt(&self, args: &Inputs, keys: &[&str]) -> Option<f64> {
         keys.iter()
             .find_map(|key| args.get(*key))
-            .and_then(|value| self.as_length_mm(value))
+            .and_then(|value| self.length_mm(value))
     }
 
     fn as_vec2_length(&self, value: &IrValue) -> Option<[f64; 2]> {
@@ -578,7 +712,7 @@ impl Lowering {
         if items.len() != 2 {
             return None;
         }
-        Some([self.as_length_mm(&items[0])?, self.as_length_mm(&items[1])?])
+        Some([self.length_mm(&items[0])?, self.length_mm(&items[1])?])
     }
 
     fn as_sketch_dim(&self, value: &IrValue, expected: IrType) -> Option<SketchDimValue> {
@@ -595,6 +729,38 @@ impl Lowering {
             }
             _ => None,
         }
+    }
+}
+
+fn sketch_arguments<'a>(
+    args: &'a Inputs,
+    positional: &[&str],
+    optional: &[&str],
+) -> Option<BTreeMap<String, &'a IrValue>> {
+    let mut result = BTreeMap::new();
+    for (key, value) in args {
+        let name = if let Ok(index) = key.parse::<usize>() {
+            *positional.get(index)?
+        } else if positional.contains(&key.as_str()) || optional.contains(&key.as_str()) {
+            key.as_str()
+        } else {
+            return None;
+        };
+        if result.insert(name.to_owned(), value).is_some() {
+            return None;
+        }
+    }
+    Some(result)
+}
+
+fn optional_arg<T, V>(
+    args: &BTreeMap<String, V>,
+    key: &str,
+    parse: impl FnOnce(&V) -> Option<T>,
+) -> Option<Option<T>> {
+    match args.get(key) {
+        Some(value) => parse(value).map(Some),
+        None => Some(None),
     }
 }
 
@@ -663,6 +829,7 @@ fn set_construction(entity: &mut SketchEntity2D, value: bool) {
         | SketchEntity2D::Rectangle { construction, .. }
         | SketchEntity2D::SplineBlob { construction, .. }
         | SketchEntity2D::Ellipse { construction, .. }
-        | SketchEntity2D::Spline { construction, .. } => *construction = value,
+        | SketchEntity2D::Spline { construction, .. }
+        | SketchEntity2D::ParametricCurve { construction, .. } => *construction = value,
     }
 }

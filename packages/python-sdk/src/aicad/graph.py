@@ -45,10 +45,11 @@ def ir_quantity(quantity: Quantity) -> dict[str, Any]:
     return {"type": "quantity", "value": quantity.to_json()}
 
 
-def ir_node_ref(node_id: str) -> dict[str, Any]:
-    """Reference another node's only output port, which is always ``out``."""
+def ir_node_ref(node_id: str, *, port: str = "out") -> dict[str, Any]:
+    """Reference another node's output port, defaulting to ``out``."""
     _identifier("node id", node_id)
-    return {"type": "node_ref", "value": {"node_id": node_id, "port": "out"}}
+    _identifier("port", port)
+    return {"type": "node_ref", "value": {"node_id": node_id, "port": port}}
 
 
 def ir_blob_ref(handle: str) -> dict[str, Any]:

@@ -1,8 +1,8 @@
 //! Sandboxed Tauri commands for hybrid `.aicad` project containers.
 //!
-//! Project paths are relative to the directory from `DesktopWorkspace::root_for`.
-//! Untrusted paths are checked lexically and with symlink metadata. They are not
-//! canonicalized, so a hostile path cannot reach a remote share during the check.
+//! Workspace project paths are relative to the root authorized by the desktop host.
+//! Document open, inspect, and save also accept individual native open paths.
+//! Check the host allowlist before making any filesystem calls on external paths.
 
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
@@ -12,6 +12,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use cad_container::manifest::DEFAULT_KCL_VIEW_PATH;
+use cad_container::sqlite::CommittedBranchSnapshot;
 use cad_container::{
     AicadProject, CacheStatus, ContainerError, ContainerManifest, KclProjectionPolicy,
     LazyProjectReader, OplogActor, SqliteContainer, StorageKind,
@@ -31,7 +32,7 @@ use cad_kernel_occt::GeometryKernel;
 use serde::{Deserialize, Serialize};
 use tauri::{Manager, State};
 
-use crate::DesktopWorkspace;
+use crate::{DesktopWorkspace, launch_args::PendingOpenProjectState};
 
 const MAX_PROJECT_PATH_LEN: usize = 512;
 
@@ -209,23 +210,36 @@ pub struct EmitAicadKclRequest {
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct BranchAicadProjectRequest {
-    #[serde(default)]
+    #[serde(default, alias = "traceId")]
     pub trace_id: Option<String>,
+    #[serde(alias = "projectPath")]
     pub project_path: String,
     pub action: String,
-    #[serde(default)]
+    #[serde(default, alias = "branchName", alias = "branch")]
     pub branch_name: Option<String>,
-    #[serde(default)]
+    #[serde(default, alias = "fromBranch")]
     pub from_branch: Option<String>,
     #[serde(default)]
     pub purpose: Option<String>,
-    #[serde(default)]
+    #[serde(default, alias = "toSeq")]
     pub to_seq: Option<i64>,
-    #[serde(default, alias = "branchRevision", alias = "expected_branch_revision")]
+    #[serde(
+        default,
+        alias = "branchRevision",
+        alias = "expected_branch_revision",
+        alias = "expectedBranchRevision",
+        alias = "expected_seq",
+        alias = "expectedSeq"
+    )]
     pub branch_revision: Option<u64>,
-    #[serde(default, alias = "mainRevision", alias = "expected_main_revision")]
+    #[serde(
+        default,
+        alias = "mainRevision",
+        alias = "expected_main_revision",
+        alias = "expectedMainRevision"
+    )]
     pub main_revision: Option<u64>,
-    #[serde(default)]
+    #[serde(default, alias = "workspaceRoot")]
     pub workspace_root: Option<String>,
 }
 
@@ -297,15 +311,17 @@ pub async fn init_aicad_project(
 }
 
 #[tauri::command]
-pub async fn inspect_aicad_project(
+pub async fn inspect_aicad_project<R: tauri::Runtime>(
     request: InspectAicadProjectRequest,
-    workspace: State<'_, DesktopWorkspace>,
+    app: tauri::AppHandle<R>,
 ) -> Result<AicadProjectSummary, String> {
-    let workspace = workspace.inner().clone();
     tauri::async_runtime::spawn_blocking(move || {
         crate::observe::traced("inspect_aicad_project", request.trace_id.as_deref(), |_| {
-            let root = workspace.root_for(request.workspace_root.as_deref())?;
-            inspect_aicad_project_in(root, &request.project_path, &current_kernel(&workspace))
+            let workspace = app.state::<DesktopWorkspace>();
+            let native = app.state::<PendingOpenProjectState>();
+            let root = workspace.authorized_root(request.workspace_root.as_deref())?;
+            let path = DocumentPath::resolve(root, &request.project_path, Some(&native))?;
+            inspect_aicad_project_at(&path.disk, &current_kernel(&workspace))
         })
     })
     .await
@@ -470,9 +486,15 @@ pub fn inspect_aicad_project_in(
     project_path: &str,
     kernel: &KernelFingerprint,
 ) -> Result<AicadProjectSummary, String> {
-    let path = resolve_project_path(workspace_root, project_path)?;
+    inspect_aicad_project_at(&resolve_project_path(workspace_root, project_path)?, kernel)
+}
+
+fn inspect_aicad_project_at(
+    path: &Path,
+    kernel: &KernelFingerprint,
+) -> Result<AicadProjectSummary, String> {
     let reader =
-        LazyProjectReader::open(&path).map_err(|err| format!("cannot load project: {err}"))?;
+        LazyProjectReader::open(path).map_err(|err| format!("cannot load project: {err}"))?;
     for blob in reader.graph().blobs.values() {
         reader
             .stream_blob(&blob.handle.0, &mut io::sink())
@@ -912,6 +934,52 @@ fn apply_aicad_patch_with_expected_seq(
     })
 }
 
+pub(crate) struct ExportStage(PathBuf);
+
+impl ExportStage {
+    pub(crate) fn new(root: &Path) -> Result<Self, String> {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        loop {
+            let sequence = NEXT.fetch_add(1, Ordering::Relaxed);
+            let path = root.join(format!(
+                ".aicad-desktop-export-{}-{sequence}",
+                std::process::id()
+            ));
+            match fs::create_dir(&path) {
+                Ok(()) => return Ok(Self(path)),
+                Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(err) => return Err(format!("Cannot stage export: {err}")),
+            }
+        }
+    }
+
+    pub(crate) fn output(&self, name: &str) -> PathBuf {
+        self.0.join("output").join(name)
+    }
+
+    pub(crate) fn save_source_snapshot(
+        &self,
+        workspace: &DesktopWorkspace,
+        source: &str,
+    ) -> Result<PathBuf, String> {
+        let graph = parse_any_kcl_to_graph(source).map_err(|err| err.to_string())?;
+        let mut manifest = ContainerManifest::new(&graph.graph_id, current_kernel(workspace));
+        manifest.kcl_projection_policy = KclProjectionPolicy::OnDemandDynamic;
+        let project = AicadProject::new(manifest, graph);
+        let snapshot = self.0.join("source.aicad");
+        project
+            .save_sqlite(&snapshot)
+            .map_err(|err| err.to_string())?;
+        Ok(snapshot)
+    }
+}
+
+impl Drop for ExportStage {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
 fn current_kernel(workspace: &DesktopWorkspace) -> KernelFingerprint {
     KernelFingerprint::new(
         GeometryKernel::backend_name(workspace.kernel.as_ref()),
@@ -1205,6 +1273,39 @@ pub fn resolve_project_path(workspace_root: &Path, project_path: &str) -> Result
     Ok(resolved)
 }
 
+struct DocumentPath {
+    disk: PathBuf,
+    label: String,
+    existing_only: bool,
+}
+
+impl DocumentPath {
+    fn resolve(
+        workspace_root: &Path,
+        project_path: &str,
+        native: Option<&PendingOpenProjectState>,
+    ) -> Result<Self, String> {
+        if let Some(native) = native
+            && let Some(disk) = native.resolve_authorized_path(Path::new(project_path))?
+        {
+            let label = disk
+                .to_str()
+                .ok_or("Project path must be valid Unicode")?
+                .to_owned();
+            return Ok(Self {
+                disk,
+                label,
+                existing_only: true,
+            });
+        }
+        Ok(Self {
+            disk: resolve_project_path(workspace_root, project_path)?,
+            label: display_project_path(project_path)?,
+            existing_only: false,
+        })
+    }
+}
+
 fn normalized_relative(project_path: &str) -> Result<Vec<String>, String> {
     if project_path.is_empty()
         || project_path.len() > MAX_PROJECT_PATH_LEN
@@ -1299,9 +1400,11 @@ fn outside_workspace() -> String {
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct OpenAicadDocumentRequest {
-    #[serde(default)]
+    #[serde(default, alias = "traceId")]
     pub trace_id: Option<String>,
+    #[serde(alias = "projectPath")]
     pub project_path: String,
+    #[serde(alias = "workspaceRoot")]
     pub workspace_root: Option<String>,
 }
 
@@ -1340,7 +1443,7 @@ pub struct ImportDroppedAicadDocumentRequest {
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct SaveAicadDocumentRequest {
-    #[serde(default)]
+    #[serde(default, alias = "traceId")]
     pub trace_id: Option<String>,
     #[serde(default, alias = "requestId")]
     pub request_id: Option<String>,
@@ -1348,15 +1451,18 @@ pub struct SaveAicadDocumentRequest {
     pub document_id: Option<String>,
     #[serde(default, alias = "clientRevision")]
     pub client_revision: Option<u64>,
+    #[serde(alias = "projectPath")]
     pub project_path: String,
+    #[serde(alias = "projectName")]
     pub project_name: String,
     pub source: String,
     #[serde(default)]
     pub graph: Option<CanonicalGraph>,
-    #[serde(default)]
+    #[serde(default, alias = "documentKind")]
     pub document_kind: Option<DocumentKind>,
     #[serde(default, alias = "expectedSeq")]
     pub expected_seq: Option<i64>,
+    #[serde(alias = "workspaceRoot")]
     pub workspace_root: Option<String>,
 }
 
@@ -1364,7 +1470,7 @@ pub struct SaveAicadDocumentRequest {
 pub struct SaveAicadDocumentIpcRequest {
     #[serde(flatten)]
     pub document: SaveAicadDocumentRequest,
-    #[serde(default, alias = "expectedBranch")]
+    #[serde(default, alias = "expectedBranch", alias = "branch")]
     pub expected_branch: Option<String>,
 }
 
@@ -1400,13 +1506,15 @@ pub struct AicadContainerHistory {
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct UndoAicadContainerRequest {
-    #[serde(default, alias = "expectedBranch")]
+    #[serde(default, alias = "expectedBranch", alias = "branch")]
     pub expected_branch: Option<String>,
-    #[serde(default)]
+    #[serde(default, alias = "traceId")]
     pub trace_id: Option<String>,
+    #[serde(alias = "projectPath")]
     pub project_path: String,
     #[serde(default, alias = "expectedSeq")]
     pub expected_seq: Option<i64>,
+    #[serde(alias = "workspaceRoot")]
     pub workspace_root: Option<String>,
 }
 
@@ -1432,20 +1540,21 @@ fn revision_from_history(history: &AicadContainerHistory) -> u64 {
 }
 
 #[tauri::command]
-pub async fn open_aicad_document(
+pub async fn open_aicad_document<R: tauri::Runtime>(
     request: OpenAicadDocumentRequest,
-    workspace: State<'_, DesktopWorkspace>,
-    attach: State<'_, crate::live_attach::LiveAttachState>,
+    app: tauri::AppHandle<R>,
 ) -> Result<OpenAicadDocumentResult, String> {
-    let workspace = workspace.inner().clone();
-    let attach = attach.inner().clone();
     tauri::async_runtime::spawn_blocking(move || {
         crate::observe::traced("open_aicad_document", request.trace_id.as_deref(), |_| {
-            let root = workspace.root_for(request.workspace_root.as_deref())?;
-            let opened = open_aicad_document_in(root, &request.project_path)?;
+            let workspace = app.state::<DesktopWorkspace>();
+            let attach = app.state::<crate::live_attach::LiveAttachState>();
+            let native = app.state::<PendingOpenProjectState>();
+            let root = workspace.authorized_root(request.workspace_root.as_deref())?;
+            let path = DocumentPath::resolve(root, &request.project_path, Some(&native))?;
+            let opened = open_aicad_document_at(&path)?;
             crate::commands::cancel_workspace_exports(root);
             attach.select_document(opened.project_path.clone())?;
-            remember_opened_revision(&attach, root, &opened)?;
+            remember_document_revision(&attach, &path.disk, &opened.history);
             Ok(opened)
         })
     })
@@ -1510,18 +1619,19 @@ pub async fn import_dropped_aicad_document(
 }
 
 #[tauri::command]
-pub async fn save_aicad_document(
+pub async fn save_aicad_document<R: tauri::Runtime>(
     request: SaveAicadDocumentIpcRequest,
-    workspace: State<'_, DesktopWorkspace>,
-    attach: State<'_, crate::live_attach::LiveAttachState>,
+    app: tauri::AppHandle<R>,
 ) -> Result<SaveAicadDocumentResult, String> {
-    let workspace = workspace.inner().clone();
-    let attach = attach.inner().clone();
     tauri::async_runtime::spawn_blocking(move || {
         let trace_id = request.document.trace_id.clone();
         crate::observe::traced("save_aicad_document", trace_id.as_deref(), |_| {
-            let root = workspace.root_for(request.document.workspace_root.as_deref())?;
-            save_aicad_document_ipc_in(root, request, &current_kernel(&workspace), &attach)
+            let workspace = app.state::<DesktopWorkspace>();
+            let attach = app.state::<crate::live_attach::LiveAttachState>();
+            let native = app.state::<PendingOpenProjectState>();
+            let root = workspace.authorized_root(request.document.workspace_root.as_deref())?;
+            let path = DocumentPath::resolve(root, &request.document.project_path, Some(&native))?;
+            save_ipc_document_at(root, path, request, &current_kernel(&workspace), &attach)
         })
     })
     .await
@@ -1554,8 +1664,20 @@ pub fn save_aicad_document_ipc_in(
     kernel: &KernelFingerprint,
     attach: &crate::live_attach::LiveAttachState,
 ) -> Result<SaveAicadDocumentResult, String> {
+    let path = DocumentPath::resolve(root, &request.document.project_path, None)?;
+    save_ipc_document_at(root, path, request, kernel, attach)
+}
+
+fn save_ipc_document_at(
+    root: &Path,
+    path: DocumentPath,
+    request: SaveAicadDocumentIpcRequest,
+    kernel: &KernelFingerprint,
+    attach: &crate::live_attach::LiveAttachState,
+) -> Result<SaveAicadDocumentResult, String> {
     save_and_refresh(
         root,
+        path,
         request.document,
         kernel,
         Some(attach),
@@ -1570,50 +1692,49 @@ pub fn save_aicad_document_with_attach(
     kernel: &KernelFingerprint,
     attach: Option<&crate::live_attach::LiveAttachState>,
 ) -> Result<SaveAicadDocumentResult, String> {
-    save_and_refresh(workspace_root, request, kernel, attach, None, false)
+    let path = DocumentPath::resolve(workspace_root, &request.project_path, None)?;
+    save_and_refresh(workspace_root, path, request, kernel, attach, None, false)
 }
 
 fn save_and_refresh(
     workspace_root: &Path,
+    path: DocumentPath,
     request: SaveAicadDocumentRequest,
     kernel: &KernelFingerprint,
     attach: Option<&crate::live_attach::LiveAttachState>,
     expected_branch: Option<&str>,
     require_revision: bool,
 ) -> Result<SaveAicadDocumentResult, String> {
-    let disk_path = resolve_project_path(workspace_root, &request.project_path)?;
     let baseline = attach
         .filter(|_| require_revision)
-        .and_then(|host| host.document_revision(&disk_path));
-    let expected_seq = request.expected_seq.or_else(|| {
-        baseline
-            .as_ref()
-            .filter(|(branch, _)| expected_branch.is_none_or(|expected| expected == branch))
-            .map(|(_, seq)| *seq)
-    });
-    let expected_branch = expected_branch.or(baseline.as_ref().map(|(branch, _)| branch.as_str()));
+        .and_then(|host| host.document_revision(&path.disk));
+    let expected = if require_revision {
+        DocumentWriteExpectation::for_ipc(expected_branch, request.expected_seq, baseline.as_ref())?
+    } else {
+        DocumentWriteExpectation {
+            seq: request.expected_seq,
+            ..DocumentWriteExpectation::default()
+        }
+    };
     let request_id = request.request_id.or(request.trace_id);
     let client_revision = request.client_revision;
     let _requested_document_id = request.document_id;
     let mut saved = save_aicad_document_checked(
-        workspace_root,
-        &request.project_path,
+        &path,
         &request.project_name,
         &request.source,
         request.graph,
         request.document_kind,
-        expected_branch,
-        expected_seq,
-        require_revision,
+        expected,
         kernel,
     )
-    .map_err(|err| invalidate_after_write_error(attach, &disk_path, err))?;
+    .map_err(|err| invalidate_after_write_error(attach, &path.disk, err))?;
     saved.request_id = request_id;
     saved.client_revision = client_revision;
     crate::commands::cancel_workspace_exports(workspace_root);
     if let Some(attach) = attach {
-        attach.sync_document_after_write(&disk_path, &saved.project_path)?;
-        remember_document_revision(attach, &disk_path, &saved.history);
+        attach.sync_document_after_write(&path.disk, &saved.project_path)?;
+        remember_document_revision(attach, &path.disk, &saved.history);
     }
     Ok(saved)
 }
@@ -1642,7 +1763,12 @@ pub fn undo_aicad_container_with_attach(
     project_path: &str,
     attach: Option<&crate::live_attach::LiveAttachState>,
 ) -> Result<UndoAicadContainerResult, String> {
-    undo_and_refresh(workspace_root, project_path, None, None, attach, false)
+    undo_and_refresh(
+        workspace_root,
+        project_path,
+        DocumentWriteExpectation::default(),
+        attach,
+    )
 }
 
 pub fn undo_aicad_container_ipc_in(
@@ -1652,46 +1778,28 @@ pub fn undo_aicad_container_ipc_in(
 ) -> Result<UndoAicadContainerResult, String> {
     let path = resolve_project_path(workspace_root, &request.project_path)?;
     let baseline = attach.document_revision(&path);
+    let expected = DocumentWriteExpectation::for_ipc(
+        request.expected_branch.as_deref(),
+        request.expected_seq,
+        baseline.as_ref(),
+    )?;
     undo_and_refresh(
         workspace_root,
         &request.project_path,
-        request
-            .expected_branch
-            .as_deref()
-            .or(baseline.as_ref().map(|(branch, _)| branch.as_str())),
-        request.expected_seq.or_else(|| {
-            baseline
-                .as_ref()
-                .filter(|(branch, _)| {
-                    request
-                        .expected_branch
-                        .as_deref()
-                        .is_none_or(|expected| expected == branch)
-                })
-                .map(|(_, seq)| *seq)
-        }),
+        expected,
         Some(attach),
-        true,
     )
 }
 
 fn undo_and_refresh(
     workspace_root: &Path,
     project_path: &str,
-    expected_branch: Option<&str>,
-    expected_seq: Option<i64>,
+    expected: DocumentWriteExpectation<'_>,
     attach: Option<&crate::live_attach::LiveAttachState>,
-    require_revision: bool,
 ) -> Result<UndoAicadContainerResult, String> {
     let path = resolve_project_path(workspace_root, project_path)?;
-    let undone = undo_aicad_container_checked(
-        workspace_root,
-        project_path,
-        expected_branch,
-        expected_seq,
-        require_revision,
-    )
-    .map_err(|err| invalidate_after_write_error(attach, &path, err))?;
+    let undone = undo_aicad_container_checked(workspace_root, project_path, expected)
+        .map_err(|err| invalidate_after_write_error(attach, &path, err))?;
     crate::commands::cancel_workspace_exports(workspace_root);
     if let Some(attach) = attach {
         attach.refresh_if_attached(&path)?;
@@ -1720,53 +1828,66 @@ pub fn open_aicad_document_in(
     workspace_root: &Path,
     project_path: &str,
 ) -> Result<OpenAicadDocumentResult, String> {
-    let path = resolve_project_path(workspace_root, project_path)?;
-    let storage = ProjectStorage::detect(&path)?;
-    let (project, history) = match storage {
-        ProjectStorage::Sqlite => {
-            let container =
-                SqliteContainer::open(&path).map_err(|err| format!("无法读取工程: {err}"))?;
-            let branch = container
-                .active_branch()
-                .map_err(|err| format!("无法读取工程分支: {err}"))?;
-            let mut project = container
-                .load_project_lazy()
-                .map_err(|err| format!("无法读取工程: {err}"))?;
-            let (graph, seq) = container
-                .load_branch_graph_with_seq(&branch)
-                .map_err(|err| format!("无法读取工程快照: {err}"))?;
-            let history = sqlite_container_history(&container)?;
-            if history.branch.as_deref() != Some(&branch) || history.head_seq != Some(seq) {
-                return Err("E409_REVISION_CONFLICT: project changed while opening".into());
-            }
-            project.graph = graph;
-            (project, history)
-        }
-        _ => (storage.load(&path)?, AicadContainerHistory::default()),
-    };
-    // CanonicalGraph is the source of truth. Prefer a fresh emit over a stored
-    // kcl_view, which can drift after graph patches. Only fall back to kcl_view
-    // when the graph has no nodes (or emit fails on an empty graph).
-    let source = if project.graph.nodes.is_empty() {
-        project
-            .kcl_view
-            .as_deref()
+    open_aicad_document_at(&DocumentPath::resolve(workspace_root, project_path, None)?)
+}
+
+fn open_aicad_document_at(project: &DocumentPath) -> Result<OpenAicadDocumentResult, String> {
+    let storage = ProjectStorage::detect(&project.disk)?;
+    let display_path = project.label.clone();
+    if storage == ProjectStorage::Sqlite {
+        let snapshot = SqliteContainer::open(&project.disk)
+            .and_then(|container| container.load_document_snapshot())
+            .map_err(|err| format!("无法读取工程快照: {err}"))?;
+        return opened_sqlite_document(display_path, snapshot);
+    }
+    let project = storage.load(&project.disk)?;
+    opened_document_result(
+        display_path,
+        project.manifest,
+        project.graph,
+        project.kcl_view,
+        AicadContainerHistory::default(),
+    )
+}
+
+fn opened_sqlite_document(
+    display_path: String,
+    snapshot: CommittedBranchSnapshot,
+) -> Result<OpenAicadDocumentResult, String> {
+    let history = snapshot_history(&snapshot);
+    opened_document_result(
+        display_path,
+        snapshot.manifest,
+        snapshot.graph,
+        snapshot.kcl_view,
+        history,
+    )
+}
+
+fn opened_document_result(
+    display_path: String,
+    manifest: ContainerManifest,
+    graph: CanonicalGraph,
+    kcl_view: Option<String>,
+    history: AicadContainerHistory,
+) -> Result<OpenAicadDocumentResult, String> {
+    // CanonicalGraph is the source of truth; only use the stored KCL for empty graphs.
+    let source = if graph.nodes.is_empty() {
+        kcl_view
             .filter(|source| !source.trim().is_empty())
-            .map(str::to_owned)
             .ok_or_else(|| "无法从该 .aicad 工程还原 KCL 源码".to_string())?
     } else {
-        emit_kcl(&project.graph).map_err(|err| format!("无法从工程图还原 KCL 源码: {err}"))?
+        emit_kcl(&graph).map_err(|err| format!("无法从工程图还原 KCL 源码: {err}"))?
     };
-    let display_path = display_project_path(project_path)?;
     let saved_revision = revision_from_history(&history);
     let source_hash = cad_container::compute_sha256_hex(source.as_bytes());
     Ok(OpenAicadDocumentResult {
         status: "ok",
         project_path: display_path.clone(),
-        project_name: project.manifest.project_name,
-        document_kind: project.manifest.document_kind,
+        project_name: manifest.project_name,
+        document_kind: manifest.document_kind,
         source,
-        graph: project.graph,
+        graph,
         history,
         document_id: display_path,
         saved_revision,
@@ -2169,34 +2290,31 @@ pub fn save_aicad_document_with_graph_cas_in(
     expected_seq: Option<i64>,
     kernel: &KernelFingerprint,
 ) -> Result<SaveAicadDocumentResult, String> {
+    let path = DocumentPath::resolve(workspace_root, project_path, None)?;
     save_aicad_document_checked(
-        workspace_root,
-        project_path,
+        &path,
         project_name,
         source,
         graph,
         document_kind,
-        None,
-        expected_seq,
-        false,
+        DocumentWriteExpectation {
+            seq: expected_seq,
+            ..DocumentWriteExpectation::default()
+        },
         kernel,
     )
 }
 
-#[allow(clippy::too_many_arguments)]
 fn save_aicad_document_checked(
-    workspace_root: &Path,
-    project_path: &str,
+    project: &DocumentPath,
     project_name: &str,
     source: &str,
     graph: Option<CanonicalGraph>,
     document_kind: Option<DocumentKind>,
-    expected_branch: Option<&str>,
-    expected_seq: Option<i64>,
-    require_revision: bool,
+    expected: DocumentWriteExpectation<'_>,
     kernel: &KernelFingerprint,
 ) -> Result<SaveAicadDocumentResult, String> {
-    if let Some(exp) = expected_seq
+    if let Some(exp) = expected.seq
         && exp < 0
     {
         return Err(format!(
@@ -2204,8 +2322,8 @@ fn save_aicad_document_checked(
         ));
     }
     let project_name = validated_project_name(project_name)?;
-    let path = resolve_project_path(workspace_root, project_path)?;
-    if let Some(parent) = path.parent() {
+    let path = &project.disk;
+    if !project.existing_only && let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|err| format!("无法创建工程目录: {err}"))?;
     }
     let is_source_save = graph.is_none();
@@ -2217,35 +2335,32 @@ fn save_aicad_document_checked(
         None => parse_any_kcl_to_graph(source)
             .map_err(|err| format!("无法将当前 KCL 编译为工程图: {err}"))?,
     };
-    let write_mutex = project_write_mutex(&path);
+    let write_mutex = project_write_mutex(path);
     let _write_guard = write_mutex.lock().unwrap_or_else(|e| e.into_inner());
-    if path.exists() {
+    if project.existing_only || path.exists() {
         return save_existing_aicad_document(
-            &path,
-            project_path,
-            &project_name,
+            path,
+            &project.label,
             source,
             &graph,
             is_source_save,
             document_kind,
-            expected_branch,
-            expected_seq,
-            require_revision,
+            expected,
         );
     }
-    if let Some(exp) = expected_seq
+    if let Some(exp) = expected.seq
         && exp != 0
     {
         return Err(format!(
             "E409_REVISION_CONFLICT: expected seq {exp} for non-existent project"
         ));
     }
-    if expected_branch.is_some_and(|branch| branch != "main") {
+    if expected.branch.is_some_and(|branch| branch != "main") {
         return Err("E409_REVISION_CONFLICT: a new project starts on branch main".into());
     }
     write_new_sqlite_aicad(
-        &path,
-        project_path,
+        path,
+        project.label.clone(),
         project_name,
         source,
         document_kind,
@@ -2278,18 +2393,14 @@ fn preserve_document_blobs(existing: &CanonicalGraph, next: &mut CanonicalGraph)
 /// Overwriting an existing SQLite `.aicad` must not rebuild the
 /// container from a fresh `ContainerManifest`. That dropped `oplog`, branches,
 /// and modeling history, so Undo after save/reopen could only undo "Open".
-#[allow(clippy::too_many_arguments)]
 fn save_existing_aicad_document(
     path: &Path,
-    project_path: &str,
-    _project_name: &str,
+    display_path: &str,
     source: &str,
     graph: &cad_ir::CanonicalGraph,
     is_source_save: bool,
     explicit_kind: Option<DocumentKind>,
-    expected_branch: Option<&str>,
-    expected_seq: Option<i64>,
-    require_revision: bool,
+    expected: DocumentWriteExpectation<'_>,
 ) -> Result<SaveAicadDocumentResult, String> {
     let storage = ProjectStorage::detect(path)?;
     match storage {
@@ -2302,18 +2413,7 @@ fn save_existing_aicad_document(
             let (existing_graph, head_seq) = container
                 .load_branch_graph_with_seq(&active)
                 .map_err(|err| format!("无法读取已有 .aicad 工程快照: {err}"))?;
-            check_document_revision(
-                &active,
-                head_seq,
-                expected_branch,
-                expected_seq,
-                require_revision,
-            )?;
-            let existing_manifest = container
-                .load_project_lazy()
-                .map_err(|err| format!("无法读取已有 .aicad 工程: {err}"))?
-                .manifest;
-            let next_kind = explicit_kind.unwrap_or(existing_manifest.document_kind);
+            expected.check(&container, &active, head_seq)?;
             let mut next_graph = graph.clone();
             if is_source_save {
                 preserve_document_blobs(&existing_graph, &mut next_graph);
@@ -2327,111 +2427,24 @@ fn save_existing_aicad_document(
             );
             let mut patch = diff_graphs(&existing_graph, &next_graph, &patch_id);
             patch.description = "save .aicad from current KCL".to_owned();
-            let committed_seq = if patch.ops.is_empty() {
-                container
-                    .undo_to_seq_checked(&active, head_seq, head_seq)
-                    .map_err(|err| format_project_cas_err("无法校验 .aicad 工程", err))?;
-                None
-            } else {
-                // The callback reads the checkout while SQLite still holds its
-                // write lock, so a concurrent checkout cannot race the commit.
-                let reader = SqliteContainer::open(path)
-                    .map_err(|err| format!("无法读取已有 .aicad 工程: {err}"))?;
-                let branch_check = std::cell::RefCell::new(Ok(()));
-                let cancel = || {
-                    let result = reader.active_branch().and_then(|actual| {
-                        if actual == active {
-                            Ok(())
-                        } else {
-                            Err(ContainerError::ActiveBranchConflict {
-                                expected: active.clone(),
-                                actual,
-                            })
-                        }
-                    });
-                    let failed = result.is_err();
-                    *branch_check.borrow_mut() = result;
-                    failed
-                };
-                let entry = container.apply_patch_with_cancel(
+            // Recheck the branch and sequence used to build the diff inside the write transaction.
+            let committed = container
+                .apply_patch_snapshot(
                     &patch,
                     Some(&active),
-                    OplogActor::HumanGui,
-                    Some(u64::try_from(head_seq).unwrap_or(0)),
-                    Some(&cancel),
-                );
-                Some(
-                    branch_check
-                        .into_inner()
-                        .and(entry)
-                        .map_err(|err| format_project_cas_err("无法保存 .aicad 工程", err))?
-                        .seq,
+                    Some(container_head_revision(head_seq)?),
+                    explicit_kind,
+                    None,
                 )
-            };
-            let saved_seq = committed_seq.unwrap_or(head_seq);
-            let kind_changed = next_kind != existing_manifest.document_kind;
-            let after_commit = |err: String| {
-                format!("{PERSIST_MISMATCH} 保存已写入 SQLite，但刷新工程失败: {err}")
-            };
-            if kind_changed {
-                let mut set_kind = || -> Result<(), String> {
-                    container
-                        .undo_to_seq_checked(&active, saved_seq, saved_seq)
-                        .map_err(|err| {
-                            format_project_cas_err("无法校验 .aicad 文档类型更新", err)
-                        })?;
-                    container
-                        .set_document_kind(next_kind)
-                        .map_err(|err| format!("无法更新 .aicad 文档类型: {err}"))
-                };
-                set_kind().map_err(|err| {
-                    if committed_seq.is_some() {
-                        after_commit(err)
-                    } else {
-                        err
-                    }
-                })?;
-            }
-            let refresh = || -> Result<_, String> {
-                let (graph, seq) = container
-                    .load_branch_graph_with_seq(&active)
-                    .map_err(|err| format!("无法读取已保存的工程图: {err}"))?;
-                let history = sqlite_container_history(&container)?;
-                if seq != saved_seq
-                    || history.branch.as_deref() != Some(&active)
-                    || history.head_seq != Some(saved_seq)
-                {
-                    return Err("E409_REVISION_CONFLICT: project changed again after save".into());
-                }
-                Ok((graph, history))
-            };
-            let (saved_graph, history) = refresh().map_err(|err| {
-                if committed_seq.is_some() || kind_changed {
-                    after_commit(err)
-                } else {
-                    err
-                }
-            })?;
-            let emitted_source = emit_saved_source(&saved_graph, source);
-            let display_path = display_project_path(project_path)?;
-            let saved_revision = revision_from_history(&history);
-            let source_hash = cad_container::compute_sha256_hex(emitted_source.as_bytes());
-            Ok(SaveAicadDocumentResult {
-                status: "ok",
-                project_path: display_path.clone(),
-                project_name: existing_manifest.project_name,
-                document_kind: next_kind,
-                source: emitted_source,
-                graph: saved_graph,
-                history,
-                document_id: display_path,
-                saved_revision,
-                source_hash,
-                request_id: None,
-                client_revision: None,
-            })
+                .map_err(|err| format_project_cas_err("无法保存 .aicad 工程", err))?;
+            Ok(saved_sqlite_document(display_path.to_owned(), committed, source))
         }
         ProjectStorage::Directory | ProjectStorage::ShardedDirectory => {
+            if expected.branch.is_some() || expected.seq.is_some() {
+                return Err(
+                    "E409_REVISION_CONFLICT: directory projects have no branch revision".into(),
+                );
+            }
             let mut project = storage
                 .load(path)
                 .map_err(|err| format!("无法读取已有工程: {err}"))?;
@@ -2447,19 +2460,18 @@ fn save_existing_aicad_document(
             storage
                 .save(&project, path)
                 .map_err(|err| format!("无法保存工程: {err}"))?;
-            let display_path = display_project_path(project_path)?;
             let history = AicadContainerHistory::default();
             let saved_revision = revision_from_history(&history);
             let source_hash = cad_container::compute_sha256_hex(emitted_source.as_bytes());
             Ok(SaveAicadDocumentResult {
                 status: "ok",
-                project_path: display_path.clone(),
+                project_path: display_path.to_owned(),
                 project_name: project.manifest.project_name,
                 document_kind: next_kind,
                 source: emitted_source,
                 graph: project.graph,
                 history,
-                document_id: display_path,
+                document_id: display_path.to_owned(),
                 saved_revision,
                 source_hash,
                 request_id: None,
@@ -2471,7 +2483,7 @@ fn save_existing_aicad_document(
 
 fn write_new_sqlite_aicad(
     path: &Path,
-    project_path: &str,
+    display_path: String,
     project_name: String,
     source: &str,
     explicit_kind: Option<DocumentKind>,
@@ -2479,78 +2491,120 @@ fn write_new_sqlite_aicad(
     graph: cad_ir::CanonicalGraph,
 ) -> Result<SaveAicadDocumentResult, String> {
     let emitted_source = emit_saved_source(&graph, source);
-    let mut manifest = ContainerManifest::new(project_name.clone(), kernel.clone());
-    let resolved_kind = explicit_kind.unwrap_or_else(|| DocumentKind::infer_from_graph(&graph));
-    manifest.document_kind = resolved_kind;
-    let mut project = AicadProject::new(manifest, graph.clone());
-    project.kcl_view = Some(emitted_source.clone());
-    ProjectStorage::Sqlite
-        .save(&project, path)
-        .map_err(|err| format!("无法保存 .aicad 工程: {err}"))?;
-    let display_path = display_project_path(project_path)?;
-    let history = AicadContainerHistory {
-        head_seq: Some(0),
-        branch: Some("main".to_owned()),
-        ..AicadContainerHistory::default()
-    };
+    let mut manifest = ContainerManifest::new(project_name, kernel.clone());
+    manifest.document_kind =
+        explicit_kind.unwrap_or_else(|| DocumentKind::infer_from_graph(&graph));
+    let mut project = AicadProject::new(manifest, graph);
+    project.kcl_view = Some(emitted_source);
+    let committed = SqliteContainer::create_document_snapshot(path, &project, None).map_err(
+        |err| match err {
+            ContainerError::Io(ref io) if io.kind() == io::ErrorKind::AlreadyExists => {
+                "E409_REVISION_CONFLICT: project already exists".to_owned()
+            }
+            other => format!("无法保存 .aicad 工程: {other}"),
+        },
+    )?;
+    Ok(saved_sqlite_document(display_path, committed, source))
+}
+
+fn saved_sqlite_document(
+    display_path: String,
+    committed: CommittedBranchSnapshot,
+    fallback_source: &str,
+) -> SaveAicadDocumentResult {
+    let history = snapshot_history(&committed);
+    let source = emit_saved_source(&committed.graph, fallback_source);
     let saved_revision = revision_from_history(&history);
-    let source_hash = cad_container::compute_sha256_hex(emitted_source.as_bytes());
-    Ok(SaveAicadDocumentResult {
+    let source_hash = cad_container::compute_sha256_hex(source.as_bytes());
+    SaveAicadDocumentResult {
         status: "ok",
         project_path: display_path.clone(),
-        project_name,
-        document_kind: resolved_kind,
-        source: emitted_source,
-        graph,
+        project_name: committed.manifest.project_name,
+        document_kind: committed.manifest.document_kind,
+        source,
+        graph: committed.graph,
         history,
         document_id: display_path,
         saved_revision,
         source_hash,
         request_id: None,
         client_revision: None,
-    })
+    }
 }
 
-fn sqlite_container_history(container: &SqliteContainer) -> Result<AicadContainerHistory, String> {
-    let branch = container
-        .active_branch()
-        .map_err(|err| format!("无法读取工程历史: {err}"))?;
-    let undo = container
-        .branch_undo_history(&branch)
-        .map_err(|err| format!("无法读取建模历史: {err}"))?;
-    let entries = container
-        .oplog_entries(Some(&branch))
-        .map_err(|err| format!("无法读取建模历史: {err}"))?;
-    Ok(AicadContainerHistory {
-        can_rollback: undo.can_undo,
-        oplog_len: u32::try_from(entries.len()).unwrap_or(u32::MAX),
-        head_seq: Some(undo.head_seq),
-        previous_seq: undo.target_seq,
-        branch: Some(branch),
-    })
+fn snapshot_history(snapshot: &CommittedBranchSnapshot) -> AicadContainerHistory {
+    AicadContainerHistory {
+        can_rollback: snapshot.history.can_undo,
+        oplog_len: u32::try_from(snapshot.oplog_len).unwrap_or(u32::MAX),
+        head_seq: Some(snapshot.history.head_seq),
+        previous_seq: snapshot.history.target_seq,
+        branch: Some(snapshot.branch.clone()),
+    }
 }
 
-fn check_document_revision(
-    branch: &str,
-    head_seq: i64,
-    expected_branch: Option<&str>,
-    expected_seq: Option<i64>,
-    required: bool,
-) -> Result<(), String> {
-    if required && (expected_branch.is_none() || expected_seq.is_none()) {
-        return Err("E409_REVISION_CONFLICT: expected_branch and expected_seq are required. Reopen the document.".into());
+fn container_head_revision(head_seq: i64) -> Result<u64, String> {
+    u64::try_from(head_seq).map_err(|_| "Invalid container head sequence".to_owned())
+}
+
+#[derive(Clone, Copy, Default)]
+struct DocumentWriteExpectation<'a> {
+    branch: Option<&'a str>,
+    seq: Option<i64>,
+    require_revision: bool,
+    sequence_only: bool,
+}
+
+impl<'a> DocumentWriteExpectation<'a> {
+    fn for_ipc(
+        branch: Option<&'a str>,
+        seq: Option<i64>,
+        baseline: Option<&'a (String, i64)>,
+    ) -> Result<Self, String> {
+        let sequence_only = branch.is_none() && seq.is_some();
+        if sequence_only
+            && let Some((_, baseline_seq)) = baseline
+            && seq != Some(*baseline_seq)
+        {
+            return Err("E409_REVISION_CONFLICT: sequence-only request differs from the last opened revision. Reopen the document.".into());
+        }
+        Ok(Self {
+            branch: branch.or(baseline.map(|(branch, _)| branch.as_str())),
+            seq: seq.or(baseline
+                .filter(|(name, _)| branch.is_none_or(|branch| branch == name))
+                .map(|(_, seq)| *seq)),
+            require_revision: true,
+            sequence_only,
+        })
     }
-    if let Some(expected) = expected_branch.filter(|expected| *expected != branch) {
-        return Err(format!(
-            "E409_REVISION_CONFLICT: expected branch `{expected}`, actual branch `{branch}`"
-        ));
+
+    fn check(self, container: &SqliteContainer, branch: &str, head_seq: i64) -> Result<(), String> {
+        if self.require_revision && (self.branch.is_none() || self.seq.is_none()) {
+            return Err("E409_REVISION_CONFLICT: expected_branch and expected_seq are required. Reopen the document.".into());
+        }
+        if let Some(expected) = self.branch.filter(|expected| *expected != branch) {
+            return Err(format!(
+                "E409_REVISION_CONFLICT: expected branch `{expected}`, actual branch `{branch}`"
+            ));
+        }
+        if let Some(expected) = self.seq.filter(|expected| *expected != head_seq) {
+            return Err(format!(
+                "E409_REVISION_CONFLICT: expected seq {expected}, actual seq {head_seq}"
+            ));
+        }
+        if self.sequence_only {
+            let branches = container
+                .list_branches()
+                .map_err(|err| format!("无法读取工程分支: {err}"))?;
+            // Forks can share a sequence even after one branch advances beyond it.
+            if branches.iter().any(|info| {
+                (info.branch_name != branch && info.head_seq == head_seq)
+                    || info.base_seq == Some(head_seq)
+            }) {
+                return Err("E409_REVISION_CONFLICT: sequence-only revision is shared by multiple branches. Send expected_branch as well.".into());
+            }
+        }
+        Ok(())
     }
-    if let Some(expected) = expected_seq.filter(|expected| *expected != head_seq) {
-        return Err(format!(
-            "E409_REVISION_CONFLICT: expected seq {expected}, actual seq {head_seq}"
-        ));
-    }
-    Ok(())
 }
 
 /// Roll the active branch back by one commit and return its restored source.
@@ -2558,7 +2612,11 @@ pub fn undo_aicad_container_in(
     workspace_root: &Path,
     project_path: &str,
 ) -> Result<UndoAicadContainerResult, String> {
-    undo_aicad_container_checked(workspace_root, project_path, None, None, false)
+    undo_aicad_container_checked(
+        workspace_root,
+        project_path,
+        DocumentWriteExpectation::default(),
+    )
 }
 
 pub fn undo_aicad_container_with_expected_seq_in(
@@ -2570,18 +2628,18 @@ pub fn undo_aicad_container_with_expected_seq_in(
     undo_aicad_container_checked(
         workspace_root,
         project_path,
-        Some(expected_branch),
-        Some(expected_seq),
-        true,
+        DocumentWriteExpectation {
+            branch: Some(expected_branch),
+            seq: Some(expected_seq),
+            ..DocumentWriteExpectation::default()
+        },
     )
 }
 
 fn undo_aicad_container_checked(
     workspace_root: &Path,
     project_path: &str,
-    expected_branch: Option<&str>,
-    expected_seq: Option<i64>,
-    require_revision: bool,
+    expected: DocumentWriteExpectation<'_>,
 ) -> Result<UndoAicadContainerResult, String> {
     let path = resolve_project_path(workspace_root, project_path)?;
     let write_mutex = project_write_mutex(&path);
@@ -2597,28 +2655,19 @@ fn undo_aicad_container_checked(
     let undo = container
         .branch_undo_history(&branch)
         .map_err(|err| format!("无法读取建模历史: {err}"))?;
-    check_document_revision(
-        &branch,
-        undo.head_seq,
-        expected_branch,
-        expected_seq,
-        require_revision,
-    )?;
-    let target = undo
-        .target_seq
-        .ok_or_else(|| "没有可撤销的容器建模历史".to_owned())?;
-    container
-        .undo_to_seq_checked(&branch, undo.head_seq, target)
-        .map_err(|err| format_project_cas_err("无法撤销建模历史", err))?;
-    let opened = open_aicad_document_in(workspace_root, project_path)
-        .and_then(|opened| {
-            if opened.history.branch.as_deref() != Some(&branch)
-                || opened.history.head_seq != Some(target)
-            {
-                return Err("project changed again after undo".into());
-            }
-            Ok(opened)
-        })
+    expected.check(&container, &branch, undo.head_seq)?;
+    let display_path = display_project_path(project_path)?;
+    let committed = container
+        .undo_latest_snapshot(
+            Some(&branch),
+            Some(container_head_revision(undo.head_seq)?),
+            None,
+        )
+        .map_err(|err| match err {
+            ContainerError::NothingToUndo(_) => "没有可撤销的容器建模历史".to_owned(),
+            other => format_project_cas_err("无法撤销建模历史", other),
+        })?;
+    let opened = opened_sqlite_document(display_path, committed)
         .map_err(|err| format!("{PERSIST_MISMATCH} 撤销已写入 SQLite，但刷新工程失败: {err}"))?;
     Ok(UndoAicadContainerResult {
         status: "ok",

@@ -630,6 +630,10 @@ export function createCadWebglRenderer(
       const matrices = buildCadProjectionMatrix(camera);
       if (!matrices) return false;
 
+      // Discard errors left by earlier GL operations before checking this frame's work.
+      while (gl.getError() !== gl.NO_ERROR) {
+        if (gl.isContextLost()) return false;
+      }
       gl.viewport(0, 0, bufW, bufH);
       gl.clearColor(0, 0, 0, 0);
       gl.depthMask(true);
@@ -886,7 +890,7 @@ export function createCadWebglRenderer(
       }
 
       gl.bindVertexArray(null);
-      return true;
+      return !gl.isContextLost() && gl.getError() === gl.NO_ERROR;
     },
 
     dispose() {

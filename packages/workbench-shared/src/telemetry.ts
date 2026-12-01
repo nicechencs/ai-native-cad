@@ -9,7 +9,8 @@ export type RuntimeCode =
   | "R013_EMPTY_ISOSURFACE"
   | "R014_VLM_DEGRADED"
   | "R015_DAEMON_RECONNECT"
-  | "R016_IO_ERROR";
+  | "R016_IO_ERROR"
+  | "R017_NON_INTERACTIVE_DISPLAY";
 
 export const TELEMETRY_RUN_MODES: readonly TelemetryRunMode[] = [
   "online",
@@ -33,6 +34,7 @@ export const RUNTIME_CODES: readonly RuntimeCode[] = [
   "R014_VLM_DEGRADED",
   "R015_DAEMON_RECONNECT",
   "R016_IO_ERROR",
+  "R017_NON_INTERACTIVE_DISPLAY",
 ] as const;
 
 export interface UiLogRecord {

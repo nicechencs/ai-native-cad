@@ -7,6 +7,7 @@ description = "Thin MCP protocol gateway: eight orthogonal tools, aicad:// resou
 
 [dependencies]
 cad-api.workspace = true
+cad-decompiler = { path = "../cad-decompiler" }
 cad-ir.workspace = true
 cad-observe.workspace = true
 cad-runtime.workspace = true

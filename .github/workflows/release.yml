@@ -48,7 +48,7 @@ jobs:
             target_name: linux-x64
             stage_platform: linux
             archive_ext: tar.gz
-          - os: macos-14
+          - os: macos-15
             target_name: macos-arm64
             stage_platform: macos
             archive_ext: tar.gz
@@ -89,12 +89,15 @@ jobs:
             echo "with_occt=true" >> "$GITHUB_OUTPUT"
             echo "cli_only=false" >> "$GITHUB_OUTPUT"
           fi
+          PY_BIN=$(command -v python3 || command -v python)
           PKG_VERSION=$(node -p "require('./package.json').version")
           if [[ "${{ github.ref }}" == refs/tags/v* ]]; then
+            "$PY_BIN" -X utf8 scripts/bump-version.py --check --expect-tag "${{ github.ref_name }}"
             TAG_VER="${{ github.ref_name }}"
             TAG_VER="${TAG_VER#v}"
             echo "release_version=$TAG_VER" >> "$GITHUB_OUTPUT"
           else
+            "$PY_BIN" -X utf8 scripts/bump-version.py --check
             echo "release_version=$PKG_VERSION" >> "$GITHUB_OUTPUT"
           fi
 
@@ -133,7 +136,7 @@ jobs:
         uses: mamba-org/setup-micromamba@v2
         with:
           micromamba-version: latest
-          init-shell: ${{ runner.os == 'Windows' && 'pwsh' || 'bash' }}
+          init-shell: ${{ runner.os == 'Windows' && 'powershell' || 'bash' }}
 
       - name: Cache prebuilt OCCT
         id: occt-cache
@@ -146,7 +149,14 @@ jobs:
       - name: Fetch prebuilt OCCT (Windows)
         if: runner.os == 'Windows' && steps.opts.outputs.with_occt == 'true' && steps.occt-cache.outputs.cache-hit != 'true'
         shell: pwsh
-        run: ./scripts/fetch-occt-prebuilt.ps1 -OcctVersion 7.9
+        run: |
+          if (-not (Get-Command micromamba -ErrorAction SilentlyContinue) -and $env:MAMBA_EXE) {
+            $mambaDir = Split-Path -Parent $env:MAMBA_EXE
+            if ($mambaDir -and (Test-Path -LiteralPath $mambaDir)) {
+              $env:PATH = "$mambaDir;$env:PATH"
+            }
+          }
+          ./scripts/fetch-occt-prebuilt.ps1 -OcctVersion 7.9
 
       - name: Fetch prebuilt OCCT (Linux / macOS)
         if: runner.os != 'Windows' && steps.opts.outputs.with_occt == 'true' && steps.occt-cache.outputs.cache-hit != 'true'
@@ -297,10 +307,17 @@ jobs:
           } else {
             $stageArgs += "--without-occt"
           }
-          if ($env:TAURI_SIGNING_PRIVATE_KEY -and $env:TAURI_SIGNING_PUBLIC_KEY) {
+          $embeddedPubkey = (Get-Content -Raw apps/desktop/src-tauri/tauri.conf.json | ConvertFrom-Json).plugins.updater.pubkey
+          $effectivePubkey = if ($env:TAURI_SIGNING_PUBLIC_KEY) { $env:TAURI_SIGNING_PUBLIC_KEY.Trim() } elseif ($embeddedPubkey) { $embeddedPubkey.Trim() } else { "" }
+          if ($env:TAURI_SIGNING_PRIVATE_KEY -and $effectivePubkey) {
+            $env:TAURI_SIGNING_PUBLIC_KEY = $effectivePubkey
+            $env:AICAD_UPDATER_PUBKEY = $effectivePubkey
             $stageArgs += "--create-updater-artifacts"
+          } elseif ("${{ startsWith(github.ref, 'refs/tags/v') }}" -eq "True") {
+            Write-Error "TAURI_SIGNING_PRIVATE_KEY and updater pubkey are required on v* release tags."
+            exit 1
           } else {
-            Write-Host "::warning::TAURI_SIGNING_PRIVATE_KEY / TAURI_SIGNING_PUBLIC_KEY not configured; building unsigned NSIS installer without auto-updater signature."
+            Write-Host "::warning::TAURI_SIGNING_PRIVATE_KEY or updater pubkey not configured; building unsigned NSIS installer without auto-updater signature."
           }
           python @stageArgs
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -313,8 +330,13 @@ jobs:
             Pop-Location
           }
 
+          $bundleFrom = if (Test-Path -LiteralPath "target/desktop/release/bundle") {
+            "target/desktop/release/bundle"
+          } else {
+            "apps/desktop/src-tauri/target/release/bundle"
+          }
           python scripts/stage-tauri-bundle.py `
-            --collect-from target/desktop/release/bundle `
+            --collect-from $bundleFrom `
             --collect-to dist/publish `
             --target-name "${{ matrix.target_name }}" `
             --version "${{ steps.opts.outputs.release_version }}"
@@ -356,10 +378,17 @@ jobs:
           else
             STAGE_ARGS+=(--without-occt)
           fi
-          if [[ -n "${TAURI_SIGNING_PRIVATE_KEY:-}" && -n "${TAURI_SIGNING_PUBLIC_KEY:-}" ]]; then
+          EMBEDDED_PUBKEY=$(node -p "(require('./apps/desktop/src-tauri/tauri.conf.json').plugins?.updater?.pubkey || '').trim()")
+          EFFECTIVE_PUBKEY="${TAURI_SIGNING_PUBLIC_KEY:-$EMBEDDED_PUBKEY}"
+          if [[ -n "${TAURI_SIGNING_PRIVATE_KEY:-}" && -n "${EFFECTIVE_PUBKEY:-}" ]]; then
+            export TAURI_SIGNING_PUBLIC_KEY="$EFFECTIVE_PUBKEY"
+            export AICAD_UPDATER_PUBKEY="$EFFECTIVE_PUBKEY"
             STAGE_ARGS+=(--create-updater-artifacts)
+          elif [[ "${{ github.ref }}" == refs/tags/v* ]]; then
+            echo "::error::TAURI_SIGNING_PRIVATE_KEY and updater pubkey are required on v* release tags."
+            exit 1
           else
-            echo "::warning::TAURI_SIGNING_PRIVATE_KEY / TAURI_SIGNING_PUBLIC_KEY not configured; building unsigned installer without auto-updater signature."
+            echo "::warning::TAURI_SIGNING_PRIVATE_KEY or updater pubkey not configured; building unsigned installer without auto-updater signature."
           fi
 
           "$PY_BIN" "${STAGE_ARGS[@]}"
@@ -371,8 +400,12 @@ jobs:
               --features "$FEATURES"
           )
 
+          BUNDLE_FROM="target/desktop/release/bundle"
+          if [[ ! -d "$BUNDLE_FROM" ]]; then
+            BUNDLE_FROM="apps/desktop/src-tauri/target/release/bundle"
+          fi
           "$PY_BIN" scripts/stage-tauri-bundle.py \
-            --collect-from target/desktop/release/bundle \
+            --collect-from "$BUNDLE_FROM" \
             --collect-to dist/publish \
             --target-name "${{ matrix.target_name }}" \
             --version "${{ steps.opts.outputs.release_version }}"
@@ -442,15 +475,29 @@ jobs:
 
           SIG_FILES=(release-artifacts/*.sig)
           if (( ${#SIG_FILES[@]} > 0 )); then
-            python3 scripts/generate-updater-manifest.py \
-              --artifacts-dir release-artifacts \
-              --version "$REL_VERSION" \
-              --base-url "https://github.com/${{ github.repository }}/releases/download/${TAG_NAME}" \
-              --notes "AI-Native CAD Studio v${REL_VERSION} signed release (includes OCCT 7.9+ dynamic libraries, cad-cli, and services/cad-agent)." \
+            MANIFEST_ARGS=(
+              --artifacts-dir release-artifacts
+              --version "$REL_VERSION"
+              --base-url "https://github.com/${{ github.repository }}/releases/download/${TAG_NAME}"
               --out release-artifacts/latest.json
+              --write-notes-out release-artifacts/RELEASE_NOTES.md
+            )
+            if [[ -f CHANGELOG.md ]]; then
+              MANIFEST_ARGS+=(--changelog CHANGELOG.md)
+            else
+              MANIFEST_ARGS+=(--notes "AI-Native CAD Studio v${REL_VERSION} signed release (includes OCCT 7.9+ dynamic libraries, cad-cli, and services/cad-agent).")
+            fi
+            if [[ "$TAG_NAME" == v* ]]; then
+              MANIFEST_ARGS+=(--require-platform windows-x86_64)
+            fi
+            python3 scripts/generate-updater-manifest.py "${MANIFEST_ARGS[@]}"
             cat release-artifacts/latest.json
+          elif [[ "$TAG_NAME" == v* ]]; then
+            echo "::error::No .sig updater artifacts found for tagged release ${TAG_NAME}."
+            exit 1
           else
             echo "::notice::No .sig updater artifacts found; skipping latest.json generation."
+            printf 'AI-Native CAD Studio v%s snapshot build.\n' "$REL_VERSION" > release-artifacts/RELEASE_NOTES.md
           fi
 
           (
@@ -467,9 +514,11 @@ jobs:
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
+          name: AI-Native CAD ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || format('snapshot-{0}', github.run_number) }}
           tag_name: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || format('snapshot-{0}', github.run_number) }}
+          body_path: release-artifacts/RELEASE_NOTES.md
           draft: ${{ github.event_name == 'workflow_dispatch' }}
-          generate_release_notes: true
+          generate_release_notes: false
           files: |
             release-artifacts/*.zip
             release-artifacts/*.tar.gz

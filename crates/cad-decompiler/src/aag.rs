@@ -7,6 +7,7 @@
 use std::collections::{BTreeMap, HashMap};
 
 use cad_kernel_occt::{AnalyticKernel, BBox3, BRepFace, GeometryKernel, SolidShape, SurfaceType};
+use cad_topo::{EntityKind, GeometricFingerprint, SurfaceClass};
 use serde::{Deserialize, Serialize};
 
 use crate::{EdgeId, FaceId};
@@ -82,6 +83,50 @@ pub struct CylinderAttributes {
     pub sweep_angle_rad: f64,
 }
 
+/// Extracted geometric attributes for a conical face.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ConeAttributes {
+    /// Canonical unit axis vector.
+    pub axis: Vec3,
+    /// Point on the cone axis at `axial_min`.
+    pub origin: Vec3,
+    /// Point on the cone axis at `axial_max`.
+    pub end_point: Vec3,
+    pub radius_at_origin_mm: f64,
+    pub radius_at_end_mm: f64,
+    /// Half-angle in degrees in `(0, 90)`.
+    pub half_angle_deg: f64,
+    pub height_mm: f64,
+    pub axial_min: f64,
+    pub axial_max: f64,
+    /// `true` when surface normals point radially inward (countersink / internal cone).
+    pub is_inward: bool,
+    /// Estimated angular span in radians (`0 ..= 2*PI`).
+    pub sweep_angle_rad: f64,
+}
+
+/// Extracted geometric attributes for a spherical face.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SphereAttributes {
+    pub center: Vec3,
+    pub radius_mm: f64,
+    pub is_inward: bool,
+    /// Fraction of full sphere surface area (`0..=1`).
+    pub solid_angle_fraction: f64,
+}
+
+/// Extracted geometric attributes for a toroidal face.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TorusAttributes {
+    pub center: Vec3,
+    pub axis: Vec3,
+    pub major_radius_mm: f64,
+    pub minor_radius_mm: f64,
+    pub is_inward: bool,
+    /// Fraction of full torus surface area (`0..=1`).
+    pub area_fraction: f64,
+}
+
 /// Face node in an [`AttributedAdjacencyGraph`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AagFace {
@@ -93,6 +138,12 @@ pub struct AagFace {
     pub centroid: Vec3,
     pub plane: Option<PlaneAttributes>,
     pub cylinder: Option<CylinderAttributes>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cone: Option<ConeAttributes>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sphere: Option<SphereAttributes>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub torus: Option<TorusAttributes>,
     pub outer_loop: Vec<Vec3>,
     pub inner_loops: Vec<Vec<Vec3>>,
     pub component_id: Option<String>,
@@ -207,6 +258,86 @@ impl AttributedAdjacencyGraph {
             })
             .collect()
     }
+
+    /// Build a kernel-agnostic [`GeometricFingerprint`] for face `id` (with sorted
+    /// neighbor surface classes in `adjacent_signature`).
+    pub fn to_topo_fingerprint(&self, id: FaceId) -> Option<GeometricFingerprint> {
+        let face = self.face(id)?;
+        let surface_class = match face.surface_kind {
+            AagSurfaceKind::Plane => SurfaceClass::Plane,
+            AagSurfaceKind::Cylinder => SurfaceClass::Cylinder,
+            AagSurfaceKind::Cone => SurfaceClass::Cone,
+            AagSurfaceKind::Sphere => SurfaceClass::Sphere,
+            AagSurfaceKind::Torus => SurfaceClass::Torus,
+            AagSurfaceKind::BSpline => SurfaceClass::BSpline,
+            AagSurfaceKind::Mesh | AagSurfaceKind::Other => SurfaceClass::Other,
+        };
+        let normal_or_axis = if let Some(p) = &face.plane {
+            Some(p.normal)
+        } else if let Some(c) = &face.cylinder {
+            Some(c.axis)
+        } else if let Some(c) = &face.cone {
+            Some(c.axis)
+        } else if let Some(t) = &face.torus {
+            Some(t.axis)
+        } else {
+            None
+        };
+        let axis_span_mm = if let Some(c) = &face.cylinder {
+            Some([c.origin, c.end_point])
+        } else {
+            face.cone.as_ref().map(|c| [c.origin, c.end_point])
+        };
+        let radius_mm = if let Some(c) = &face.cylinder {
+            Some(c.radius_mm)
+        } else if let Some(c) = &face.cone {
+            Some(0.5 * (c.radius_at_origin_mm + c.radius_at_end_mm))
+        } else if let Some(s) = &face.sphere {
+            Some(s.radius_mm)
+        } else {
+            face.torus.as_ref().map(|t| t.major_radius_mm)
+        };
+        let (min_curvature, max_curvature) = if let Some(c) = &face.cylinder {
+            let k = 1.0 / c.radius_mm.max(1e-6);
+            let signed = if c.is_inward { -k } else { k };
+            (Some(signed.min(0.0)), Some(signed.max(0.0)))
+        } else if let Some(s) = &face.sphere {
+            let k = 1.0 / s.radius_mm.max(1e-6);
+            let signed = if s.is_inward { -k } else { k };
+            (Some(signed), Some(signed))
+        } else {
+            (None, None)
+        };
+        let mut adjacent_signature: Vec<SurfaceClass> = self
+            .neighbors(id)
+            .into_iter()
+            .filter_map(|(nid, _)| self.face(nid))
+            .map(|nf| match nf.surface_kind {
+                AagSurfaceKind::Plane => SurfaceClass::Plane,
+                AagSurfaceKind::Cylinder => SurfaceClass::Cylinder,
+                AagSurfaceKind::Cone => SurfaceClass::Cone,
+                AagSurfaceKind::Sphere => SurfaceClass::Sphere,
+                AagSurfaceKind::Torus => SurfaceClass::Torus,
+                AagSurfaceKind::BSpline => SurfaceClass::BSpline,
+                AagSurfaceKind::Mesh | AagSurfaceKind::Other => SurfaceClass::Other,
+            })
+            .collect();
+        adjacent_signature.sort_unstable();
+
+        Some(GeometricFingerprint {
+            entity_kind: EntityKind::Face,
+            surface_class: Some(surface_class),
+            curve_class: None,
+            centroid_mm: face.centroid,
+            normal_or_axis,
+            axis_span_mm,
+            area_or_length_mm: face.area_mm2.max(0.0),
+            radius_mm,
+            min_curvature,
+            max_curvature,
+            adjacent_signature,
+        })
+    }
 }
 
 fn extract_face_attrs(id: FaceId, face: &BRepFace) -> AagFace {
@@ -231,6 +362,24 @@ fn extract_face_attrs(id: FaceId, face: &BRepFace) -> AagFace {
         None
     };
 
+    let cone = if surface_kind == AagSurfaceKind::Cone {
+        extract_cone_attrs(face, area_mm2)
+    } else {
+        None
+    };
+
+    let sphere = if surface_kind == AagSurfaceKind::Sphere {
+        extract_sphere_attrs(face, area_mm2)
+    } else {
+        None
+    };
+
+    let torus = if surface_kind == AagSurfaceKind::Torus {
+        extract_torus_attrs(face, area_mm2)
+    } else {
+        None
+    };
+
     AagFace {
         id,
         face_id: face.face_id.clone(),
@@ -240,6 +389,9 @@ fn extract_face_attrs(id: FaceId, face: &BRepFace) -> AagFace {
         centroid,
         plane,
         cylinder,
+        cone,
+        sphere,
+        torus,
         outer_loop: face.outer_loop.clone(),
         inner_loops: face.inner_loops.clone(),
         component_id: face.component_id.clone(),
@@ -429,6 +581,250 @@ fn extract_cylinder_attrs(face: &BRepFace, area_mm2: f64) -> Option<CylinderAttr
         axial_max,
         is_inward,
         sweep_angle_rad,
+    })
+}
+
+fn extract_cone_attrs(face: &BRepFace, area_mm2: f64) -> Option<ConeAttributes> {
+    let mut axis = unit(face.normal_hint)?;
+    axis = canonical_axis(axis);
+
+    let line_anchor = if face.outer_loop.len() >= 3
+        && let Some(top) = face.top_loop.as_ref()
+        && top.len() >= 3
+    {
+        let c0 = mean_point(&face.outer_loop);
+        let c1 = mean_point(top);
+        let delta = sub(c1, c0);
+        if let Some(ax) = unit(delta)
+            && norm(delta) > 1e-4
+        {
+            axis = canonical_axis(ax);
+            c0
+        } else {
+            face.center_hint
+        }
+    } else {
+        face.center_hint
+    };
+    if !line_anchor.iter().all(|v| v.is_finite()) {
+        return None;
+    }
+    let line_point = sub(line_anchor, scale(axis, dot(line_anchor, axis)));
+
+    let mut samples: Vec<(f64, f64)> = Vec::new();
+    let mut push_pt = |p: Vec3| {
+        if p.iter().all(|v| v.is_finite()) {
+            let h = dot(p, axis);
+            let r = radial_distance(p, line_point, axis);
+            if h.is_finite() && r.is_finite() {
+                samples.push((h, r));
+            }
+        }
+    };
+    for chunk in face.vertices.chunks_exact(3) {
+        push_pt([chunk[0], chunk[1], chunk[2]]);
+    }
+    for &p in &face.outer_loop {
+        push_pt(p);
+    }
+    if let Some(top) = &face.top_loop {
+        for &p in top {
+            push_pt(p);
+        }
+    }
+    if samples.len() < 3 {
+        return None;
+    }
+
+    let axial_min = samples.iter().map(|&(h, _)| h).fold(f64::INFINITY, f64::min);
+    let axial_max = samples
+        .iter()
+        .map(|&(h, _)| h)
+        .fold(f64::NEG_INFINITY, f64::max);
+    let height_mm = axial_max - axial_min;
+    if !height_mm.is_finite() || height_mm <= 1e-4 {
+        return None;
+    }
+
+    // Linear least squares r(h) = slope * h + intercept.
+    let n = samples.len() as f64;
+    let mean_h = samples.iter().map(|&(h, _)| h).sum::<f64>() / n;
+    let mean_r = samples.iter().map(|&(_, r)| r).sum::<f64>() / n;
+    let mut var_h = 0.0;
+    let mut cov_hr = 0.0;
+    for &(h, r) in &samples {
+        let dh = h - mean_h;
+        var_h += dh * dh;
+        cov_hr += dh * (r - mean_r);
+    }
+    if var_h <= 1e-12 {
+        return None;
+    }
+    let slope = cov_hr / var_h;
+    let intercept = mean_r - slope * mean_h;
+    let radius_at_origin_mm = (slope * axial_min + intercept).max(0.0);
+    let radius_at_end_mm = (slope * axial_max + intercept).max(0.0);
+    let half_angle_deg = slope.abs().atan().to_degrees();
+    if !half_angle_deg.is_finite() || half_angle_deg <= 0.1 || half_angle_deg >= 89.9 {
+        return None;
+    }
+
+    let mut radial_score = 0.0;
+    let mut area_twice = 0.0;
+    for [a, b, c] in face_triangles(face) {
+        let mid = scale(add(add(a, b), c), 1.0 / 3.0);
+        let radial = sub(sub(mid, line_point), scale(axis, dot(mid, axis)));
+        if let Some(r_dir) = unit(radial) {
+            let n_area = cross(sub(b, a), sub(c, a));
+            radial_score += dot(r_dir, n_area);
+            area_twice += norm(n_area);
+        }
+    }
+    let is_inward = if area_twice > 1e-9 && radial_score.abs() > area_twice * 0.1 {
+        radial_score < 0.0
+    } else {
+        let mut vn_score = 0.0;
+        for (p_chunk, n_chunk) in face
+            .vertices
+            .chunks_exact(3)
+            .zip(face.normals.chunks_exact(3))
+        {
+            let p = [p_chunk[0], p_chunk[1], p_chunk[2]];
+            let n_vec = [n_chunk[0], n_chunk[1], n_chunk[2]];
+            let radial = sub(sub(p, line_point), scale(axis, dot(p, axis)));
+            if let Some(r_dir) = unit(radial) {
+                vn_score += dot(r_dir, n_vec);
+            }
+        }
+        vn_score < 0.0
+    };
+
+    let slant_len = (height_mm * height_mm + (radius_at_end_mm - radius_at_origin_mm).powi(2)).sqrt();
+    let full_area = std::f64::consts::PI * (radius_at_origin_mm + radius_at_end_mm) * slant_len;
+    let sweep_angle_rad = if full_area > 1e-9 {
+        ((area_mm2 / full_area) * std::f64::consts::TAU).clamp(0.0, std::f64::consts::TAU)
+    } else {
+        0.0
+    };
+
+    Some(ConeAttributes {
+        axis,
+        origin: add(line_point, scale(axis, axial_min)),
+        end_point: add(line_point, scale(axis, axial_max)),
+        radius_at_origin_mm,
+        radius_at_end_mm,
+        half_angle_deg,
+        height_mm,
+        axial_min,
+        axial_max,
+        is_inward,
+        sweep_angle_rad,
+    })
+}
+
+fn extract_sphere_attrs(face: &BRepFace, area_mm2: f64) -> Option<SphereAttributes> {
+    let radius_mm = face.radius_hint.filter(|r| r.is_finite() && *r > 1e-4)?;
+    let center = face.center_hint;
+    if !center.iter().all(|v| v.is_finite()) {
+        return None;
+    }
+
+    let mut radial_score = 0.0;
+    let mut area_twice = 0.0;
+    for [a, b, c] in face_triangles(face) {
+        let mid = scale(add(add(a, b), c), 1.0 / 3.0);
+        if let Some(r_dir) = unit(sub(mid, center)) {
+            let n_area = cross(sub(b, a), sub(c, a));
+            radial_score += dot(r_dir, n_area);
+            area_twice += norm(n_area);
+        }
+    }
+    let is_inward = if area_twice > 1e-9 {
+        radial_score < 0.0
+    } else {
+        false
+    };
+    let full_area = 4.0 * std::f64::consts::PI * radius_mm * radius_mm;
+    let solid_angle_fraction = if full_area > 1e-9 {
+        (area_mm2 / full_area).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+
+    Some(SphereAttributes {
+        center,
+        radius_mm,
+        is_inward,
+        solid_angle_fraction,
+    })
+}
+
+fn extract_torus_attrs(face: &BRepFace, area_mm2: f64) -> Option<TorusAttributes> {
+    let major_radius_mm = face.radius_hint.filter(|r| r.is_finite() && *r > 1e-4)?;
+    let axis = canonical_axis(unit(face.normal_hint)?);
+    let center = face.center_hint;
+    if !center.iter().all(|v| v.is_finite()) {
+        return None;
+    }
+
+    let mut minor_sum = 0.0;
+    let mut count = 0usize;
+    for chunk in face.vertices.chunks_exact(3) {
+        let p = [chunk[0], chunk[1], chunk[2]];
+        let d = sub(p, center);
+        let z = dot(d, axis);
+        let rho = norm(sub(d, scale(axis, z)));
+        let minor = (rho - major_radius_mm).hypot(z);
+        if minor.is_finite() {
+            minor_sum += minor;
+            count += 1;
+        }
+    }
+    let minor_radius_mm = if count > 0 {
+        minor_sum / count as f64
+    } else {
+        return None;
+    };
+    if !minor_radius_mm.is_finite() || minor_radius_mm <= 1e-4 {
+        return None;
+    }
+
+    let mut radial_score = 0.0;
+    let mut area_twice = 0.0;
+    for [a, b, c] in face_triangles(face) {
+        let mid = scale(add(add(a, b), c), 1.0 / 3.0);
+        let d = sub(mid, center);
+        let z = dot(d, axis);
+        let radial_xy = sub(d, scale(axis, z));
+        if let Some(rho_dir) = unit(radial_xy) {
+            let spine_pt = add(center, scale(rho_dir, major_radius_mm));
+            if let Some(tube_dir) = unit(sub(mid, spine_pt)) {
+                let n_area = cross(sub(b, a), sub(c, a));
+                radial_score += dot(tube_dir, n_area);
+                area_twice += norm(n_area);
+            }
+        }
+    }
+    let is_inward = if area_twice > 1e-9 {
+        radial_score < 0.0
+    } else {
+        false
+    };
+    let full_area =
+        std::f64::consts::TAU * major_radius_mm * std::f64::consts::TAU * minor_radius_mm;
+    let area_fraction = if full_area > 1e-9 {
+        (area_mm2 / full_area).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+
+    Some(TorusAttributes {
+        center,
+        axis,
+        major_radius_mm,
+        minor_radius_mm,
+        is_inward,
+        area_fraction,
     })
 }
 
@@ -672,6 +1068,73 @@ fn build_geometric_edges(faces: &[AagFace], raw_faces: &[BRepFace]) -> Vec<AagEd
         }
     }
 
+    // Link cone-plane and cone-cylinder rims when discretization differs.
+    for (ci, cf) in faces.iter().enumerate() {
+        let Some(cone) = &cf.cone else {
+            continue;
+        };
+        let cone_rims = [
+            (cone.origin, cone.radius_at_origin_mm),
+            (cone.end_point, cone.radius_at_end_mm),
+        ];
+        for (pi, pf) in faces.iter().enumerate() {
+            if ci == pi {
+                continue;
+            }
+            if let Some(pl) = &pf.plane {
+                if dot(pl.normal, cone.axis).abs() < 0.995 {
+                    continue;
+                }
+                for (rim_center, rim_radius) in cone_rims {
+                    if rim_radius <= 1e-4
+                        || (dot(pl.normal, rim_center) - pl.offset).abs() > 0.02
+                        || !point_near_bbox(rim_center, &pf.bbox, rim_radius + 0.05)
+                    {
+                        continue;
+                    }
+                    let pair = if FaceId(ci) < FaceId(pi) {
+                        (FaceId(ci), FaceId(pi))
+                    } else {
+                        (FaceId(pi), FaceId(ci))
+                    };
+                    pair_acc.entry(pair).or_insert_with(|| {
+                        let (u, _) = ortho_basis(cone.axis);
+                        let rim_pt = add(rim_center, scale(u, rim_radius));
+                        let circ = std::f64::consts::TAU * rim_radius;
+                        (scale(rim_pt, circ), circ, 16, false)
+                    });
+                }
+            } else if let Some(cyl) = &pf.cylinder {
+                if dot(cyl.axis, cone.axis).abs() < 0.995
+                    || radial_distance(cyl.origin, cone.origin, cone.axis) > 0.05
+                {
+                    continue;
+                }
+                let cyl_rims = [cyl.origin, cyl.end_point];
+                for (c_center, c_radius) in cone_rims {
+                    if c_radius <= 1e-4 || (c_radius - cyl.radius_mm).abs() > 0.05 {
+                        continue;
+                    }
+                    for p_center in cyl_rims {
+                        if norm(sub(c_center, p_center)) <= 0.05 {
+                            let pair = if FaceId(ci) < FaceId(pi) {
+                                (FaceId(ci), FaceId(pi))
+                            } else {
+                                (FaceId(pi), FaceId(ci))
+                            };
+                            pair_acc.entry(pair).or_insert_with(|| {
+                                let (u, _) = ortho_basis(cone.axis);
+                                let rim_pt = add(c_center, scale(u, c_radius));
+                                let circ = std::f64::consts::TAU * c_radius;
+                                (scale(rim_pt, circ), circ, 16, false)
+                            });
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     // Also detect collinear overlapping boundary segments between planar faces (handles T-junctions).
     let planar_segments: Vec<(FaceId, Vec<(Vec3, Vec3)>)> = faces
         .iter()
@@ -722,8 +1185,13 @@ fn build_geometric_edges(faces: &[AagFace], raw_faces: &[BRepFace]) -> Vec<AagEd
             scale(add(faces[fa.0].centroid, faces[fb.0].centroid), 0.5)
         };
         let is_circular = seg_count >= 6
-            && (faces[fa.0].surface_kind == AagSurfaceKind::Cylinder
-                || faces[fb.0].surface_kind == AagSurfaceKind::Cylinder);
+            && (matches!(
+                faces[fa.0].surface_kind,
+                AagSurfaceKind::Cylinder | AagSurfaceKind::Cone
+            ) || matches!(
+                faces[fb.0].surface_kind,
+                AagSurfaceKind::Cylinder | AagSurfaceKind::Cone
+            ));
         let (convexity, dihedral_angle_deg) = if non_manifold {
             (EdgeConvexity::NonManifold, 0.0)
         } else {
@@ -882,16 +1350,56 @@ fn surface_normal_at(face: &AagFace, point: Vec3) -> Option<Vec3> {
             r_dir
         });
     }
+    if let Some(c) = &face.cone {
+        let d = sub(point, c.origin);
+        let radial = sub(d, scale(c.axis, dot(d, c.axis)));
+        let r_dir = unit(radial)?;
+        let dr_dh = (c.radius_at_end_mm - c.radius_at_origin_mm) / c.height_mm.max(1e-6);
+        let outward = unit(sub(r_dir, scale(c.axis, dr_dh)))?;
+        return Some(if c.is_inward {
+            scale(outward, -1.0)
+        } else {
+            outward
+        });
+    }
+    if let Some(s) = &face.sphere {
+        let r_dir = unit(sub(point, s.center))?;
+        return Some(if s.is_inward {
+            scale(r_dir, -1.0)
+        } else {
+            r_dir
+        });
+    }
+    if let Some(t) = &face.torus {
+        let d = sub(point, t.center);
+        let z = dot(d, t.axis);
+        let rho_dir = unit(sub(d, scale(t.axis, z)))?;
+        let spine = add(t.center, scale(rho_dir, t.major_radius_mm));
+        let tube_dir = unit(sub(point, spine))?;
+        return Some(if t.is_inward {
+            scale(tube_dir, -1.0)
+        } else {
+            tube_dir
+        });
+    }
     None
 }
 
 fn face_inward_tangent(face: &AagFace, midpoint: Vec3, normal: Vec3) -> Option<Vec3> {
-    // For a cylinder at a rim, the inward tangent points along the cylinder axis toward its middle.
+    // For a cylinder/cone at a rim, the inward tangent points along the surface toward its middle.
     if let Some(c) = &face.cylinder {
         let mid_axis = scale(add(c.origin, c.end_point), 0.5);
         let delta = sub(mid_axis, midpoint);
         let axial = scale(c.axis, dot(delta, c.axis));
         if let Some(dir) = unit(axial) {
+            return Some(dir);
+        }
+    }
+    if let Some(c) = &face.cone {
+        let mid_axis = scale(add(c.origin, c.end_point), 0.5);
+        let delta = sub(mid_axis, midpoint);
+        let tang = sub(delta, scale(normal, dot(delta, normal)));
+        if let Some(dir) = unit(tang) {
             return Some(dir);
         }
     }

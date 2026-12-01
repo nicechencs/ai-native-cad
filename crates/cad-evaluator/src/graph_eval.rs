@@ -85,6 +85,8 @@ use crate::{
     },
 };
 
+#[path = "graph_adr21_mech.rs"]
+mod graph_adr21_mech;
 #[path = "graph_mech_features.rs"]
 mod graph_mech_features;
 #[path = "graph_sheet_metal.rs"]
@@ -3123,7 +3125,7 @@ impl<'a> NodeInputs<'a> {
                 graph_sheet_metal::eval_sheet_metal_edge_flange(self, kernel)
             }
             NodeKind::SheetMetalCurl => graph_sheet_metal::eval_sheet_metal_curl(self, kernel),
-            NodeKind::StdLibCall => graph_mech_features::eval_std_fastener_hole(self, kernel),
+            NodeKind::StdLibCall => graph_adr21_mech::eval_stdlib_call(self, kernel),
             NodeKind::AssemblyMate => return self.eval_typed_assembly_mate(),
             _ => return None,
         })

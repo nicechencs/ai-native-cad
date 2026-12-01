@@ -2,11 +2,11 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use cad_hir::{DimType, IrArg, IrExpr, IrSketchStmt};
 use cad_ir::{
-    AngleUnit, BooleanOpKind, BuiltinFunc, ComponentSourceSpec, DatumPlane, DesignAssertionKind,
-    DimInput, DirectFaceEditOp, FEATURE_SPEC_PORT, FeatureBodyOp, FeatureSpec, IntInput, IrNode,
-    IrType, IrValue, LengthUnit, LinearPatternAxisSpec, NodeId, NodeKind, Quantity, SketchDimValue,
-    SketchEntity2D, SketchPlaneSpec, SketchProfileLoop, StructuredSketch2D, SweepPathSpec,
-    TransformSpec,
+    AngleUnit, BooleanOpKind, BuiltinFunc, ComponentSourceSpec, Curve3DDef, DatumPlane,
+    DesignAssertionKind, DimInput, DirectFaceEditOp, ExtrudeDepthSpec, FEATURE_SPEC_PORT,
+    FeatureBodyOp, FeatureSpec, HoleDepthSpec, IntInput, IrNode, IrType, IrValue, LengthUnit,
+    LinearPatternAxisSpec, NodeId, NodeKind, OUTPUT_PORT, Quantity, SketchDimValue, SketchEntity2D,
+    SketchPlaneSpec, SketchProfileLoop, StructuredSketch2D, SweepPathSpec, TransformSpec,
 };
 use cad_syntax::Span;
 use cad_topo::{
@@ -34,6 +34,19 @@ impl Lowering {
                 return Err(at(span, format!("`{callee}` does not accept a pipe input")));
             }
             return self.math_builtin(func, args, name, span);
+        }
+        if matches!(
+            callee,
+            "spur_gear"
+                | "helical_gear"
+                | "keyway_bore"
+                | "helical_spring"
+                | "primitive_sphere"
+                | "primitive_torus"
+                | "split_body"
+                | "path::parametric_curve"
+        ) {
+            return self.adr21_feature(callee, args, piped, name, span);
         }
         let (kind, output, receiver, positional): (_, _, _, &[&str]) = match callee {
             "box" => (PrimitiveBox, IrType::Solid, None, &["size", "origin"]),
@@ -230,7 +243,11 @@ impl Lowering {
                     })?,
             };
             let port = canonical_port(&kind, port);
-            let value = self.value(&arg.value, None)?;
+            let value = if kind == Extrude && port == "depth_spec" {
+                self.end_condition_value(&arg.value)?
+            } else {
+                self.value(&arg.value, None)?
+            };
             put(&mut inputs, port, value, arg.span)?;
             arg_spans.insert(port, arg.value.span());
         }
@@ -379,7 +396,370 @@ impl Lowering {
         }
         self.project_topo_ports(&kind, &mut normalized_inputs);
         self.attach_feature_spec(&kind, &raw_normalized, &mut normalized_inputs);
+        if ((kind == Extrude && raw_normalized.contains_key("depth_spec"))
+            || (kind == Fillet && raw_normalized.contains_key("end_radius")))
+            && !normalized_inputs.contains_key(FEATURE_SPEC_PORT)
+        {
+            return Err(at(span, format!("invalid `{callee}` feature arguments")));
+        }
         Ok(self.add_node(name, kind, output, normalized_inputs, metadata))
+    }
+
+    fn adr21_feature(
+        &mut self,
+        callee: &str,
+        args: &[IrArg],
+        piped: Option<IrValue>,
+        name: Option<&str>,
+        span: Span,
+    ) -> Result<IrValue> {
+        let (positional, optional): (&[&str], &[&str]) = match callee {
+            "spur_gear" => (
+                &["module", "teeth", "face_width"],
+                &[
+                    "pressure_angle",
+                    "profile_shift_x",
+                    "backlash",
+                    "bore_diameter",
+                    "keyway",
+                    "hub_diameter",
+                    "hub_length",
+                    "origin",
+                    "axis",
+                ],
+            ),
+            "helical_gear" => (
+                &["module", "teeth", "face_width", "helix_angle"],
+                &[
+                    "pressure_angle",
+                    "profile_shift_x",
+                    "backlash",
+                    "bore_diameter",
+                    "keyway",
+                    "origin",
+                    "axis",
+                ],
+            ),
+            "keyway_bore" => (
+                &["solid", "shaft_diameter", "depth"],
+                &[
+                    "origin",
+                    "axis",
+                    "key_direction",
+                    "standard_din6885",
+                    "custom_width",
+                    "custom_depth",
+                ],
+            ),
+            "helical_spring" => (
+                &[
+                    "wire_diameter",
+                    "mean_diameter",
+                    "active_coils",
+                    "free_length",
+                ],
+                &["end_style", "left_handed", "origin", "axis"],
+            ),
+            "primitive_sphere" => (&["radius"], &["origin"]),
+            "primitive_torus" => (&["major_radius", "minor_radius"], &["origin", "axis"]),
+            "split_body" => (&["solid", "plane"], &["tool_solid", "keep_positive"]),
+            "path::parametric_curve" => (
+                &["t_min", "t_max", "x_expr", "y_expr", "z_expr"],
+                &[
+                    "t_param",
+                    "closed",
+                    "chord_tolerance_mm",
+                    "max_samples",
+                    "parent_frame",
+                ],
+            ),
+            _ => unreachable!(),
+        };
+        let mut inputs = Inputs::new();
+        if let Some(solid) = piped {
+            if positional.first() != Some(&"solid") {
+                return Err(at(span, format!("`{callee}` does not accept a pipe input")));
+            }
+            inputs.insert("solid".to_owned(), solid);
+        }
+        for arg in args {
+            let port = if let Some(port) = arg.name.as_deref() {
+                if !positional.contains(&port) && !optional.contains(&port) {
+                    return Err(at(
+                        arg.span,
+                        format!("unknown `{callee}` argument `{port}`"),
+                    ));
+                }
+                port
+            } else {
+                positional
+                    .iter()
+                    .copied()
+                    .find(|port| !inputs.contains_key(*port))
+                    .ok_or_else(|| {
+                        at(
+                            arg.span,
+                            format!("unexpected positional argument to `{callee}`"),
+                        )
+                    })?
+            };
+            let value = if port == "depth" {
+                self.end_condition_value(&arg.value)?
+            } else {
+                self.value(&arg.value, None)?
+            };
+            let value = match port {
+                "origin" => self.vector(value, IrType::Vec3Length, arg.span)?,
+                "axis" | "key_direction" => self.vector(value, IrType::Vec3Dir, arg.span)?,
+                _ => value,
+            };
+            put(&mut inputs, port, value, arg.span)?;
+        }
+        let spec = self.build_adr21_feature(callee, &inputs, span)?;
+        let node = IrNode::from_feature_spec(name.unwrap_or(callee), name.unwrap_or(callee), spec)
+            .map_err(|error| at(span, error.to_string()))?;
+        Ok(self.add_node(
+            name,
+            node.kind,
+            node.output_type,
+            node.inputs,
+            node.metadata,
+        ))
+    }
+
+    fn build_adr21_feature(
+        &self,
+        callee: &str,
+        inputs: &Inputs,
+        span: Span,
+    ) -> Result<FeatureSpec> {
+        let opt_dim = |key, ty| feature_arg(inputs, key, span, |v| self.feature_dim(v, ty));
+        let dim = |key, ty| required_feature_arg(opt_dim(key, ty)?, key, span);
+        let boolean = |key, default| {
+            feature_arg(inputs, key, span, |value| self.feature_bool(value))
+                .map(|value| value.unwrap_or(default))
+        };
+        let vector = |key, default| {
+            feature_arg(inputs, key, span, |value| origin_vec3(self, value))
+                .map(|value| value.unwrap_or(default))
+        };
+        let text = |key| feature_arg(inputs, key, span, |value| self.feature_text(value));
+        let scalar = |key| feature_arg(inputs, key, span, |value| self.feature_scalar(value));
+        let node = |key, ty| feature_arg(inputs, key, span, |value| self.feature_node(value, ty));
+        let origin = || vector("origin", [0.0; 3]);
+        let z_axis = || vector("axis", [0.0, 0.0, 1.0]);
+        use IrType::{Angle, Frame, Length, Solid};
+        Ok(match callee {
+            "spur_gear" | "helical_gear" => {
+                let module = dim("module", Length)?;
+                let teeth = required_feature_arg(
+                    feature_arg(inputs, "teeth", span, |v| self.int_input_from_value(v))?,
+                    "teeth",
+                    span,
+                )?;
+                let face_width = dim("face_width", Length)?;
+                let pressure_angle = opt_dim("pressure_angle", Angle)?;
+                let profile_shift_x = scalar("profile_shift_x")?;
+                let backlash = opt_dim("backlash", Length)?;
+                let bore_diameter = opt_dim("bore_diameter", Length)?;
+                let keyway = boolean("keyway", false)?;
+                let origin_mm = origin()?;
+                let axis = z_axis()?;
+                if callee == "spur_gear" {
+                    FeatureSpec::SpurGear {
+                        module,
+                        teeth,
+                        face_width,
+                        pressure_angle,
+                        profile_shift_x,
+                        backlash,
+                        bore_diameter,
+                        keyway,
+                        hub_diameter: opt_dim("hub_diameter", Length)?,
+                        hub_length: opt_dim("hub_length", Length)?,
+                        origin_mm,
+                        axis,
+                    }
+                } else {
+                    FeatureSpec::HelicalGear {
+                        module,
+                        teeth,
+                        face_width,
+                        pressure_angle,
+                        profile_shift_x,
+                        backlash,
+                        bore_diameter,
+                        keyway,
+                        helix_angle: dim("helix_angle", Angle)?,
+                        origin_mm,
+                        axis,
+                    }
+                }
+            }
+            "keyway_bore" => FeatureSpec::KeywayBore {
+                solid: required_feature_arg(node("solid", Solid)?, "solid", span)?,
+                origin_mm: origin()?,
+                axis: vector("axis", [0.0, 0.0, -1.0])?,
+                key_direction: vector("key_direction", [1.0, 0.0, 0.0])?,
+                shaft_diameter: dim("shaft_diameter", Length)?,
+                depth: required_feature_arg(
+                    feature_arg(inputs, "depth", span, |v| self.hole_depth(v))?,
+                    "depth",
+                    span,
+                )?,
+                standard_din6885: boolean("standard_din6885", true)?,
+                custom_width: opt_dim("custom_width", Length)?,
+                custom_depth: opt_dim("custom_depth", Length)?,
+            },
+            "helical_spring" => FeatureSpec::HelicalSpring {
+                wire_diameter: dim("wire_diameter", Length)?,
+                mean_diameter: dim("mean_diameter", Length)?,
+                active_coils: required_feature_arg(scalar("active_coils")?, "active_coils", span)?,
+                free_length: dim("free_length", Length)?,
+                end_style: text("end_style")?.unwrap_or_else(|| "closed_ground".to_owned()),
+                left_handed: boolean("left_handed", false)?,
+                origin_mm: origin()?,
+                axis: z_axis()?,
+            },
+            "primitive_sphere" => FeatureSpec::PrimitiveSphere {
+                radius: dim("radius", Length)?,
+                origin_mm: origin()?,
+            },
+            "primitive_torus" => FeatureSpec::PrimitiveTorus {
+                major_radius: dim("major_radius", Length)?,
+                minor_radius: dim("minor_radius", Length)?,
+                origin_mm: origin()?,
+                axis: z_axis()?,
+            },
+            "split_body" => FeatureSpec::SplitBody {
+                solid: required_feature_arg(node("solid", Solid)?, "solid", span)?,
+                plane: feature_arg(inputs, "plane", span, |v| self.split_plane(v))?,
+                tool_solid: node("tool_solid", Solid)?,
+                keep_positive: boolean("keep_positive", true)?,
+            },
+            "path::parametric_curve" => FeatureSpec::Curve3D {
+                parent_frame: node("parent_frame", Frame)?,
+                definition: Curve3DDef::Parametric {
+                    t_param: text("t_param")?.unwrap_or_else(|| "t".to_owned()),
+                    t_min: required_feature_arg(text("t_min")?, "t_min", span)?,
+                    t_max: required_feature_arg(text("t_max")?, "t_max", span)?,
+                    x_expr: required_feature_arg(text("x_expr")?, "x_expr", span)?,
+                    y_expr: required_feature_arg(text("y_expr")?, "y_expr", span)?,
+                    z_expr: required_feature_arg(text("z_expr")?, "z_expr", span)?,
+                    closed: boolean("closed", false)?,
+                    chord_tolerance_mm: feature_arg(inputs, "chord_tolerance_mm", span, |v| {
+                        self.length_mm(v)
+                    })?,
+                    max_samples: feature_arg(inputs, "max_samples", span, |v| {
+                        self.curve_sample_count(v)
+                    })?,
+                },
+            },
+            _ => unreachable!(),
+        })
+    }
+
+    fn end_condition_value(&mut self, expr: &IrExpr) -> Result<IrValue> {
+        if let IrExpr::Call {
+            callee, args, span, ..
+        } = expr
+            && matches!(
+                callee.as_str(),
+                "blind" | "through_all" | "up_to_next" | "up_to_face"
+            )
+        {
+            let expected = usize::from(matches!(callee.as_str(), "blind" | "up_to_face"));
+            if args.len() != expected || args.iter().any(|arg| arg.name.is_some()) {
+                return Err(at(
+                    *span,
+                    format!("`{callee}` requires {expected} positional arguments"),
+                ));
+            }
+            let mut items = vec![IrValue::String(callee.clone())];
+            for arg in args {
+                items.push(self.value(&arg.value, None)?);
+            }
+            return Ok(IrValue::List(items));
+        }
+        self.value(expr, None)
+    }
+
+    fn extrude_depth(&self, value: &IrValue, target: Option<&IrValue>) -> Option<ExtrudeDepthSpec> {
+        match end_condition(value) {
+            Some(("through_all", None)) => Some(ExtrudeDepthSpec::ThroughAll),
+            Some(("up_to_next", None)) => Some(ExtrudeDepthSpec::UpToNext),
+            Some(("blind", Some(value))) => Some(ExtrudeDepthSpec::Blind {
+                distance: self.feature_dim(value, IrType::Length)?,
+            }),
+            Some(("up_to_face", Some(value))) => Some(ExtrudeDepthSpec::UpToFace {
+                face: feature_face(value, target)?,
+            }),
+            _ => None,
+        }
+    }
+
+    fn hole_depth(&self, value: &IrValue) -> Option<HoleDepthSpec> {
+        match end_condition(value) {
+            Some(("through_all", None)) => Some(HoleDepthSpec::ThroughAll),
+            Some(("blind", Some(value))) => Some(HoleDepthSpec::Blind {
+                depth: self.feature_dim(value, IrType::Length)?,
+            }),
+            _ => Some(HoleDepthSpec::Blind {
+                depth: self.feature_dim(value, IrType::Length)?,
+            }),
+        }
+    }
+
+    fn feature_dim(&self, value: &IrValue, expected: IrType) -> Option<DimInput> {
+        if let Some(param) = self.parameter(value) {
+            return (param.ir_type == expected).then(|| DimInput::param(param.name.clone()));
+        }
+        match value {
+            IrValue::Quantity(q) if q.ir_type() == expected => Some(DimInput::Literal(*q)),
+            IrValue::NodeRef { node_id, port }
+                if self.graph.nodes.get(&node_id.0)?.output_type == expected =>
+            {
+                Some(DimInput::NodeOutput {
+                    node_id: node_id.clone(),
+                    port: port.clone(),
+                })
+            }
+            _ => None,
+        }
+    }
+
+    fn feature_node(&self, value: &IrValue, expected: IrType) -> Option<NodeId> {
+        match value {
+            IrValue::NodeRef { node_id, port }
+                if port == OUTPUT_PORT
+                    && self.graph.nodes.get(&node_id.0)?.output_type == expected =>
+            {
+                Some(node_id.clone())
+            }
+            _ => None,
+        }
+    }
+
+    fn split_plane(&self, value: &IrValue) -> Option<SketchPlaneSpec> {
+        if let Some(name) = self.feature_text(value) {
+            return Some(SketchPlaneSpec::datum(datum_plane_from_name(&name)?));
+        }
+        if let Some(plane) = self.feature_node(value, IrType::Plane) {
+            return Some(SketchPlaneSpec::PlaneRef {
+                plane,
+                offset: None,
+            });
+        }
+        if let Some(frame) = self.feature_node(value, IrType::Frame) {
+            return Some(SketchPlaneSpec::FrameRef {
+                frame,
+                offset: None,
+            });
+        }
+        Some(SketchPlaneSpec::FaceRef {
+            face: feature_face(value, None)?,
+            offset: None,
+        })
     }
 
     fn transform(
@@ -1026,6 +1406,9 @@ impl Lowering {
                     center_mm,
                     rx_mm: radius,
                     ry_mm: radius,
+                    rotation_deg: 0.0,
+                    start_angle_deg: None,
+                    end_angle_deg: None,
                     segments,
                     construction: false,
                 }
@@ -1068,12 +1451,18 @@ impl Lowering {
                         ),
                     ));
                 }
+                let (rotation_deg, start_angle_deg, end_angle_deg) = self
+                    .ellipse_angles(&raw)
+                    .ok_or_else(|| at(span, "ellipse angles must be numeric angles"))?;
                 let segments = raw.get("segments").and_then(as_u32);
                 SketchEntity2D::Ellipse {
                     id: entity_id.clone(),
                     center_mm,
                     rx_mm,
                     ry_mm,
+                    rotation_deg,
+                    start_angle_deg,
+                    end_angle_deg,
                     segments,
                     construction: false,
                 }
@@ -1145,15 +1534,28 @@ impl Lowering {
             }
             _ => unreachable!(),
         };
-        let sketch = StructuredSketch2D {
-            plane: SketchPlaneSpec::datum(datum),
-            entities: vec![entity],
-            profiles: vec![SketchProfileLoop {
+        let is_arc = matches!(
+            &entity,
+            SketchEntity2D::Ellipse {
+                start_angle_deg: Some(_),
+                ..
+            }
+        );
+        let profiles = if is_arc {
+            Vec::new()
+        } else {
+            vec![SketchProfileLoop {
                 id: "loop_0".to_owned(),
                 entity_ids: vec![entity_id],
                 is_outer: true,
-            }],
+            }]
+        };
+        let sketch = StructuredSketch2D {
+            plane: SketchPlaneSpec::datum(datum),
+            entities: vec![entity],
+            profiles,
             constraints: Vec::new(),
+            patterns: Vec::new(),
             remaining_dof: None,
         };
         let spec = FeatureSpec::Sketch2D(sketch);
@@ -1697,7 +2099,9 @@ impl Lowering {
             let mut entry = Inputs::from([("value".to_owned(), value.clone())]);
             if let Some(binding) = binding {
                 entry.insert("name".to_owned(), IrValue::String(binding.clone()));
-                let bound = if matches!(expr.ty(), DimType::SketchEntity | DimType::SketchPoint) {
+                let bound = if matches!(expr.ty(), DimType::SketchEntity | DimType::SketchPoint)
+                    || matches!(expr, IrExpr::Call { callee, .. } if callee == "parametric_curve")
+                {
                     IrValue::Map(Inputs::from([(
                         "local".to_owned(),
                         IrValue::Int(index as i64),
@@ -1725,6 +2129,12 @@ impl Lowering {
             Some(IrValue::List(stmts)) => self.try_build_structured_sketch(&inputs, stmts),
             _ => None,
         };
+        if structured_sketch.is_none() && stmts.iter().any(uses_adr21_sketch_operation) {
+            return Err(at(
+                span,
+                "invalid parametric curve, ellipse angles, or sketch pattern",
+            ));
+        }
         if !anchors.is_empty() {
             inputs.insert("anchors".to_owned(), IrValue::List(anchors));
         }
@@ -1853,6 +2263,16 @@ impl Lowering {
                 Some(FeatureSpec::Extrude {
                     sketch: sketch.clone(),
                     distance,
+                    depth_spec: match raw_inputs.get("depth_spec") {
+                        Some(value) => match self.extrude_depth(
+                            value,
+                            inputs.get("target").or_else(|| inputs.get("solid")),
+                        ) {
+                            Some(depth) => Some(depth),
+                            None => return,
+                        },
+                        None => None,
+                    },
                     direction,
                     symmetric,
                     operation: FeatureBodyOp::NewBody,
@@ -1991,6 +2411,13 @@ impl Lowering {
                     solid: solid.clone(),
                     edges,
                     radius,
+                    end_radius: match raw_inputs.get("end_radius") {
+                        Some(value) => match self.feature_dim(value, IrType::Length) {
+                            Some(radius) => Some(radius),
+                            None => return,
+                        },
+                        None => None,
+                    },
                 })
             }
             NodeKind::Chamfer => {
@@ -2224,6 +2651,13 @@ impl Lowering {
                     return;
                 };
                 let path = match inputs.get("path") {
+                    Some(IrValue::NodeRef { node_id, .. })
+                        if self.graph.nodes[&node_id.0].output_type == IrType::Curve3D =>
+                    {
+                        SweepPathSpec::Curve3D {
+                            node_id: node_id.clone(),
+                        }
+                    }
                     Some(IrValue::NodeRef { node_id, .. }) => SweepPathSpec::Sketch {
                         node_id: node_id.clone(),
                     },
@@ -2321,14 +2755,11 @@ impl Lowering {
         }
     }
 
-    fn int_input_from_value(&self, value: &IrValue) -> Option<IntInput> {
+    pub(super) fn int_input_from_value(&self, value: &IrValue) -> Option<IntInput> {
         if let Some(param) = self.parameter(value) {
-            return Some(IntInput::param(param.name.clone()));
+            return (param.ir_type == IrType::Int).then(|| IntInput::param(param.name.clone()));
         }
-        match value {
-            IrValue::Int(v) => Some(IntInput::literal(*v)),
-            _ => None,
-        }
+        super::expressions::whole_u32(value).map(|n| IntInput::literal(i64::from(n)))
     }
 
     fn dim_input_from_value(&self, value: &IrValue) -> Option<DimInput> {
@@ -2441,6 +2872,9 @@ impl Lowering {
                         | "arc"
                         | "circle"
                         | "ellipse"
+                        | "parametric_curve"
+                        | "sketch_pattern"
+                        | "axis"
                         | "spline"
                         | "rectangle"
                         | "region::closed"
@@ -2887,7 +3321,7 @@ impl Lowering {
         Some(self.add_parameter(id, IrType::Vec3Length, IrValue::Vec3(point), Some(formula)))
     }
 
-    fn length_mm(&self, value: &IrValue) -> Option<f64> {
+    pub(super) fn length_mm(&self, value: &IrValue) -> Option<f64> {
         match self.nominal(value) {
             IrValue::Quantity(q) if q.ir_type() == IrType::Length => Some(q.canonical_value()),
             IrValue::Scalar(x) => Some(*x),
@@ -3155,6 +3589,62 @@ impl Lowering {
                 })
                 .collect();
             inputs.insert((*port).to_owned(), IrValue::List(projected));
+        }
+    }
+}
+
+fn uses_adr21_sketch_operation(stmt: &IrSketchStmt) -> bool {
+    let (IrSketchStmt::Let { expr, .. } | IrSketchStmt::Expr { expr, .. }) = stmt;
+    let IrExpr::Call { callee, args, .. } = expr else {
+        return false;
+    };
+    matches!(callee.as_str(), "parametric_curve" | "sketch_pattern")
+        || (callee == "ellipse"
+            && args.iter().any(|arg| {
+                matches!(
+                    arg.name.as_deref(),
+                    Some("rotation" | "start_angle" | "end_angle")
+                )
+            }))
+}
+
+fn feature_arg<T>(
+    inputs: &Inputs,
+    key: &str,
+    span: Span,
+    parse: impl FnOnce(&IrValue) -> Option<T>,
+) -> Result<Option<T>> {
+    inputs
+        .get(key)
+        .map(|value| parse(value).ok_or_else(|| at(span, format!("invalid `{key}` argument"))))
+        .transpose()
+}
+
+fn required_feature_arg<T>(value: Option<T>, key: &str, span: Span) -> Result<T> {
+    value.ok_or_else(|| at(span, format!("missing required `{key}` argument")))
+}
+
+fn end_condition(value: &IrValue) -> Option<(&str, Option<&IrValue>)> {
+    match value {
+        IrValue::String(mode) => Some((mode.as_str(), None)),
+        IrValue::List(items) => match items.as_slice() {
+            [IrValue::String(mode)] => Some((mode.as_str(), None)),
+            [IrValue::String(mode), value] => Some((mode.as_str(), Some(value))),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn feature_face(value: &IrValue, target: Option<&IrValue>) -> Option<String> {
+    match value {
+        IrValue::TopoRefExpr(face) | IrValue::String(face) => Some(face.clone()),
+        _ => {
+            let (root, query) = decode_topo_query(value)?;
+            if target.is_some_and(|target| !query_root_matches(Some(target), &root)) {
+                return None;
+            }
+            serde_json::to_string(&TopoRef::Query(query)).ok()
         }
     }
 }

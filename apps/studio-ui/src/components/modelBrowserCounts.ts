@@ -1,7 +1,7 @@
 import type { DecodedCompactScene } from "../sync/cms2Decoder.ts";
 
 /**
- * TES-1 / S8 — model-browser header badge vs status-bar counts.
+ * Model-browser header badge vs status-bar topology counts.
  *
  * The title badge and the status bar must share kernel face/edge counts.
  * Preview-mesh lengths stay reserved for the pickable face/edge lists.

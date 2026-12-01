@@ -1,15 +1,24 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
 import {
   createDesktopIpcClient,
   isTauriRuntime,
+  type DesktopIpcClient,
+  type PendingOpenProject,
   type RenderProjectDrawingSheetResult,
 } from "../../../desktop/src/ipcBridge.ts";
-import { INITIAL_DEMO_KCL, MATERIAL_PRESETS } from "../data/demoWorkbenchState.ts";
-import type {
-  AssociativeDrawingSheetData,
-  DrawingDimensionItem,
-  DrawingViewInstance,
-  DrawingViewKind,
+import { MATERIAL_PRESETS } from "../data/demoWorkbenchState.ts";
+import {
+  applyDimensionLockToDrawingJson,
+  type AssociativeDrawingSheetData,
+  type AutoDimDetailLevel,
+  type AutoDimReportDto,
+  type DimLayoutLock,
+  type DimOriginKind,
+  type DrawingDimensionItem,
+  type DrawingViewInstance,
+  type DrawingViewKind,
+  type FlatPatternDrawingMode,
+  type RefreshDrawingReportDto,
 } from "../features/drawing/drawingSheetModel.ts";
 import type { CanonicalGraph } from "../types/graphIr.ts";
 import {
@@ -21,6 +30,7 @@ import {
   transportErrorFrom,
   transportFailureModel,
   WorkbenchUnavailableError,
+  type AicadContainerHistory,
   type ExportKind,
   type WorkbenchBackend,
   type WorkbenchModel,
@@ -42,10 +52,7 @@ import {
 } from "../utils/studioHelpers.ts";
 import { createTraceId, traceIdFrom } from "../utils/trace.ts";
 import { useEngineeringSession } from "./useEngineeringSession.ts";
-import {
-  shouldUndoContainerHistory,
-  type ContainerUndoHistory,
-} from "./containerUndoPolicy.ts";
+import { shouldUndoContainerHistory } from "./containerUndoPolicy.ts";
 import {
   canApplyQuickFeature,
   MISSING_TARGET_REASON,
@@ -57,6 +64,69 @@ import { selectDisplayedSolid, type SolidSelection } from "./displayedSolid.ts";
 import { quickFeatureNotice } from "./quickFeatureOutcome.ts";
 import { sourceUndoAction, WORKBENCH_FILE, type ApplySourceUpdate, type WorkbenchNotify } from "./workbenchSource.ts";
 
+
+export type DesktopOpenDecision = "save" | "discard" | "cancel";
+
+export const DesktopOpenConfirmContext = createContext<((fileName: string) => Promise<DesktopOpenDecision>) | null>(null);
+export const StudioExtendedExportContext = createContext<((kind: ExportKind) => void) | null>(null);
+export const RegisterStudioExtendedExportContext = createContext<((handler: (kind: ExportKind) => void) => () => void) | null>(null);
+
+/** The event wakes the consumer; taking the native slot prevents startup/event duplicates. */
+export function subscribeDesktopProjectOpens(
+  client: Pick<DesktopIpcClient, "takePendingOpenProject" | "onDesktopOpenProject">,
+  open: (pending: PendingOpenProject, signal: AbortSignal) => Promise<void>,
+  onError: (error: unknown) => void,
+): () => void {
+  const lifetime = new AbortController();
+  const { signal } = lifetime;
+  let unlisten: (() => void) | undefined;
+  let draining = false;
+  let notified = false;
+  const report = (error: unknown) => { if (!signal.aborted) onError(error); };
+  const drain = async () => {
+    notified = true;
+    if (draining) return;
+    draining = true;
+    try {
+      while (notified && !signal.aborted) {
+        notified = false;
+        try {
+          const pending = await client.takePendingOpenProject();
+          if (pending && !signal.aborted) await open(pending, signal);
+        } catch (error) {
+          report(error);
+        }
+      }
+    } finally {
+      draining = false;
+    }
+  };
+  // Register before checking the startup slot, so a secondary launch cannot fall between them.
+  void client.onDesktopOpenProject(() => { void drain(); }).then((stop) => {
+    if (signal.aborted) stop();
+    else unlisten = stop;
+  }, report).then(() => drain());
+  return () => {
+    lifetime.abort();
+    unlisten?.();
+  };
+}
+
+export async function confirmDesktopProjectSwitch(options: {
+  readonly signal: AbortSignal;
+  readonly hasUnsavedEdits: () => boolean;
+  readonly isSameDocument: () => boolean;
+  readonly confirm: () => Promise<DesktopOpenDecision>;
+  readonly save: () => Promise<string | null>;
+}): Promise<boolean> {
+  const active = () => !options.signal.aborted && options.isSameDocument();
+  if (!active()) return false;
+  if (!options.hasUnsavedEdits()) return true;
+  const decision = await options.confirm();
+  if (!active() || decision === "cancel") return false;
+  if (decision === "discard") return true;
+  return Boolean(await options.save()) && active() && !options.hasUnsavedEdits();
+}
 
 function createSaveRequestId(): string {
   if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
@@ -252,6 +322,7 @@ const VALID_DRAWING_VIEW_KINDS = new Set<DrawingViewKind>([
   "local_section",
   "removed_section",
   "detail",
+  "flat_pattern",
 ]);
 
 function normalizeDrawingViewKind(raw: unknown): DrawingViewKind {
@@ -277,6 +348,33 @@ function extractSavedDrawingSheetIds(graph: CanonicalGraph | null | undefined): 
   return Array.from(ids).sort();
 }
 
+const VALID_DIM_ORIGINS = new Set<DimOriginKind>([
+  "auto_envelope",
+  "auto_parametric",
+  "auto_brep",
+  "projected_pmi",
+  "manual",
+  "ai_agent",
+]);
+
+const VALID_DIM_LOCKS = new Set<DimLayoutLock>([
+  "unlocked",
+  "text_position_locked",
+  "view_locked",
+  "fully_locked",
+  "suppressed",
+]);
+
+function normalizeDimOrigin(raw: unknown): DimOriginKind | undefined {
+  if (typeof raw !== "string") return undefined;
+  return VALID_DIM_ORIGINS.has(raw as DimOriginKind) ? (raw as DimOriginKind) : undefined;
+}
+
+function normalizeDimLock(raw: unknown): DimLayoutLock | undefined {
+  if (typeof raw !== "string") return undefined;
+  return VALID_DIM_LOCKS.has(raw as DimLayoutLock) ? (raw as DimLayoutLock) : undefined;
+}
+
 function sheetDataFromRenderedPayload(
   fallbackSheetId: string,
   payload: Partial<RenderProjectDrawingSheetResult> & {
@@ -285,6 +383,9 @@ function sheetDataFromRenderedPayload(
     readonly title?: string;
     readonly scale_label?: string;
     readonly paper_size?: string;
+    readonly drawing_json?: string;
+    readonly auto_dim_report?: AutoDimReportDto;
+    readonly refresh_report?: RefreshDrawingReportDto;
     readonly views?: readonly { readonly id?: string; readonly kind?: string; readonly label?: string }[];
     readonly dimensions?: readonly {
       readonly id?: string;
@@ -295,6 +396,8 @@ function sheetDataFromRenderedPayload(
       readonly topoRefId?: string;
       readonly view?: string;
       readonly viewId?: string;
+      readonly origin?: string;
+      readonly layoutLock?: string;
     }[];
     readonly title_block_meta?: Readonly<Record<string, string>>;
     readonly summary_notes?: readonly string[];
@@ -318,16 +421,22 @@ function sheetDataFromRenderedPayload(
   const dimensions: DrawingDimensionItem[] = Array.isArray(payload.dimensions)
     ? payload.dimensions
         .filter((d): d is NonNullable<typeof d> => Boolean(d && typeof d.id === "string" && d.id.trim()))
-        .map((d) => ({
-          id: d.id!.trim(),
-          label: typeof d.label === "string" && d.label.trim() ? d.label.trim() : d.id!.trim(),
-          nominalMm: typeof d.nominalMm === "number" && Number.isFinite(d.nominalMm) ? d.nominalMm : 0,
-          toleranceText: typeof d.toleranceText === "string" ? d.toleranceText : "",
-          status: d.status === "dangling" ? "dangling" : d.status === "ambiguous" ? "ambiguous" : "resolved",
-          topoRefId: typeof d.topoRefId === "string" ? d.topoRefId : "",
-          view: normalizeDrawingViewKind(d.view),
-          ...(typeof d.viewId === "string" && d.viewId.trim() ? { viewId: d.viewId.trim() } : {}),
-        }))
+        .map((d) => {
+          const origin = normalizeDimOrigin(d.origin);
+          const layoutLock = normalizeDimLock(d.layoutLock);
+          return {
+            id: d.id!.trim(),
+            label: typeof d.label === "string" && d.label.trim() ? d.label.trim() : d.id!.trim(),
+            nominalMm: typeof d.nominalMm === "number" && Number.isFinite(d.nominalMm) ? d.nominalMm : 0,
+            toleranceText: typeof d.toleranceText === "string" ? d.toleranceText : "",
+            status: d.status === "dangling" ? "dangling" : d.status === "ambiguous" ? "ambiguous" : "resolved",
+            topoRefId: typeof d.topoRefId === "string" ? d.topoRefId : "",
+            view: normalizeDrawingViewKind(d.view),
+            ...(typeof d.viewId === "string" && d.viewId.trim() ? { viewId: d.viewId.trim() } : {}),
+            ...(origin ? { origin } : {}),
+            ...(layoutLock ? { layoutLock } : {}),
+          };
+        })
     : [];
   const titleBlockMeta: Record<string, string> = {
     ...(payload.paper_size ? { paper_size: payload.paper_size } : {}),
@@ -345,6 +454,11 @@ function sheetDataFromRenderedPayload(
       ? { summaryNotes: payload.summary_notes }
       : {}),
     ...(Object.keys(titleBlockMeta).length > 0 ? { titleBlockMeta } : {}),
+    ...(typeof payload.drawing_json === "string" && payload.drawing_json.trim()
+      ? { drawingJson: payload.drawing_json }
+      : {}),
+    ...(payload.auto_dim_report ? { autoDimReport: payload.auto_dim_report } : {}),
+    ...(payload.refresh_report ? { refreshReport: payload.refresh_report } : {}),
   };
 }
 
@@ -403,6 +517,11 @@ export function useWorkbenchDocument(
   const activeDocumentIdRef = useRef<string | null>(null);
   const latestSaveRequestIdRef = useRef<string | null>(null);
   const saveQueueRef = useRef<Promise<unknown>>(Promise.resolve());
+  const enqueueContainerWrite = useCallback(<T>(task: () => Promise<T>): Promise<T> => {
+    const next = saveQueueRef.current.then(task, task);
+    saveQueueRef.current = next;
+    return next;
+  }, []);
   const [previewDisplayMode, setPreviewDisplayMode] = useState<"candidate" | "base">("candidate");
   useEffect(() => {
     setPreviewDisplayMode("candidate");
@@ -430,15 +549,28 @@ export function useWorkbenchDocument(
   const aicadFileInput = useRef<HTMLInputElement>(null);
   const [documentFileName, setDocumentFileName] = useState(WORKBENCH_FILE);
   const [documentProjectPath, setDocumentProjectPath] = useState<string | null>(null);
-  const [containerHistory, setContainerHistoryState] = useState<ContainerUndoHistory | null>(null);
-  const containerHeadRef = useRef<{ path: string; headSeq: number | undefined } | null>(null);
-  const setContainerHistory = useCallback((history: ContainerUndoHistory | null, path?: string, savedRevision?: number) => {
-    containerHeadRef.current = path === undefined ? null : { path, headSeq: history?.headSeq ?? savedRevision };
+  const [containerHistory, setContainerHistoryState] = useState<AicadContainerHistory | null>(null);
+  const containerHeadRef = useRef<{
+    path: string;
+    headSeq: number | undefined;
+    history: AicadContainerHistory | null;
+  } | null>(null);
+  const setContainerHistory = useCallback((history: AicadContainerHistory | null, path?: string, savedRevision?: number) => {
+    containerHeadRef.current = path === undefined ? null : { path, headSeq: history?.headSeq ?? savedRevision, history };
     setContainerHistoryState(history);
   }, []);
   const [baselineHeadSeq, setBaselineHeadSeq] = useState<number | null>(null);
-  const [savedSource, setSavedSource] = useState<string | null>(null);
+  const [savedSource, setSavedSourceState] = useState<string | null>(null);
+  const savedSourceRef = useRef<string | null>(null);
+  const initialSourceRef = useRef(kclSource);
+  const setSavedSource = useCallback((source: string | null) => {
+    savedSourceRef.current = source;
+    setSavedSourceState(source);
+  }, []);
   const savedGraphRef = useRef(getStore().state.graphIr);
+  const savedDocumentKindRef = useRef<"part" | "assembly">(undefined);
+  const confirmDesktopOpen = useContext(DesktopOpenConfirmContext);
+  const registerStudioExtendedExport = useContext(RegisterStudioExtendedExportContext);
   const [pendingPreviewExport, setPendingPreviewExport] = useState<ExportKind | null>(null);
   const sourceFileRead = useRef<AbortController | null>(null);
   const exportRequest = useRef<AbortController | null>(null);
@@ -585,14 +717,33 @@ export function useWorkbenchDocument(
   } | null>(null);
   const [renderingSavedSheet, setRenderingSavedSheet] = useState(false);
   const renderSavedSheetRequest = useRef<AbortController | null>(null);
+  const [autoDraftSheetState, setAutoDraftSheetState] = useState<{
+    readonly documentEpoch: number;
+    readonly revision: number;
+    readonly compileKey: string;
+    readonly sheet: AssociativeDrawingSheetData;
+  } | null>(null);
+  const [autoDraftingSheet, setAutoDraftingSheet] = useState(false);
+  const autoDraftRequest = useRef<AbortController | null>(null);
   const activeSavedProjectPath = documentProjectPath ?? activeProjectPath;
-  const renderedSavedSheet =
+  const activeSavedSheet =
     renderedSavedSheetState !== null &&
     renderedSavedSheetState.projectPath === activeSavedProjectPath &&
     renderedSavedSheetState.revision === revision &&
     renderedSavedSheetState.compileKey === compileKey
       ? renderedSavedSheetState.sheet
       : null;
+  const activeAutoDraftSheet =
+    autoDraftSheetState !== null &&
+    autoDraftSheetState.documentEpoch === documentEpochRef.current
+      ? autoDraftSheetState.sheet
+      : null;
+  const renderedSavedSheet = activeSavedSheet ?? activeAutoDraftSheet;
+  const autoDraftStale = Boolean(
+    activeAutoDraftSheet !== null &&
+    activeSavedSheet === null &&
+    (autoDraftSheetState!.revision !== revision || autoDraftSheetState!.compileKey !== compileKey),
+  );
 
   const cancelInFlightDocumentOps = useCallback(() => {
     sourceFileRead.current?.abort();
@@ -606,7 +757,10 @@ export function useWorkbenchDocument(
     holeOffsetRequest.current = null;
     renderSavedSheetRequest.current?.abort();
     renderSavedSheetRequest.current = null;
+    autoDraftRequest.current?.abort();
+    autoDraftRequest.current = null;
     setRenderingSavedSheet(false);
+    setAutoDraftingSheet(false);
     setHoleOffsetPending(false);
     cancelAiOnSourceUpdate();
     clearDocumentSelection();
@@ -617,7 +771,10 @@ export function useWorkbenchDocument(
       exportRequest.current?.abort();
       renderSavedSheetRequest.current?.abort();
       renderSavedSheetRequest.current = null;
+      autoDraftRequest.current?.abort();
+      autoDraftRequest.current = null;
       setRenderingSavedSheet(false);
+      setAutoDraftingSheet(false);
       void backend.cancelActiveExports?.().catch(() => undefined);
     });
   }, [backend, registerExportCanceller]);
@@ -653,12 +810,14 @@ export function useWorkbenchDocument(
       pendingPreviewMetaRef.current = null;
       if (isReset) {
         clearDrawingDiffBundle();
+        setAutoDraftSheetState(null);
       } else if (
         options?.replaceDocument &&
         options?.summary !== "编辑 KCL 源码" &&
         options?.summary !== "导入 2D 型材截面"
       ) {
         clearDrawingDiffBundle();
+        setAutoDraftSheetState(null);
       } else {
         markDrawingDiffStale();
       }
@@ -799,7 +958,7 @@ export function useWorkbenchDocument(
         // issue a document-load command (which advances the revision during saves).
         if (!showingCandidatePreview && model.origin === "host" && model.diagnostics.status === "ok" && backend.verify) {
           const current = getStore().state;
-          if (!current.graphIr || (compileSource === INITIAL_DEMO_KCL && current.revision === 0)) {
+          if (!current.graphIr || current.graphIsPlaceholder) {
             const projected = await backend.verify(compileSource, abort.signal).catch(() => undefined);
             if (!projected || !isCurrent() || getStore().state.preview) return;
             dispatchSemanticCommand({ op: "set_verification_report", ...projected });
@@ -911,83 +1070,111 @@ export function useWorkbenchDocument(
     const currentPreview = getStore().state.preview;
     if (!currentPreview || previewActionPending) return;
     setPreviewActionPending(true);
-    try {
-      const targetProject = currentPreview.projectPath ?? activeProjectPath;
-      let remoteKcl: string | undefined;
-      if (
-        targetProject &&
-        backend.commitPreviewBranch &&
-        currentPreview.previewBranch &&
-        currentPreview.previewBranch !== "main"
-      ) {
-        const result = await backend.commitPreviewBranch({
-          projectPath: targetProject,
-          branchName: currentPreview.previewBranch,
-        });
-        remoteKcl = result.kcl;
-      }
-      if (getStore().state.preview !== currentPreview) return;
+    const startEpoch = documentEpochRef.current;
+    await enqueueContainerWrite(async () => {
+      try {
+        if (documentEpochRef.current !== startEpoch || getStore().state.preview !== currentPreview) return;
+        const targetProject = currentPreview.projectPath ?? activeProjectPath;
+        let remoteKcl: string | undefined;
+        if (
+          targetProject &&
+          backend.commitPreviewBranch &&
+          currentPreview.previewBranch &&
+          currentPreview.previewBranch !== "main"
+        ) {
+          const result = await backend.commitPreviewBranch({
+            projectPath: targetProject,
+            branchName: currentPreview.previewBranch,
+            branchRevision: currentPreview.branchRevision,
+            mainRevision: currentPreview.mainRevision,
+          });
+          if (!result.ok) throw new Error("预览分支未合入。");
+          if (documentEpochRef.current !== startEpoch) return;
+          const container = containerHeadRef.current;
+          if (result.revision !== undefined && (!container || container.path === targetProject)) {
+            const branch = result.activeBranch ?? "main";
+            const history = container?.history;
+            const sameBranch = history?.branch === branch || (history?.branch == null && branch === "main");
+            const previousSeq = currentPreview.mainRevision ?? (sameBranch ? container?.headSeq : undefined) ?? null;
+            if (sameBranch && history && history.headSeq === result.revision) {
+              setContainerHistory({ ...history, branch }, targetProject);
+            } else {
+              setContainerHistory({
+                branch,
+                headSeq: result.revision,
+                previousSeq,
+                canRollback: previousSeq !== null && previousSeq < result.revision,
+                oplogLen: (sameBranch ? history?.oplogLen ?? 0 : 0) + Number(previousSeq !== result.revision),
+              }, targetProject);
+            }
+          }
+          remoteKcl = result.kcl;
+        }
+        if (getStore().state.preview !== currentPreview) return;
 
-      const meta =
-        pendingPreviewMetaRef.current?.previewBranch === currentPreview.previewBranch
-          ? pendingPreviewMetaRef.current
-          : null;
-      pendingPreviewMetaRef.current = null;
+        const meta =
+          pendingPreviewMetaRef.current?.previewBranch === currentPreview.previewBranch
+            ? pendingPreviewMetaRef.current
+            : null;
+        pendingPreviewMetaRef.current = null;
 
-      const committedRevision = dispatchSemanticCommand(
-        { op: "commit_preview" },
-        `确认合入预览 ${currentPreview.previewBranch}`,
-      );
-      if (remoteKcl && remoteKcl.trim() && remoteKcl !== getStore().state.kclSource) {
-        dispatchSemanticCommand(
-          { op: "sync_kcl_view", source: remoteKcl, recordHistory: false },
-          `同步合入后 KCL ${currentPreview.previewBranch}`,
+        const committedRevision = dispatchSemanticCommand(
+          { op: "commit_preview" },
+          `确认合入预览 ${currentPreview.previewBranch}`,
         );
+        if (remoteKcl && remoteKcl.trim() && remoteKcl !== getStore().state.kclSource) {
+          dispatchSemanticCommand(
+            { op: "load_kcl_document", source: remoteKcl, recordHistory: false },
+            `同步合入后 KCL ${currentPreview.previewBranch}`,
+          );
+        }
+        const nextRevision = getStore().state.revision;
+        sourceRevisionRef.current = nextRevision;
+        cancelInFlightDocumentOps();
+        if (meta?.previewModel && committedRevision !== undefined) {
+          setPreview({ revision: nextRevision, backend, model: meta.previewModel });
+        } else {
+          setPreview(undefined);
+        }
+        if (meta?.materialId) {
+          const preset = MATERIAL_PRESETS.find((item) => item.id === meta.materialId);
+          if (preset) setSelectedMaterial(preset);
+        }
+        attachCommittedPreviewRevision(meta?.runId, committedRevision);
+        onTelemetry?.onPreviewDecision?.("accept");
+        notify({
+          level: "success",
+          title: `已确认合入预览 ${currentPreview.previewBranch}`,
+          detail: currentPreview.planSummary,
+          source: "AI",
+          action: sourceUndoAction(committedRevision),
+        });
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        const traceId = traceIdFrom(err);
+        notify({
+          level: "error",
+          title: "确认合入预览失败",
+          detail: message,
+          source: "AI",
+          ...(traceId ? { traceId } : {}),
+        });
+      } finally {
+        setPreviewActionPending(false);
       }
-      const nextRevision = getStore().state.revision;
-      sourceRevisionRef.current = nextRevision;
-      cancelInFlightDocumentOps();
-      if (meta?.previewModel && committedRevision !== undefined) {
-        setPreview({ revision: nextRevision, backend, model: meta.previewModel });
-      } else {
-        setPreview(undefined);
-      }
-      if (meta?.materialId) {
-        const preset = MATERIAL_PRESETS.find((item) => item.id === meta.materialId);
-        if (preset) setSelectedMaterial(preset);
-      }
-      attachCommittedPreviewRevision(meta?.runId, committedRevision);
-      onTelemetry?.onPreviewDecision?.("accept");
-      notify({
-        level: "success",
-        title: `已确认合入预览 ${currentPreview.previewBranch}`,
-        detail: currentPreview.planSummary,
-        source: "AI",
-        action: sourceUndoAction(committedRevision),
-      });
-    } catch (err) {
-      const message = err instanceof Error ? err.message : String(err);
-      const traceId = traceIdFrom(err);
-      notify({
-        level: "error",
-        title: "确认合入预览失败",
-        detail: message,
-        source: "AI",
-        ...(traceId ? { traceId } : {}),
-      });
-    } finally {
-      setPreviewActionPending(false);
-    }
+    });
   }, [
     activeProjectPath,
     attachCommittedPreviewRevision,
     backend,
     cancelInFlightDocumentOps,
     dispatchSemanticCommand,
+    enqueueContainerWrite,
     getStore,
     notify,
     onTelemetry,
     previewActionPending,
+    setContainerHistory,
     setSelectedMaterial,
   ]);
 
@@ -1007,6 +1194,8 @@ export function useWorkbenchDocument(
         await backend.discardPreviewBranch({
           projectPath: targetProject,
           branchName: currentPreview.previewBranch,
+          branchRevision: currentPreview.branchRevision,
+          mainRevision: currentPreview.mainRevision,
         });
       }
       if (getStore().state.preview !== currentPreview) return;
@@ -1066,10 +1255,12 @@ export function useWorkbenchDocument(
       void (async () => {
         try {
           const state = getStore().state;
+          const container = containerHeadRef.current;
+          const expectedBranch = container?.history?.branch ?? state.preview?.returnBranch ?? state.activeBranch;
           const undone = await undoContainer({
             projectPath: documentProjectPath,
-            branch: state.preview?.returnBranch ?? state.activeBranch,
-            expectedSeq: containerHeadRef.current?.headSeq,
+            expectedBranch,
+            expectedSeq: container?.headSeq,
           });
           const currentRevision = getStore().state.revision;
           const applied = applyContainerUndoResult({
@@ -1345,7 +1536,7 @@ export function useWorkbenchDocument(
           { allowNonAuthoritativePreview: options?.allowNonAuthoritativePreview },
         );
         if (
-          abort.signal.aborted ||
+          (abort.signal.aborted && backend.kind !== "tauri") ||
           sourceRevisionRef.current !== revision ||
           compileKeyRef.current !== expectedCompileKey
         ) {
@@ -1388,6 +1579,10 @@ export function useWorkbenchDocument(
     },
     [backend, canExport, compileKey, compileSource, documentFileName, model, notify, onTelemetry, revision, showingLastAccepted],
   );
+
+  const studioExportRef = useRef(handleExportCommand);
+  studioExportRef.current = handleExportCommand;
+  useEffect(() => registerStudioExtendedExport?.((kind) => { void studioExportRef.current(kind); }), [registerStudioExtendedExport]);
 
   const handleRenderSavedSheet = useCallback(
     async (sheetId: string) => {
@@ -1455,6 +1650,7 @@ export function useWorkbenchDocument(
         ) {
           return;
         }
+        setAutoDraftSheetState(null);
         setRenderedSavedSheetState({
           projectPath: targetProjectPath,
           revision: expectedRevision,
@@ -1482,6 +1678,154 @@ export function useWorkbenchDocument(
       }
     },
     [activeProjectPath, backend.kind, compileKey, documentProjectPath, notify, revision],
+  );
+
+  const runAutoDraftOrRefresh = useCallback(
+    async (options: {
+      readonly dimLevel?: AutoDimDetailLevel;
+      readonly autoSection?: boolean;
+      readonly flatPatternMode?: FlatPatternDrawingMode;
+      readonly assemblyBalloons?: boolean;
+      readonly existingDrawingJson?: string;
+    }) => {
+      autoDraftRequest.current?.abort();
+      const abort = new AbortController();
+      autoDraftRequest.current = abort;
+      setAutoDraftingSheet(true);
+      const expectedEpoch = documentEpochRef.current;
+      const expectedRevision = revision;
+      const expectedCompileKey = compileKey;
+      const isRefresh = Boolean(options.existingDrawingJson?.trim());
+      try {
+        let sheet: AssociativeDrawingSheetData;
+        const traceId = createTraceId();
+        if (backend.kind === "tauri" && isTauriRuntime()) {
+          const client = createDesktopIpcClient();
+          if (typeof client.autoDraftDrawingSheet !== "function") {
+            throw new Error("当前桌面端不支持 auto_draft_drawing_sheet IPC");
+          }
+          const result = await client.autoDraftDrawingSheet(
+            {
+              source: compileSource,
+              fileName: documentFileName,
+              ...(options.dimLevel ? { dimLevel: options.dimLevel } : {}),
+              ...(options.autoSection !== undefined ? { autoSection: options.autoSection } : {}),
+              ...(options.flatPatternMode ? { flatPatternMode: options.flatPatternMode } : {}),
+              ...(options.assemblyBalloons !== undefined ? { assemblyBalloons: options.assemblyBalloons } : {}),
+              ...(options.existingDrawingJson ? { existingDrawingJson: options.existingDrawingJson } : {}),
+              traceId,
+            },
+            abort.signal,
+          );
+          sheet = sheetDataFromRenderedPayload(result.sheet_id || "auto_sheet", result);
+        } else {
+          const response = await fetch("/api/drawing/auto-draft", {
+            method: "POST",
+            headers: {
+              "Content-Type": "application/json",
+              "x-trace-id": traceId,
+            },
+            body: JSON.stringify({
+              source: compileSource,
+              fileName: documentFileName,
+              ...(options.dimLevel ? { dimLevel: options.dimLevel } : {}),
+              ...(options.autoSection !== undefined ? { autoSection: options.autoSection } : {}),
+              ...(options.flatPatternMode ? { flatPatternMode: options.flatPatternMode } : {}),
+              ...(options.assemblyBalloons !== undefined ? { assemblyBalloons: options.assemblyBalloons } : {}),
+              ...(options.existingDrawingJson ? { existingDrawingJson: options.existingDrawingJson } : {}),
+            }),
+            signal: abort.signal,
+          });
+          const payload = (await response.json().catch(() => null)) as Record<string, unknown> | null;
+          if (!response.ok || !payload || typeof payload.svg !== "string") {
+            const errMsg =
+              (payload && typeof payload.error === "string" && payload.error) ||
+              (payload && typeof payload.message === "string" && payload.message) ||
+              `${isRefresh ? "刷新关联标注" : "自动标注生成"}失败 (HTTP ${response.status})`;
+            throw new Error(errMsg);
+          }
+          sheet = sheetDataFromRenderedPayload(
+            typeof payload.sheet_id === "string" ? payload.sheet_id : "auto_sheet",
+            payload as Parameters<typeof sheetDataFromRenderedPayload>[1],
+          );
+        }
+        if (
+          abort.signal.aborted ||
+          documentEpochRef.current !== expectedEpoch ||
+          sourceRevisionRef.current !== expectedRevision ||
+          compileKeyRef.current !== expectedCompileKey
+        ) {
+          return;
+        }
+        setRenderedSavedSheetState(null);
+        setAutoDraftSheetState({
+          documentEpoch: expectedEpoch,
+          revision: expectedRevision,
+          compileKey: expectedCompileKey,
+          sheet,
+        });
+        const total = sheet.dimensions.length;
+        notify({
+          level: "success",
+          title: isRefresh ? `已刷新关联工程图（${total} 项标注）` : `已自动生成工程图与 ${total} 项标注`,
+          source: "工程图",
+        });
+      } catch (err) {
+        if (abort.signal.aborted) return;
+        notify({
+          level: "error",
+          title: isRefresh ? "刷新关联标注失败" : "自动标注生成失败",
+          detail: err instanceof Error ? err.message : String(err),
+          source: "工程图",
+        });
+      } finally {
+        if (autoDraftRequest.current === abort) {
+          autoDraftRequest.current = null;
+          setAutoDraftingSheet(false);
+        }
+      }
+    },
+    [backend.kind, compileKey, compileSource, documentFileName, notify, revision],
+  );
+
+  const handleAutoDraftDrawing = useCallback(
+    (options: {
+      readonly dimLevel: AutoDimDetailLevel;
+      readonly autoSection: boolean;
+      readonly flatPatternMode?: FlatPatternDrawingMode;
+      readonly assemblyBalloons?: boolean;
+    }) =>
+      runAutoDraftOrRefresh({
+        dimLevel: options.dimLevel,
+        autoSection: options.autoSection,
+        ...(options.flatPatternMode ? { flatPatternMode: options.flatPatternMode } : {}),
+        ...(options.assemblyBalloons !== undefined ? { assemblyBalloons: options.assemblyBalloons } : {}),
+      }),
+    [runAutoDraftOrRefresh],
+  );
+
+  const handleRefreshDrawing = useCallback(
+    (drawingJson: string) => runAutoDraftOrRefresh({ existingDrawingJson: drawingJson }),
+    [runAutoDraftOrRefresh],
+  );
+
+  const handleToggleDimensionLock = useCallback(
+    (dimensionId: string, nextLock: DimLayoutLock) => {
+      const currentJson = renderedSavedSheet?.drawingJson;
+      if (!currentJson) return;
+      const updatedJson = applyDimensionLockToDrawingJson(currentJson, dimensionId, nextLock);
+      if (!updatedJson) {
+        notify({
+          level: "warning",
+          title: "该尺寸不支持锁定状态切换",
+          detail: `尺寸 ${dimensionId} 缺少 3D 拓扑关联绑定。`,
+          source: "工程图",
+        });
+        return;
+      }
+      return runAutoDraftOrRefresh({ existingDrawingJson: updatedJson });
+    },
+    [notify, renderedSavedSheet?.drawingJson, runAutoDraftOrRefresh],
   );
 
   const handleAiGenerate = useCallback(
@@ -1566,6 +1910,7 @@ export function useWorkbenchDocument(
     setContainerHistory(opened.history ?? null, opened.projectPath, opened.savedRevision);
     setBaselineHeadSeq(opened.history?.headSeq ?? opened.savedRevision ?? null);
     setSavedSource(opened.source);
+    savedDocumentKindRef.current = opened.documentKind;
     if (opened.documentKind) {
       onDocumentKindLoaded?.(opened.documentKind);
     }
@@ -1678,13 +2023,14 @@ export function useWorkbenchDocument(
         // A queued save must use the last completed write, not the React state captured when it was queued.
         const container = containerHeadRef.current;
         const projectPath = container?.path ?? documentProjectPath ?? activeProjectPath ?? defaultAicadPath(documentFileName);
+        const expectedBranch = container?.history?.branch ?? currentState.preview?.returnBranch ?? currentState.activeBranch;
         const saved = await saveAicadDocument({
           projectPath,
           projectName,
           source: startSource,
           requestId,
           clientRevision: startRevision,
-          branch: currentState.preview?.returnBranch ?? currentState.activeBranch,
+          expectedBranch,
           expectedSeq: container?.headSeq,
           ...(startDocumentId ? { documentId: startDocumentId } : {}),
           ...(currentState.graphAuthoritative && startGraph ? { graph: startGraph } : {}),
@@ -1716,6 +2062,7 @@ export function useWorkbenchDocument(
           return null;
         }
         const fileName = `${aicadProjectName(saved.projectName)}.aicad`;
+        savedDocumentKindRef.current = saved.documentKind ?? documentKind;
         activeDocumentIdRef.current = saved.documentId ?? saved.projectPath;
         setDocumentFileName(fileName);
         setDocumentProjectPath(saved.projectPath);
@@ -1791,15 +2138,14 @@ export function useWorkbenchDocument(
         return null;
       }
     };
-    const next = saveQueueRef.current.then(runTask, runTask);
-    saveQueueRef.current = next;
-    return next;
+    return enqueueContainerWrite(runTask);
   }, [
     activeProjectPath,
     backend,
     dispatchSemanticCommand,
     documentFileName,
     documentProjectPath,
+    enqueueContainerWrite,
     getStore,
     markProjectSaved,
     notify,
@@ -1809,6 +2155,52 @@ export function useWorkbenchDocument(
     setContainerHistory,
   ]);
 
+  const desktopOpenRef = useRef<(pending: PendingOpenProject, signal: AbortSignal) => Promise<void>>(async () => {});
+  desktopOpenRef.current = async (pending, signal) => {
+    if (!backend.openAicadDocument) throw new Error("当前桌面版本不支持通过路径打开工程。");
+    if (pending.path === documentProjectPath) return;
+    const epoch = documentEpochRef.current;
+    const isSameDocument = () => documentEpochRef.current === epoch;
+    const fileName = pending.path.split(/[\\/]/).at(-1) || "model.aicad";
+    const proceed = await confirmDesktopProjectSwitch({
+      signal,
+      hasUnsavedEdits: () => {
+        const state = getStore().state;
+        return state.kclSource !== (savedSourceRef.current ?? initialSourceRef.current) ||
+          (Boolean(state.graphAuthoritative) && state.graphIr !== savedGraphRef.current);
+      },
+      isSameDocument,
+      confirm: () => confirmDesktopOpen?.(fileName) ?? Promise.resolve("cancel"),
+      save: () => handleSaveAicadProject(savedDocumentKindRef.current),
+    });
+    if (!proceed) return;
+    sourceFileRead.current?.abort();
+    const read = new AbortController();
+    sourceFileRead.current = read;
+    const startedAt = Date.now();
+    const startRevision = getStore().state.revision;
+    try {
+      const opened = await backend.openAicadDocument({ projectPath: pending.path });
+      if (signal.aborted || read.signal.aborted || !isSameDocument()) return;
+      if (getStore().state.revision !== startRevision) {
+        notify({ level: "warning", title: "工程打开已取消：当前文档又有编辑", source: "文件" });
+        return;
+      }
+      applyOpenedAicadDocument(opened, { fallbackFileName: fileName, startedAt });
+    } catch (error) {
+      if (!read.signal.aborted && isSameDocument()) throw error;
+    } finally {
+      if (sourceFileRead.current === read) sourceFileRead.current = null;
+    }
+  };
+  const desktopOpenErrorRef = useRef(notify);
+  desktopOpenErrorRef.current = notify;
+  useEffect(() => {
+    if (backend.kind !== "tauri" || !isTauriRuntime()) return;
+    return subscribeDesktopProjectOpens(createDesktopIpcClient(), (pending, signal) => desktopOpenRef.current(pending, signal), () => {
+      desktopOpenErrorRef.current({ level: "error", title: "打开桌面 .aicad 工程失败", source: "文件" });
+    });
+  }, [backend]);
 
   const canUndo = sessionCanUndo || shouldUndoContainerHistory(containerHistory, { hasUnsavedEdits, baselineHeadSeq });
 
@@ -1876,6 +2268,8 @@ export function useWorkbenchDocument(
       setDocumentProjectPath(null);
       setActiveProjectPath(null);
       clearDrawingDiffBundle();
+      setRenderedSavedSheetState(null);
+      setAutoDraftSheetState(null);
       setContainerHistory(null);
       setBaselineHeadSeq(null);
       setSavedSource(null);
@@ -1910,7 +2304,15 @@ export function useWorkbenchDocument(
     renderedSavedSheet,
     renderingSavedSheet,
     handleRenderSavedSheet,
-    clearRenderedSavedSheet: () => setRenderedSavedSheetState(null),
+    autoDraftingSheet,
+    autoDraftStale,
+    handleAutoDraftDrawing,
+    handleRefreshDrawing,
+    handleToggleDimensionLock,
+    clearRenderedSavedSheet: () => {
+      setRenderedSavedSheetState(null);
+      setAutoDraftSheetState(null);
+    },
     handleClearAiThread,
     handleCancelAi,
     handleAiGenerate,

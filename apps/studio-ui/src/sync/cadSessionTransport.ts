@@ -474,7 +474,11 @@ function requireSessionId(sessionId: string): string {
   if (typeof sessionId !== "string" || sessionId.length === 0 || sessionId.length > 256) {
     throw new CadSessionTransportError("sessionId must be a non-empty string", 0, sessionId);
   }
-  if (/[\u0000-\u001f\u007f/\\?#]/.test(sessionId) || sessionId.includes("..")) {
+  // Match the host CADPack route's workspace-relative path rules; legacy IDs stay flat.
+  const invalid = sessionId.toLowerCase().endsWith(".cadpack")
+    ? /[<>:"|?*#\\\p{Cc}]/u.test(sessionId) || sessionId.split("/").some((part) => !part || /[. ]$/.test(part))
+    : /[\u0000-\u001f\u007f/\\?#]/.test(sessionId) || sessionId.includes("..");
+  if (invalid) {
     throw new CadSessionTransportError("sessionId contains unsupported characters", 0, sessionId);
   }
   return sessionId;

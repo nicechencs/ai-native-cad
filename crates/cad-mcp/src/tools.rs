@@ -6,6 +6,10 @@ use cad_api::{
     CanonicalGraph, ContextSliceRequest, ExplainTarget, InspectSummaryOptions, NodeId,
     NodeRecoveryHint, inspect_document_summary_paged, read_design_contract, slice_document_context,
 };
+use cad_decompiler::{
+    AlignmentMode, AttributedAdjacencyGraph, DefaultFeatureRecognizer, FeatureRecognizer,
+    RecognitionOptions, SolidComparisonOptions, SolidDescriptor, compare_solids,
+};
 use cad_runtime::{
     Actor, BranchTarget, CoordFrame3D, DocumentSession, ParetoBranchInput, RuntimeError,
     RuntimeMode, VerificationProfile, query_clear_mounting_regions, query_mating_interfaces,
@@ -74,10 +78,15 @@ pub fn tool_definitions() -> Value {
         ),
         tool(
             "cad_query_geometry",
-            "Query topology, measurements, datums, mounting regions, or mating interfaces.",
+            "Query topology, measurements, datums, features, similarity, mounting, or mating interfaces.",
             object(
                 json!({
-                    "query": {"type": "string", "enum": ["topology", "measure", "explain", "datum", "mounting_regions", "mating_interfaces"]},
+                    "query": {"type": "string", "enum": ["topology", "measure", "explain", "datum", "mounting_regions", "mating_interfaces", "features", "similarity"]},
+                    "node_id": {"type": "string"},
+                    "compare_branch": {"type": "string"},
+                    "node_a": {"type": "string"},
+                    "node_b": {"type": "string"},
+                    "align": {"type": "string", "enum": ["in_place", "rigid", "scale"], "default": "rigid"},
                     "normal": {"type": "array", "items": {"type": "number"}, "minItems": 3, "maxItems": 3, "default": [0, 0, 1]},
                     "min_wall_mm": {"type": "number", "minimum": 0, "default": 1},
                     "hole_diameter_mm": {"type": "number", "minimum": 0, "default": 3},
@@ -161,12 +170,13 @@ pub fn tool_definitions() -> Value {
         ),
         tool(
             "cad_export_artifacts",
-            "Write a real STEP AP242, 3MF, DXF, or SVG file inside the workspace. Rejects ../ and outside paths. part_label is the user-facing part name and resolves to the finished solid, even when that name is on an upstream feature. node_id exports that exact node, including an intermediate feature. A name that matches several finished solids is rejected. An unknown name is rejected and does not invent an alias.",
+            "Export STEP AP242, IGES (native OCCT), 3MF, DXF, SVG, URDF with STL meshes, USDA, or a GB/T drawing (gbt_svg/gbt_dxf/gbt_pdf/gbt_drawing_json) inside the workspace. part_label selects the finished solid; node_id selects that exact node.",
             object(json!({
                 "format": {"type": "string"},
                 "path": {"type": "string"},
-                "part_label": {"type": "string", "description": "User-facing part name. Resolves to the finished solid. Case-insensitive. Does not silently export a consumed upstream feature."},
-                "node_id": {"type": "string", "description": "Explicit node id. Exports that node even when a later feature consumed it."}
+                "part_label": {"type": "string", "description": "User-facing part name. Resolves to the finished solid. Case-insensitive."},
+                "node_id": {"type": "string", "description": "Explicit node id. Exports that node even when consumed."},
+                "drawing_options": {"type": "object", "description": "For gbt_* drawing formats. See aicad://schema/drawing-auto-dim."}
             }), &["format", "path"]),
         )
     ])
@@ -269,6 +279,16 @@ struct QueryGeometryArgs {
     min_wall_mm: Option<f64>,
     hole_diameter_mm: Option<f64>,
     limit: Option<usize>,
+    #[serde(default)]
+    node_id: Option<String>,
+    #[serde(default)]
+    compare_branch: Option<String>,
+    #[serde(default)]
+    node_a: Option<String>,
+    #[serde(default)]
+    node_b: Option<String>,
+    #[serde(default)]
+    align: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -337,6 +357,8 @@ struct ExportArtifactsArgs {
     part_label: Option<String>,
     #[serde(default)]
     node_id: Option<String>,
+    #[serde(default)]
+    drawing_options: Option<cad_runtime::SessionDrawingExportOptions>,
 }
 
 fn parse_args<T: for<'de> Deserialize<'de>>(args: &Value) -> Result<T, GatewayError> {
@@ -524,7 +546,7 @@ fn inspect(session: &DocumentSession, args: &Value) -> Result<Value, GatewayErro
     Ok(body)
 }
 
-fn query(session: &DocumentSession, args: &Value) -> Result<Value, GatewayError> {
+fn query(session: &mut DocumentSession, args: &Value) -> Result<Value, GatewayError> {
     let parsed: QueryGeometryArgs = parse_args(args)?;
     match parsed.query.as_str() {
         "explain" => {
@@ -584,10 +606,131 @@ fn query(session: &DocumentSession, args: &Value) -> Result<Value, GatewayError>
             }).collect();
             Ok(json!({ "query": "mating_interfaces", "result": result }))
         }
+        "features" => query_features(session, parsed),
+        "similarity" => query_similarity(session, parsed),
         _ => Err(GatewayError::invalid(
-            "query must be topology, measure, explain, datum, mounting_regions, or mating_interfaces",
+            "query must be topology, measure, explain, datum, mounting_regions, mating_interfaces, features, or similarity",
         )),
     }
+}
+
+fn query_features(session: &DocumentSession, args: QueryGeometryArgs) -> Result<Value, GatewayError> {
+    let solids: Vec<(NodeId, _)> = if let Some(node_id) = args.node_id {
+        let id = NodeId::from(node_id.as_str());
+        let solid = session
+            .output_solid(&id)
+            .ok_or_else(|| GatewayError::invalid(format!("unknown solid node `{node_id}`")))?;
+        vec![(id, solid)]
+    } else {
+        session
+            .terminal_solids()
+            .into_iter()
+            .map(|(id, solid)| (id.clone(), solid))
+            .collect()
+    };
+    let result: Vec<Value> = solids
+        .into_iter()
+        .map(|(node_id, solid)| {
+            let aag = AttributedAdjacencyGraph::from_solid(solid);
+            let recognition =
+                DefaultFeatureRecognizer.recognize(&aag, &RecognitionOptions::default());
+            let descriptor = SolidDescriptor::from_solid_with_aag(solid, &aag, &recognition);
+            json!({
+                "node_id": node_id,
+                "part_name": solid.part_name,
+                "total_face_count": aag.faces.len(),
+                "recognized_face_count": recognition.explained_face_ids.len(),
+                "unrecognized_face_count": recognition.unrecognized_face_ids.len(),
+                "features": recognition.features(),
+                "dressup_hints": recognition.dressup_hints,
+                "descriptor": descriptor,
+            })
+        })
+        .collect();
+    Ok(json!({ "query": "features", "result": result }))
+}
+
+fn query_similarity(
+    session: &mut DocumentSession,
+    args: QueryGeometryArgs,
+) -> Result<Value, GatewayError> {
+    let (alignment, scale_invariant) = match args.align.as_deref() {
+        None | Some("rigid") => (AlignmentMode::AutoRigid, false),
+        Some("in_place") => (AlignmentMode::InPlace, false),
+        Some("scale") => (AlignmentMode::AutoSimilarity, true),
+        Some(other) => {
+            return Err(GatewayError::invalid(format!(
+                "align must be in_place, rigid, or scale (got `{other}`)"
+            )));
+        }
+    };
+
+    let ((cand_label, cand_solid), (ref_label, ref_solid)) =
+        if let Some(branch) = args.compare_branch.as_deref() {
+            let cand = match args.node_a.as_deref() {
+                Some(id) => session
+                    .output_solid(&NodeId::from(id))
+                    .map(|s| (id.to_owned(), s.clone()))
+                    .ok_or_else(|| GatewayError::invalid(format!("unknown node_a `{id}`")))?,
+                None => session
+                    .terminal_solids()
+                    .into_iter()
+                    .next()
+                    .map(|(id, s)| (id.to_string(), s.clone()))
+                    .ok_or_else(|| GatewayError::invalid("active branch has no terminal solid"))?,
+            };
+            let branch_solids = session.evaluate_branch_terminal_solids(branch)?;
+            let ref_entry = match args.node_b.as_deref() {
+                Some(id) => branch_solids
+                    .into_iter()
+                    .find(|(nid, _)| nid.0 == id)
+                    .map(|(nid, s)| (format!("{branch}:{}", nid.0), s))
+                    .ok_or_else(|| {
+                        GatewayError::invalid(format!("unknown node_b `{id}` on branch `{branch}`"))
+                    })?,
+                None => branch_solids
+                    .into_iter()
+                    .next()
+                    .map(|(nid, s)| (format!("{branch}:{}", nid.0), s))
+                    .ok_or_else(|| {
+                        GatewayError::invalid(format!("branch `{branch}` has no terminal solid"))
+                    })?,
+            };
+            (cand, ref_entry)
+        } else if let (Some(a), Some(b)) = (args.node_a.as_deref(), args.node_b.as_deref()) {
+            let cand = session
+                .output_solid(&NodeId::from(a))
+                .map(|s| (a.to_owned(), s.clone()))
+                .ok_or_else(|| GatewayError::invalid(format!("unknown node_a `{a}`")))?;
+            let ref_s = session
+                .output_solid(&NodeId::from(b))
+                .map(|s| (b.to_owned(), s.clone()))
+                .ok_or_else(|| GatewayError::invalid(format!("unknown node_b `{b}`")))?;
+            (cand, ref_s)
+        } else {
+            return Err(GatewayError::invalid(
+                "similarity query requires `compare_branch` or both `node_a` and `node_b`",
+            ));
+        };
+
+    let report = compare_solids(
+        &cand_solid,
+        &ref_solid,
+        None,
+        &SolidComparisonOptions {
+            alignment,
+            scale_invariant,
+            include_sample_cloud: false,
+            use_gpu: false,
+            ..Default::default()
+        },
+    );
+    Ok(json!({
+        "query": "similarity",
+        "candidate": cand_label,
+        "reference": ref_label,
+        "report": report,
+    }))
 }
 
 fn query_mounting_regions(
@@ -1222,6 +1365,36 @@ fn export(session: &DocumentSession, args: &Value) -> Result<Value, GatewayError
         .node_id
         .as_deref()
         .map(sanitize_untrusted_label);
+    if cad_runtime::canonical_gbt_drawing_format(&parsed.format).is_some() {
+        let opts = parsed.drawing_options.unwrap_or_default();
+        let result = cad_runtime::export_auto_drawing_artifact(
+            session,
+            &parsed.format,
+            Path::new(&parsed.path),
+            label.as_deref(),
+            node_id.as_deref(),
+            &opts,
+        )?;
+        let mut body = serde_json::to_value(&result.artifact)
+            .map_err(|err| GatewayError::invalid(err.to_string()))?;
+        body["scale"] = json!(result.scale);
+        body["scale_label"] = json!(result.scale_label);
+        if let Some(report) = &result.auto_dim_report {
+            body["auto_dim_report"] = serde_json::to_value(report)
+                .map_err(|err| GatewayError::invalid(err.to_string()))?;
+        }
+        if let Some(refresh) = &result.refresh_report {
+            body["refresh_report"] = serde_json::to_value(refresh)
+                .map_err(|err| GatewayError::invalid(err.to_string()))?;
+        }
+        body["untrusted_asset_labels"] = json!(label.into_iter().collect::<Vec<_>>());
+        return Ok(body);
+    }
+    if parsed.drawing_options.is_some() {
+        return Err(GatewayError::invalid(
+            "drawing_options is only valid for gbt_svg, gbt_dxf, gbt_pdf, or gbt_drawing_json",
+        ));
+    }
     let report = session.export_artifact_selection(
         &parsed.format,
         Path::new(&parsed.path),

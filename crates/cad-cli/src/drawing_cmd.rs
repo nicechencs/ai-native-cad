@@ -1,4 +1,4 @@
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::process::ExitCode;
@@ -7,19 +7,19 @@ use anyhow::{Context, Result, bail};
 use cad_container::{AicadProject, ContainerManifest, PmiAnnotation, PmiKind};
 use cad_evaluator::graph_eval::component_world_to_local;
 use cad_evaluator::{
-    EvaluationOutput, GraphEvaluator, graph_report_to_evaluation_output, select_terminal_solid_ids,
-    snapshot_topology_from_solid,
+    EvaluationOutput, GraphEvaluator, SheetMetalBodyState, extract_terminal_flat_pattern,
+    graph_report_to_evaluation_output, select_terminal_solid_ids, snapshot_topology_from_solid,
 };
 use cad_ir::{
-    BlobHandle, BlobKind, DrawingSheet, DrawingSheetExt, DrawingViewKind, DrawingViewSpec,
-    GdtCharacteristic, KernelFingerprint, MaterialModifier, PmiAnnotation3D, PmiDimKind,
-    PmiDocument, PmiPayload, RoughnessProcess, RoughnessSpec, TechnicalNotesBlock, ToleranceSpec,
+    AutoDimDetailLevel, AutoDimPolicy, AutoDimStyle, BlobHandle, BlobKind, DrawingSheet,
+    DrawingSheetExt, FlatPatternDrawingMode, GdtCharacteristic, KernelFingerprint,
+    MaterialModifier, NodeId, PmiAnnotation3D, PmiDimKind, PmiDocument, PmiPayload, ToleranceSpec,
 };
 use cad_kernel_occt::xcaf::{XcafPmiItem, try_export_solid_step_xcaf};
 use cad_kernel_occt::{GeometryKernel, KernelError, KernelOperationError};
 use cad_render::drawing_sheet::{
-    DimDrawKind, ExplicitDimensionSpec, GbtDrawingDocument, GbtStandardTitleBlock,
-    GeneralRoughnessCorner, render_drawing_bundle_with_kernel,
+    AutoDraftOptions, GbtDrawingDocument, auto_draft_drawing_sheet, refresh_drawing_document,
+    render_drawing_bundle_with_kernel,
 };
 use cad_topo::{EntityKind, TopoRef, TopoSnapshot};
 use clap::{Args, Subcommand, ValueEnum};
@@ -42,8 +42,10 @@ pub(super) struct DrawingArgs {
 enum DrawingCommand {
     /// Export a GB/T drawing, STEP AP242 PMI, or a project containing both documents.
     Render(RenderArgs),
-    /// Generate a first-angle drawing draft from the model bounds.
+    /// Generate a first-angle drawing draft with automatic dimensioning and collision-free layout.
     AutoDraft(AutoDraftArgs),
+    /// Refresh associative dimensions on an existing drawing against updated 3D geometry.
+    Refresh(RefreshArgs),
 }
 
 #[derive(Args)]
@@ -97,6 +99,62 @@ impl Paper {
     }
 }
 
+#[derive(Clone, Copy, ValueEnum)]
+#[value(rename_all = "lowercase")]
+enum DimLevelArg {
+    Envelope,
+    Essential,
+    Full,
+}
+
+impl From<DimLevelArg> for AutoDimDetailLevel {
+    fn from(value: DimLevelArg) -> Self {
+        match value {
+            DimLevelArg::Envelope => Self::Envelope,
+            DimLevelArg::Essential => Self::Essential,
+            DimLevelArg::Full => Self::Full,
+        }
+    }
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+#[value(rename_all = "lowercase")]
+enum DimStyleArg {
+    Auto,
+    Baseline,
+    Chain,
+}
+
+impl From<DimStyleArg> for AutoDimStyle {
+    fn from(value: DimStyleArg) -> Self {
+        match value {
+            DimStyleArg::Auto => Self::Auto,
+            DimStyleArg::Baseline => Self::Baseline,
+            DimStyleArg::Chain => Self::Chain,
+        }
+    }
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+#[value(rename_all = "kebab-case")]
+enum FlatPatternArg {
+    Auto,
+    Combined,
+    FlatOnly,
+    Off,
+}
+
+impl From<FlatPatternArg> for FlatPatternDrawingMode {
+    fn from(value: FlatPatternArg) -> Self {
+        match value {
+            FlatPatternArg::Auto => Self::Auto,
+            FlatPatternArg::Combined => Self::Combined,
+            FlatPatternArg::FlatOnly => Self::FlatOnly,
+            FlatPatternArg::Off => Self::Disabled,
+        }
+    }
+}
+
 #[derive(Args)]
 struct AutoDraftArgs {
     /// KCL source or AICAD project (SQLite or directory).
@@ -114,6 +172,52 @@ struct AutoDraftArgs {
     material: Option<String>,
     #[arg(long, value_name = "FILE")]
     pmi: Option<PathBuf>,
+    /// Automatic dimension detail level: envelope (L/W/H), essential (default), or full.
+    #[arg(long, value_enum, default_value = "essential", ignore_case = true)]
+    dim_level: DimLevelArg,
+    /// Preferred linear dimensioning style: auto (default), baseline, or chain.
+    #[arg(long, value_enum, default_value = "auto", ignore_case = true)]
+    dim_style: DimStyleArg,
+    /// Automatically convert front view to Section A-A when internal features are occluded.
+    #[arg(long)]
+    auto_section: bool,
+    /// Allow placing dimensions on hidden lines when no visible view exists.
+    #[arg(long)]
+    allow_hidden_dims: bool,
+    /// Disable folding repeated holes/fillets/chamfers into `N×` pattern callouts.
+    #[arg(long)]
+    no_group_patterns: bool,
+    /// Sheet-metal flat-pattern drawing mode: auto (default), combined, flat-only, or off.
+    #[arg(long, value_enum, default_value = "auto", ignore_case = true)]
+    flat_pattern: FlatPatternArg,
+    /// Omit the GB/T bend process table on sheet-metal flat-pattern drawings.
+    #[arg(long)]
+    no_bend_table: bool,
+    /// Disable automatic GB/T 4458.2 balloons on multi-component assemblies.
+    #[arg(long)]
+    no_balloons: bool,
+    /// Omit the GB/T 10609.2 BOM table on multi-component assemblies.
+    #[arg(long)]
+    no_bom: bool,
+    /// Optional path to write the structured auto-dimension quality report JSON.
+    #[arg(long, value_name = "FILE")]
+    dim_report: Option<PathBuf>,
+    #[arg(long, value_name = "FILE")]
+    out: PathBuf,
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Args)]
+struct RefreshArgs {
+    /// KCL source or AICAD project (SQLite or directory).
+    model: PathBuf,
+    /// Existing drawing JSON; omit to use the drawing stored in the project.
+    #[arg(long, value_name = "FILE")]
+    drawing: Option<PathBuf>,
+    #[arg(long, value_name = "DIR")]
+    workspace_root: Option<PathBuf>,
+    /// Destination path for the refreshed drawing JSON.
     #[arg(long, value_name = "FILE")]
     out: PathBuf,
     #[arg(long)]
@@ -130,13 +234,17 @@ pub(super) fn run_drawing(args: DrawingArgs, kernel: &dyn GeometryKernel) -> Exi
         }
         DrawingCommand::AutoDraft(args) => {
             let result = auto_draft(&args, kernel);
-            (result, args.json)
+            (result, args.json, "Wrote drawing draft to")
+        }
+        DrawingCommand::Refresh(args) => {
+            let result = refresh_drawing(&args, kernel);
+            (result, args.json, "Wrote refreshed drawing to")
         }
     };
     match result {
-        (Ok(report), true) => println!("{report:#}"),
-        (Ok(report), false) => println!("Wrote drawing draft to {}", report["out"]),
-        (Err(e), json) => return emit_error(e, json),
+        (Ok(report), true, _) => println!("{report:#}"),
+        (Ok(report), false, prefix) => println!("{prefix} {}", report["out"]),
+        (Err(e), json, _) => return emit_error(e, json),
     }
     ExitCode::SUCCESS
 }
@@ -145,6 +253,7 @@ struct Model {
     project: AicadProject,
     eval: EvaluationOutput,
     snapshot: TopoSnapshot,
+    sheet_metal_states: BTreeMap<NodeId, SheetMetalBodyState>,
 }
 
 fn evaluate_model(
@@ -156,7 +265,7 @@ fn evaluate_model(
         && path
             .extension()
             .is_some_and(|ext| ext.eq_ignore_ascii_case("kcl"));
-    let (project, eval, snapshot) = if is_kcl {
+    let (project, eval, snapshot, sheet_metal_states) = if is_kcl {
         let source = SourceArgs {
             file: path.to_owned(),
             workspace_root: workspace_root.map(Path::to_owned),
@@ -179,6 +288,7 @@ fn evaluate_model(
         let mut evaluator = GraphEvaluator::with_resolver(kernel, &resolver);
         evaluator.set_external_ref_roots(None, workspace_root.map(Path::to_owned));
         let report = evaluator.evaluate(&graph)?;
+        let sheet_metal_states = report.sheet_metal_states.clone();
         let manifest = ContainerManifest::new(
             &graph.graph_id,
             KernelFingerprint::new(kernel.backend_name(), env!("CARGO_PKG_VERSION")),
@@ -186,17 +296,18 @@ fn evaluate_model(
         let mut project = AicadProject::new(manifest, graph);
         project.kcl_view = Some(text);
         let (eval, snapshot) = drawing_geometry(&project.graph, report, &evaluator, kernel)?;
-        (project, eval, snapshot)
+        (project, eval, snapshot, sheet_metal_states)
     } else {
         let project = ProjectFormat::detect(path)?.load(path)?;
-        let (eval, snapshot) =
-            evaluate_project_geometry(path, workspace_root, &project.graph, kernel)?;
-        (project, eval, snapshot)
+        let (eval, snapshot, sheet_metal_states) =
+            evaluate_project_geometry_with_sheet_metal(path, workspace_root, &project.graph, kernel)?;
+        (project, eval, snapshot, sheet_metal_states)
     };
     Ok(Model {
         project,
         eval,
         snapshot,
+        sheet_metal_states,
     })
 }
 
@@ -206,12 +317,29 @@ pub(super) fn evaluate_project_geometry(
     graph: &cad_ir::CanonicalGraph,
     kernel: &dyn GeometryKernel,
 ) -> Result<(EvaluationOutput, TopoSnapshot)> {
+    let (eval, snapshot, _) =
+        evaluate_project_geometry_with_sheet_metal(path, workspace_root, graph, kernel)?;
+    Ok((eval, snapshot))
+}
+
+fn evaluate_project_geometry_with_sheet_metal(
+    path: &Path,
+    workspace_root: Option<&Path>,
+    graph: &cad_ir::CanonicalGraph,
+    kernel: &dyn GeometryKernel,
+) -> Result<(
+    EvaluationOutput,
+    TopoSnapshot,
+    BTreeMap<NodeId, SheetMetalBodyState>,
+)> {
     let root = workspace_root.unwrap_or_else(|| file_parent(path));
     let resolver = cad_evaluator::FsAssetResolver::new(root.to_owned())
         .with_context(|| format!("invalid workspace root `{}`", root.display()))?;
     let mut evaluator = GraphEvaluator::with_resolver(kernel, &resolver);
     let report = evaluator.evaluate_project_at_path(path, workspace_root)?;
-    drawing_geometry(graph, report, &evaluator, kernel)
+    let sheet_metal_states = report.sheet_metal_states.clone();
+    let (eval, snapshot) = drawing_geometry(graph, report, &evaluator, kernel)?;
+    Ok((eval, snapshot, sheet_metal_states))
 }
 
 fn drawing_geometry(
@@ -452,6 +580,7 @@ impl DrawingDiagnostics {
                     .iter()
                     .map(|view| view.view_id.as_str()),
             )
+            .chain(doc.flat_pattern.as_ref().map(|fp| fp.view_id.as_str()))
             .collect();
         let dimension_views = doc
             .explicit_dimensions
@@ -1070,183 +1199,80 @@ fn auto_draft(args: &AutoDraftArgs, kernel: &dyn GeometryKernel) -> Result<serde
         .title
         .clone()
         .unwrap_or_else(|| model.eval.part_name.clone());
-    let (paper, width, height) = args.paper.dimensions();
-    let [length, depth, tall] = model.eval.check_report.bbox_mm.size();
-    let notes = pmi.as_ref().map_or_else(Vec::new, |doc| {
-        doc.general_tolerance
-            .iter()
-            .map(|text| format!("General tolerance: {text}"))
-            .chain(doc.annotations.iter().map(|ann| payload_text(&ann.payload)))
-            .collect()
-    });
-    // Reserve the title area and note rows before fitting the four projection cells.
-    let note_lines: usize = notes.iter().map(|text| text.lines().count().max(1)).sum();
-    let mut standard_title = GbtStandardTitleBlock::default();
-    let bottom = standard_title.height_mm
-        + 20.0
-        + if notes.is_empty() {
-            0.0
-        } else {
-            8.0 + 5.0 * note_lines as f64
-        };
-    let top = height - 28.0;
-    let left = 35.0;
-    let right = width - 15.0;
-    let center_x = (left + right) / 2.0;
-    let center_y = (bottom + top) / 2.0;
-    let cell_width = (right - left) / 2.0 - 24.0;
-    let cell_height = (top - bottom) / 2.0 - 20.0;
-    // The isometric spans are the conservative projection of the model bounding box.
-    let iso_width = (length + depth) / 2.0_f64.sqrt();
-    let iso_height = (length + depth + 2.0 * tall) / 6.0_f64.sqrt();
-    let max_scale = (cell_width / length.max(depth).max(iso_width))
-        .min(cell_height / tall.max(depth).max(iso_height));
-    if cell_height <= 0.0 || !max_scale.is_finite() || max_scale <= 0.0 {
-        bail!("model bounds and notes do not fit on {paper}; use a larger paper size");
-    }
-    let (scale, scale_label) = draft_scale(args.scale, max_scale, paper)?;
-    // In first-angle projection the right view is left of front, the top view below it.
-    let x1 = (left + center_x) / 2.0;
-    let x2 = (center_x + right) / 2.0;
-    let y1 = (bottom + center_y) / 2.0;
-    let y2 = (center_y + top) / 2.0;
-    let sheet = DrawingSheet {
-        sheet_id: "sheet-1".into(),
-        title: title.clone(),
-        paper_size: paper.into(),
-        views: vec![
-            DrawingViewSpec::new("front", DrawingViewKind::Front, [x2, y2], scale),
-            DrawingViewSpec::new("top", DrawingViewKind::Top, [x2, y1], scale),
-            DrawingViewSpec::new("right", DrawingViewKind::Right, [x1, y2], scale),
-            DrawingViewSpec::new("iso", DrawingViewKind::Isometric, [x1, y1], scale),
-        ],
-        dimensions: Vec::new(),
+    let (paper, _, _) = args.paper.dimensions();
+    let flat_pattern_mode: FlatPatternDrawingMode = args.flat_pattern.into();
+    let policy = AutoDimPolicy {
+        detail_level: args.dim_level.into(),
+        style: args.dim_style.into(),
+        allow_hidden_line_dims: args.allow_hidden_dims,
+        group_patterns: !args.no_group_patterns,
+        auto_add_section: args.auto_section,
+        flat_pattern_mode,
+        include_bend_table: !args.no_bend_table,
+        assembly_balloons: !args.no_balloons,
+        include_bom_table: !args.no_bom,
+        ..AutoDimPolicy::default()
     };
-    let mut doc = GbtDrawingDocument::from(legacy_sheet(sheet));
-    if !notes.is_empty() {
-        doc.sheet.technical_notes = Some(TechnicalNotesBlock {
-            origin_mm: [left, bottom - 8.0],
-            heading: None,
-            notes,
-        });
-    }
-    standard_title.part_name = title;
-    standard_title.drawing_number = args.drawing_number.clone().unwrap_or_default();
-    standard_title.material = args
-        .material
-        .clone()
-        .or_else(|| pmi.as_ref().and_then(|doc| doc.material.clone()))
-        .unwrap_or_default();
-    standard_title.scale = scale_label;
-    doc.gbt_title_block = Some(standard_title);
-    // An empty, process-neutral symbol marks where the author can add a general
-    // finish. A feature-specific roughness is never promoted to a general requirement.
-    doc.general_roughness = Some(GeneralRoughnessCorner {
-        spec: RoughnessSpec {
-            process: RoughnessProcess::Any,
-            parameter: String::new(),
-            value_um: None,
-            extra_note: None,
-        },
-        has_other_surfaces: false,
-        placement_mm: None,
-    });
-    let (lx, dy, hz) = (
-        length * scale / 2.0,
-        depth * scale / 2.0,
-        tall * scale / 2.0,
-    );
-    doc.explicit_dimensions = vec![
-        overall_dimension(
-            "overall-length",
-            "front",
-            [-lx, -hz],
-            [lx, -hz],
-            [0.0, -hz - 8.0],
-            length,
-        ),
-        overall_dimension(
-            "overall-width",
-            "top",
-            [lx, -dy],
-            [lx, dy],
-            [lx + 8.0, 0.0],
-            depth,
-        ),
-        overall_dimension(
-            "overall-height",
-            "front",
-            [lx, -hz],
-            [lx, hz],
-            [lx + 8.0, 0.0],
-            tall,
-        ),
-    ];
-    write_output(&args.out, serde_json::to_vec_pretty(&doc)?).map_err(anyhow::Error::msg)?;
-    Ok(
-        json!({"status": "ok", "out": args.out, "sheet_id": doc.sheet.base.sheet_id,
-        "paper": paper, "scale": scale, "pmi_count": pmi.as_ref().map_or(0, |doc| doc.annotations.len())}),
+    let flat_pattern = if flat_pattern_mode == FlatPatternDrawingMode::Disabled {
+        None
+    } else {
+        let allow_brep = matches!(
+            flat_pattern_mode,
+            FlatPatternDrawingMode::Combined | FlatPatternDrawingMode::FlatOnly
+        );
+        extract_terminal_flat_pattern(
+            &model.project.graph,
+            &model.sheet_metal_states,
+            &model.eval.solid,
+            allow_brep,
+        )
+    };
+    let options = AutoDraftOptions {
+        paper_size: paper.into(),
+        requested_scale: args.scale,
+        title,
+        drawing_number: args.drawing_number.clone().unwrap_or_default(),
+        material: args.material.clone().unwrap_or_default(),
+        policy,
+        flat_pattern,
+    };
+    let output = auto_draft_drawing_sheet(
+        Some(&model.project.graph),
+        &model.eval.solid,
+        Some(&model.snapshot),
+        pmi.as_ref(),
+        kernel,
+        &options,
     )
+    .map_err(anyhow::Error::msg)?;
+    write_output(&args.out, serde_json::to_vec_pretty(&output.document)?)
+        .map_err(anyhow::Error::msg)?;
+    if let Some(report_path) = &args.dim_report {
+        write_output(report_path, serde_json::to_vec_pretty(&output.report)?)
+            .map_err(anyhow::Error::msg)?;
+    }
+    Ok(json!({
+        "status": "ok",
+        "out": args.out,
+        "sheet_id": output.document.sheet.base.sheet_id,
+        "paper": paper,
+        "scale": output.scale,
+        "scale_label": output.scale_label,
+        "pmi_count": pmi.as_ref().map_or(0, |doc| doc.annotations.len()),
+        "auto_dim_report": output.report,
+    }))
 }
 
-fn draft_scale(requested: Option<f64>, max: f64, paper: &str) -> Result<(f64, String)> {
-    const SCALES: [(f64, &str); 5] = [
-        (2.0, "2:1"),
-        (1.0, "1:1"),
-        (0.5, "1:2"),
-        (0.2, "1:5"),
-        (0.1, "1:10"),
-    ];
-    if let Some(scale) = requested {
-        if !scale.is_finite() || scale <= 0.0 || scale > max {
-            bail!("--scale must be finite, positive and fit on {paper} (maximum {max:.4})");
-        }
-        let label = SCALES
-            .iter()
-            .find(|(ratio, _)| *ratio == scale)
-            .map_or_else(
-                || {
-                    if scale >= 1.0 {
-                        format!("{scale}:1")
-                    } else {
-                        format!("1:{}", 1.0 / scale)
-                    }
-                },
-                |(_, name)| (*name).into(),
-            );
-        return Ok((scale, label));
-    }
-    SCALES
-        .into_iter()
-        .find(|(scale, _)| *scale <= max)
-        .map(|(scale, label)| (scale, label.into()))
-        .with_context(|| {
-            format!("no standard scale fits on {paper}; use larger paper or specify --scale")
-        })
-}
-
-fn overall_dimension(
-    id: &str,
-    view: &str,
-    a: [f64; 2],
-    b: [f64; 2],
-    text: [f64; 2],
-    nominal: f64,
-) -> ExplicitDimensionSpec {
-    ExplicitDimensionSpec {
-        id: id.into(),
-        view_id: Some(view.into()),
-        kind: DimDrawKind::Linear,
-        p1_mm: a,
-        p2_mm: Some(b),
-        arc_center_mm: None,
-        text_pos_mm: text,
-        nominal,
-        nominal_text: None,
-        prefix: None,
-        suffix: None,
-        tolerance: ToleranceSpec::None,
-        second_line: None,
-        taper_ratio: None,
-    }
+fn refresh_drawing(args: &RefreshArgs, kernel: &dyn GeometryKernel) -> Result<serde_json::Value> {
+    let model = evaluate_model(&args.model, args.workspace_root.as_deref(), kernel)?;
+    let mut doc = select_drawing(&model.project, args.drawing.as_deref())?;
+    let report = refresh_drawing_document(&mut doc, &model.eval.solid, &model.snapshot, kernel)
+        .map_err(anyhow::Error::msg)?;
+    write_output(&args.out, serde_json::to_vec_pretty(&doc)?).map_err(anyhow::Error::msg)?;
+    Ok(json!({
+        "status": "ok",
+        "out": args.out,
+        "sheet_id": doc.sheet.base.sheet_id,
+        "refresh_report": report,
+    }))
 }

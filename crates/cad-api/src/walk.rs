@@ -7,9 +7,9 @@
 
 use cad_ir::{
     CanonicalGraph, ComponentSourceSpec, Curve3DDef, DatumFrameDef, DatumPlaneDef,
-    DesignAssertionKind, DimInput, DirectFaceEditOp, FeatureSpec, HoleDepthSpec, HoleProfileSpec,
-    IntInput, IrNode, IrValue, MateKindSpec, NodeId, NodeState, Point3Input, SketchConstraint2D,
-    SketchPlaneSpec, SweepPathSpec, TransformSpec,
+    DesignAssertionKind, DimInput, DirectFaceEditOp, ExtrudeDepthSpec, FeatureSpec, HoleDepthSpec,
+    HoleProfileSpec, IntInput, IrNode, IrValue, MateKindSpec, NodeId, NodeState, Point3Input,
+    SketchConstraint2D, SketchPlaneSpec, SweepPathSpec, TransformSpec,
 };
 
 /// Reserved node that stores [`crate::DesignContract`] as a custom design assertion.
@@ -81,6 +81,13 @@ pub(crate) fn feature_label(spec: &FeatureSpec) -> &'static str {
         FeatureSpec::Transform { .. } => "transform",
         FeatureSpec::PrimitiveBox { .. } => "primitive_box",
         FeatureSpec::PrimitiveCylinder { .. } => "primitive_cylinder",
+        FeatureSpec::PrimitiveSphere { .. } => "primitive_sphere",
+        FeatureSpec::PrimitiveTorus { .. } => "primitive_torus",
+        FeatureSpec::SpurGear { .. } => "spur_gear",
+        FeatureSpec::HelicalGear { .. } => "helical_gear",
+        FeatureSpec::KeywayBore { .. } => "keyway_bore",
+        FeatureSpec::HelicalSpring { .. } => "helical_spring",
+        FeatureSpec::SplitBody { .. } => "split_body",
         FeatureSpec::Sketch2D(_) => "sketch_2d",
         FeatureSpec::Extrude { .. } => "extrude",
         FeatureSpec::Revolve { .. } => "revolve",
@@ -179,7 +186,7 @@ fn push_mate(refs: &mut Vec<NodeId>, mate: &MateKindSpec) {
     }
 }
 
-/// Direct node inputs of a feature, in argument order.
+/// Direct node inputs, preserving the argument order of existing features.
 pub(crate) fn spec_node_refs(spec: &FeatureSpec) -> Vec<NodeId> {
     let mut refs = Vec::new();
     match spec {
@@ -251,9 +258,12 @@ pub(crate) fn spec_node_refs(spec: &FeatureSpec) -> Vec<NodeId> {
                     push_dim(&mut refs, radius);
                     push_dim(&mut refs, pitch);
                 }
+                Curve3DDef::Parametric { .. } => {}
             }
         }
-        FeatureSpec::Transform { solid, transform, .. } => {
+        FeatureSpec::Transform {
+            solid, transform, ..
+        } => {
             push_unique(&mut refs, solid);
             match transform {
                 TransformSpec::FrameToFrame {
@@ -283,15 +293,33 @@ pub(crate) fn spec_node_refs(spec: &FeatureSpec) -> Vec<NodeId> {
             push_dim(&mut refs, radius);
             push_dim(&mut refs, height);
         }
-        FeatureSpec::Sketch2D(sketch) => push_plane_frame(&mut refs, &sketch.plane),
+        FeatureSpec::SpurGear { .. }
+        | FeatureSpec::HelicalGear { .. }
+        | FeatureSpec::KeywayBore { .. }
+        | FeatureSpec::HelicalSpring { .. }
+        | FeatureSpec::PrimitiveSphere { .. }
+        | FeatureSpec::PrimitiveTorus { .. }
+        | FeatureSpec::SplitBody { .. } => refs.extend(spec.referenced_nodes()),
+        FeatureSpec::Sketch2D(sketch) => {
+            push_plane_frame(&mut refs, &sketch.plane);
+            if !sketch.patterns.is_empty() {
+                for id in spec.referenced_nodes() {
+                    push_unique(&mut refs, &id);
+                }
+            }
+        }
         FeatureSpec::Extrude {
             sketch,
             distance,
+            depth_spec,
             target,
             ..
         } => {
             push_unique(&mut refs, sketch);
             push_dim(&mut refs, distance);
+            if let Some(ExtrudeDepthSpec::Blind { distance }) = depth_spec {
+                push_dim(&mut refs, distance);
+            }
             if let Some(target) = target {
                 push_unique(&mut refs, target);
             }
@@ -364,9 +392,17 @@ pub(crate) fn spec_node_refs(spec: &FeatureSpec) -> Vec<NodeId> {
                 push_dim(&mut refs, thread_depth);
             }
         }
-        FeatureSpec::Fillet { solid, radius, .. } => {
+        FeatureSpec::Fillet {
+            solid,
+            radius,
+            end_radius,
+            ..
+        } => {
             push_unique(&mut refs, solid);
             push_dim(&mut refs, radius);
+            if let Some(end_radius) = end_radius {
+                push_dim(&mut refs, end_radius);
+            }
         }
         FeatureSpec::Chamfer {
             solid,
@@ -557,6 +593,10 @@ pub(crate) fn spec_topo_refs(spec: &FeatureSpec) -> Vec<String> {
     let mut out = Vec::new();
     match spec {
         FeatureSpec::Sketch2D(sketch) => collect_plane(&mut out, &sketch.plane),
+        FeatureSpec::Extrude {
+            depth_spec: Some(ExtrudeDepthSpec::UpToFace { face }),
+            ..
+        } => push_topo(&mut out, face),
         FeatureSpec::Hole { target_face, .. }
         | FeatureSpec::StdFastenerHole { target_face, .. } => {
             if let Some(face) = target_face {
@@ -583,7 +623,10 @@ pub(crate) fn spec_topo_refs(spec: &FeatureSpec) -> Vec<String> {
             }
             collect_plane(&mut out, neutral_plane);
         }
-        FeatureSpec::Mirror { plane, .. } => collect_plane(&mut out, plane),
+        FeatureSpec::Mirror { plane, .. }
+        | FeatureSpec::SplitBody {
+            plane: Some(plane), ..
+        } => collect_plane(&mut out, plane),
         FeatureSpec::DirectFaceEdit { face, .. } => push_topo(&mut out, face),
         FeatureSpec::MateConstraint {
             left_ref,

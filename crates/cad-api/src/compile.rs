@@ -10,9 +10,9 @@ use serde::Serialize;
 
 use cad_ir::{
     BooleanOpKind, CanonicalGraph, ComponentSourceSpec, DesignAssertionKind, DimInput,
-    DirectFaceEditOp, FastenerHoleStandard, FeatureSpec, GraphPatch, HoleDepthSpec,
-    HoleProfileSpec, IrNode, IrType, MateKindSpec, NodeId, NodeState, ParamId, ParameterDef,
-    PatchOp, StructuredSketch2D, TransformSpec, validate_graph,
+    DirectFaceEditOp, ExtrudeDepthSpec, FastenerHoleStandard, FeatureSpec, GraphPatch,
+    HoleDepthSpec, HoleProfileSpec, IrNode, IrType, MateKindSpec, NodeId, NodeState, ParamId,
+    ParameterDef, PatchOp, StructuredSketch2D, TransformSpec, validate_graph,
 };
 
 use crate::checks::{
@@ -22,13 +22,15 @@ use crate::checks::{
 };
 use crate::command::{
     AddDesignAssertion, AddMate, AddSheetMetalCurl, AddSheetMetalFlange, BooleanSolids,
-    ChamferEdges, CreateCurve3D, CreateDatumFrame, CreateDatumPlane, CreateDatumPoint, CreateHole,
-    CreatePrimitiveBox, CreatePrimitiveCylinder, CreateSheetMetalBaseFlange, CreateSketch,
-    DeleteNode, DesignContract, DirectFaceEditCommand, DraftFaces, ExtrudeSketch,
-    FastenerClearance, FilletEdges, HoleDefinition, InsertComponent, LoftSections, MirrorFeature,
-    PatternDefinition, PatternFeature, RemoveParameter, RenameNode, ReorderFeature, RevolveSketch,
-    SemanticCommand, SetDesignContract, SetFeatureInput, SetNodeSuppressed, ShellSolid,
-    SweepProfile, TagTopologyCommand, TransformSolid, UpsertParameter, UpsertSketchConstraints,
+    ChamferEdges, CreateCurve3D, CreateDatumFrame, CreateDatumPlane, CreateDatumPoint,
+    CreateHelicalGear, CreateHelicalSpring, CreateHole, CreateKeywayBore, CreatePrimitiveBox,
+    CreatePrimitiveCylinder, CreatePrimitiveSphere, CreatePrimitiveTorus,
+    CreateSheetMetalBaseFlange, CreateSketch, CreateSpurGear, DeleteNode, DesignContract,
+    DirectFaceEditCommand, DraftFaces, ExtrudeSketch, FastenerClearance, FilletEdges,
+    HoleDefinition, InsertComponent, LoftSections, MirrorFeature, PatternDefinition,
+    PatternFeature, RemoveParameter, RenameNode, ReorderFeature, RevolveSketch, SemanticCommand,
+    SetDesignContract, SetFeatureInput, SetNodeSuppressed, ShellSolid, SplitBody, SweepProfile,
+    TagTopologyCommand, TransformSolid, UpsertParameter, UpsertSketchConstraints,
     UpsertSketchEntities,
 };
 
@@ -211,6 +213,13 @@ fn compile_one(
         SemanticCommand::UpsertSketchConstraints(cmd) => compile_upsert_constraints(graph, cmd),
         SemanticCommand::CreatePrimitiveBox(cmd) => compile_box(graph, cmd),
         SemanticCommand::CreatePrimitiveCylinder(cmd) => compile_cylinder(graph, cmd),
+        SemanticCommand::CreatePrimitiveSphere(cmd) => compile_sphere(graph, cmd),
+        SemanticCommand::CreatePrimitiveTorus(cmd) => compile_torus(graph, cmd),
+        SemanticCommand::CreateSpurGear(cmd) => compile_spur_gear(graph, cmd),
+        SemanticCommand::CreateHelicalGear(cmd) => compile_helical_gear(graph, cmd),
+        SemanticCommand::CreateKeywayBore(cmd) => compile_keyway_bore(graph, cmd),
+        SemanticCommand::CreateHelicalSpring(cmd) => compile_helical_spring(graph, cmd),
+        SemanticCommand::SplitBody(cmd) => compile_split_body(graph, cmd),
         SemanticCommand::ExtrudeSketch(cmd) => compile_extrude(graph, cmd),
         SemanticCommand::RevolveSketch(cmd) => compile_revolve(graph, cmd),
         SemanticCommand::SweepProfile(cmd) => compile_sweep(graph, cmd),
@@ -717,6 +726,7 @@ fn compile_create_sketch(
         profiles: cmd.profiles.clone(),
         constraints: cmd.constraints.clone(),
         remaining_dof: None,
+        patterns: cmd.patterns.clone(),
     };
     check_sketch_bindings(graph, &sketch)?;
     let node = feature_node(id, &cmd.name, FeatureSpec::Sketch2D(sketch))?;
@@ -964,10 +974,237 @@ fn compile_cylinder(
     Ok(step)
 }
 
+fn compile_created_feature(
+    graph: &CanonicalGraph,
+    node_id: &Option<NodeId>,
+    name: &str,
+    prefix: &str,
+    spec: FeatureSpec,
+) -> Result<Step, SemanticApiError> {
+    require_name(name, "feature")?;
+    let id = allocate_node_id(graph, node_id, prefix)?;
+    let node = feature_node(id, name, spec)?;
+    let mut step = Step::new();
+    step.add_feature(graph, node, format!("Created `{name}`."));
+    Ok(step)
+}
+
+fn compile_sphere(
+    graph: &CanonicalGraph,
+    cmd: &CreatePrimitiveSphere,
+) -> Result<Step, SemanticApiError> {
+    require_dim(graph, &cmd.radius, IrType::Length, "radius")?;
+    compile_created_feature(
+        graph,
+        &cmd.node_id,
+        &cmd.name,
+        "sphere",
+        FeatureSpec::PrimitiveSphere {
+            radius: cmd.radius.clone(),
+            origin_mm: cmd.origin_mm,
+        },
+    )
+}
+
+fn compile_torus(
+    graph: &CanonicalGraph,
+    cmd: &CreatePrimitiveTorus,
+) -> Result<Step, SemanticApiError> {
+    require_dim(graph, &cmd.major_radius, IrType::Length, "major_radius")?;
+    require_dim(graph, &cmd.minor_radius, IrType::Length, "minor_radius")?;
+    compile_created_feature(
+        graph,
+        &cmd.node_id,
+        &cmd.name,
+        "torus",
+        FeatureSpec::PrimitiveTorus {
+            major_radius: cmd.major_radius.clone(),
+            minor_radius: cmd.minor_radius.clone(),
+            origin_mm: cmd.origin_mm,
+            axis: cmd.axis,
+        },
+    )
+}
+
+fn compile_spur_gear(
+    graph: &CanonicalGraph,
+    cmd: &CreateSpurGear,
+) -> Result<Step, SemanticApiError> {
+    require_int(graph, &cmd.teeth, "teeth")?;
+    require_dim(graph, &cmd.module, IrType::Length, "module")?;
+    require_dim(graph, &cmd.face_width, IrType::Length, "face_width")?;
+    if let Some(angle) = &cmd.pressure_angle {
+        require_dim(graph, angle, IrType::Angle, "pressure_angle")?;
+    }
+    require_optional_lengths(
+        graph,
+        [
+            ("backlash", cmd.backlash.as_ref()),
+            ("bore_diameter", cmd.bore_diameter.as_ref()),
+            ("hub_diameter", cmd.hub_diameter.as_ref()),
+            ("hub_length", cmd.hub_length.as_ref()),
+        ],
+    )?;
+    compile_created_feature(
+        graph,
+        &cmd.node_id,
+        &cmd.name,
+        "spur_gear",
+        FeatureSpec::SpurGear {
+            module: cmd.module.clone(),
+            teeth: cmd.teeth.clone(),
+            face_width: cmd.face_width.clone(),
+            pressure_angle: cmd.pressure_angle.clone(),
+            profile_shift_x: cmd.profile_shift_x,
+            backlash: cmd.backlash.clone(),
+            bore_diameter: cmd.bore_diameter.clone(),
+            keyway: cmd.keyway,
+            hub_diameter: cmd.hub_diameter.clone(),
+            hub_length: cmd.hub_length.clone(),
+            origin_mm: cmd.origin_mm,
+            axis: cmd.axis,
+        },
+    )
+}
+
+fn compile_helical_gear(
+    graph: &CanonicalGraph,
+    cmd: &CreateHelicalGear,
+) -> Result<Step, SemanticApiError> {
+    require_int(graph, &cmd.teeth, "teeth")?;
+    require_dim(graph, &cmd.module, IrType::Length, "module")?;
+    require_dim(graph, &cmd.face_width, IrType::Length, "face_width")?;
+    require_dim(graph, &cmd.helix_angle, IrType::Angle, "helix_angle")?;
+    if let Some(angle) = &cmd.pressure_angle {
+        require_dim(graph, angle, IrType::Angle, "pressure_angle")?;
+    }
+    require_optional_lengths(
+        graph,
+        [
+            ("backlash", cmd.backlash.as_ref()),
+            ("bore_diameter", cmd.bore_diameter.as_ref()),
+        ],
+    )?;
+    compile_created_feature(
+        graph,
+        &cmd.node_id,
+        &cmd.name,
+        "helical_gear",
+        FeatureSpec::HelicalGear {
+            module: cmd.module.clone(),
+            teeth: cmd.teeth.clone(),
+            face_width: cmd.face_width.clone(),
+            helix_angle: cmd.helix_angle.clone(),
+            pressure_angle: cmd.pressure_angle.clone(),
+            profile_shift_x: cmd.profile_shift_x,
+            backlash: cmd.backlash.clone(),
+            bore_diameter: cmd.bore_diameter.clone(),
+            keyway: cmd.keyway,
+            origin_mm: cmd.origin_mm,
+            axis: cmd.axis,
+        },
+    )
+}
+
+fn compile_keyway_bore(
+    graph: &CanonicalGraph,
+    cmd: &CreateKeywayBore,
+) -> Result<Step, SemanticApiError> {
+    require_node_type(graph, &cmd.solid, &[IrType::Solid], "keyway solid")?;
+    require_dim(graph, &cmd.shaft_diameter, IrType::Length, "shaft_diameter")?;
+    check_depth(graph, &cmd.depth)?;
+    require_optional_lengths(
+        graph,
+        [
+            ("custom_width", cmd.custom_width.as_ref()),
+            ("custom_depth", cmd.custom_depth.as_ref()),
+        ],
+    )?;
+    compile_created_feature(
+        graph,
+        &cmd.node_id,
+        &cmd.name,
+        "keyway_bore",
+        FeatureSpec::KeywayBore {
+            solid: cmd.solid.clone(),
+            origin_mm: cmd.origin_mm,
+            axis: cmd.axis,
+            key_direction: cmd.key_direction,
+            shaft_diameter: cmd.shaft_diameter.clone(),
+            depth: cmd.depth.clone(),
+            standard_din6885: cmd.standard_din6885,
+            custom_width: cmd.custom_width.clone(),
+            custom_depth: cmd.custom_depth.clone(),
+        },
+    )
+}
+
+fn compile_helical_spring(
+    graph: &CanonicalGraph,
+    cmd: &CreateHelicalSpring,
+) -> Result<Step, SemanticApiError> {
+    require_dim(graph, &cmd.wire_diameter, IrType::Length, "wire_diameter")?;
+    require_dim(graph, &cmd.mean_diameter, IrType::Length, "mean_diameter")?;
+    require_dim(graph, &cmd.free_length, IrType::Length, "free_length")?;
+    compile_created_feature(
+        graph,
+        &cmd.node_id,
+        &cmd.name,
+        "helical_spring",
+        FeatureSpec::HelicalSpring {
+            wire_diameter: cmd.wire_diameter.clone(),
+            mean_diameter: cmd.mean_diameter.clone(),
+            active_coils: cmd.active_coils,
+            free_length: cmd.free_length.clone(),
+            end_style: cmd.end_style.clone(),
+            left_handed: cmd.left_handed,
+            origin_mm: cmd.origin_mm,
+            axis: cmd.axis,
+        },
+    )
+}
+
+fn compile_split_body(graph: &CanonicalGraph, cmd: &SplitBody) -> Result<Step, SemanticApiError> {
+    require_node_type(graph, &cmd.solid, &[IrType::Solid], "split body solid")?;
+    if let Some(plane) = &cmd.plane {
+        check_plane_spec(graph, plane, "split body plane")?;
+    }
+    if let Some(tool) = &cmd.tool_solid {
+        require_node_type(graph, tool, &[IrType::Solid], "split body tool_solid")?;
+    }
+    compile_created_feature(
+        graph,
+        &cmd.node_id,
+        &cmd.name,
+        "split_body",
+        FeatureSpec::SplitBody {
+            solid: cmd.solid.clone(),
+            plane: cmd.plane.clone(),
+            tool_solid: cmd.tool_solid.clone(),
+            keep_positive: cmd.keep_positive,
+        },
+    )
+}
+
+fn require_optional_lengths<'a>(
+    graph: &CanonicalGraph,
+    fields: impl IntoIterator<Item = (&'a str, Option<&'a DimInput>)>,
+) -> Result<(), SemanticApiError> {
+    for (name, dim) in fields {
+        if let Some(dim) = dim {
+            require_dim(graph, dim, IrType::Length, name)?;
+        }
+    }
+    Ok(())
+}
+
 fn compile_extrude(graph: &CanonicalGraph, cmd: &ExtrudeSketch) -> Result<Step, SemanticApiError> {
     require_name(&cmd.name, "feature")?;
     require_node_type(graph, &cmd.sketch, &[IrType::Sketch], "sketch")?;
     require_dim(graph, &cmd.distance, IrType::Length, "distance")?;
+    if let Some(ExtrudeDepthSpec::Blind { distance }) = &cmd.depth_spec {
+        require_dim(graph, distance, IrType::Length, "depth_spec.distance")?;
+    }
     if let Some(direction) = cmd.direction {
         require_direction(&direction, "direction")?;
     }
@@ -981,6 +1218,7 @@ fn compile_extrude(graph: &CanonicalGraph, cmd: &ExtrudeSketch) -> Result<Step, 
         FeatureSpec::Extrude {
             sketch: cmd.sketch.clone(),
             distance: cmd.distance.clone(),
+            depth_spec: cmd.depth_spec.clone(),
             direction: cmd.direction,
             symmetric: cmd.symmetric,
             operation: cmd.operation,
@@ -1336,6 +1574,9 @@ fn compile_fillet(graph: &CanonicalGraph, cmd: &FilletEdges) -> Result<Step, Sem
     require_name(&cmd.name, "feature")?;
     require_node_type(graph, &cmd.solid, &[IrType::Solid], "fillet solid")?;
     require_dim(graph, &cmd.radius, IrType::Length, "fillet radius")?;
+    if let Some(end_radius) = &cmd.end_radius {
+        require_dim(graph, end_radius, IrType::Length, "fillet end_radius")?;
+    }
     let id = allocate_node_id(graph, &cmd.node_id, "fillet")?;
     let node = feature_node(
         id,
@@ -1344,6 +1585,7 @@ fn compile_fillet(graph: &CanonicalGraph, cmd: &FilletEdges) -> Result<Step, Sem
             solid: cmd.solid.clone(),
             edges: cmd.edges.clone(),
             radius: cmd.radius.clone(),
+            end_radius: cmd.end_radius.clone(),
         },
     )?;
     let mut step = Step::new();

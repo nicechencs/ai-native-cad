@@ -16,8 +16,11 @@ mod union;
 pub use dressup::{chamfer_shape, fillet_shape, mirror_shape, shell_shape};
 pub use holes::{make_counterbore_shape, tap_drill_diameter_mm};
 pub use primitives::{make_box_shape, make_cylinder_shape};
+pub(crate) use primitives::{make_sphere_shape, make_torus_shape};
 pub use sketch_features::{extrude_polygon_shape, revolve_polygon_shape};
+pub(crate) use sketch_features::{revolve_profile_shape, tag_sampled_extrude};
 pub use subtraction::subtract_solids;
+pub(crate) use sweep_loft::sample_profile_segments;
 pub use sweep_loft::{
     loft_profiles_loops_analytic, loft_rings_shape, loft_sections_shape,
     sweep_curve_profile_loops_analytic, sweep_profile_along_curve, sweep_profile_along_path,
@@ -26,6 +29,8 @@ pub use sweep_loft::{
 pub use union::union_solids;
 
 use face_loops::retriangulate_face_in_place;
+
+pub(crate) const PROFILE_CHORD_TOL_MM: f64 = 0.01;
 
 const WELD_EPS: f64 = 1e-4;
 

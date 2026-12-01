@@ -1,7 +1,7 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "AI-Native CAD Studio",
-  "version": "0.1.0",
+  "version": "0.1.2",
   "identifier": "dev.ainativecad.studio",
   "build": {
     "beforeDevCommand": "pnpm --filter @ai-native-cad/studio-ui dev",
@@ -33,6 +33,14 @@
     "targets": "all",
     "category": "GraphicsAndDesign",
     "shortDescription": "AI-Native Parametric CAD Workbench powered by Rust and OCCT",
+    "fileAssociations": [
+      {
+        "ext": ["aicad"],
+        "name": "AI-Native CAD Project",
+        "description": "AI-Native CAD Parametric Project Container",
+        "mimeType": "application/vnd.ainativecad.project"
+      }
+    ],
     "icon": [
       "icons/32x32.png",
       "icons/128x128.png",
@@ -44,7 +52,7 @@
   },
   "plugins": {
     "updater": {
-      "pubkey": "",
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDBFNTc4MjgwMTczNzdBNTAKUldSUWVqY1hnSUpYRGwyU2drakdtaGRZSi9EbXdLRWM0WEoyaElzM0Vwd005ajJNemdhV2lyL2MK",
       "endpoints": [
         "https://github.com/nicechencs/ai-native-cad/releases/latest/download/latest.json"
       ],

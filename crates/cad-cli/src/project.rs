@@ -13,6 +13,7 @@ use cad_api::{
     ProfileImportFormat, ProfileImportOptions, apply_commands, build_profile_import_commands,
     parse_dxf_to_sketch, parse_svg_to_sketch,
 };
+use cad_container::sqlite::CommittedBranchSnapshot;
 use cad_container::{
     AicadProject, BranchPurpose, CacheStatus, ContainerError, ContainerManifest, DocumentKind,
     JournalPolicy, KclProjectionPolicy, KernelFingerprint, LazyProjectReader, OplogActor,
@@ -78,8 +79,124 @@ impl From<CliDocumentKind> for DocumentKind {
     }
 }
 
+#[derive(Args)]
+struct SaveDocumentArgs {
+    path: PathBuf,
+    #[arg(long)]
+    name: String,
+    #[arg(long, required_unless_present = "graph")]
+    kcl: Option<PathBuf>,
+    #[arg(long)]
+    graph: Option<PathBuf>,
+    #[arg(long, value_enum)]
+    document_kind: Option<CliDocumentKind>,
+    #[arg(long)]
+    expected_seq: Option<i64>,
+    /// Reject the save if the active branch no longer matches.
+    #[arg(long, value_name = "BRANCH")]
+    expected_branch: Option<String>,
+    /// Write a standalone SQLite copy of this save to a new file.
+    #[arg(long, value_name = "FILE")]
+    out_snapshot: Option<PathBuf>,
+}
+
+#[derive(Args)]
+pub(crate) struct ExportArtifactArgs {
+    /// Exchange format: iges, urdf, usda, step_ap242, 3mf, dxf, or svg.
+    #[arg(long)]
+    format: String,
+    /// Output file. URDF also writes companion STL files in a sibling meshes directory.
+    #[arg(long, value_name = "PATH")]
+    out: PathBuf,
+    #[arg(long, value_name = "LABEL", conflicts_with = "node_id")]
+    part_label: Option<String>,
+    #[arg(long, value_name = "ID")]
+    node_id: Option<String>,
+}
+
+impl ExportArtifactArgs {
+    pub(crate) fn export_existing(
+        &self,
+        workspace: &Path,
+        project: &Path,
+    ) -> Result<Value, crate::runtime_host::HostError> {
+        use crate::runtime_host::{self, HostError};
+        let project = cad_runtime::resolve_in_workspace(workspace, project)
+            .map_err(HostError::from_runtime)?;
+        if !project.is_dir() {
+            return self.export(&runtime_host::open_existing(workspace, &project)?);
+        }
+        // The runtime uses SQLite. Bundle the unpacked project and its references in a private snapshot.
+        let stage = crate::build_exchange::StageDir::in_directory(workspace)
+            .map_err(|err| HostError::new("E_IO", err.to_string()))?;
+        let snapshot = stage.0.join("snapshot.aicad");
+        pack_and_go(&project, workspace, &snapshot)
+            .map_err(|err| HostError::new("E_IO", err.to_string()))?;
+        let mut report = self.export(&runtime_host::open_existing(workspace, &snapshot)?)?;
+        report["project_path"] = json!(runtime_host::strip_windows_verbatim(&project));
+        Ok(report)
+    }
+
+    fn export(
+        &self,
+        session: &cad_runtime::DocumentSession,
+    ) -> Result<Value, crate::runtime_host::HostError> {
+        let report = if self.node_id.is_some() {
+            session.export_artifact_selection(
+                &self.format,
+                &self.out,
+                self.part_label.as_deref(),
+                self.node_id.as_deref(),
+            )
+        } else {
+            session.export_artifact(&self.format, &self.out, self.part_label.as_deref())
+        }
+        .map_err(crate::runtime_host::HostError::from_runtime)?;
+        Ok(json!(report))
+    }
+
+    pub(crate) fn export_live(
+        &self,
+        live: &crate::runtime_host::LiveClient,
+    ) -> Result<Value, crate::runtime_host::HostError> {
+        let mut arguments = json!({ "format": self.format, "path": self.out });
+        if let Some(label) = &self.part_label {
+            arguments["part_label"] = json!(label);
+        }
+        if let Some(node_id) = &self.node_id {
+            arguments["node_id"] = json!(node_id);
+        }
+        live.call_tool("cad_export_artifacts", arguments)
+    }
+}
+
+pub(crate) fn emit_artifact_export(
+    result: Result<Value, crate::runtime_host::HostError>,
+    json_requested: bool,
+) -> ExitCode {
+    match result {
+        Ok(mut report) => {
+            let format = report["format"].as_str().unwrap_or("artifact");
+            let path = report["requested_path"].as_str().unwrap_or_default();
+            let bytes = report["bytes_written"].as_u64().unwrap_or_default();
+            let message = format!("Exported {format} to {path} ({bytes} bytes)");
+            report["status"] = json!("ok");
+            emit_output(CommandOutput::report(message, report), json_requested)
+        }
+        Err(err) => crate::agent_cmd::fail(json_requested, &err),
+    }
+}
+
 #[derive(Subcommand)]
 enum ProjectCommand {
+    /// Export geometry from the active branch of an .aicad project.
+    Export {
+        path: PathBuf,
+        #[arg(long, value_name = "DIR", default_value = ".")]
+        workspace: PathBuf,
+        #[command(flatten)]
+        artifact: ExportArtifactArgs,
+    },
     /// Create a project container with a starter box.
     Init {
         dir: PathBuf,
@@ -93,19 +210,7 @@ enum ProjectCommand {
     OpenDocument { path: PathBuf },
     /// Save KCL source or a CanonicalGraph JSON into a new or existing `.aicad` container (preserving SQLite oplog & branches when updating).
     #[command(name = "save-document")]
-    SaveDocument {
-        path: PathBuf,
-        #[arg(long)]
-        name: String,
-        #[arg(long, required_unless_present = "graph")]
-        kcl: Option<PathBuf>,
-        #[arg(long)]
-        graph: Option<PathBuf>,
-        #[arg(long = "document-kind", value_enum)]
-        document_kind: Option<CliDocumentKind>,
-        #[arg(long = "expected-seq")]
-        expected_seq: Option<i64>,
-    },
+    SaveDocument(SaveDocumentArgs),
     /// Pack a project into SQLite. A SQLite source contributes its active branch snapshot.
     Pack {
         src_dir: PathBuf,
@@ -514,24 +619,19 @@ fn dispatch(
     json_requested: bool,
 ) -> Result<ExitCode> {
     let output = match command {
+        ProjectCommand::Export {
+            path,
+            workspace,
+            artifact,
+        } => {
+            return Ok(emit_artifact_export(
+                artifact.export_existing(&workspace, &path),
+                json_requested,
+            ));
+        }
         ProjectCommand::Init { dir, name, format } => init_project(&dir, &name, format, kernel),
         ProjectCommand::OpenDocument { path } => open_document_project(&path),
-        ProjectCommand::SaveDocument {
-            path,
-            name,
-            kcl,
-            graph,
-            document_kind,
-            expected_seq,
-        } => save_document_project(
-            &path,
-            &name,
-            kcl.as_deref(),
-            graph.as_deref(),
-            document_kind.map(DocumentKind::from),
-            expected_seq,
-            kernel,
-        ),
+        ProjectCommand::SaveDocument(args) => save_document_project(args, kernel),
         ProjectCommand::Pack {
             src_dir,
             out,
@@ -712,26 +812,15 @@ pub(super) fn load_project_auto(path: &Path) -> Result<(ProjectFormat, AicadProj
     Ok((format, project))
 }
 
-fn sqlite_history_json(path: &Path) -> Result<Value> {
-    if !path.exists() || detect_storage_kind(path).ok() != Some(StorageKind::SqliteContainer) {
-        return Ok(json!({
-            "can_rollback": false,
-            "oplog_len": 0,
-            "head_seq": null,
-            "previous_seq": null
-        }));
-    }
-    let container = SqliteContainer::open(path)
-        .with_context(|| format!("cannot open SQLite history for `{}`", path.display()))?;
-    let branch = container.active_branch()?;
-    let history = container.branch_undo_history(&branch)?;
-    let oplog_len = container.oplog_entries(Some(&branch))?.len();
-    Ok(json!({
-        "can_rollback": history.can_undo,
-        "oplog_len": oplog_len,
-        "head_seq": history.head_seq,
-        "previous_seq": history.target_seq,
-    }))
+fn document_history_json(snapshot: Option<&CommittedBranchSnapshot>) -> Value {
+    let history = snapshot.map(|snapshot| &snapshot.history);
+    json!({
+        "branch": snapshot.map(|s| &s.branch),
+        "can_rollback": history.is_some_and(|h| h.can_undo),
+        "oplog_len": snapshot.map_or(0, |s| s.oplog_len),
+        "head_seq": history.map(|h| h.head_seq),
+        "previous_seq": history.and_then(|h| h.target_seq),
+    })
 }
 
 fn canonical_document_id(path: &Path) -> String {
@@ -755,54 +844,55 @@ fn canonical_document_id(path: &Path) -> String {
     }
 }
 
-fn sqlite_active_revision(path: &Path) -> Result<u64> {
-    if !path.exists() || detect_storage_kind(path).ok() != Some(StorageKind::SqliteContainer) {
-        return Ok(0);
-    }
-    let container = SqliteContainer::open(path)
-        .with_context(|| format!("cannot open SQLite revision for `{}`", path.display()))?;
-    let rev = container
-        .list_branches()?
-        .into_iter()
-        .find(|branch| branch.is_active)
-        .and_then(|branch| u64::try_from(branch.head_seq).ok())
-        .unwrap_or(0);
-    Ok(rev)
-}
-
 fn open_document_project(path: &Path) -> Result<CommandOutput> {
-    let (_, project) = load_project_auto(path)?;
-    let source = if project.graph.nodes.is_empty() {
-        project
-            .kcl_view
-            .as_deref()
+    let format = ProjectFormat::detect(path)?;
+    let (manifest, graph, kcl_view, history, saved_revision) = if format == ProjectFormat::Sqlite {
+        let container = SqliteContainer::open(path)?;
+        let snapshot = container.load_verified_document_snapshot()?;
+        let history = document_history_json(Some(&snapshot));
+        (
+            snapshot.manifest,
+            snapshot.graph,
+            snapshot.kcl_view,
+            history,
+            snapshot.history.head_seq,
+        )
+    } else {
+        let project = format.load(path)?;
+        (
+            project.manifest,
+            project.graph,
+            project.kcl_view,
+            document_history_json(None),
+            0,
+        )
+    };
+    let source = if graph.nodes.is_empty() {
+        kcl_view
             .filter(|source| !source.trim().is_empty())
-            .map(str::to_owned)
             .context("cannot reconstruct KCL source from empty `.aicad` project")?
     } else {
-        emit_kcl(&project.graph).context("cannot emit KCL source from project graph")?
+        emit_kcl(&graph).context("cannot emit KCL source from project graph")?
     };
-    let history = sqlite_history_json(path)?;
     let document_id = canonical_document_id(path);
-    let saved_revision = sqlite_active_revision(path)?;
     let source_hash = compute_sha256_hex(source.as_bytes());
-    let document_kind = project.manifest.document_kind;
+    let document_kind = manifest.document_kind;
     let payload = json!({
         "status": "ok",
         "project_path": path.display().to_string(),
-        "project_name": project.manifest.project_name,
+        "project_name": manifest.project_name,
         "document_kind": document_kind.as_str(),
         "document_id": document_id,
         "saved_revision": saved_revision,
         "source_hash": source_hash,
         "source": source,
-        "graph": project.graph,
+        "graph": graph,
         "history": history
     });
     let text = format!(
         "Opened `.aicad` {} `{}` ({})",
         document_kind.as_str(),
-        project.manifest.project_name,
+        manifest.project_name,
         path.display()
     );
     Ok(CommandOutput::report(text, payload))
@@ -846,20 +936,48 @@ fn parse_expected_cas_seq(expected_seq: Option<i64>) -> Result<Option<u64>> {
     }
 }
 
+fn check_document_revision(
+    branch: &str,
+    head: u64,
+    expected_branch: Option<&str>,
+    expected_seq: Option<u64>,
+) -> Result<()> {
+    if let Some(expected) = expected_branch.filter(|expected| *expected != branch) {
+        return Err(format_container_cas_error(
+            "cannot save document",
+            ContainerError::ActiveBranchConflict {
+                expected: expected.into(),
+                actual: branch.into(),
+            },
+        ));
+    }
+    if let Some(expected) = expected_seq.filter(|expected| *expected != head) {
+        return Err(format_container_cas_error(
+            "cannot save document",
+            ContainerError::RevisionConflict {
+                expected,
+                actual: head,
+            },
+        ));
+    }
+    Ok(())
+}
+
 fn save_document_project(
-    path: &Path,
-    name: &str,
-    kcl_path: Option<&Path>,
-    graph_path: Option<&Path>,
-    explicit_kind: Option<DocumentKind>,
-    expected_seq: Option<i64>,
+    args: SaveDocumentArgs,
     kernel: &dyn GeometryKernel,
 ) -> Result<CommandOutput> {
-    let trimmed_name = name.trim();
+    let path = args.path.as_path();
+    let kcl_path = args.kcl.as_deref();
+    let graph_path = args.graph.as_deref();
+    let explicit_kind = args.document_kind.map(DocumentKind::from);
+    let expected_branch = args.expected_branch.as_deref();
+    let out_snapshot = args.out_snapshot.as_deref();
+    let trimmed_name = args.name.trim();
     if trimmed_name.is_empty() {
         bail!("project name must not be empty");
     }
-    let cas_override = parse_expected_cas_seq(expected_seq)?;
+    let cas_override = parse_expected_cas_seq(args.expected_seq)?;
     let source = match kcl_path {
         Some(p) => fs::read_to_string(p)
             .with_context(|| format!("cannot read KCL source `{}`", p.display()))?,
@@ -890,27 +1008,19 @@ fn save_document_project(
             .with_context(|| format!("cannot create parent directory `{}`", parent.display()))?;
     }
 
-    let (project_name, document_kind, saved_graph, final_source) = if path.exists() {
+    let (project_name, document_kind, saved_graph, final_source, history, saved_revision) = if path
+        .exists()
+    {
         let format = ProjectFormat::detect(path)?;
         match format {
             ProjectFormat::Sqlite => {
-                let container = SqliteContainer::open(path)?;
-                let active = container.active_branch()?;
-                let (existing_graph, head_seq) = container.load_branch_graph_with_seq(&active)?;
-                let existing_project = container.load_project()?;
-                drop(container);
-                let head_u64 = u64::try_from(head_seq).unwrap_or(0);
-                if let Some(exp) = cas_override
-                    && exp != head_u64
-                {
-                    bail!(
-                        "E409_REVISION_CONFLICT: cannot save `{}`: expected seq {exp}, actual seq {head_u64}",
-                        path.display()
-                    );
-                }
-                let next_kind = explicit_kind.unwrap_or(existing_project.manifest.document_kind);
+                let mut container = SqliteContainer::open(path)?;
+                let baseline = container.load_document_snapshot()?;
+                let head = u64::try_from(baseline.history.head_seq).unwrap_or(0);
+                // The diff must use the same branch/head that the write will check.
+                check_document_revision(&baseline.branch, head, expected_branch, cas_override)?;
                 if graph_path.is_none() {
-                    preserve_document_blobs(&existing_graph, &mut graph);
+                    preserve_document_blobs(&baseline.graph, &mut graph);
                 }
                 let patch_id = format!(
                     "save-kcl-{}",
@@ -919,52 +1029,31 @@ fn save_document_project(
                         .map(|d| d.as_millis())
                         .unwrap_or(0)
                 );
-                let mut patch = diff_graphs(&existing_graph, &graph, &patch_id);
+                let mut patch = diff_graphs(&baseline.graph, &graph, &patch_id);
                 patch.description = if graph_path.is_some() {
                     "save .aicad from canonical graph".to_owned()
                 } else {
                     "save .aicad from current KCL".to_owned()
                 };
-                if !patch.ops.is_empty() {
-                    apply_patch_in_place_with_expected_seq(
-                        path,
+                let snapshot = container
+                    .apply_patch_snapshot(
                         &patch,
-                        Some(&active),
-                        OplogActor::HumanGui,
-                        Some(cas_override.unwrap_or(head_u64)),
+                        Some(&baseline.branch),
+                        Some(head),
+                        explicit_kind,
+                        out_snapshot,
                     )
                     .map_err(|err| {
-                        format_container_cas_error(
-                            &format!("cannot patch `{}` in place", path.display()),
-                            err,
-                        )
+                        format_container_cas_error("cannot save SQLite document", err)
                     })?;
-                }
-                if next_kind != existing_project.manifest.document_kind {
-                    let mut container = SqliteContainer::open(path)?;
-                    container.set_document_kind(next_kind)?;
-                }
-                let saved_graph = if patch.ops.is_empty() {
-                    existing_graph
-                } else {
-                    SqliteContainer::open(path)
-                        .and_then(|container| container.load_branch_graph(&active))
-                        .with_context(|| format!("cannot reload saved graph for `{}`", path.display()))?
-                };
-                let final_source = if saved_graph.nodes.is_empty() {
-                    emitted_source
-                } else {
-                    emit_kcl(&saved_graph).unwrap_or(emitted_source)
-                };
-                (
-                    existing_project.manifest.project_name,
-                    next_kind,
-                    saved_graph,
-                    final_source,
-                )
+                saved_document_result(snapshot, emitted_source)
             }
             ProjectFormat::Directory | ProjectFormat::ShardedDirectory => {
-                let (_, mut existing) = load_project_auto(path)?;
+                if out_snapshot.is_some() {
+                    bail!("--out-snapshot requires a SQLite `.aicad` container");
+                }
+                check_document_revision("main", 0, expected_branch, cas_override)?;
+                let mut existing = format.load(path)?;
                 let next_kind = explicit_kind.unwrap_or(existing.manifest.document_kind);
                 if graph_path.is_none() {
                     preserve_document_blobs(&existing.graph, &mut graph);
@@ -983,35 +1072,31 @@ fn save_document_project(
                     next_kind,
                     existing.graph,
                     emitted_source,
+                    document_history_json(None),
+                    0,
                 )
             }
         }
     } else {
-        if let Some(exp) = cas_override
-            && exp != 0
-        {
-            bail!(
-                "E409_REVISION_CONFLICT: cannot save new project `{}` with expected seq {exp}",
-                path.display()
-            );
-        }
+        check_document_revision("main", 0, expected_branch, cas_override)?;
         let resolved_kind = explicit_kind.unwrap_or_else(|| DocumentKind::infer_from_graph(&graph));
         let mut manifest = ContainerManifest::new(trimmed_name, current_kernel(kernel));
         manifest.document_kind = resolved_kind;
         let mut project = AicadProject::new(manifest, graph);
         project.kcl_view = Some(emitted_source.clone());
-        ProjectFormat::Sqlite.save(&project, path)?;
-        (
-            trimmed_name.to_owned(),
-            resolved_kind,
-            project.graph,
-            emitted_source,
-        )
+        let snapshot = SqliteContainer::create_document_snapshot(path, &project, out_snapshot)
+            .map_err(|err| match &err {
+                ContainerError::Io(io)
+                    if io.kind() == ErrorKind::AlreadyExists && path.exists() =>
+                {
+                    anyhow::anyhow!("E409_REVISION_CONFLICT: project was created by another writer")
+                }
+                _ => err.into(),
+            })?;
+        saved_document_result(snapshot, emitted_source)
     };
 
-    let history = sqlite_history_json(path)?;
     let document_id = canonical_document_id(path);
-    let saved_revision = sqlite_active_revision(path)?;
     let source_hash = compute_sha256_hex(final_source.as_bytes());
     let payload = json!({
         "status": "ok",
@@ -1032,6 +1117,26 @@ fn save_document_project(
         path.display()
     );
     Ok(CommandOutput::report(text, payload))
+}
+
+fn saved_document_result(
+    snapshot: CommittedBranchSnapshot,
+    fallback_source: String,
+) -> (String, DocumentKind, CanonicalGraph, String, Value, i64) {
+    let history = document_history_json(Some(&snapshot));
+    let source = if snapshot.graph.nodes.is_empty() {
+        fallback_source
+    } else {
+        emit_kcl(&snapshot.graph).unwrap_or(fallback_source)
+    };
+    (
+        snapshot.manifest.project_name,
+        snapshot.manifest.document_kind,
+        snapshot.graph,
+        source,
+        history,
+        snapshot.history.head_seq,
+    )
 }
 
 fn init_project(
@@ -3090,7 +3195,7 @@ fn solid_export_objects(
     Ok((objects, build_items))
 }
 
-fn append_face_mesh(
+pub(crate) fn append_face_mesh(
     mesh: &mut Mesh,
     face: &cad_kernel_occt::BRepFace,
     face_index: usize,

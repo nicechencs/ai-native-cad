@@ -8,16 +8,27 @@ import {
   MIN_DRAWING_ZOOM,
   createInitialDrawingViewerState,
   filterDrawingDimensions,
+  formatDimLayoutLockLabel,
+  formatDimOriginLabel,
+  isDimLocked,
+  isDimSuppressed,
   panDrawingViewer,
   resetDrawingView,
   sanitizeDrawingSvg,
+  summarizeAutoDimAudit,
   summarizeDimensionHealth,
+  summarizeRefreshReport,
+  toggleDimLockTarget,
+  toggleDimSuppressTarget,
   zoomDrawingViewer,
   type AssociativeDrawingSheetData,
+  type AutoDimDetailLevel,
+  type DimLayoutLock,
   type DimensionBindingStatus,
   type DrawingDimensionItem,
   type DrawingViewKind,
   type DrawingViewerState,
+  type FlatPatternDrawingMode,
 } from "./drawingSheetModel.ts";
 import {
   MAX_OVERLAY_OPACITY,
@@ -74,6 +85,7 @@ const EXTENDED_VIEW_FILTERS: readonly { readonly id: DrawingViewKind; readonly l
   { id: "local_section", label: "局部剖视" },
   { id: "removed_section", label: "移出断面" },
   { id: "detail", label: "局部放大" },
+  { id: "flat_pattern", label: "展开图" },
 ];
 
 const STATUS_LABEL: Readonly<Record<DimensionBindingStatus, string>> = {
@@ -97,8 +109,18 @@ export interface AssociativeDrawingPanelProps {
   readonly selectedSavedSheetId?: string | null;
   readonly renderingSavedSheet?: boolean;
   readonly isShowingSavedSheet?: boolean;
+  readonly autoDrafting?: boolean;
+  readonly autoDraftStale?: boolean;
   readonly onRenderSavedSheet?: (sheetId: string) => void | Promise<void>;
   readonly onExitSavedSheet?: () => void;
+  readonly onAutoDraftDrawing?: (options: {
+    readonly dimLevel: AutoDimDetailLevel;
+    readonly autoSection: boolean;
+    readonly flatPatternMode?: FlatPatternDrawingMode;
+    readonly assemblyBalloons?: boolean;
+  }) => void | Promise<void>;
+  readonly onRefreshDrawing?: (drawingJson: string) => void | Promise<void>;
+  readonly onToggleDimensionLock?: (dimensionId: string, nextLock: DimLayoutLock) => void | Promise<void>;
   readonly onSelectTopoRef?: (topoRefId: string) => void;
   readonly onSelectDiffView?: (viewName: string) => void;
   readonly onExportSvg?: (sheet: AssociativeDrawingSheetData) => void;
@@ -123,8 +145,13 @@ export function AssociativeDrawingPanel({
   selectedSavedSheetId = null,
   renderingSavedSheet = false,
   isShowingSavedSheet = false,
+  autoDrafting = false,
+  autoDraftStale = false,
   onRenderSavedSheet,
   onExitSavedSheet,
+  onAutoDraftDrawing,
+  onRefreshDrawing,
+  onToggleDimensionLock,
   onSelectTopoRef,
   onSelectDiffView,
   onExportSvg,
@@ -138,6 +165,10 @@ export function AssociativeDrawingPanel({
   const [diffState, setDiffState] = useState(() => createInitialDiffOverlayState(true));
   const [trackedSheetId, setTrackedSheetId] = useState(sheetKey);
   const [pickedSavedSheetId, setPickedSavedSheetId] = useState<string>("");
+  const [autoDimLevel, setAutoDimLevel] = useState<AutoDimDetailLevel>("essential");
+  const [autoSectionEnabled, setAutoSectionEnabled] = useState(false);
+  const [flatPatternMode, setFlatPatternMode] = useState<FlatPatternDrawingMode>("auto");
+  const [assemblyBalloonsEnabled, setAssemblyBalloonsEnabled] = useState(true);
   const drag = useRef<DragPoint | null>(null);
 
   if (trackedSheetId !== sheetKey) {
@@ -204,6 +235,16 @@ export function AssociativeDrawingPanel({
   const dimensionAudit = diffBundle?.dimension_audit;
   const hasMissingViews = (diffBundle?.missing_views?.length ?? 0) > 0;
   const missingStep = Boolean(dimensionAudit?.missing_step);
+  const autoDimAudit = useMemo(
+    () => (sheet?.autoDimReport ? summarizeAutoDimAudit(sheet.autoDimReport) : null),
+    [sheet?.autoDimReport],
+  );
+  const refreshAudit = useMemo(
+    () => (sheet?.refreshReport ? summarizeRefreshReport(sheet.refreshReport) : null),
+    [sheet?.refreshReport],
+  );
+  const sectionSuggestions = sheet?.autoDimReport?.section_suggestions ?? [];
+  const drawingJson = sheet?.drawingJson ?? "";
 
   const selectDimension = (dimensionId: string) => {
     setViewer((current) => {
@@ -261,6 +302,94 @@ export function AssociativeDrawingPanel({
             <span className="status-pill is-warn">{health.ambiguous} 歧义</span>
           ) : null}
           <span style={spacerStyle} />
+          {onAutoDraftDrawing ? (
+            <div style={tierStyle} aria-label="自动标注控制">
+              <select
+                aria-label="自动标注详细度"
+                className="tool-btn is-compact"
+                value={autoDimLevel}
+                disabled={autoDrafting}
+                onChange={(event) => setAutoDimLevel(event.currentTarget.value as AutoDimDetailLevel)}
+              >
+                <option value="envelope">仅外形</option>
+                <option value="essential">核心特征</option>
+                <option value="full">全量标注</option>
+              </select>
+              <select
+                aria-label="钣金展开图模式"
+                className="tool-btn is-compact"
+                value={flatPatternMode}
+                disabled={autoDrafting}
+                onChange={(event) => setFlatPatternMode(event.currentTarget.value as FlatPatternDrawingMode)}
+              >
+                <option value="auto">自动展开</option>
+                <option value="combined">3D+展开</option>
+                <option value="flat_only">仅展开图</option>
+                <option value="disabled">关闭展开</option>
+              </select>
+              <label style={{ display: "inline-flex", alignItems: "center", gap: 4, fontSize: 11 }}>
+                <input
+                  type="checkbox"
+                  aria-label="自动添加剖面 A-A"
+                  checked={autoSectionEnabled}
+                  disabled={autoDrafting}
+                  onChange={(event) => setAutoSectionEnabled(event.currentTarget.checked)}
+                />
+                <span>自动剖面</span>
+              </label>
+              <label style={{ display: "inline-flex", alignItems: "center", gap: 4, fontSize: 11 }}>
+                <input
+                  type="checkbox"
+                  aria-label="装配球标与 BOM"
+                  checked={assemblyBalloonsEnabled}
+                  disabled={autoDrafting}
+                  onChange={(event) => setAssemblyBalloonsEnabled(event.currentTarget.checked)}
+                />
+                <span>球标/BOM</span>
+              </label>
+              <button
+                type="button"
+                className="tool-btn is-compact"
+                disabled={autoDrafting}
+                aria-busy={autoDrafting}
+                data-auto-draft-trigger="true"
+                onClick={() => void onAutoDraftDrawing({
+                  dimLevel: autoDimLevel,
+                  autoSection: autoSectionEnabled,
+                  flatPatternMode,
+                  assemblyBalloons: assemblyBalloonsEnabled,
+                })}
+              >
+                {autoDrafting ? "正在自动标注…" : "自动标注生成"}
+              </button>
+              {drawingJson && onRefreshDrawing ? (
+                <button
+                  type="button"
+                  className={`tool-btn is-compact${autoDraftStale ? " is-active" : ""}`}
+                  disabled={autoDrafting}
+                  aria-busy={autoDrafting}
+                  data-refresh-drawing-trigger="true"
+                  onClick={() => void onRefreshDrawing(drawingJson)}
+                >
+                  刷新关联标注
+                </button>
+              ) : null}
+              {autoDraftStale ? (
+                <span className="status-pill is-warn" role="status" data-auto-draft-stale="true">
+                  模型已变更 · 请刷新标注
+                </span>
+              ) : null}
+              {isShowingSavedSheet && onExitSavedSheet && !onRenderSavedSheet ? (
+                <button
+                  type="button"
+                  className="tool-btn is-compact"
+                  onClick={onExitSavedSheet}
+                >
+                  返回实时预览
+                </button>
+              ) : null}
+            </div>
+          ) : null}
           {onRenderSavedSheet && ((savedSheetIds && savedSheetIds.length > 0) || sheet?.sheetId) ? (
             <div style={tierStyle} aria-label="已存 GB/T 图纸">
               {savedSheetIds && savedSheetIds.length > 0 ? (
@@ -328,6 +457,56 @@ export function AssociativeDrawingPanel({
             {pdfExporting ? "正在导出 PDF…" : "导出 PDF"}
           </button>
         </header>
+
+        {autoDimAudit || refreshAudit ? (
+          <div aria-label="自动标注质量审计" style={toolbarStyle}>
+            {autoDimAudit ? (
+              <>
+                <span
+                  className={autoDimAudit.healthy ? "status-pill is-ok" : "status-pill is-warn"}
+                  role="status"
+                  data-auto-dim-audit={autoDimAudit.healthy ? "ok" : "warn"}
+                >
+                  {autoDimAudit.label}
+                </span>
+                {autoDimAudit.breakdownLabel ? (
+                  <span className="mini-badge" data-auto-dim-breakdown="true">
+                    {autoDimAudit.breakdownLabel}
+                  </span>
+                ) : null}
+              </>
+            ) : null}
+            {refreshAudit ? (
+              <span
+                className={refreshAudit.healthy ? "status-pill is-ok" : "status-pill is-error"}
+                role="status"
+                data-refresh-audit={refreshAudit.healthy ? "ok" : "error"}
+              >
+                {refreshAudit.label}
+              </span>
+            ) : null}
+            {sectionSuggestions.length > 0 ? (
+              <div style={tierStyle} data-section-suggestion="true">
+                <span className="status-pill is-warn" title={sectionSuggestions[0]?.reason}>
+                  建议剖视 {sectionSuggestions[0]?.label}（暴露 {sectionSuggestions[0]?.exposed_feature_count ?? 0} 处内部特征）
+                </span>
+                {onAutoDraftDrawing ? (
+                  <button
+                    type="button"
+                    className="tool-btn is-compact"
+                    disabled={autoDrafting}
+                    onClick={() => {
+                      setAutoSectionEnabled(true);
+                      void onAutoDraftDrawing({ dimLevel: autoDimLevel, autoSection: true });
+                    }}
+                  >
+                    启用剖面 A-A 重算
+                  </button>
+                ) : null}
+              </div>
+            ) : null}
+          </div>
+        ) : null}
 
         {titleBlockEntries.length > 0 ? (
           <div aria-label="图纸标题栏信息" style={tierStyle}>
@@ -659,6 +838,12 @@ export function AssociativeDrawingPanel({
           <ul aria-label="关联尺寸列表" style={listStyle}>
             {visibleDimensions.map((item) => {
               const selected = item.id === viewer.selectedDimensionId;
+              const originLabel = formatDimOriginLabel(item.origin);
+              const locked = isDimLocked(item.layoutLock);
+              const suppressed = isDimSuppressed(item.layoutLock);
+              const canToggleLock = Boolean(
+                drawingJson && onToggleDimensionLock && (item.origin !== undefined || item.layoutLock !== undefined),
+              );
               return (
                 <li
                   key={item.id}
@@ -666,9 +851,12 @@ export function AssociativeDrawingPanel({
                   data-status={item.status}
                   data-view={item.view}
                   data-view-id={item.viewId}
+                  data-origin={item.origin}
+                  data-layout-lock={item.layoutLock}
                   aria-current={selected ? "true" : undefined}
                   style={{
                     ...rowStyle,
+                    opacity: suppressed ? 0.55 : 1,
                     background: selected ? "var(--bg-active)" : "transparent",
                     borderColor: selected ? "var(--accent-primary)" : "var(--border-subtle)",
                   }}
@@ -681,8 +869,42 @@ export function AssociativeDrawingPanel({
                     <span style={nameStyle}>{item.label || item.id}</span>
                     <span style={opStyle}>{formatNominalMm(item.nominalMm)}</span>
                     <span style={opStyle}>{item.toleranceText.trim() || "—"}</span>
+                    {originLabel ? (
+                      <span className="mini-badge" data-dim-origin={item.origin}>
+                        {originLabel}
+                      </span>
+                    ) : null}
+                    {item.layoutLock && item.layoutLock !== "unlocked" ? (
+                      <span className="mini-badge" data-dim-lock-badge={item.layoutLock}>
+                        {formatDimLayoutLockLabel(item.layoutLock)}
+                      </span>
+                    ) : null}
                     <span className={STATUS_CLASS[item.status]}>{STATUS_LABEL[item.status]}</span>
                   </button>
+                  {canToggleLock ? (
+                    <div style={tierStyle}>
+                      <button
+                        type="button"
+                        className={`tool-btn is-compact${locked ? " is-active" : ""}`}
+                        aria-pressed={locked}
+                        disabled={autoDrafting}
+                        data-dim-lock-toggle={item.id}
+                        onClick={() => void onToggleDimensionLock?.(item.id, toggleDimLockTarget(item.layoutLock))}
+                      >
+                        {locked ? "解锁" : "锁定"}
+                      </button>
+                      <button
+                        type="button"
+                        className={`tool-btn is-compact${suppressed ? " is-active" : ""}`}
+                        aria-pressed={suppressed}
+                        disabled={autoDrafting}
+                        data-dim-suppress-toggle={item.id}
+                        onClick={() => void onToggleDimensionLock?.(item.id, toggleDimSuppressTarget(item.layoutLock))}
+                      >
+                        {suppressed ? "恢复" : "隐藏"}
+                      </button>
+                    </div>
+                  ) : null}
                   <button
                     type="button"
                     className="topo-chip"

@@ -20,6 +20,29 @@ from pathlib import Path
 from typing import Iterable, Sequence
 
 _WINDOWS_API_SET_PREFIXES = ("api-ms-win-", "ext-ms-win-")
+_LINUX_SYSTEM_LIB_PREFIXES = (
+    "libc.so",
+    "libm.so",
+    "libdl.so",
+    "libpthread.so",
+    "librt.so",
+    "ld-linux",
+    "libresolv.so",
+    "libutil.so",
+    "libanl.so",
+    "libcrypt.so",
+    "libnss_",
+    "libnsl.so",
+    "libmvec.so",
+)
+_MACHO_MAGICS = (
+    b"\xcf\xfa\xed\xfe",
+    b"\xfe\xed\xfa\xcf",
+    b"\xce\xfa\xed\xfe",
+    b"\xfe\xed\xfa\xce",
+    b"\xca\xfe\xba\xbe",
+    b"\xbe\xba\xfe\xca",
+)
 _EXE_NAMES = {
     "windows": ("cad-cli.exe", "ai-native-cad-desktop.exe"),
     "macos": ("cad-cli", "ai-native-cad-desktop"),
@@ -214,6 +237,231 @@ def _collect_windows_closure(entry_dll: Path, runtime_dirs: Sequence[Path]) -> l
     return resolved
 
 
+def read_elf_needed(data: bytes) -> list[str]:
+    """Parse `DT_NEEDED` shared library names from an ELF32/ELF64 image."""
+    if len(data) < 52 or data[:4] != b"\x7fELF":
+        return []
+    ei_class = data[4]
+    ei_data = data[5]
+    if ei_data == 1:
+        endian = "<"
+    elif ei_data == 2:
+        endian = ">"
+    else:
+        return []
+
+    sections: list[tuple[int, int, int, int, int]] = []
+    if ei_class == 2:
+        if len(data) < 64:
+            return []
+        e_shoff = struct.unpack_from(f"{endian}Q", data, 40)[0]
+        e_shentsize, e_shnum = struct.unpack_from(f"{endian}HH", data, 58)
+        if e_shoff == 0 or e_shentsize < 64 or e_shnum == 0:
+            return []
+        for idx in range(e_shnum):
+            off = e_shoff + idx * e_shentsize
+            if off + 64 > len(data):
+                break
+            sh_type = struct.unpack_from(f"{endian}I", data, off + 4)[0]
+            sh_offset, sh_size = struct.unpack_from(f"{endian}QQ", data, off + 24)
+            sh_link = struct.unpack_from(f"{endian}I", data, off + 40)[0]
+            sh_entsize = struct.unpack_from(f"{endian}Q", data, off + 56)[0]
+            sections.append((sh_type, sh_offset, sh_size, sh_link, sh_entsize))
+        dyn_fmt = f"{endian}qQ"
+        default_dyn_entsize = 16
+    elif ei_class == 1:
+        e_shoff = struct.unpack_from(f"{endian}I", data, 32)[0]
+        e_shentsize, e_shnum = struct.unpack_from(f"{endian}HH", data, 46)
+        if e_shoff == 0 or e_shentsize < 40 or e_shnum == 0:
+            return []
+        for idx in range(e_shnum):
+            off = e_shoff + idx * e_shentsize
+            if off + 40 > len(data):
+                break
+            sh_type = struct.unpack_from(f"{endian}I", data, off + 4)[0]
+            sh_offset, sh_size, sh_link = struct.unpack_from(f"{endian}III", data, off + 16)
+            sh_entsize = struct.unpack_from(f"{endian}I", data, off + 36)[0]
+            sections.append((sh_type, sh_offset, sh_size, sh_link, sh_entsize))
+        dyn_fmt = f"{endian}iI"
+        default_dyn_entsize = 8
+    else:
+        return []
+
+    needed: list[str] = []
+    for sh_type, sh_offset, sh_size, sh_link, sh_entsize in sections:
+        if sh_type != 6 or sh_link >= len(sections):
+            continue
+        str_type, str_off, str_size, _, _ = sections[sh_link]
+        if str_type != 3 or str_off + str_size > len(data):
+            continue
+        strtab = data[str_off : str_off + str_size]
+        entsize = sh_entsize if sh_entsize >= default_dyn_entsize else default_dyn_entsize
+        dyn_end = min(len(data), sh_offset + sh_size)
+        pos = sh_offset
+        while pos + default_dyn_entsize <= dyn_end:
+            d_tag, d_val = struct.unpack_from(dyn_fmt, data, pos)
+            if d_tag == 0:
+                break
+            if d_tag == 1 and d_val < len(strtab):
+                nul = strtab.find(b"\x00", d_val)
+                raw = strtab[d_val : (nul if nul != -1 else len(strtab))]
+                name = raw.decode("utf-8", errors="ignore").strip().rsplit("/", 1)[-1]
+                if name and name not in needed:
+                    needed.append(name)
+            pos += entsize
+    return needed
+
+
+def _parse_macho_slice(slice_data: bytes) -> list[str]:
+    if len(slice_data) < 28:
+        return []
+    magic = slice_data[:4]
+    if magic == b"\xcf\xfa\xed\xfe":
+        endian, hdr_size = "<", 32
+    elif magic == b"\xfe\xed\xfa\xcf":
+        endian, hdr_size = ">", 32
+    elif magic == b"\xce\xfa\xed\xfe":
+        endian, hdr_size = "<", 28
+    elif magic == b"\xfe\xed\xfa\xce":
+        endian, hdr_size = ">", 28
+    else:
+        return []
+    if len(slice_data) < hdr_size:
+        return []
+    ncmds, sizeofcmds = struct.unpack_from(f"{endian}II", slice_data, 16)
+    off = hdr_size
+    end = min(len(slice_data), hdr_size + sizeofcmds)
+    dylib_cmds = {0xC, 0x80000018, 0x8000001F, 0x20}
+    libs: list[str] = []
+    for _ in range(ncmds):
+        if off + 8 > end:
+            break
+        cmd, cmdsize = struct.unpack_from(f"{endian}II", slice_data, off)
+        if cmdsize < 8 or off + cmdsize > end:
+            break
+        if cmd in dylib_cmds and cmdsize >= 24:
+            name_off = struct.unpack_from(f"{endian}I", slice_data, off + 8)[0]
+            if name_off < cmdsize:
+                nul = slice_data.find(b"\x00", off + name_off, off + cmdsize)
+                raw = slice_data[off + name_off : (nul if nul != -1 else off + cmdsize)]
+                lib_path = raw.decode("utf-8", errors="ignore").strip()
+                if lib_path and not lib_path.startswith(("/usr/lib/", "/System/Library/")):
+                    name = lib_path.rsplit("/", 1)[-1]
+                    if name and name not in libs:
+                        libs.append(name)
+        off += cmdsize
+    return libs
+
+
+def read_macho_dylibs(data: bytes) -> list[str]:
+    """Parse loaded non-system dylib basenames from a Mach-O or universal binary."""
+    if len(data) < 8:
+        return []
+    magic = data[:4]
+    if magic in (b"\xca\xfe\xba\xbe", b"\xbe\xba\xfe\xca"):
+        endian = ">" if magic == b"\xca\xfe\xba\xbe" else "<"
+        nfat = struct.unpack_from(f"{endian}I", data, 4)[0]
+        libs: list[str] = []
+        for idx in range(nfat):
+            entry_off = 8 + idx * 20
+            if entry_off + 20 > len(data):
+                break
+            slice_off, slice_size = struct.unpack_from(f"{endian}II", data, entry_off + 8)
+            if slice_off + slice_size <= len(data):
+                for name in _parse_macho_slice(data[slice_off : slice_off + slice_size]):
+                    if name not in libs:
+                        libs.append(name)
+        return libs
+    return _parse_macho_slice(data)
+
+
+def _collect_linux_closure(entry_so: Path, runtime_dirs: Sequence[Path]) -> list[Path]:
+    available: dict[str, Path] = {}
+    for directory in runtime_dirs:
+        if not directory.is_dir():
+            continue
+        for entry in sorted(directory.iterdir(), key=lambda p: p.name):
+            if entry.is_file() and (entry.name.endswith(".so") or ".so." in entry.name):
+                available.setdefault(entry.name, entry)
+
+    try:
+        entry_head = entry_so.read_bytes()[:4]
+    except OSError:
+        entry_head = b""
+    if entry_head != b"\x7fELF":
+        return _collect_posix_libs(entry_so.parent, runtime_dirs, "linux")
+
+    visited: set[str] = {entry_so.name}
+    resolved: list[Path] = [strip_verbatim_prefix(entry_so)]
+    queue: deque[Path] = deque([entry_so])
+    found_dep = False
+
+    while queue:
+        cur = queue.popleft()
+        try:
+            raw = cur.read_bytes()
+        except OSError:
+            continue
+        for needed in read_elf_needed(raw):
+            name = needed.rsplit("/", 1)[-1]
+            if any(name.startswith(prefix) for prefix in _LINUX_SYSTEM_LIB_PREFIXES) or name in visited:
+                continue
+            found = available.get(name)
+            if found is not None:
+                visited.add(name)
+                clean = strip_verbatim_prefix(found)
+                resolved.append(clean)
+                queue.append(clean)
+                found_dep = True
+
+    if not found_dep:
+        return _collect_posix_libs(entry_so.parent, runtime_dirs, "linux")
+    return resolved
+
+
+def _collect_macos_closure(entry_dylib: Path, runtime_dirs: Sequence[Path]) -> list[Path]:
+    available: dict[str, Path] = {}
+    for directory in runtime_dirs:
+        if not directory.is_dir():
+            continue
+        for entry in sorted(directory.iterdir(), key=lambda p: p.name):
+            if entry.is_file() and entry.name.endswith(".dylib"):
+                available.setdefault(entry.name, entry)
+
+    try:
+        entry_head = entry_dylib.read_bytes()[:4]
+    except OSError:
+        entry_head = b""
+    if entry_head not in _MACHO_MAGICS:
+        return _collect_posix_libs(entry_dylib.parent, runtime_dirs, "macos")
+
+    visited: set[str] = {entry_dylib.name}
+    resolved: list[Path] = [strip_verbatim_prefix(entry_dylib)]
+    queue: deque[Path] = deque([entry_dylib])
+    found_dep = False
+
+    while queue:
+        cur = queue.popleft()
+        try:
+            raw = cur.read_bytes()
+        except OSError:
+            continue
+        for dep_name in read_macho_dylibs(raw):
+            if dep_name in visited:
+                continue
+            found = available.get(dep_name)
+            if found is not None:
+                visited.add(dep_name)
+                clean = strip_verbatim_prefix(found)
+                resolved.append(clean)
+                queue.append(clean)
+                found_dep = True
+
+    if not found_dep:
+        return _collect_posix_libs(entry_dylib.parent, runtime_dirs, "macos")
+    return resolved
+
+
 def _collect_posix_libs(
     bridge_dir: Path,
     runtime_dirs: Sequence[Path],
@@ -246,6 +494,16 @@ def collect_runtime_libraries(
         if not entry_dll.is_file():
             return []
         return _collect_windows_closure(entry_dll, runtime_dirs)
+    if target_os == "linux":
+        entry_so = bridge_dir / "libocct_bridge.so"
+        if not entry_so.is_file():
+            return []
+        return _collect_linux_closure(entry_so, runtime_dirs)
+    if target_os == "macos":
+        entry_dylib = bridge_dir / "libocct_bridge.dylib"
+        if not entry_dylib.is_file():
+            return []
+        return _collect_macos_closure(entry_dylib, runtime_dirs)
     return _collect_posix_libs(bridge_dir, runtime_dirs, target_os)
 
 
@@ -394,6 +652,7 @@ def _parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         help="Override target OS detection.",
     )
     parser.add_argument("--dry-run", action="store_true", help="Compute closure and destinations without copying files.")
+    parser.add_argument("--print-paths", action="store_true", help="Print resolved runtime library paths one per line and exit.")
     parser.add_argument("--json", action="store_true", help="Emit JSON summary to stdout.")
     return parser.parse_args(argv)
 
@@ -408,6 +667,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     libs = collect_runtime_libraries(bridge_dir, runtime_dirs, target_os)
     if not libs:
         raise FileNotFoundError(f"No runtime libraries collected from {bridge_dir}")
+    if args.print_paths:
+        for item in libs:
+            print(strip_verbatim_prefix(item))
+        return 0
 
     destinations: list[tuple[Path, bool]] = []
     seen_dests: set[str] = set()

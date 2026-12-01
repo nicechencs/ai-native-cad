@@ -60,7 +60,8 @@ assembly StackedPlates() -> Assembly {
 | 类别 | 常用写法 | 说明 |
 | :--- | :--- | :--- |
 | **草图块** | `sketch(plane = ...)` | 传入基准平面或唯一消歧后的平面查询 |
-| **2D 图元** | `point`, `line`, `arc`, `circle`, `rectangle`, `ellipse`, `spline` | 在草图局部平面上绘制 |
+| **2D 图元** | `point`, `line`, `arc`, `circle`, `rectangle`, `ellipse`, `spline`, `parametric_curve` | 在草图局部平面上绘制（`ellipse` 支持旋转与弧段起止角；`spline`/`parametric_curve` 在 OCCT 侧直出精确 2D NURBS） |
+| **草图阵列** | `sketch_pattern`（极轴 `polar` / 线性 `linear`） | 先仅对种子图元求解约束，再刚体复制精确 2D 曲线（上限 256 份，可闭环拼接） |
 | **区域声明** | `region::closed([...])` / `region::path([...])` | 封闭成形截面 / 开放扫掠路径 |
 | **约束** | `constraint::coincident`, `fixed`, `equal`, `horizontal`, `vertical`, `parallel`, `perpendicular`, `tangent`, `distance`, `radius` | 求解并报告剩余自由度（DOF） |
 
@@ -70,10 +71,11 @@ assembly StackedPlates() -> Assembly {
 
 | 类别 | 常用算子 | 说明 |
 | :--- | :--- | :--- |
-| **基础体素** | `box(size = [w, d, h], origin = [x, y, z])`<br>`cylinder(d = ..., h = ..., origin = [...], axis = Z_AXIS)` | `box` 的 `origin` 是最小角点；`cylinder` 的 `origin` 是底面圆心，默认沿 `+Z` 拉伸 |
-| **草图成形** | `extrude(height = ..., direction = +Z)`<br>`extrude_symmetric(thickness = ...)`<br>`revolve(axis = ..., angle = 360deg)` | 由封闭草图生成 3D 实体 |
+| **基础体素** | `box(size = [w, d, h], origin = [x, y, z])`<br>`cylinder(d = ..., h = ..., origin = [...], axis = Z_AXIS)`<br>`primitive_sphere(radius = ..., origin = [...])`<br>`primitive_torus(major_radius = ..., minor_radius = ..., origin = [...], axis = ...)` | `box` 的 `origin` 是最小角点；`cylinder` 的 `origin` 是底面圆心；支持原生球体与圆环体 |
+| **草图成形** | `extrude(height = ..., depth_spec = ..., direction = +Z)`<br>`extrude_symmetric(thickness = ...)`<br>`revolve(axis = ..., angle = 360deg)` | `depth_spec` 支持 `blind`、`through_all`、`up_to_next`、`up_to_face`；自动拆分 `> 179°` 大圆弧并对共面 `Join` 启用厚度受限微米咬合护栏 |
 | **扫掠与放样** | `sweep(profile = ..., path = ...)`<br>`loft(sections = [...], height = ...)` | 沿路径扫掠或连接多个截面生成实体 |
-| **修饰特征** | `fillet(r = ...)`、`chamfer(d = ..., d2 = ..., angle = ...)`<br>`draft(faces = [...], pull_direction = +Z, neutral_plane = XY_PLANE, angle = 1.5deg)`<br>`shell(thickness = ..., open_faces = [...], inward = false)`<br>`mirror(plane = YZ_PLANE, merge = false)` | 支持非对称倒角、按面选择性拔模（`draft_faces`）和向内/向外抽壳；半径或壁厚越界会报 `E205_INVALID_FILLET_CHAMFER` / `E206_INVALID_SHELL_THICKNESS` |
+| **修饰特征与分割** | `fillet(r = ..., end_radius = ...)`、`chamfer(d = ..., d2 = ..., angle = ...)`<br>`draft(...)`、`shell(...)`、`mirror(...)`、`split_body(plane = ... \| tool_solid = ...)` | 支持变半径圆角（`end_radius`）、非对称倒角、按面拔模、抽壳及平面/工具体分割实体 |
+| **机械标准件原语** | `spur_gear(...)`、`helical_gear(...)`<br>`keyway_bore(...)`、`helical_spring(...)` | 基于 ISO 53 / DIN 867（精确 NURBS 渐开线）、DIN 6885-A 键槽与 DIN 2095 螺旋弹簧生成，支持 `MateKindSpec::Gear` L2 啮合模数/中心距核验 |
 | **标准孔** | `hole::simple(...)`、`hole::counterbore(...)`<br>`hole::tapped(spec = "M6x1.0-6H", depth = ..., ...)` | `hole::tapped` 按标准查表生成底孔并附带螺纹标注（不建真实螺旋牙）；`cad-stdlib::electromech` 还包含 ISO 4161 法兰螺母与 ISO 8820 车规熔断器 |
 | **阵列与布尔** | `array::linear(...)`、`array::polar(...)`<br>`boolean::union(...)`、`boolean::subtract(tools = [...], preserve_exact_interfaces = true)` | 支持管道流组合并保留端面标签和内孔环 |
 | **装配与配合** | `component(part = ..., origin = [...], rotation = [...])`<br>`component_instance { placeholder_envelope = true, placeholder_note = "..." }`<br>`mate::coaxial(...)`、`mate::coincident(...)` | 实例化子零件生成 BOM 并检查配合；对“未注尺寸按三维数据执行”的注塑件或外购件可标注 `placeholder_envelope` 占位说明 |
@@ -113,7 +115,7 @@ assembly StackedPlates() -> Assembly {
 | :--- | :--- |
 | `datum_frame.definition` | `origin_normal_x(origin = ..., normal = ..., x_axis = ...)`（`x_axis` 可省）<br>`origin_xy(origin = ..., x_axis = ..., y_hint = ...)`<br>`three_points(origin = ..., x_point = ..., xy_point = ...)`<br>`three_point_refs(origin = ..., x_point = ..., xy_point = ...)`（支持 `point_ref(id)`）<br>`on_curve(curve = ..., parameter = 0.0, up_hint = ...)`（`parameter` 与 `up_hint` 可省）<br>`pose(translation = ..., rotation = ...)`<br>`from_matrix(rows = ...)` |
 | `datum_plane.definition` | `from_frame(frame = ..., plane = "xy"\|"xz"\|"yz", offset = ...)`<br>`offset_datum(plane = "xy"\|"xz"\|"yz", offset = ...)`<br>`through_three_points(origin = ..., x_point = ..., xy_point = ...)`（支持 `point_ref(id)`）<br>`normal_to_curve(curve = ..., parameter = 0.0, up_hint = ...)` |
-| `curve_3d.definition` | `spline_interpolate(points = [...], closed = false, start_tangent = ..., end_tangent = ..., samples_per_span = ...)`<br>`polyline(points = [...], closed = false)`<br>`helix(radius = ..., pitch = ..., turns = ..., origin = ..., left_handed = false, samples_per_turn = ...)` |
+| `curve_3d.definition` | `spline_interpolate(points = [...], closed = false, start_tangent = ..., end_tangent = ..., samples_per_span = ...)`<br>`polyline(points = [...], closed = false)`<br>`helix(radius = ..., pitch = ..., turns = ..., origin = ..., left_handed = false, samples_per_turn = ...)`<br>`parametric(t_min = ..., t_max = ..., x_expr = ..., y_expr = ..., z_expr = ..., closed = false)` |
 | `transform.transform` | `translate_rotate(translation = ..., rotation = ...)`<br>`rotate_axis(origin = ..., axis = ..., angle = ...)`<br>`matrix(rows = ...)`<br>`frame_to_frame(from = ..., to = ...)`（省略 `from` 默认从世界坐标系出发） |
 
 - `three_point_refs`、`through_three_points`、`spline_interpolate` 与 `polyline` 中的三维点均支持 `[x, y, z]` 字面量或 `point_ref(datum_point_id)` 引用；坐标与平移单位为毫米，`rotation = [rx, ry, rz]` 为度数欧拉角（`R = Rz(rz) Ry(ry) Rx(rx)`），`rows` 为 4×4 齐次矩阵。`rotate_axis` 角度与 `helix` 的 `radius`/`pitch` 可写长度/角度字面量或 `param(...)`。
@@ -123,8 +125,8 @@ assembly StackedPlates() -> Assembly {
 
 这些函数可以直接用于 CAD-DSL v0.2 表达式，例如 `let rise = 10mm * sin(30deg)`，也可以用于 `@formula("...")`。
 
-- `sin(angle)`、`cos(angle)` 和 `tan(angle)` 返回无量纲值。CAD-DSL 表达式中的无单位数字按弧度解释。在 `@formula` 中使用 `Angle`，例如 `30deg` 或 `0.5rad`。
-- `atan2(y, x)` 接收两个同量纲数并返回 `Angle`。
+- `sin(angle)`、`cos(angle)` 和 `tan(angle)` 返回无量纲值；反三角函数 `asin(s)`、`acos(s)`、`atan(s)` 与 `atan2(y, x)` 返回 `Angle`；常量支持 `pi`/`PI` 与 `tau`/`TAU`。
+- `pow(a, b)`、`exp(x)`、`ln(x)`、`floor(x)`、`ceil(x)` 要求无量纲标量；`clamp(x, lo, hi)` 要求三参同物理量纲并保持原量纲输出；参数曲线求值内置无堆分配 `CompiledScalarExpr` 双数求导栈机。
 - `dot(a, b)` 和 `cross(a, b)` 分别计算点积与叉积，至少一个输入必须是无量纲向量。
 - `norm(v)` 求向量的模，`normalize(v)` 将非零向量转为单位向量，`dist(a, b)` 求分量数和量纲相同的向量之间的距离。
 - `rotate_vec(v, axis, angle)` 将向量绕非零、无量纲的三维轴旋转给定角度。例如，`rotate_vec([1, 0, 0], Z_AXIS, 90deg)` 把 `+X` 转到 `+Y`。

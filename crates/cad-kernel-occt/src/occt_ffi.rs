@@ -266,6 +266,44 @@ struct OcctProfileSegment2D {
 }
 
 #[repr(C)]
+struct OcctEllipse2DDesc {
+    center_u: f64,
+    center_v: f64,
+    rx: f64,
+    ry: f64,
+    rotation_rad: f64,
+    start_rad: f64,
+    end_rad: f64,
+    full_ellipse: i32,
+    ccw: i32,
+}
+
+#[repr(C)]
+struct OcctBSpline2DDesc {
+    degree: i32,
+    closed: i32,
+    rational: i32,
+    pole_offset: i32,
+    pole_count: i32,
+    weight_offset: i32,
+    knot_offset: i32,
+    mult_offset: i32,
+    knot_count: i32,
+}
+
+#[repr(C)]
+struct OcctProfileAuxBuffer {
+    doubles: *const f64,
+    double_count: i32,
+    ints: *const i32,
+    int_count: i32,
+    ellipses: *const OcctEllipse2DDesc,
+    ellipse_count: i32,
+    bsplines: *const OcctBSpline2DDesc,
+    bspline_count: i32,
+}
+
+#[repr(C)]
 #[derive(Default)]
 struct OcctDistanceExtremaResult {
     min_distance_mm: f64,
@@ -331,13 +369,14 @@ unsafe extern "C" {
     ) -> u64;
     fn occt_bridge_distance_extrema(a: u64, b: u64, out: *mut OcctDistanceExtremaResult) -> i32;
     fn occt_bridge_get_last_history(result: u64, out_json: *mut c_char, out_cap: u32) -> i32;
-    fn occt_bridge_revolve_profile(
+    fn occt_bridge_revolve_profile_ex(
         frame: *const OcctProfileFrame3D,
         segments: *const OcctProfileSegment2D,
         segment_count: i32,
         axis_origin: *const f64,
         axis_dir: *const f64,
         angle_deg: f64,
+        aux: *const OcctProfileAuxBuffer,
     ) -> u64;
     fn occt_bridge_sweep_profile(
         frame: *const OcctProfileFrame3D,
@@ -381,7 +420,7 @@ unsafe extern "C" {
         total_segment_count: i32,
         ruled: i32,
     ) -> u64;
-    fn occt_bridge_sweep_profile_loops(
+    fn occt_bridge_sweep_profile_loops_ex(
         frame: *const OcctProfileFrame3D,
         segments: *const OcctProfileSegment2D,
         total_segment_count: i32,
@@ -390,8 +429,9 @@ unsafe extern "C" {
         loop_count: i32,
         path_xyz: *const f64,
         path_count: i32,
+        aux: *const OcctProfileAuxBuffer,
     ) -> u64;
-    fn occt_bridge_sweep_curve_profile_loops(
+    fn occt_bridge_sweep_curve_profile_loops_ex(
         frame: *const OcctProfileFrame3D,
         segments: *const OcctProfileSegment2D,
         total_segment_count: i32,
@@ -407,8 +447,9 @@ unsafe extern "C" {
         has_end_tangent: i32,
         end_tangent: *const f64,
         keep_normal: i32,
+        aux: *const OcctProfileAuxBuffer,
     ) -> u64;
-    fn occt_bridge_loft_profiles_loops(
+    fn occt_bridge_loft_profiles_loops_ex(
         section_count: i32,
         frames: *const OcctProfileFrame3D,
         section_loop_counts: *const i32,
@@ -418,6 +459,7 @@ unsafe extern "C" {
         segments: *const OcctProfileSegment2D,
         total_segment_count: i32,
         ruled: i32,
+        aux: *const OcctProfileAuxBuffer,
     ) -> u64;
     fn occt_bridge_sew_quad_grids(
         patch_count: i32,
@@ -569,7 +611,7 @@ unsafe extern "C" {
         height: c_double,
         symmetric: c_int,
     ) -> u64;
-    fn occt_bridge_extrude_profile(
+    fn occt_bridge_extrude_profile_ex(
         plane_code: c_int,
         segments: *const OcctProfileSegment2D,
         total_segment_count: c_int,
@@ -579,6 +621,7 @@ unsafe extern "C" {
         offset_mm: c_double,
         height: c_double,
         symmetric: c_int,
+        aux: *const OcctProfileAuxBuffer,
     ) -> u64;
     pub fn occt_bridge_check(handle: u64, out_metrics: *mut OcctBridgeMetrics) -> c_int;
     fn occt_bridge_check_diagnostics(handle: u64, out_diag: *mut OcctBrepDiagnosticsRaw) -> i32;
@@ -589,6 +632,7 @@ unsafe extern "C" {
         max_pairs: i32,
     ) -> i32;
     pub fn occt_bridge_volume_centroid(handle: u64, out_mm: *mut f64) -> c_int;
+    fn occt_bridge_export_iges(handle: u64, path_utf8: *const c_char) -> i32;
     pub fn occt_bridge_export_step_named(
         handle: u64,
         path_utf8: *const c_char,
@@ -1095,6 +1139,19 @@ fn ffi_status(status: i32, op: &str) -> Result<(), KernelOperationError> {
 
 fn status(status: i32, op: &str) -> Result<(), KernelError> {
     ffi_status(status, op).map_err(Into::into)
+}
+
+pub(crate) fn export_iges(solid: &SolidShape, path: &Path) -> Result<(), KernelOperationError> {
+    let KernelPayload::Occt(handle) = &solid.payload else {
+        return Err(KernelOperationError::Unsupported(
+            "authoritative IGES export requires native OCCT kernel".into(),
+        ));
+    };
+    let path = path_string(path)?;
+    ffi_status(
+        unsafe { occt_bridge_export_iges(handle.raw_handle(), path.as_ptr()) },
+        "export IGES",
+    )
 }
 
 pub(crate) fn serialize_solid_brep_bin(solid: &SolidShape) -> Result<Option<Vec<u8>>, KernelError> {
@@ -3236,16 +3293,144 @@ pub(crate) fn variable_fillet_edges(
     })
 }
 
-fn encode_profile_segments(
-    segments: &[ProfileSegment2D],
-) -> Result<(Vec<OcctProfileSegment2D>, i32), KernelOperationError> {
-    let count = i32::try_from(segments.len()).map_err(|_| failure("too many profile segments"))?;
-    let encoded = segments
-        .iter()
-        .copied()
-        .map(encode_profile_segment)
-        .collect::<Result<_, _>>()?;
-    Ok((encoded, count))
+#[derive(Default)]
+struct OcctProfileAuxEncoder {
+    segments: Vec<OcctProfileSegment2D>,
+    doubles: Vec<f64>,
+    ints: Vec<i32>,
+    ellipses: Vec<OcctEllipse2DDesc>,
+    bsplines: Vec<OcctBSpline2DDesc>,
+}
+
+impl OcctProfileAuxEncoder {
+    fn extend(&mut self, segments: &[ProfileSegment2D]) -> Result<(), KernelOperationError> {
+        for segment in segments {
+            self.push(segment)?;
+        }
+        Ok(())
+    }
+
+    fn push(&mut self, segment: &ProfileSegment2D) -> Result<(), KernelOperationError> {
+        let encoded = match segment {
+            ProfileSegment2D::EllipseArc {
+                center,
+                rx,
+                ry,
+                rotation_rad,
+                start_rad,
+                end_rad,
+                full,
+                ccw,
+            } => {
+                finite_vector(center, "profile ellipse center")?;
+                finite_vector(
+                    &[*rx, *ry, *rotation_rad, *start_rad, *end_rad],
+                    "profile ellipse parameters",
+                )?;
+                let index = profile_buffer_count(self.ellipses.len())?;
+                self.ellipses.push(OcctEllipse2DDesc {
+                    center_u: center[0],
+                    center_v: center[1],
+                    rx: *rx,
+                    ry: *ry,
+                    rotation_rad: *rotation_rad,
+                    start_rad: *start_rad,
+                    end_rad: *end_rad,
+                    full_ellipse: i32::from(*full),
+                    ccw: i32::from(*ccw),
+                });
+                encode_aux_segment(segment, 3, index)?
+            }
+            ProfileSegment2D::BSpline2D {
+                degree,
+                closed,
+                poles,
+                weights,
+                knots,
+                multiplicities,
+            } => {
+                if knots.len() != multiplicities.len()
+                    || weights.as_ref().is_some_and(|w| w.len() != poles.len())
+                {
+                    return Err(
+                        failure("B-spline knot, multiplicity or weight count mismatch").into(),
+                    );
+                }
+                let index = profile_buffer_count(self.bsplines.len())?;
+                let pole_offset = profile_buffer_count(self.doubles.len())?;
+                self.doubles.extend_from_slice(poles.as_flattened());
+                let weight_offset = if let Some(weights) = weights {
+                    let offset = profile_buffer_count(self.doubles.len())?;
+                    self.doubles.extend_from_slice(weights);
+                    offset
+                } else {
+                    -1
+                };
+                let knot_offset = profile_buffer_count(self.doubles.len())?;
+                self.doubles.extend_from_slice(knots);
+                let mult_offset = profile_buffer_count(self.ints.len())?;
+                self.ints.extend_from_slice(multiplicities);
+                self.bsplines.push(OcctBSpline2DDesc {
+                    degree: i32::try_from(*degree)
+                        .map_err(|_| failure("B-spline degree exceeds i32"))?,
+                    closed: i32::from(*closed),
+                    rational: i32::from(weights.is_some()),
+                    pole_offset,
+                    pole_count: profile_buffer_count(poles.len())?,
+                    weight_offset,
+                    knot_offset,
+                    mult_offset,
+                    knot_count: profile_buffer_count(knots.len())?,
+                });
+                encode_aux_segment(segment, 4, index)?
+            }
+            _ => encode_legacy_profile_segment(segment)?,
+        };
+        self.segments.push(encoded);
+        Ok(())
+    }
+
+    fn aux(&self) -> Result<Option<OcctProfileAuxBuffer>, KernelOperationError> {
+        if self.ellipses.is_empty() && self.bsplines.is_empty() {
+            return Ok(None);
+        }
+        // The caller keeps this encoder and its immutable backing buffers alive
+        // until the synchronous bridge operation returns.
+        Ok(Some(OcctProfileAuxBuffer {
+            doubles: self.doubles.as_ptr(),
+            double_count: profile_buffer_count(self.doubles.len())?,
+            ints: self.ints.as_ptr(),
+            int_count: profile_buffer_count(self.ints.len())?,
+            ellipses: self.ellipses.as_ptr(),
+            ellipse_count: profile_buffer_count(self.ellipses.len())?,
+            bsplines: self.bsplines.as_ptr(),
+            bspline_count: profile_buffer_count(self.bsplines.len())?,
+        }))
+    }
+}
+
+fn profile_buffer_count(len: usize) -> Result<i32, KernelOperationError> {
+    i32::try_from(len).map_err(|_| failure("profile buffer length exceeds i32").into())
+}
+
+fn encode_aux_segment(
+    segment: &ProfileSegment2D,
+    kind: i32,
+    reserved: i32,
+) -> Result<OcctProfileSegment2D, KernelOperationError> {
+    let ([u0, v0], [u1, v1]) = segment
+        .curve_endpoints()
+        .ok_or_else(|| failure("invalid exact profile curve endpoints"))?;
+    Ok(OcctProfileSegment2D {
+        kind,
+        reserved,
+        u0,
+        v0,
+        u1,
+        v1,
+        u_mid: 0.0,
+        v_mid: 0.0,
+    })
 }
 
 pub(crate) fn revolve_profile(
@@ -3256,15 +3441,19 @@ pub(crate) fn revolve_profile(
     angle_deg: f64,
     span: Span,
 ) -> Result<SolidShape, KernelOperationError> {
-    let (segments, count) = encode_profile_segments(segments)?;
+    let mut encoder = OcctProfileAuxEncoder::default();
+    encoder.extend(segments)?;
+    let count = profile_buffer_count(encoder.segments.len())?;
+    let aux = encoder.aux()?;
     let raw = unsafe {
-        occt_bridge_revolve_profile(
+        occt_bridge_revolve_profile_ex(
             &frame.into(),
-            segments.as_ptr(),
+            encoder.segments.as_ptr(),
             count,
             axis_origin_mm.as_ptr(),
             axis_dir.as_ptr(),
             angle_deg,
+            aux.as_ref().map_or(std::ptr::null(), std::ptr::from_ref),
         )
     };
     constructed(
@@ -3367,9 +3556,16 @@ pub(crate) fn sweep_profile(
     path_xyz: &[[f64; 3]],
     span: Span,
 ) -> Result<SolidShape, KernelOperationError> {
+    if segments.iter().any(ProfileSegment2D::uses_profile_aux) {
+        return sweep_profile_loops(frame, &[profile_loop(segments.to_vec())], path_xyz, span);
+    }
     let path_count =
         i32::try_from(path_xyz.len()).map_err(|_| failure("too many sweep path points"))?;
-    let (segments, count) = encode_profile_segments(segments)?;
+    let count = profile_buffer_count(segments.len())?;
+    let segments = segments
+        .iter()
+        .map(encode_legacy_profile_segment)
+        .collect::<Result<Vec<_>, _>>()?;
     let raw = unsafe {
         occt_bridge_sweep_profile(
             &frame.into(),
@@ -3393,7 +3589,20 @@ pub(crate) fn sweep_curve_profile(
     keep_normal: bool,
     span: Span,
 ) -> Result<SolidShape, KernelOperationError> {
-    let (segments, count) = encode_profile_segments(segments)?;
+    if segments.iter().any(ProfileSegment2D::uses_profile_aux) {
+        return sweep_curve_profile_loops(
+            frame,
+            &[profile_loop(segments.to_vec())],
+            spine,
+            keep_normal,
+            span,
+        );
+    }
+    let count = profile_buffer_count(segments.len())?;
+    let segments = segments
+        .iter()
+        .map(encode_legacy_profile_segment)
+        .collect::<Result<Vec<_>, _>>()?;
     let encoded = encode_sweep_spine(spine)?;
     let start_ptr = encoded
         .start_tangent
@@ -3438,6 +3647,17 @@ pub(crate) fn loft_profiles(
         )
         .into());
     }
+    if section_segments
+        .iter()
+        .flatten()
+        .any(ProfileSegment2D::uses_profile_aux)
+    {
+        let sections: Vec<_> = section_segments
+            .iter()
+            .map(|s| vec![profile_loop(s.clone())])
+            .collect();
+        return loft_profiles_loops(frames, &sections, ruled, span);
+    }
     let section_count =
         i32::try_from(frames.len()).map_err(|_| failure("too many loft sections"))?;
     let frames: Vec<_> = frames
@@ -3454,8 +3674,8 @@ pub(crate) fn loft_profiles(
             .checked_add(count)
             .ok_or_else(|| failure("too many loft segments"))?;
         counts.push(count);
-        for &segment in section {
-            segments.push(encode_profile_segment(segment)?);
+        for segment in section {
+            segments.push(encode_legacy_profile_segment(segment)?);
         }
     }
     let raw = unsafe {
@@ -3475,9 +3695,17 @@ pub(crate) fn loft_profiles(
     )
 }
 
+fn profile_loop(segments: Vec<ProfileSegment2D>) -> ProfileLoop2D {
+    ProfileLoop2D {
+        segments,
+        polygon_2d: Vec::new(),
+        is_outer: true,
+    }
+}
+
 fn encode_profile_loop_list(
     loops: &[ProfileLoop2D],
-    encoded_segments: &mut Vec<OcctProfileSegment2D>,
+    encoder: &mut OcctProfileAuxEncoder,
     loop_segment_counts: &mut Vec<i32>,
     loop_is_outer: &mut Vec<i32>,
 ) -> Result<(), KernelOperationError> {
@@ -3485,30 +3713,28 @@ fn encode_profile_loop_list(
         return Err(failure("profile requires at least one closed loop").into());
     }
     for lp in loops {
-        let mut count = 0i32;
+        let before = encoder.segments.len();
         if !lp.segments.is_empty() {
-            for &seg in &lp.segments {
-                encoded_segments.push(encode_profile_segment(seg)?);
-                count = count
-                    .checked_add(1)
-                    .ok_or_else(|| failure("too many profile segments"))?;
-            }
-        } else if lp.polygon_2d.len() >= 3 {
-            let n = lp.polygon_2d.len();
-            for i in 0..n {
-                let seg = ProfileSegment2D::Line {
-                    start: lp.polygon_2d[i],
-                    end: lp.polygon_2d[(i + 1) % n],
-                };
-                encoded_segments.push(encode_profile_segment(seg)?);
-                count = count
-                    .checked_add(1)
-                    .ok_or_else(|| failure("too many profile segments"))?;
-            }
+            encoder.extend(&lp.segments)?;
         } else {
-            return Err(failure("profile loop has no valid segments").into());
+            let mut poly = lp.polygon_2d.as_slice();
+            if let [first, .., last] = poly
+                && poly.len() > 3
+                && (first[0] - last[0]).abs() <= 1e-9
+                && (first[1] - last[1]).abs() <= 1e-9
+            {
+                poly = &poly[..poly.len() - 1];
+            }
+            if poly.len() < 3 {
+                return Err(
+                    failure("profile loop polygon requires at least 3 distinct vertices").into(),
+                );
+            }
+            for (&start, &end) in poly.iter().zip(poly.iter().cycle().skip(1)) {
+                encoder.push(&ProfileSegment2D::Line { start, end })?;
+            }
         }
-        loop_segment_counts.push(count);
+        loop_segment_counts.push(profile_buffer_count(encoder.segments.len() - before)?);
         loop_is_outer.push(i32::from(lp.is_outer));
     }
     Ok(())
@@ -3522,24 +3748,25 @@ pub(crate) fn sweep_profile_loops(
 ) -> Result<SolidShape, KernelOperationError> {
     let path_count =
         i32::try_from(path_xyz.len()).map_err(|_| failure("too many sweep path points"))?;
-    let mut segments = Vec::new();
+    let mut encoder = OcctProfileAuxEncoder::default();
     let mut loop_counts = Vec::with_capacity(loops.len());
     let mut loop_outer = Vec::with_capacity(loops.len());
-    encode_profile_loop_list(loops, &mut segments, &mut loop_counts, &mut loop_outer)?;
-    let total_segs =
-        i32::try_from(segments.len()).map_err(|_| failure("too many profile segments"))?;
+    encode_profile_loop_list(loops, &mut encoder, &mut loop_counts, &mut loop_outer)?;
+    let total_segs = profile_buffer_count(encoder.segments.len())?;
     let total_loops =
         i32::try_from(loop_counts.len()).map_err(|_| failure("too many profile loops"))?;
+    let aux = encoder.aux()?;
     let raw = unsafe {
-        occt_bridge_sweep_profile_loops(
+        occt_bridge_sweep_profile_loops_ex(
             &frame.into(),
-            segments.as_ptr(),
+            encoder.segments.as_ptr(),
             total_segs,
             loop_counts.as_ptr(),
             loop_outer.as_ptr(),
             total_loops,
             path_xyz.as_flattened().as_ptr(),
             path_count,
+            aux.as_ref().map_or(std::ptr::null(), std::ptr::from_ref),
         )
     };
     constructed(
@@ -3556,12 +3783,11 @@ pub(crate) fn sweep_curve_profile_loops(
     keep_normal: bool,
     span: Span,
 ) -> Result<SolidShape, KernelOperationError> {
-    let mut segments = Vec::new();
+    let mut encoder = OcctProfileAuxEncoder::default();
     let mut loop_counts = Vec::with_capacity(loops.len());
     let mut loop_outer = Vec::with_capacity(loops.len());
-    encode_profile_loop_list(loops, &mut segments, &mut loop_counts, &mut loop_outer)?;
-    let total_segs =
-        i32::try_from(segments.len()).map_err(|_| failure("too many profile segments"))?;
+    encode_profile_loop_list(loops, &mut encoder, &mut loop_counts, &mut loop_outer)?;
+    let total_segs = profile_buffer_count(encoder.segments.len())?;
     let total_loops =
         i32::try_from(loop_counts.len()).map_err(|_| failure("too many profile loops"))?;
     let encoded = encode_sweep_spine(spine)?;
@@ -3573,10 +3799,11 @@ pub(crate) fn sweep_curve_profile_loops(
         .end_tangent
         .as_ref()
         .map_or(std::ptr::null(), |v| v.as_ptr());
+    let aux = encoder.aux()?;
     let raw = unsafe {
-        occt_bridge_sweep_curve_profile_loops(
+        occt_bridge_sweep_curve_profile_loops_ex(
             &frame.into(),
-            segments.as_ptr(),
+            encoder.segments.as_ptr(),
             total_segs,
             loop_counts.as_ptr(),
             loop_outer.as_ptr(),
@@ -3590,6 +3817,7 @@ pub(crate) fn sweep_curve_profile_loops(
             encoded.has_end_tangent,
             end_ptr,
             i32::from(keep_normal),
+            aux.as_ref().map_or(std::ptr::null(), std::ptr::from_ref),
         )
     };
     constructed(
@@ -3621,27 +3849,28 @@ pub(crate) fn loft_profiles_loops(
     let mut section_loop_counts = Vec::with_capacity(frames.len());
     let mut loop_counts = Vec::new();
     let mut loop_outer = Vec::new();
-    let mut segments = Vec::new();
+    let mut encoder = OcctProfileAuxEncoder::default();
     for sec in section_loops {
         let lc = i32::try_from(sec.len()).map_err(|_| failure("too many loft loops"))?;
         section_loop_counts.push(lc);
-        encode_profile_loop_list(sec, &mut segments, &mut loop_counts, &mut loop_outer)?;
+        encode_profile_loop_list(sec, &mut encoder, &mut loop_counts, &mut loop_outer)?;
     }
     let total_loops =
         i32::try_from(loop_counts.len()).map_err(|_| failure("too many loft loops"))?;
-    let total_segs =
-        i32::try_from(segments.len()).map_err(|_| failure("too many loft segments"))?;
+    let total_segs = profile_buffer_count(encoder.segments.len())?;
+    let aux = encoder.aux()?;
     let raw = unsafe {
-        occt_bridge_loft_profiles_loops(
+        occt_bridge_loft_profiles_loops_ex(
             section_count,
             frames.as_ptr(),
             section_loop_counts.as_ptr(),
             loop_counts.as_ptr(),
             loop_outer.as_ptr(),
             total_loops,
-            segments.as_ptr(),
+            encoder.segments.as_ptr(),
             total_segs,
             i32::from(ruled),
+            aux.as_ref().map_or(std::ptr::null(), std::ptr::from_ref),
         )
     };
     constructed(
@@ -4088,10 +4317,10 @@ fn constructed(id: ShapeId, name: &str, span: Span) -> Result<SolidShape, Kernel
     }
 }
 
-fn encode_profile_segment(
-    segment: ProfileSegment2D,
+fn encode_legacy_profile_segment(
+    segment: &ProfileSegment2D,
 ) -> Result<OcctProfileSegment2D, KernelOperationError> {
-    Ok(match segment {
+    Ok(match *segment {
         ProfileSegment2D::Line { start, end } => {
             finite_vector(&start, "profile line start")?;
             finite_vector(&end, "profile line end")?;
@@ -4144,6 +4373,7 @@ fn encode_profile_segment(
                 v_mid: 0.0,
             }
         }
+        _ => return Err(failure("extended profile segment requires an aux buffer").into()),
     })
 }
 
@@ -4239,8 +4469,7 @@ pub(crate) fn extrude(
     constructed(id, "extrude", span)
 }
 
-/// Native exact multi-loop prism of planar closed contours formed from lines,
-/// 3-point circular arcs, and full circles with nested inner cavities.
+/// Native exact multi-loop prism with curved contours and nested inner cavities.
 pub(crate) fn extrude_profile(
     plane: SketchPlane,
     offset_mm: f64,
@@ -4255,70 +4484,22 @@ pub(crate) fn extrude_profile(
         ))
         .into());
     }
-    if loops.is_empty() {
-        return Err(failure("extrude_profile requires at least one closed loop").into());
-    }
-
-    let mut flat_segments = Vec::new();
-    let mut loop_counts = Vec::with_capacity(loops.len());
-    let mut loop_outers = Vec::with_capacity(loops.len());
-    let mut has_outer = false;
-
-    for loop_spec in loops {
-        if loop_spec.is_outer {
-            has_outer = true;
-        }
-        let start_len = flat_segments.len();
-        if !loop_spec.segments.is_empty() {
-            for &segment in &loop_spec.segments {
-                flat_segments.push(encode_profile_segment(segment)?);
-            }
-        } else {
-            let mut poly = loop_spec.polygon_2d.as_slice();
-            if poly.len() > 3
-                && (poly[0][0] - poly[poly.len() - 1][0]).abs() <= 1e-9
-                && (poly[0][1] - poly[poly.len() - 1][1]).abs() <= 1e-9
-            {
-                poly = &poly[..poly.len() - 1];
-            }
-            if poly.len() < 3 {
-                return Err(failure("profile loop polygon requires at least 3 distinct vertices").into());
-            }
-            for i in 0..poly.len() {
-                let start = poly[i];
-                let end = poly[(i + 1) % poly.len()];
-                finite_vector(&start, "profile polygon vertex")?;
-                flat_segments.push(OcctProfileSegment2D {
-                    kind: 0,
-                    reserved: 0,
-                    u0: start[0],
-                    v0: start[1],
-                    u1: end[0],
-                    v1: end[1],
-                    u_mid: 0.0,
-                    v_mid: 0.0,
-                });
-            }
-        }
-        let seg_count = i32::try_from(flat_segments.len() - start_len)
-            .map_err(|_| failure("profile loop segment count exceeds i32"))?;
-        loop_counts.push(seg_count);
-        loop_outers.push(i32::from(loop_spec.is_outer));
-    }
-
-    if !has_outer {
+    if !loops.iter().any(|lp| lp.is_outer) {
         return Err(failure("extrude_profile requires at least one outer loop").into());
     }
-    let total_segments = i32::try_from(flat_segments.len())
-        .map_err(|_| failure("total profile segment count exceeds i32"))?;
-    let loop_count = i32::try_from(loops.len())
-        .map_err(|_| failure("profile loop count exceeds i32"))?;
+    let mut encoder = OcctProfileAuxEncoder::default();
+    let mut loop_counts = Vec::with_capacity(loops.len());
+    let mut loop_outers = Vec::with_capacity(loops.len());
+    encode_profile_loop_list(loops, &mut encoder, &mut loop_counts, &mut loop_outers)?;
+    let total_segments = profile_buffer_count(encoder.segments.len())?;
+    let loop_count = profile_buffer_count(loops.len())?;
+    let aux = encoder.aux()?;
 
     let id = ShapeId::from_ffi(
         unsafe {
-            occt_bridge_extrude_profile(
+            occt_bridge_extrude_profile_ex(
                 sketch_plane_to_occt_code(plane),
-                flat_segments.as_ptr(),
+                encoder.segments.as_ptr(),
                 total_segments,
                 loop_counts.as_ptr(),
                 loop_outers.as_ptr(),
@@ -4326,6 +4507,7 @@ pub(crate) fn extrude_profile(
                 offset_mm,
                 height,
                 i32::from(symmetric),
+                aux.as_ref().map_or(std::ptr::null(), std::ptr::from_ref),
             )
         },
         "extrude profile",
@@ -5193,6 +5375,19 @@ struct RawHlrPolyline {
     hidden: i32,
 }
 
+#[repr(C)]
+struct RawHlrAnalyticCurve {
+    kind: i32,
+    hidden: i32,
+    is_silhouette: i32,
+    polyline_index: u32,
+    p0: [f64; 2],
+    p1: [f64; 2],
+    radius: f64,
+    start_rad: f64,
+    end_rad: f64,
+}
+
 #[derive(Default)]
 #[repr(C)]
 struct RawHlrResult {
@@ -5234,6 +5429,10 @@ unsafe extern "C" {
         out: *mut RawHlrResult,
     ) -> i32;
     fn occt_bridge_free_hlr(result: *mut RawHlrResult);
+    fn occt_bridge_hlr_analytic_curves(
+        result: *const RawHlrResult,
+        out_curves: *mut *const RawHlrAnalyticCurve,
+    ) -> u32;
     fn occt_bridge_compute_section_hlr(
         handle: u64,
         plane_origin_mm: *const f64,
@@ -5244,6 +5443,10 @@ unsafe extern "C" {
         out: *mut RawSectionHlrResult,
     ) -> i32;
     fn occt_bridge_free_section_hlr(result: *mut RawSectionHlrResult);
+    fn occt_bridge_section_hlr_analytic_curves(
+        result: *const RawSectionHlrResult,
+        out_curves: *mut *const RawHlrAnalyticCurve,
+    ) -> u32;
 }
 
 impl Drop for RawHlrResult {
@@ -5279,13 +5482,17 @@ pub(crate) fn compute_hlr(
         return Err(KernelError::BackendUnavailable);
     }
     status(code, "exact hidden-line projection")?;
-    // The bridge owns both arrays for the lifetime of `raw`.
+    // The bridge owns all buffers for the lifetime of `raw`.
+    let mut raw_curves: *const RawHlrAnalyticCurve = std::ptr::null();
+    let raw_curve_count = unsafe { occt_bridge_hlr_analytic_curves(&raw, &mut raw_curves) };
     unsafe {
         decode_hlr(
             raw.points,
             raw.point_count,
             raw.polylines,
             raw.polyline_count,
+            raw_curves,
+            raw_curve_count,
         )
     }
 }
@@ -5316,12 +5523,16 @@ pub(crate) fn compute_section_hlr(
     }
     status(code, "exact section projection")?;
     // All arrays remain owned by `raw` until its Drop.
+    let mut raw_curves: *const RawHlrAnalyticCurve = std::ptr::null();
+    let raw_curve_count = unsafe { occt_bridge_section_hlr_analytic_curves(&raw, &mut raw_curves) };
     let hlr = unsafe {
         decode_hlr(
             raw.hlr_points,
             raw.hlr_point_count,
             raw.hlr_polylines,
             raw.hlr_polyline_count,
+            raw_curves,
+            raw_curve_count,
         )?
     };
     let invalid = || failure("invalid section hatch output");
@@ -5352,6 +5563,7 @@ pub(crate) fn compute_section_hlr(
     Ok(crate::hlr::SectionHlrProjection {
         visible: hlr.visible,
         hidden: hlr.hidden,
+        curves: hlr.curves,
         hatch_loops,
     })
 }
@@ -5387,19 +5599,76 @@ unsafe fn decode_hlr(
     point_count: u32,
     polylines: *const RawHlrPolyline,
     polyline_count: u32,
+    analytic_curves: *const RawHlrAnalyticCurve,
+    analytic_curve_count: u32,
 ) -> Result<crate::hlr::HlrProjection, KernelError> {
     let invalid = || failure("invalid hidden-line projection output");
     let points = unsafe { projection_buffer(points, point_count) }.ok_or_else(invalid)?;
     let polylines = unsafe { projection_buffer(polylines, polyline_count) }.ok_or_else(invalid)?;
     let mut output = crate::hlr::HlrProjection::default();
+    let mut decoded_polylines = Vec::with_capacity(polylines.len());
     for line in polylines {
         let curve =
             projection_curve(points, line.point_offset, line.point_count, 2).ok_or_else(invalid)?;
+        decoded_polylines.push(curve.clone());
         match line.hidden {
             0 => output.visible.push(curve),
             1 => output.hidden.push(curve),
             _ => return Err(invalid()),
         }
+    }
+    let raw_curves =
+        unsafe { projection_buffer(analytic_curves, analytic_curve_count) }.ok_or_else(invalid)?;
+    for desc in raw_curves {
+        let hidden = match desc.hidden {
+            0 => false,
+            1 => true,
+            _ => return Err(invalid()),
+        };
+        let is_silhouette = desc.is_silhouette != 0;
+        let curve = match desc.kind {
+            1 if desc.p0.iter().chain(&desc.p1).all(|v| v.is_finite()) => {
+                crate::hlr::HlrAnalyticCurve::Line {
+                    p0: desc.p0,
+                    p1: desc.p1,
+                }
+            }
+            2 if desc.p0.iter().all(|v| v.is_finite())
+                && desc.radius.is_finite()
+                && desc.radius > 0.0 =>
+            {
+                crate::hlr::HlrAnalyticCurve::Circle {
+                    center: desc.p0,
+                    radius: desc.radius,
+                }
+            }
+            3 if desc.p0.iter().all(|v| v.is_finite())
+                && desc.radius.is_finite()
+                && desc.radius > 0.0
+                && desc.start_rad.is_finite()
+                && desc.end_rad.is_finite()
+                && desc.end_rad > desc.start_rad =>
+            {
+                crate::hlr::HlrAnalyticCurve::Arc {
+                    center: desc.p0,
+                    radius: desc.radius,
+                    start_rad: desc.start_rad,
+                    end_rad: desc.end_rad,
+                }
+            }
+            _ => {
+                let pts = decoded_polylines
+                    .get(desc.polyline_index as usize)
+                    .cloned()
+                    .ok_or_else(invalid)?;
+                crate::hlr::HlrAnalyticCurve::Polyline(pts)
+            }
+        };
+        output.curves.push(crate::hlr::HlrCurve2D {
+            curve,
+            hidden,
+            is_silhouette,
+        });
     }
     Ok(output)
 }

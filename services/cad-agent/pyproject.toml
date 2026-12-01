@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "cad-agent"
-version = "0.1.0"
+version = "0.1.2"
 description = "L4 Multi-Agent Orchestration and Self-Refinement Loop for AI-Native CAD"
 readme = "README.md"
 requires-python = ">=3.12"

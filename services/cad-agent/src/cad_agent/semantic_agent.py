@@ -71,6 +71,13 @@ SEMANTIC_COMMAND_NAMES: frozenset[str] = frozenset(
         "upsert_sketch_constraints",
         "create_primitive_box",
         "create_primitive_cylinder",
+        "create_primitive_sphere",
+        "create_primitive_torus",
+        "create_spur_gear",
+        "create_helical_gear",
+        "create_keyway_bore",
+        "create_helical_spring",
+        "split_body",
         "create_datum_point",
         "create_datum_frame",
         "create_datum_plane",
@@ -113,6 +120,13 @@ _REQUIRED_ARGS: dict[str, tuple[str, ...]] = {
     "upsert_sketch_constraints": ("node_id", "constraints"),
     "create_primitive_box": ("name", "width", "depth", "height"),
     "create_primitive_cylinder": ("name", "radius", "height"),
+    "create_primitive_sphere": ("name", "radius"),
+    "create_primitive_torus": ("name", "major_radius", "minor_radius"),
+    "create_spur_gear": ("name", "module", "teeth", "face_width"),
+    "create_helical_gear": ("name", "module", "teeth", "face_width", "helix_angle"),
+    "create_keyway_bore": ("name", "solid", "shaft_diameter", "depth"),
+    "create_helical_spring": ("name", "wire_diameter", "mean_diameter", "active_coils", "free_length"),
+    "split_body": ("name", "solid"),
     "create_datum_point": ("name", "position_mm"),
     "create_datum_frame": ("name", "definition"),
     "create_datum_plane": ("name", "definition"),
@@ -164,7 +178,7 @@ _REQUIRED_ARGS: dict[str, tuple[str, ...]] = {
 
 _NODE_KEYS = {
     "node_id", "sketch", "solid", "profile", "target", "left", "right", "before", "condition",
-    "parent_frame", "from_frame", "to_frame", "curve", "axis_frame", "axis_point", "frame",
+    "parent_frame", "from_frame", "to_frame", "curve", "axis_frame", "axis_point", "frame", "tool_solid",
 }
 _NODE_LIST_KEYS = {"sections", "guides", "tools"}
 _TOPO_REF_KEYS = {"face", "target_face", "left_ref", "right_ref", "edge_ref"}
@@ -176,6 +190,13 @@ _CREATING_COMMANDS: frozenset[str] = frozenset(
         "create_sketch",
         "create_primitive_box",
         "create_primitive_cylinder",
+        "create_primitive_sphere",
+        "create_primitive_torus",
+        "create_spur_gear",
+        "create_helical_gear",
+        "create_keyway_bore",
+        "create_helical_spring",
+        "split_body",
         "create_datum_point",
         "create_datum_frame",
         "create_datum_plane",
@@ -207,6 +228,13 @@ _HOLE_FEATURES = {"hole", "std_fastener_hole"}
 _BODY_FEATURES = {
     "primitive_box",
     "primitive_cylinder",
+    "primitive_sphere",
+    "primitive_torus",
+    "spur_gear",
+    "helical_gear",
+    "helical_spring",
+    "keyway_bore",
+    "split_body",
     "extrude",
     "revolve",
     "sweep",
@@ -487,6 +515,7 @@ _SKETCH_POINT_FIELDS = {
     "spline_blob": (),
     "ellipse": ("center_mm",),
     "spline": (),
+    "parametric_curve": (),
 }
 _SKETCH_POSITIVE_FIELDS = {
     "circle": ("radius_mm",),
@@ -535,7 +564,17 @@ def _validate_sketch_entities(entities: Any, cmd_index: int) -> set[str]:
             count = entity.get(segment_field)
             if count is not None and (type(count) is not int or not 0 <= count <= 0xFFFFFFFF):
                 raise SemanticCommandError(f"{path}.{segment_field} must be an unsigned 32-bit integer")
-        if kind == "spline_blob":
+        if kind == "parametric_curve":
+            _validate_formula_curve(entity, path, spatial=False)
+        elif kind == "ellipse":
+            angles = [entity.get(key) for key in ("start_angle_deg", "end_angle_deg")]
+            if not _is_finite_number(entity.get("rotation_deg", 0)):
+                raise SemanticCommandError(f"{path}.rotation_deg must be finite")
+            if any(angle is not None for angle in angles) and (
+                not all(_is_finite_number(angle) for angle in angles) or angles[0] == angles[1]
+            ):
+                raise SemanticCommandError(f"{path} requires two distinct finite ellipse arc angles")
+        elif kind == "spline_blob":
             blob = entity.get("blob")
             if not isinstance(blob, str) or not blob.strip():
                 raise SemanticCommandError(f"{path}.blob must be a non-empty string")
@@ -552,6 +591,42 @@ def _validate_sketch_entities(entities: Any, cmd_index: int) -> set[str]:
                 )
         defined_ids.add(ent_id)
     return defined_ids
+
+
+def _validate_sketch_patterns(patterns: Any, entity_ids: set[str], cmd_index: int) -> None:
+    prefix = f"commands[{cmd_index}].args.patterns"
+    if not isinstance(patterns, list):
+        raise SemanticCommandError(f"{prefix} must be a list")
+    seen: set[str] = set()
+    for index, pattern in enumerate(patterns):
+        path = f"{prefix}[{index}]"
+        if not isinstance(pattern, Mapping) or pattern.get("kind") not in ("polar", "linear"):
+            raise SemanticCommandError(f"{path} must be a polar or linear sketch pattern")
+        identifier = pattern.get("id")
+        _validate_non_empty_str(identifier, f"{path}.id")
+        if identifier in seen:
+            raise SemanticCommandError(f"{path}.id duplicates sketch pattern {identifier!r}")
+        seen.add(identifier)
+        sources = pattern.get("source_entity_ids")
+        if not isinstance(sources, list) or not sources or not all(
+            isinstance(source, str) and source in entity_ids for source in sources
+        ):
+            raise SemanticCommandError(f"{path}.source_entity_ids must reference existing sketch entities")
+        if pattern["kind"] == "polar":
+            if not _is_coordinate_vector(pattern.get("center_mm"), 2):
+                raise SemanticCommandError(f"{path}.center_mm must contain two finite coordinates")
+            axes = [(pattern, "total_angle", path)]
+        else:
+            axes = [(pattern, "spacing", path)]
+            if pattern.get("second_direction") is not None:
+                axes.append((pattern["second_direction"], "spacing", f"{path}.second_direction"))
+        for axis, dimension, axis_path in axes:
+            if not isinstance(axis, Mapping):
+                raise SemanticCommandError(f"{axis_path} must be an object")
+            if dimension == "spacing" and not _is_coordinate_vector(axis.get("direction"), 2):
+                raise SemanticCommandError(f"{axis_path}.direction must contain two finite coordinates")
+            if not isinstance(axis.get("count"), Mapping) or not isinstance(axis.get(dimension), Mapping):
+                raise SemanticCommandError(f"{axis_path} requires a count and {dimension} binding")
 
 
 def _validate_sketch_constraints(constraints: Any, cmd_index: int) -> None:
@@ -682,6 +757,23 @@ def _validate_datum_plane_def(defn: Any, cmd_index: int) -> None:
         )
 
 
+def _validate_formula_curve(curve: Mapping[str, Any], path: str, *, spatial: bool) -> None:
+    fields = ("t_min", "t_max", "x_expr", "y_expr")
+    if spatial:
+        fields += ("z_expr",)
+    for field in fields:
+        _validate_non_empty_str(curve.get(field), f"{path}.{field}", "non-empty expression string")
+    _validate_non_empty_str(curve.get("t_param", "t"), f"{path}.t_param", "non-empty string")
+    if not isinstance(curve.get("closed", False), bool):
+        raise SemanticCommandError(f"{path}.closed must be a boolean")
+    tolerance = curve.get("chord_tolerance_mm")
+    if tolerance is not None and (not _is_finite_number(tolerance) or not 1e-5 <= tolerance <= 1.0):
+        raise SemanticCommandError(f"{path}.chord_tolerance_mm must be in 1e-5..=1.0")
+    samples = curve.get("max_samples")
+    if samples is not None and (type(samples) is not int or not 4 <= samples <= 1024):
+        raise SemanticCommandError(f"{path}.max_samples must be an integer in 4..=1024")
+
+
 def _validate_curve_3d_def(defn: Any, cmd_index: int) -> None:
     path = f"commands[{cmd_index}].args.definition"
     if not isinstance(defn, Mapping):
@@ -718,8 +810,10 @@ def _validate_curve_3d_def(defn: Any, cmd_index: int) -> None:
         samples = defn.get("samples_per_turn")
         if samples is not None and (type(samples) is not int or samples < 1):
             raise SemanticCommandError(f"{path}.samples_per_turn must be >= 1")
+    elif kind == "parametric":
+        _validate_formula_curve(defn, path, spatial=True)
     else:
-        raise SemanticCommandError(f"{path}.kind must be 'spline_interpolate', 'polyline', or 'helix'")
+        raise SemanticCommandError(f"{path}.kind must be 'spline_interpolate', 'polyline', 'helix', or 'parametric'")
 
 
 def _validate_sweep_path(sweep_path: Any, cmd_index: int) -> None:
@@ -793,6 +887,8 @@ def validate_semantic_batch(commands: Sequence[Mapping[str, Any]]) -> list[dict[
                 defined_ids = _validate_sketch_entities(args.get("entities"), index)
             if "constraints" in args:
                 _validate_sketch_constraints(args["constraints"], index)
+            if "patterns" in args:
+                _validate_sketch_patterns(args["patterns"], defined_ids, index)
             profiles = args.get("profiles")
             if profiles is not None:
                 if not isinstance(profiles, list):
@@ -825,6 +921,32 @@ def validate_semantic_batch(commands: Sequence[Mapping[str, Any]]) -> list[dict[
                         raise SemanticCommandError(
                             f"commands[{index}].args.profiles[{p_idx}] references unknown entity_ids: {', '.join(unknown)}"
                         )
+        elif name == "extrude_sketch" and args.get("depth_spec") is not None:
+            depth = args["depth_spec"]
+            path = f"commands[{index}].args.depth_spec"
+            if not isinstance(depth, Mapping) or depth.get("mode") not in (
+                "blind", "through_all", "up_to_next", "up_to_face",
+            ):
+                raise SemanticCommandError(f"{path} must specify a supported extrusion depth mode")
+            if depth["mode"] == "blind" and not isinstance(depth.get("distance"), Mapping):
+                raise SemanticCommandError(f"{path}.distance must be a DimInput object")
+            if depth["mode"] == "up_to_face":
+                _validate_non_empty_str(depth.get("face"), f"{path}.face", "non-empty selector")
+        elif name == "fillet_edges" and args.get("end_radius") is not None:
+            if not isinstance(args["end_radius"], Mapping):
+                raise SemanticCommandError(f"commands[{index}].args.end_radius must be a DimInput object")
+        elif name == "split_body":
+            path = f"commands[{index}].args"
+            _validate_non_empty_str(args.get("solid"), f"{path}.solid", "non-empty node id")
+            plane, tool = args.get("plane"), args.get("tool_solid")
+            if (plane is None) == (tool is None):
+                raise SemanticCommandError(f"{path} requires exactly one of plane or tool_solid")
+            if plane is not None:
+                _validate_plane_spec(plane, f"{path}.plane", index, name)
+            else:
+                _validate_non_empty_str(tool, f"{path}.tool_solid", "non-empty node id")
+                if tool == args["solid"]:
+                    raise SemanticCommandError(f"{path}.tool_solid must be distinct from solid")
         elif name == "create_datum_point":
             if args.get("parent_frame") is not None:
                 _validate_non_empty_str(args["parent_frame"], f"commands[{index}].args.parent_frame", "non-empty node id")
@@ -3822,7 +3944,7 @@ def _editable_ids(
         allowed.add(focus)
     focus_feature = _feature_of(focus, context)
     wants_holes = _HOLE_INTENT_RE.search(instruction) is not None
-    if focus_feature in _HOLE_FEATURES | {"fillet", "chamfer", "shell", "draft"}:
+    if focus_feature in _HOLE_FEATURES | {"fillet", "chamfer", "shell", "draft", "keyway_bore"}:
         for solid in _input_node_refs(context.get("graph"), focus):
             if solid in neighborhood and _feature_of(solid, context) in _BODY_FEATURES | {""}:
                 allowed.add(solid)

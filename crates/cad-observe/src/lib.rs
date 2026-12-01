@@ -5,6 +5,7 @@
 //! points only. See `schemas/runtime-event.schema.json`.
 
 pub mod codes;
+pub mod display_env;
 pub mod env;
 pub mod gpu_gate;
 pub mod ids;
@@ -14,6 +15,10 @@ pub mod schema_constants;
 #[cfg(feature = "sink")]
 pub mod sink;
 
+pub use display_env::{
+    DisplayEnvironmentProbe, DisplayLaunchDecision, ENV_ALLOW_NON_INTERACTIVE_GUI,
+    evaluate_display_launch_policy, probe_interactive_display,
+};
 pub use gpu_gate::with_gpu_driver_init_lock;
 pub use ids::{
     current_trace_id, new_span_id, new_trace_id, resolve_trace_id, set_process_trace_id,

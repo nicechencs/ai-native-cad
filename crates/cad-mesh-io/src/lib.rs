@@ -1,4 +1,4 @@
-//! Pure Rust STL, 3MF, OBJ and glTF triangle mesh import. All returned coordinates are millimeters.
+//! Pure Rust triangle mesh I/O and simulation export. Mesh coordinates are millimeters.
 
 mod clustering;
 mod gltf;
@@ -6,6 +6,8 @@ mod obj;
 mod stl;
 mod threemf;
 mod threemf_writer;
+pub mod urdf;
+pub mod usda;
 
 pub use clustering::{AnalyticPatch, AnalyticSurface, cluster_analytic_faces};
 pub use gltf::{
@@ -22,6 +24,11 @@ pub use threemf_writer::{
     write_3mf_mesh_bytes, write_3mf_mesh_file, write_3mf_objects_bytes, write_3mf_objects_file,
     write_3mf_with_beam_lattice_bytes,
 };
+pub use urdf::{
+    RigidLinkInertial, SimJointKind, SimJointSpec, SimLinkSpec, SimRobotSpec,
+    compute_mesh_inertial, write_binary_stl_bytes, write_urdf_package, write_urdf_xml,
+};
+pub use usda::{write_usda_file, write_usda_text};
 
 use std::collections::HashMap;
 use std::str::FromStr;

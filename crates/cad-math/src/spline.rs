@@ -2,8 +2,8 @@
 //! and Rotation Minimizing Frame (RMF) computation.
 
 use crate::{
-    CoordFrame3D, SpatialError, add3, cross3, dist3, dot3, finite2, finite3, norm3, normalize3,
-    scale3, sub3, tolerance::LINEAR_TOLERANCE_MM,
+    CoordFrame3D, SpatialError, add3, cross3, dist3, dot3, finite3, norm3, normalize3, scale3,
+    sub3, tolerance::LINEAR_TOLERANCE_MM,
 };
 
 const DEFAULT_SAMPLES_PER_SPAN: usize = 16;
@@ -92,12 +92,11 @@ impl BSpline3D {
         }
 
         if !closed && distinct.len() == 2 {
-            return Ok(Self::build_two_point(
-                distinct[0],
-                distinct[1],
-                start_dir,
-                end_dir,
-            ));
+            let spline = Self::build_two_point(distinct[0], distinct[1], start_dir, end_dir);
+            if !spline.poles.iter().copied().all(finite3) {
+                return Err(SpatialError::NonFiniteNumber);
+            }
+            return Ok(spline);
         }
 
         if closed {
@@ -156,7 +155,7 @@ impl BSpline3D {
         end_dir: Option<[f64; 3]>,
     ) -> Result<Self, SpatialError> {
         let n = points.len();
-        let params = compute_parameters(points, false, parameterization);
+        let params = compute_parameters(points, false, parameterization)?;
 
         let degree = 3usize;
         let pole_count = n + 2;
@@ -237,7 +236,7 @@ impl BSpline3D {
         parameterization: CurveParameterization,
     ) -> Result<Self, SpatialError> {
         let n = points.len();
-        let params = compute_parameters(points, true, parameterization);
+        let params = compute_parameters(points, true, parameterization)?;
 
         let degree = 3usize;
         // Periodic knot sequence with `n + 7` knots so `[0.0, 1.0]` spans indices `3..=n+3`.
@@ -248,6 +247,10 @@ impl BSpline3D {
             let wrap = k.div_euclid(n_isize);
             let rem = k.rem_euclid(n_isize) as usize;
             knots.push(params[rem] + wrap as f64);
+        }
+        // A shift by one period can round very close exterior knots together.
+        if !knots.windows(2).all(|pair| pair[0] < pair[1]) {
+            return Err(SpatialError::SingularMatrix);
         }
 
         let mut matrix = vec![vec![0.0_f64; n]; n];
@@ -296,6 +299,34 @@ impl BSpline3D {
         &self.poles
     }
 
+    /// Return unique knots and multiplicities for OCCT with `Periodic = false`,
+    /// using [`Self::poles`] as-is. The multiplicities sum to `poles + degree + 1`.
+    /// Open curves are clamped with end multiplicities `degree + 1`. Closed curves
+    /// keep the exterior simple knots and repeated poles of the unrolled spline.
+    /// Their active domain is still `[0, 1]`, with a C² seam at its endpoints.
+    pub fn to_occt_knots_mults(&self) -> (Vec<f64>, Vec<i32>) {
+        let mut knots = Vec::new();
+        let mut mults = Vec::new();
+        for &knot in &self.knots {
+            if knots.last() == Some(&knot) {
+                *mults.last_mut().expect("knot multiplicity exists") += 1;
+            } else {
+                knots.push(knot);
+                mults.push(1);
+            }
+        }
+        debug_assert!(knots.windows(2).all(|pair| pair[0] < pair[1]));
+        debug_assert_eq!(
+            mults.iter().map(|&mult| mult as usize).sum::<usize>(),
+            self.poles.len() + self.degree + 1,
+        );
+        if !self.closed {
+            debug_assert_eq!(mults.first(), Some(&(self.degree as i32 + 1)));
+            debug_assert_eq!(mults.last(), mults.first());
+        }
+        (knots, mults)
+    }
+
     pub fn span_count(&self) -> usize {
         self.span_count
     }
@@ -331,6 +362,87 @@ impl BSpline3D {
             .into_iter()
             .map(|t| self.eval(t))
             .collect()
+    }
+
+    /// Sample each knot span in parameter order so each chord stays within
+    /// `chord_tol_mm` of its curve segment. Includes both ends of `[0, 1]`.
+    /// Returns [`SpatialError::SampleLimitExceeded`] if the limit is below four
+    /// or the requested tolerance cannot be met within the limit.
+    pub fn sample_adaptive(
+        &self,
+        chord_tol_mm: f64,
+        max_samples: usize,
+    ) -> Result<Vec<[f64; 3]>, SpatialError> {
+        if !chord_tol_mm.is_finite() || chord_tol_mm <= 0.0 {
+            return Err(SpatialError::InvalidChordTolerance);
+        }
+        if max_samples < 4 || max_samples <= self.span_count {
+            return Err(SpatialError::SampleLimitExceeded);
+        }
+
+        let mut samples = Vec::with_capacity(self.span_count + 1);
+        let mut start = self.adaptive_station(0.0)?;
+        samples.push(start.point);
+        for span in 0..self.span_count {
+            let end = self.adaptive_station(self.knots[self.degree + span + 1])?;
+            // Leave one sample for each subsequent span endpoint.
+            let span_limit = max_samples - (self.span_count - span - 1);
+            self.subdivide_span(start, end, chord_tol_mm, span_limit, &mut samples)?;
+            start = end;
+        }
+        Ok(samples)
+    }
+
+    fn adaptive_station(&self, t: f64) -> Result<SplineStation, SpatialError> {
+        let point = self.eval(t);
+        let derivative = self.deriv1(t);
+        if !finite3(point) || !finite3(derivative) {
+            return Err(SpatialError::NonFiniteNumber);
+        }
+        Ok(SplineStation {
+            t,
+            point,
+            derivative,
+        })
+    }
+
+    fn subdivide_span(
+        &self,
+        start: SplineStation,
+        end: SplineStation,
+        tol: f64,
+        limit: usize,
+        samples: &mut Vec<[f64; 3]>,
+    ) -> Result<(), SpatialError> {
+        if samples.len() == limit {
+            return Err(SpatialError::SampleLimitExceeded);
+        }
+        let mid = self.adaptive_station(start.t.midpoint(end.t))?;
+        let handle = (end.t - start.t) / 3.0;
+        // Each span is at most cubic. Its Bézier control points bound the
+        // distance to the chord even if the midpoint lies on an inflection.
+        let controls = [
+            mid.point,
+            add3(start.point, scale3(start.derivative, handle)),
+            sub3(end.point, scale3(end.derivative, handle)),
+        ];
+        let mut flat = true;
+        for point in controls {
+            let deviation = chord_distance(point, start.point, end.point);
+            if !deviation.is_finite() {
+                return Err(SpatialError::NonFiniteNumber);
+            }
+            flat &= deviation <= tol;
+        }
+        if flat {
+            samples.push(end.point);
+            return Ok(());
+        }
+        if samples.len() + 1 == limit || mid.t <= start.t || mid.t >= end.t {
+            return Err(SpatialError::SampleLimitExceeded);
+        }
+        self.subdivide_span(start, mid, tol, limit - 1, samples)?;
+        self.subdivide_span(mid, end, tol, limit, samples)
     }
 
     /// Approximate arc length by 5-point Gauss-Legendre quadrature across `samples_per_span`
@@ -516,13 +628,42 @@ impl BSpline2D {
         closed: bool,
         parameterization: CurveParameterization,
     ) -> Result<Self, SpatialError> {
-        for &p in points {
-            if !finite2(p) {
-                return Err(SpatialError::NonFiniteNumber);
-            }
-        }
-        let lifted: Vec<[f64; 3]> = points.iter().map(|&[x, y]| [x, y, 0.0]).collect();
-        let inner = BSpline3D::interpolate_with(&lifted, closed, parameterization, None, None)?;
+        Self::interpolate_planar(points, closed, parameterization, None, None)
+    }
+
+    /// Interpolate with centripetal parameters and optional endpoint tangent
+    /// directions. Closed curves use periodic constraints at the seam.
+    pub fn interpolate_with_tangents(
+        points: &[[f64; 2]],
+        closed: bool,
+        start_tangent: Option<[f64; 2]>,
+        end_tangent: Option<[f64; 2]>,
+    ) -> Result<Self, SpatialError> {
+        Self::interpolate_planar(
+            points,
+            closed,
+            CurveParameterization::Centripetal,
+            start_tangent,
+            end_tangent,
+        )
+    }
+
+    fn interpolate_planar(
+        points: &[[f64; 2]],
+        closed: bool,
+        parameterization: CurveParameterization,
+        start_tangent: Option<[f64; 2]>,
+        end_tangent: Option<[f64; 2]>,
+    ) -> Result<Self, SpatialError> {
+        let lift = |[x, y]: [f64; 2]| [x, y, 0.0];
+        let lifted: Vec<_> = points.iter().copied().map(lift).collect();
+        let inner = BSpline3D::interpolate_with(
+            &lifted,
+            closed,
+            parameterization,
+            start_tangent.map(lift),
+            end_tangent.map(lift),
+        )?;
         Ok(Self { inner })
     }
 
@@ -547,6 +688,22 @@ impl BSpline2D {
         [x, y]
     }
 
+    /// Return the XY control points in OCCT pole order.
+    pub fn poles(&self) -> Vec<[f64; 2]> {
+        self.inner.poles().iter().map(|&[x, y, _]| [x, y]).collect()
+    }
+
+    /// See [`BSpline3D::to_occt_knots_mults`] for the OCCT constructor contract.
+    pub fn to_occt_knots_mults(&self) -> (Vec<f64>, Vec<i32>) {
+        self.inner.to_occt_knots_mults()
+    }
+
+    /// Evaluate the first derivative with respect to `t`.
+    pub fn eval_derivative(&self, t: f64) -> [f64; 2] {
+        let [dx, dy, _] = self.inner.deriv1(t);
+        [dx, dy]
+    }
+
     pub fn sample(&self, samples_per_span: usize) -> Vec<[f64; 2]> {
         self.inner
             .sample(samples_per_span)
@@ -554,6 +711,39 @@ impl BSpline2D {
             .map(|[x, y, _]| [x, y])
             .collect()
     }
+
+    /// See [`BSpline3D::sample_adaptive`] for tolerance and sample limit behavior.
+    pub fn sample_adaptive(
+        &self,
+        chord_tol_mm: f64,
+        max_samples: usize,
+    ) -> Result<Vec<[f64; 2]>, SpatialError> {
+        Ok(self
+            .inner
+            .sample_adaptive(chord_tol_mm, max_samples)?
+            .into_iter()
+            .map(|[x, y, _]| [x, y])
+            .collect())
+    }
+}
+
+#[derive(Clone, Copy)]
+struct SplineStation {
+    t: f64,
+    point: [f64; 3],
+    derivative: [f64; 3],
+}
+
+fn chord_distance(point: [f64; 3], start: [f64; 3], end: [f64; 3]) -> f64 {
+    let chord = sub3(end, start);
+    let offset = sub3(point, start);
+    let chord_len = norm3(chord);
+    if chord_len == 0.0 {
+        return norm3(offset);
+    }
+    let unit = chord.map(|component| component / chord_len);
+    let along = dot3(offset, unit).clamp(0.0, chord_len);
+    norm3(sub3(offset, scale3(unit, along)))
 }
 
 fn deduplicate_points(points: &[[f64; 3]], closed: bool) -> Vec<[f64; 3]> {
@@ -580,7 +770,7 @@ fn compute_parameters(
     points: &[[f64; 3]],
     closed: bool,
     parameterization: CurveParameterization,
-) -> Vec<f64> {
+) -> Result<Vec<f64>, SpatialError> {
     let n = points.len();
     let span_count = if closed { n } else { n - 1 };
     let mut weights = Vec::with_capacity(span_count);
@@ -596,6 +786,9 @@ fn compute_parameters(
     }
 
     let total: f64 = weights.iter().sum();
+    if !total.is_finite() {
+        return Err(SpatialError::NonFiniteNumber);
+    }
     let mut params = Vec::with_capacity(span_count + 1);
     params.push(0.0);
     let mut accum = 0.0_f64;
@@ -607,7 +800,10 @@ fn compute_parameters(
             params.push(accum / total);
         }
     }
-    params
+    if !params.windows(2).all(|pair| pair[0] < pair[1]) {
+        return Err(SpatialError::SingularMatrix);
+    }
+    Ok(params)
 }
 
 fn find_span_in_knots(knots: &[f64], pole_count: usize, degree: usize, u: f64) -> usize {
@@ -761,7 +957,10 @@ fn solve_linear_system(a: &mut [Vec<f64>], rhs: &mut [[f64; 3]]) -> Result<(), S
                 sum[2] -= coeff * rhs[c][2];
             }
         }
-        rhs[row] = [sum[0] / diag, sum[1] / diag, sum[2] / diag];
+        rhs[row] = sum.map(|component| component / diag);
+        if !finite3(rhs[row]) {
+            return Err(SpatialError::NonFiniteNumber);
+        }
     }
 
     Ok(())

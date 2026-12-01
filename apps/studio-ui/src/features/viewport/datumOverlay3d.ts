@@ -8,6 +8,7 @@ import type {
   SketchDimValue,
 } from "../../types/apiCommands.ts";
 import type { CanonicalGraph, IrNode, IrValue, LengthUnit } from "../../types/graphIr.ts";
+import { sampleParametricCurvePreview } from "../sketch/sketchCanvasModel.ts";
 import type {
   Curve3DOverlay,
   DatumFrameOverlay,
@@ -795,6 +796,15 @@ function deriveDatumOverlayFromGraph(graph: CanonicalGraph): DatumOverlay3D {
               pointsMm: sampled,
               startTangent: computeStartTangent(sampled),
               arcLengthMm: computePolylineArcLength(sampled),
+            };
+          }
+        } else if (def?.kind === "parametric") {
+          const samples = sampleParametricCurvePreview(def, [def.x_expr, def.y_expr, def.z_expr], graph.parameters);
+          if (samples) {
+            const pointsMm = parent ? samples.map((point) => localToWorldPoint(parent, point)) : samples;
+            result = {
+              closed: Boolean(def.closed), pointsMm,
+              startTangent: computeStartTangent(pointsMm), arcLengthMm: computePolylineArcLength(pointsMm),
             };
           }
         } else if (def?.kind === "helix") {

@@ -34,6 +34,13 @@ from .daemon_client import (
 _DEFAULT_TIMEOUT_S = 120.0
 _MAX_INLINE_COMMANDS_BYTES = 8192
 _REVISION_CONFLICT = "E409_REVISION_CONFLICT"
+_LIVE_BRANCH_ERROR = "E_LIVE_ATTACH_UNSUPPORTED"
+_LIVE_BRANCH_MESSAGE = (
+    "This project branch command requires headless mode while the project is open in the desktop."
+)
+_RUNTIME_VALUE_FLAGS = frozenset(
+    {"--project", "--workspace", "--commands", "--branch", "--expected-revision", "--target", "--profile"}
+)
 _REVISION_RE = re.compile(
     r"expected revision\s+(\d+)\s*,\s*actual\s+(\d+)",
     re.IGNORECASE,
@@ -161,37 +168,47 @@ def _normalize_path_for_compare(workspace_root: Path, candidate: str | Path) -> 
         return None
     raw = Path(text)
     base = Path(_strip_windows_verbatim(str(workspace_root)))
-    resolved = (raw if raw.is_absolute() else base / raw).resolve()
-    stripped = _strip_windows_verbatim(str(resolved))
-    if os.name == "nt":
-        return Path(stripped.replace("/", "\\").lower())
-    return Path(stripped)
+    path = raw if raw.is_absolute() else base / raw
+    try:
+        resolved = path.resolve()
+    except (OSError, ValueError, RuntimeError):
+        resolved = path.absolute()
+    return Path(_strip_windows_verbatim(str(resolved)))
+
+
+def _same_project(left: Path, right: Path) -> bool:
+    try:
+        return left.samefile(right)
+    except (OSError, ValueError):
+        return left == right
+
+
+def _discovery_matches_project(workspace_root: Path, project_path: str | Path) -> bool | None:
+    """Return None when there is no readable discovery object."""
+    discovery = workspace_root / ".aicad-runtime.json"
+    try:
+        payload = json.loads(discovery.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(payload, Mapping):
+        return None
+    active = payload.get("active_project")
+    if not isinstance(active, str) or not active.strip():
+        return False
+    norm_active = _normalize_path_for_compare(workspace_root, active)
+    norm_target = _normalize_path_for_compare(workspace_root, project_path)
+    return norm_active is not None and norm_target is not None and _same_project(norm_active, norm_target)
 
 
 def _discovery_mismatches_project(workspace_root: Path, project_path: Path) -> bool:
-    discovery = workspace_root / ".aicad-runtime.json"
-    if not discovery.is_file():
-        return False
-    try:
-        payload = json.loads(discovery.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        return False
-    if not isinstance(payload, Mapping):
-        return False
-    active = payload.get("active_project")
-    if not isinstance(active, str) or not active.strip():
-        return True
-    norm_active = _normalize_path_for_compare(workspace_root, active)
-    norm_target = _normalize_path_for_compare(workspace_root, project_path)
-    return norm_active is None or norm_target is None or norm_active != norm_target
+    return _discovery_matches_project(workspace_root, project_path) is False
 
 
 class DaemonBackedCliTransport:
     """``CliTransport`` that routes V2 runtime commands through a persistent ``cad-cli daemon``.
 
-    Falls back seamlessly to ``SubprocessCliTransport`` when the daemon cannot start,
-    returns ``-32601 Method not found`` (e.g. older binary), or receives an argv shape
-    not handled by the daemon RPC surface.
+    Uses the CLI for matching Live-Attach sessions and when daemon RPC is unavailable.
+    The ``headless`` option applies to raw project commands, which have no CLI headless flag.
     """
 
     def __init__(
@@ -201,9 +218,11 @@ class DaemonBackedCliTransport:
         cli_bin: str | Path,
         pool: PersistentDaemonPool | None = None,
         fallback: CliTransport | None = None,
+        headless: bool = False,
     ) -> None:
         self.workspace_root = Path(workspace_root).resolve()
         self.cli_bin = str(cli_bin)
+        self._headless_project_commands = headless
         self.pool = pool if pool is not None else DEFAULT_DAEMON_POOL
         self.fallback: CliTransport = fallback if fallback is not None else _DEFAULT_SUBPROCESS_TRANSPORT()
 
@@ -217,11 +236,25 @@ class DaemonBackedCliTransport:
         mapped = _map_cli_argv_to_rpc(argv)
         if mapped is None:
             return self.fallback.run(argv, cwd=cwd, timeout_s=timeout_s)
+        method, params, is_mutating = mapped
+        if argv[1] == "project":
+            workspace = cwd
+            headless = self._headless_project_commands
+        else:
+            runtime_args = argv[2:]
+            workspace = cwd / (_flag_value(runtime_args, "--workspace") or ".")
+            flags = _positional_tokens(runtime_args, value_flags=_RUNTIME_VALUE_FLAGS, bool_flags=frozenset())
+            headless = "--headless" in flags
+        if not headless and _discovery_matches_project(workspace, params["project_path"]):
+            # The raw project branch command has no Live-Attach support.
+            if method == "branch_op":
+                payload = {"status": "error", "code": _LIVE_BRANCH_ERROR, "message": _LIVE_BRANCH_MESSAGE}
+                return subprocess.CompletedProcess(list(argv), 1, json.dumps(payload), _LIVE_BRANCH_MESSAGE)
+            return self.fallback.run(argv, cwd=cwd, timeout_s=timeout_s)
         cli_path = Path(self.cli_bin)
         if not cli_path.is_file() and shutil.which(self.cli_bin) is None:
             return self.fallback.run(argv, cwd=cwd, timeout_s=timeout_s)
 
-        method, params, is_mutating = mapped
         if self.pool.is_method_unsupported(self.cli_bin, self.workspace_root, method):
             return self.fallback.run(argv, cwd=cwd, timeout_s=timeout_s)
 
@@ -238,7 +271,7 @@ class DaemonBackedCliTransport:
                     "status": "error",
                     "code": "E_TIMEOUT",
                     "message": str(exc),
-                    "uncertain_outcome": bool(is_mutating),
+                    "uncertain_outcome": bool(is_mutating and getattr(exc, "uncertain_outcome", True)),
                 },
                 ensure_ascii=False,
             )
@@ -249,7 +282,14 @@ class DaemonBackedCliTransport:
             return subprocess.CompletedProcess(
                 list(argv),
                 1,
-                json.dumps({"status": "error", "code": "E_IO", "message": str(exc)}),
+                json.dumps(
+                    {
+                        "status": "error",
+                        "code": "E_IO",
+                        "message": str(exc),
+                        "uncertain_outcome": bool(getattr(exc, "uncertain_outcome", True)),
+                    }
+                ),
                 str(exc),
             )
         except CadDaemonError as exc:
@@ -410,6 +450,7 @@ class RuntimeToolClient:
                 workspace_root=self.workspace_root,
                 cli_bin=self.cli_bin,
                 fallback=SubprocessCliTransport(),
+                headless=self.headless,
             )
         else:
             self.transport = SubprocessCliTransport()
@@ -423,7 +464,7 @@ class RuntimeToolClient:
             return
         norm_actual = _normalize_path_for_compare(self.workspace_root, raw_project)
         norm_expected = _normalize_path_for_compare(self.workspace_root, self.project_path)
-        if norm_actual is not None and norm_expected is not None and norm_actual != norm_expected:
+        if norm_actual is not None and norm_expected is not None and not _same_project(norm_actual, norm_expected):
             raise RuntimeToolError(
                 f"runtime attached to {raw_project!r} instead of explicit project {str(self.project_path)!r}",
                 code="E_PROJECT_MISMATCH",
@@ -727,6 +768,12 @@ class RuntimeToolClient:
         return argv
 
     def _invoke(self, argv: Sequence[str], *, operation: str) -> Any:
+        if (
+            operation in {"checkout_branch", "rollback_branch"}
+            and not self.headless
+            and _discovery_matches_project(self.workspace_root, self.project_path)
+        ):
+            raise RuntimeToolError(_LIVE_BRANCH_MESSAGE, code=_LIVE_BRANCH_ERROR)
         try:
             completed = self.transport.run(
                 list(argv),

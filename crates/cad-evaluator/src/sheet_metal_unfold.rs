@@ -1,12 +1,60 @@
 //! Develop rectangular sheet-metal parts with one upward bend per selected edge.
 
+use std::collections::{BTreeMap, BTreeSet};
+
 use cad_ir::{
-    FlatPattern2D, FlatPatternBendLine, FlatPatternCircle, FlatPatternPolyline,
+    CanonicalGraph, FlatPattern2D, FlatPatternBendLine, FlatPatternCircle, FlatPatternPolyline,
+    NodeId,
 };
+use cad_kernel_occt::SolidShape;
 use cad_mesh_io::Mesh;
 use cad_stdlib::{BendAllowanceResult, compute_bend_allowance, default_k_factor, lookup_material};
 
+use crate::brep_unfold::{BRepUnfoldOptions, recognize_and_unfold_brep};
 use crate::graph_eval::SheetMetalBodyState;
+use crate::graph_eval_topo::collect_consumed_node_ids;
+
+/// SSOT flat-pattern extractor shared across CLI, Runtime/MCP, and Desktop:
+/// unfolds the terminal history-based [`SheetMetalBodyState`] when available,
+/// or optionally falls back to B-Rep face-graph recognition when `allow_brep_fallback` is true.
+pub fn extract_terminal_flat_pattern(
+    graph: &CanonicalGraph,
+    states: &BTreeMap<NodeId, SheetMetalBodyState>,
+    solid: &SolidShape,
+    allow_brep_fallback: bool,
+) -> Option<FlatPattern2D> {
+    if !states.is_empty() {
+        let mut consumed = BTreeSet::new();
+        for node in graph.nodes.values() {
+            collect_consumed_node_ids(node, &mut consumed);
+        }
+        let selected = graph
+            .outputs
+            .iter()
+            .rev()
+            .filter(|id| !consumed.contains(*id))
+            .find_map(|id| states.get(id))
+            .or_else(|| graph.outputs.iter().rev().find_map(|id| states.get(id)))
+            .or_else(|| {
+                states
+                    .iter()
+                    .find(|(id, _)| !consumed.contains(*id))
+                    .map(|(_, state)| state)
+            })
+            .or_else(|| states.values().next_back());
+        if let Some(state) = selected
+            && let Ok(pattern) = unfold_sheet_metal_body(state)
+        {
+            return Some(pattern);
+        }
+    }
+    if allow_brep_fallback
+        && let Ok((pattern, _)) = recognize_and_unfold_brep(solid, &BRepUnfoldOptions::default())
+    {
+        return Some(pattern);
+    }
+    None
+}
 
 /// An edge of the base rectangle in the XY plane.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

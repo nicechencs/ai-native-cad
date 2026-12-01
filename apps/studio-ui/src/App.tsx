@@ -23,7 +23,14 @@ import {
   type VirtualTreeNode,
 } from "./sync/cadSessionTransport.ts";
 import { HlodChunkStreamer, selectHlodLevelForDistance, type HlodPrefetchCandidate } from "./sync/hlodStreamer.ts";
-import { createWorkbenchBackend, type WorkbenchBackend } from "./sync/workbenchBackend.ts";
+import { createWorkbenchBackend, type ExportKind, type WorkbenchBackend } from "./sync/workbenchBackend.ts";
+import {
+  DesktopOpenConfirmContext,
+  RegisterStudioExtendedExportContext,
+  StudioExtendedExportContext,
+  type DesktopOpenDecision,
+} from "./hooks/useWorkbenchDocument.ts";
+import { ConfirmDialog } from "./ui/chrome/StudioOverlays.tsx";
 import type { CacheStatus, GraphPatch, ParameterDef } from "./types/graphIr.ts";
 import type { SceneMeshPayload } from "./types/scene.ts";
 import { createProgressiveViewportController, hlodChunkToSceneMesh } from "./utils/hlodViewportBridge.ts";
@@ -244,17 +251,24 @@ export function getDefaultWorkbenchBackend(): WorkbenchBackend {
 
 /**
  * Choose the host session for the virtual assembly tree.
- * An `.aicad` or `.cadpack` path contributes its file name without the extension.
- * A connected workbench with no such file uses the demo session.
+ * A `.cadpack` path identifies the selected pack, and an `.aicad` stem identifies its companion pack.
+ * A connected workbench with no usable path uses the demo session.
  */
 export function resolveAssemblySessionId(
   activeProjectPath: string | null | undefined,
   connected = false,
 ): string | null {
-  const raw = typeof activeProjectPath === "string" ? activeProjectPath.trim() : "";
-  if (raw) {
-    const base = raw.split(/[\\/]/).pop() ?? "";
-    const stem = base.replace(/\.(?:aicad|cadpack)$/i, "");
+  const raw = typeof activeProjectPath === "string" ? activeProjectPath : "";
+  if (raw.toLowerCase().endsWith(".cadpack")) {
+    const relative = raw.replaceAll("\\", "/").replace(/^(?:\.\/|\/)+/, "");
+    if (relative.length <= 256
+      && !/[<>:"|?*#\p{Cc}]/u.test(relative)
+      && relative.split("/").every((part) => part !== "" && !/[. ]$/.test(part))) {
+      return relative;
+    }
+  } else if (raw) {
+    const base = raw.trim().split(/[\\/]/).pop() ?? "";
+    const stem = base.replace(/\.aicad$/i, "");
     const usable = stem !== base
       && stem.length > 0
       && stem.length <= 256
@@ -324,8 +338,59 @@ function noticeLine(title: string, detail?: string): string {
 export function App({ backend = defaultBackend }: { readonly backend?: WorkbenchBackend }) {
   return (
     <EngineeringSessionProvider>
-      <WorkbenchApp backend={backend} />
+      <StudioDocumentLifecycle backend={backend} />
     </EngineeringSessionProvider>
+  );
+}
+
+function StudioDocumentLifecycle({ backend }: { readonly backend: WorkbenchBackend }) {
+  const [openPrompt, setOpenPrompt] = useState<{ fileName: string; discard: boolean } | null>(null);
+  const pendingDecision = useRef<((decision: DesktopOpenDecision) => void) | null>(null);
+  const finish = useCallback((decision: DesktopOpenDecision) => {
+    pendingDecision.current?.(decision);
+    pendingDecision.current = null;
+    setOpenPrompt(null);
+  }, []);
+  const confirm = useCallback((fileName: string) => new Promise<DesktopOpenDecision>((resolve) => {
+    pendingDecision.current?.("cancel");
+    pendingDecision.current = resolve;
+    setOpenPrompt({ fileName, discard: false });
+  }), []);
+  useEffect(() => () => {
+    pendingDecision.current?.("cancel");
+    pendingDecision.current = null;
+  }, []);
+  const exportHandler = useRef<((kind: ExportKind) => void) | null>(null);
+  const registerExport = useCallback((handler: (kind: ExportKind) => void) => {
+    exportHandler.current = handler;
+    return () => { if (exportHandler.current === handler) exportHandler.current = null; };
+  }, []);
+  const exportModel = useCallback((kind: ExportKind) => exportHandler.current?.(kind), []);
+  const discard = openPrompt?.discard ?? false;
+
+  return (
+    <DesktopOpenConfirmContext.Provider value={confirm}>
+      <RegisterStudioExtendedExportContext.Provider value={registerExport}>
+        <StudioExtendedExportContext.Provider value={exportModel}>
+          <WorkbenchApp backend={backend} />
+        </StudioExtendedExportContext.Provider>
+      </RegisterStudioExtendedExportContext.Provider>
+      <ConfirmDialog
+        key={discard ? "discard" : "save"}
+        open={openPrompt !== null}
+        title={discard ? "放弃未保存的更改？" : "打开另一个工程"}
+        description={discard
+          ? `放弃当前更改并打开 ${openPrompt?.fileName ?? "工程"}？此操作不能撤销。`
+          : `当前文档有未保存的更改。打开 ${openPrompt?.fileName ?? "工程"} 前是否保存？`}
+        confirmLabel={discard ? "放弃更改并打开" : "保存并打开"}
+        cancelLabel={discard ? "取消打开" : "不保存…"}
+        onConfirm={() => finish(discard ? "discard" : "save")}
+        onCancel={() => {
+          if (discard) finish("cancel");
+          else setOpenPrompt((prompt) => prompt && { ...prompt, discard: true });
+        }}
+      />
+    </DesktopOpenConfirmContext.Provider>
   );
 }
 

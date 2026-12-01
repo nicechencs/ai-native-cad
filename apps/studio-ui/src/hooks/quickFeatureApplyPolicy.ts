@@ -1,10 +1,10 @@
 /**
- * TES-1 / S12 — when may the workbench apply a quick feature to the current
- * KCL source using the current viewport selection?
+ * Guardrails determining when the workbench may apply a quick feature to the current
+ * KCL source using the current viewport selection.
  *
  * The displayed mesh may be the last accepted solid after a compile error.
  * Selection ids from that mesh must not be written into a different / failing
- * source (agy 0838 / Path D).
+ * source.
  */
 export interface QuickFeatureApplyInput {
   readonly diagnosticsStatus?: string;

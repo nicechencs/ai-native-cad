@@ -30,6 +30,47 @@ import {
   type Vec3,
 } from "../../types/apiCommands.ts";
 import type { CanonicalGraph, GraphPatch, IrNode, IrValue, UnitNodeKind } from "../../types/graphIr.ts";
+import type { ExtrudeDepthSpec, SketchPattern2D } from "../../types/apiCommands.ts";
+
+export const ENGINEERING_FEATURE_TITLES = {
+  primitive_sphere: "球体", primitive_torus: "圆环体", spur_gear: "直齿轮", helical_gear: "斜齿轮",
+  keyway_bore: "键槽孔", helical_spring: "螺旋弹簧", split_body: "分割实体",
+} as const;
+export type EngineeringFeatureKind = keyof typeof ENGINEERING_FEATURE_TITLES;
+export function isEngineeringFeatureKind(value: unknown): value is EngineeringFeatureKind {
+  return typeof value === "string" && Object.hasOwn(ENGINEERING_FEATURE_TITLES, value);
+}
+
+export const EXTRUDE_DEPTH_LABELS: Readonly<Record<ExtrudeDepthSpec["mode"], string>> = {
+  blind: "指定距离", through_all: "贯穿全部", up_to_next: "到下一面", up_to_face: "到指定面",
+};
+
+export const PARAMETRIC_CURVE_FIELDS = {
+  t_param: "参数名", t_min: "参数起点", t_max: "参数终点",
+  x_expr: "X 表达式", y_expr: "Y 表达式", z_expr: "Z 表达式",
+} as const;
+type Parametric3D = Extract<Curve3DDef, { kind: "parametric" }>;
+
+export function parametricCurveValidationError(curve: Parametric3D): string | null {
+  if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(curve.t_param ?? "t")) return "请输入有效的参数名";
+  if (![curve.t_min, curve.t_max, curve.x_expr, curve.y_expr, curve.z_expr].every((expr) => expr.trim())) return "参数范围和坐标表达式不能为空";
+  return null;
+}
+
+const GEAR_FIELDS = {
+  module: ["模数", "mm", 2], teeth: ["齿数", "", 24], face_width: ["齿宽", "mm", 10],
+  pressure_angle: ["压力角", "deg", 20], bore_diameter: ["轴孔直径（0 为无）", "mm", 0],
+} as const;
+
+export const ENGINEERING_NUMBER_FIELDS = {
+  primitive_sphere: { radius: ["球半径", "mm", 15] },
+  primitive_torus: { major_radius: ["主半径", "mm", 20], minor_radius: ["管半径", "mm", 5] },
+  spur_gear: GEAR_FIELDS,
+  helical_gear: { ...GEAR_FIELDS, helix_angle: ["螺旋角", "deg", 25] },
+  keyway_bore: { shaft_diameter: ["轴径", "mm", 8], custom_width: ["自定义宽", "mm", 4], custom_depth: ["自定义槽深", "mm", 2] },
+  helical_spring: { wire_diameter: ["线径", "mm", 2], mean_diameter: ["中径", "mm", 16], active_coils: ["有效圈数", "", 5], free_length: ["自由长度", "mm", 35] },
+  split_body: {},
+} as const;
 
 export type FeatureDashboardKind =
   | "hole"
@@ -70,6 +111,13 @@ export interface FeatureDashboardMeta {
   readonly graphOnly?: boolean;
   readonly cueEmpty: string;
   readonly cueReady: string;
+}
+
+export function featureDashboardMeta(draft: FeatureDashboardDraft): FeatureDashboardMeta {
+  const base = FEATURE_DASHBOARD_META[draft.kind];
+  if (!draft.engineeringKind) return base;
+  const title = ENGINEERING_FEATURE_TITLES[draft.engineeringKind];
+  return { ...base, title, graphOnly: true, supportsApplyContinuous: false, cueEmpty: `配置${title}参数`, cueReady: `核对后创建${title}` };
 }
 
 export const FEATURE_DASHBOARD_META: Readonly<Record<FeatureDashboardKind, FeatureDashboardMeta>> = {
@@ -439,7 +487,20 @@ export interface FeatureDashboardDraft {
   readonly datumPlanePointIds: readonly [string, string, string];
   readonly datumPlaneCurveId: string;
   readonly datumPlaneCurveParam: number;
-  readonly curveKind: "spline_interpolate" | "polyline" | "helix";
+  readonly curveKind: Curve3DDef["kind"];
+  readonly parametricCurve?: Parametric3D;
+  readonly extrudeDepthMode?: ExtrudeDepthSpec["mode"];
+  readonly extrudeEndFace?: string;
+  readonly filletEndRadiusMm?: number;
+  /** Engineering presets share the existing primitive toolbar dashboard. */
+  readonly engineeringKind?: EngineeringFeatureKind;
+  readonly engineeringValues?: Readonly<Record<string, number>>;
+  readonly engineeringKeyway?: boolean;
+  readonly engineeringCustomKeyway?: boolean;
+  readonly springEndStyle?: "open" | "closed" | "closed_ground";
+  readonly springLeftHanded?: boolean;
+  readonly splitToolMode?: "plane" | "solid";
+  readonly splitKeepPositive?: boolean;
   readonly curvePointIds: readonly string[];
   readonly curveClosed: boolean;
   readonly curveStartTangentEnabled: boolean;
@@ -493,6 +554,7 @@ export interface FeatureDashboardDraft {
   readonly sketchEntities: readonly SketchEntity2D[];
   readonly sketchConstraints: readonly SketchConstraint2D[];
   readonly sketchProfiles?: readonly SketchProfileLoop[];
+  readonly sketchPatterns?: readonly SketchPattern2D[];
   // Sheet-metal fields
   readonly bendLineStartMm: Vec3;
   readonly bendLineEndMm: Vec3;
@@ -510,7 +572,7 @@ export interface FeatureDashboardDraft {
 }
 
 export function createFeatureDashboardDraft(
-  kind: FeatureDashboardKind,
+  kind: FeatureDashboardKind | EngineeringFeatureKind,
   initialRefs: readonly string[] = [],
   options?: {
     readonly holeMode?: FeatureDashboardDraft["holeMode"];
@@ -529,7 +591,7 @@ export function createFeatureDashboardDraft(
   const selectedNode = (type: DashboardReferenceType) => initialRefs.find((id) =>
     graphReferences.some((ref) => ref.id === id && ref.type === type));
   return {
-    kind,
+    ...(isEngineeringFeatureKind(kind) ? { kind: "primitive_box" as const, engineeringKind: kind } : { kind }),
     featureName: defaultFeatureName(kind, options?.holeMode),
     references: [...new Set(initialRefs.filter(Boolean))],
     advancedOpen: false,
@@ -697,7 +759,8 @@ export function syncFeatureDashboardGraph(
   };
 }
 
-function defaultFeatureName(kind: FeatureDashboardKind, holeMode?: FeatureDashboardDraft["holeMode"]): string {
+function defaultFeatureName(kind: FeatureDashboardKind | EngineeringFeatureKind, holeMode?: FeatureDashboardDraft["holeMode"]): string {
+  if (isEngineeringFeatureKind(kind)) return ENGINEERING_FEATURE_TITLES[kind];
   switch (kind) {
     case "hole":
       return holeMode === "counterbore" ? "沉头孔" : holeMode === "standard" ? "ISO 标准孔" : "通孔";
@@ -781,6 +844,7 @@ const SOLID_TARGET_DASHBOARDS: ReadonlySet<FeatureDashboardKind> = new Set([
 ]);
 
 export function featureDashboardTargetType(draft: FeatureDashboardDraft): "solid" | "sheet_metal" | null {
+  if (draft.engineeringKind === "keyway_bore" || draft.engineeringKind === "split_body") return "solid";
   if (draft.kind === "sheet_metal_edge_flange" || draft.kind === "sheet_metal_curl") return "sheet_metal";
   if (SOLID_TARGET_DASHBOARDS.has(draft.kind)
       || ((draft.kind === "extrude" || draft.kind === "revolve") && draft.bodyOp !== "new_body")
@@ -813,6 +877,39 @@ function sweepPolyline(text: string): Vec3[] | null {
 }
 
 /** With a live graph, recheck IDs at commit in case inputs changed after the dashboard opened. */
+export const DEFAULT_PARAMETRIC_CURVE: Parametric3D = {
+  kind: "parametric", t_param: "t", t_min: "0", t_max: "2*pi",
+  x_expr: "10mm*cos(t)", y_expr: "10mm*sin(t)", z_expr: "2mm*t", closed: false,
+};
+
+type EngineeringNumberField = {
+  [K in EngineeringFeatureKind]: keyof (typeof ENGINEERING_NUMBER_FIELDS)[K];
+}[EngineeringFeatureKind];
+
+type EngineeringField = readonly [label: string, unit: string, defaultValue: number];
+
+export function engineeringNumberFields(kind: EngineeringFeatureKind): readonly [EngineeringNumberField, EngineeringField][] {
+  return Object.entries(ENGINEERING_NUMBER_FIELDS[kind]) as [EngineeringNumberField, EngineeringField][];
+}
+
+function engineeringValidationError(draft: FeatureDashboardDraft, kind: EngineeringFeatureKind): string | null {
+  const values = Object.fromEntries(engineeringNumberFields(kind).map(([field, [label, , fallback]]) => [field, {
+    label, value: draft.engineeringValues?.[field] ?? fallback,
+  }]));
+  for (const [field, { label, value }] of Object.entries(values)) {
+    if (kind === "keyway_bore" && field.startsWith("custom_") && !draft.engineeringCustomKeyway) continue;
+    const valid = Number.isFinite(value) && (field === "bore_diameter" ? value >= 0
+      : field === "helix_angle" ? Math.abs(value) > 0 && Math.abs(value) < 90
+      : field === "teeth" ? Number.isInteger(value) && value >= 3 : value > 0);
+    if (!valid) return `${label}超出有效范围`;
+  }
+  if (kind === "primitive_torus" && values.major_radius.value <= values.minor_radius.value) return "主半径必须大于管半径";
+  if (kind === "helical_spring" && values.mean_diameter.value <= values.wire_diameter.value) return "中径必须大于线径";
+  if (kind === "keyway_bore" && draft.holeDepthKind === "blind" && !(Number.isFinite(draft.depthMm) && draft.depthMm > 0)) return "孔深必须为正数";
+  if ((kind === "spur_gear" || kind === "helical_gear") && draft.engineeringKeyway && !values.bore_diameter.value) return "带键槽的齿轮需要轴孔";
+  return draft.positionMm.every(Number.isFinite) ? null : "原点坐标必须为有限数值";
+}
+
 export function featureDashboardValidationError(
   draft: FeatureDashboardDraft,
   graph?: CanonicalGraph | null,
@@ -823,12 +920,17 @@ export function featureDashboardValidationError(
   const customAssertion = draft.kind === "design_assertion"
     && (draft.assertionRule === "custom" || draft.assertionRule === "boolean_condition");
   const usesPlaneSource = (draft.kind === "sketch" && draft.references.length === 0)
-    || draft.kind === "mirror" || draft.kind === "draft";
+    || draft.kind === "mirror" || draft.kind === "draft" || (draft.engineeringKind === "split_body" && draft.splitToolMode !== "solid");
+  if (draft.engineeringKind) {
+    const error = engineeringValidationError(draft, draft.engineeringKind);
+    if (error) return error;
+  }
   if (usesPlaneSource && !Number.isFinite(draft.planeOffsetMm)) return "平面偏移量必须为有限数值";
   // Standalone plan builders can serialize geometry or a rule before a document exists.
   if (graph === null) {
     if ((draft.kind === "sketch" && (!usesPlaneSource || draft.planeSourceMode === "datum"))
-        || draft.kind === "primitive_box" || draft.kind === "primitive_cylinder" || customAssertion) return null;
+        || (draft.kind === "primitive_box" && !featureDashboardTargetType(draft))
+        || draft.kind === "primitive_cylinder" || customAssertion) return null;
     return "当前文档没有会话特征图";
   }
   if (graph === undefined && !draft.graphAvailable) return "当前文档没有会话特征图";
@@ -850,6 +952,10 @@ export function featureDashboardValidationError(
       return "请选择有效的基准参考面";
     }
   }
+  if (draft.engineeringKind === "split_body" && draft.splitToolMode === "solid"
+      && (!hasRef(draft.booleanToolNodeId, "solid") || draft.booleanToolNodeId === target)) {
+    return "请选择与目标不同的工具实体";
+  }
   switch (draft.kind) {
     case "hole":
       return draft.holeOriginMm.every(Number.isFinite) && draft.holeAxis.every(Number.isFinite) && Math.hypot(...draft.holeAxis) > 0
@@ -859,9 +965,19 @@ export function featureDashboardValidationError(
     case "tag_topology":
       return draft.references.length ? null : "请在视口选择目标面";
     case "fillet":
+      if (draft.filletEndRadiusMm !== undefined && !(Number.isFinite(draft.filletEndRadiusMm) && draft.filletEndRadiusMm > 0)) {
+        return "末端圆角半径必须为正数";
+      }
+      return draft.references.length ? null : "请在视口选择至少一条边";
     case "chamfer":
       return draft.references.length ? null : "请在视口选择至少一条边";
     case "extrude":
+      if (!hasRef(draft.sketchNodeId, "sketch")) return "请选择有效的二维草图";
+      if (!draft.extrudeDepthMode || draft.extrudeDepthMode === "blind") {
+        return Number.isFinite(draft.heightMm) && draft.heightMm > 0 ? null : "拉伸距离必须为正数";
+      }
+      if (draft.bodyOp === "new_body") return "此深度方式需要目标实体，请选择合并、切除或求交";
+      return draft.extrudeDepthMode === "up_to_face" && !draft.extrudeEndFace?.trim() ? "请输入终止面引用" : null;
     case "sheet_metal_base_flange":
       return hasRef(draft.sketchNodeId, "sketch") ? null : "请选择有效的二维草图";
     case "revolve":
@@ -984,6 +1100,7 @@ export function featureDashboardValidationError(
         if (!Number.isFinite(draft.curveHelixTurns) || draft.curveHelixTurns <= 0) return "圈数必须大于 0";
         return draft.curveHelixOriginMm.every(Number.isFinite) ? null : "螺旋原点坐标必须为有限数值";
       }
+      if (draft.curveKind === "parametric") return parametricCurveValidationError(draft.parametricCurve ?? DEFAULT_PARAMETRIC_CURVE);
       const minPoints = draft.curveClosed ? 3 : 2;
       if (draft.curvePointIds.length < minPoints || !draft.curvePointIds.every((id) => hasRef(id, "point3"))) {
         return `请至少选择 ${minPoints} 个有效基准点`;
@@ -1020,7 +1137,7 @@ export function featureDashboardValidationError(
 
 /** Build live NX-style Cue Line guidance text for the active Feature Dashboard. */
 export function buildFeatureCueText(draft: FeatureDashboardDraft): string {
-  const meta = FEATURE_DASHBOARD_META[draft.kind];
+  const meta = featureDashboardMeta(draft);
   if (draft.kind === "sketch") {
     const dof = estimateSketchDof(draft.sketchEntities, draft.sketchConstraints);
     const planeLabel = draft.references[0]
@@ -1195,8 +1312,9 @@ export function buildFeatureExecutionPlan(
   if (validationError) throw new Error(validationError);
   const solidId = targetSolidId(draft, graphIr);
   const primaryRef = draft.references[0];
-  const nodeId = uniqueNodeId(graphIr, draft.kind);
-  const name = draft.featureName.trim() || defaultFeatureName(draft.kind, draft.holeMode);
+  const featureKind = draft.engineeringKind ?? draft.kind;
+  const nodeId = uniqueNodeId(graphIr, featureKind);
+  const name = draft.featureName.trim() || defaultFeatureName(featureKind, draft.holeMode);
 
   const makeAddPatch = (
     kind: UnitNodeKind,
@@ -1248,6 +1366,57 @@ export function buildFeatureExecutionPlan(
   const parentFrame = draft.parentFrameId ? { parent_frame: draft.parentFrameId } : {};
   const parentInputs: Readonly<Record<string, IrValue>> = draft.parentFrameId
     ? { parent_frame: nodeRefValue(draft.parentFrameId) } : {};
+
+  if (draft.engineeringKind) {
+    const kind = draft.engineeringKind;
+    const values = Object.fromEntries(engineeringNumberFields(kind).map(([field, [, , fallback]]) => [field, draft.engineeringValues?.[field] ?? fallback]));
+    const length = (field: EngineeringNumberField) => dimMm(values[field]);
+    const angle = (field: EngineeringNumberField) => dimDeg(values[field]);
+    const origin = { origin_mm: draft.positionMm };
+    const plan = <C extends CadApiSemanticCommand["command"]>(
+      command: C, args: Omit<Extract<CadApiSemanticCommand, { command: C }>["args"], "name" | "node_id">,
+      inputs: Readonly<Record<string, IrValue>> = {},
+    ) => structuredPlan("std_lib_call", "solid", { command, args: { ...commandNode, ...args } } as CadApiSemanticCommand,
+      { feature: kind, ...args }, inputs, `创建${ENGINEERING_FEATURE_TITLES[kind]}「${name}」`);
+    switch (kind) {
+      case "primitive_sphere":
+        return plan("create_primitive_sphere", { ...origin, radius: length("radius") });
+      case "primitive_torus":
+        return plan("create_primitive_torus", { ...origin, major_radius: length("major_radius"), minor_radius: length("minor_radius") });
+      case "spur_gear":
+      case "helical_gear": {
+        const gear = {
+          ...origin, module: length("module"), teeth: { source: "literal" as const, value: values.teeth },
+          face_width: length("face_width"), pressure_angle: angle("pressure_angle"),
+          ...(values.bore_diameter > 0 ? { bore_diameter: length("bore_diameter"), keyway: Boolean(draft.engineeringKeyway) } : {}),
+        };
+        return kind === "spur_gear" ? plan("create_spur_gear", gear)
+          : plan("create_helical_gear", { ...gear, helix_angle: angle("helix_angle") });
+      }
+      case "keyway_bore":
+        return plan("create_keyway_bore", {
+          ...origin, solid: solidId, shaft_diameter: length("shaft_diameter"),
+          depth: draft.holeDepthKind === "blind" ? { kind: "blind", depth: dimMm(draft.depthMm) } : { kind: "through_all" },
+          standard_din6885: !draft.engineeringCustomKeyway,
+          ...(draft.engineeringCustomKeyway ? { custom_width: length("custom_width"), custom_depth: length("custom_depth") } : {}),
+        }, solidInputs);
+      case "helical_spring":
+        return plan("create_helical_spring", {
+          ...origin, wire_diameter: length("wire_diameter"), mean_diameter: length("mean_diameter"),
+          active_coils: values.active_coils, free_length: length("free_length"),
+          end_style: draft.springEndStyle ?? "closed_ground", left_handed: Boolean(draft.springLeftHanded),
+        });
+      case "split_body": {
+        const keep_positive = draft.splitKeepPositive ?? true;
+        if (draft.splitToolMode === "solid") {
+          const tool_solid = draft.booleanToolNodeId;
+          return plan("split_body", { solid: solidId, tool_solid, keep_positive }, { ...solidInputs, tool_solid: nodeRefValue(tool_solid) });
+        }
+        const { plane, inputs } = resolveFeaturePlane(draft, false);
+        return plan("split_body", { solid: solidId, plane, keep_positive }, { ...solidInputs, ...inputs });
+      }
+    }
+  }
 
   switch (draft.kind) {
     case "sweep": {
@@ -1384,6 +1553,8 @@ export function buildFeatureExecutionPlan(
           origin_mm: draft.curveHelixOriginMm,
           left_handed: draft.curveHelixLeftHanded,
         };
+      } else if (draft.curveKind === "parametric") {
+        definition = draft.parametricCurve ?? DEFAULT_PARAMETRIC_CURVE;
       } else if (draft.curveKind === "polyline") {
         const points: Point3Input[] = draft.curvePointIds.map((id) => ({ source: "datum_point", node_id: id }));
         definition = {
@@ -1472,11 +1643,16 @@ export function buildFeatureExecutionPlan(
       }, `创建${hole === "standard" ? `标准孔 ${draft.holeDesignation}` : "孔"}「${name}」`);
     }
     case "fillet": {
-      const args = { solid: solidId, edges: draft.references, radius: dimMm(draft.radiusMm) };
+      const endRadius = draft.filletEndRadiusMm;
+      const args = {
+        solid: solidId, edges: draft.references, radius: dimMm(draft.radiusMm),
+        ...(endRadius === undefined ? {} : { end_radius: dimMm(endRadius) }),
+      };
       return structuredPlan("fillet", "solid", {
         command: "fillet_edges", args: { ...commandNode, ...args },
       }, { feature: "fillet", ...args }, {
         ...solidInputs, edges: topologyRefs(args.edges), radius: quantityMm(draft.radiusMm),
+        ...(endRadius === undefined ? {} : { end_radius: quantityMm(endRadius) }),
       }, `创建圆角「${name}」`);
     }
     case "chamfer": {
@@ -1534,12 +1710,18 @@ export function buildFeatureExecutionPlan(
         ...(args.target ? { target: nodeRefValue(args.target) } : {}),
       };
       if (draft.kind === "extrude") {
-        const form = { ...args, distance: dimMm(draft.heightMm), symmetric: draft.symmetric };
+        const mode = draft.extrudeDepthMode;
+        const distance = dimMm(draft.heightMm);
+        const depthSpec: ExtrudeDepthSpec | undefined = mode === "blind" ? { mode, distance }
+          : mode === "up_to_face" ? { mode, face: draft.extrudeEndFace!.trim() } : mode ? { mode } : undefined;
+        const form = { ...args, distance, symmetric: (!mode || mode === "blind") && draft.symmetric,
+          ...(depthSpec ? { depth_spec: depthSpec } : {}),
+        };
         return structuredPlan("extrude", "solid", {
           command: "extrude_sketch", args: { ...commandNode, ...form },
         }, { feature: "extrude", ...form }, {
           ...inputs, distance: quantityMm(draft.heightMm),
-        }, `拉伸成形 ${draft.heightMm}mm (${draft.bodyOp})`);
+        }, `拉伸成形 ${mode && mode !== "blind" ? EXTRUDE_DEPTH_LABELS[mode] : `${draft.heightMm}mm`} (${draft.bodyOp})`);
       }
       const axisDirection: Vec3 = draft.revolveAxis === "x" ? [1, 0, 0] : draft.revolveAxis === "y" ? [0, 1, 0] : [0, 0, 1];
       const axisRefs = {
@@ -1678,6 +1860,7 @@ export function buildFeatureExecutionPlan(
         entities: draft.sketchEntities,
         profiles: draft.sketchProfiles ?? [],
         constraints: draft.sketchConstraints,
+        ...(draft.sketchPatterns?.length ? { patterns: draft.sketchPatterns } : {}),
       };
       const blobs = [...new Set(sketch.entities.flatMap((entity) => entity.kind === "spline_blob" ? [entity.blob] : []))].sort();
       const summary = `完成 2D 草图 ${name} (${planeDesc} · ${sketch.entities.length} 图元 / ${sketch.constraints.length} 约束)`;
@@ -1742,5 +1925,7 @@ export function buildFeatureExecutionPlan(
         sweep_angle: quantityDeg(draft.curlSweepAngleDeg), symmetric_u_crimp: { type: "bool", value: args.symmetric_u_crimp },
       }, `添加钣金卷边 R=${draft.bendRadiusMm}mm · ${draft.curlSweepAngleDeg}°${draft.symmetricUCrimp ? " (U形压边)" : ""}`);
     }
+    default:
+      throw new Error(`不支持的特征: ${draft.kind}`);
   }
 }

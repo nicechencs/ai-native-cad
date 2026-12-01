@@ -1400,6 +1400,9 @@ fn assemble_sketch(
                         center_mm: pt(center[0], center[1]),
                         rx_mm: round6(rx),
                         ry_mm: round6(ry),
+                        rotation_deg: 0.0,
+                        start_angle_deg: None,
+                        end_angle_deg: None,
                         segments: Some(48),
                         construction: false,
                     }],
@@ -1688,6 +1691,7 @@ pub fn build_profile_import_commands(
         entities: sketch.entities,
         profiles: sketch.profiles,
         constraints: sketch.constraints,
+        patterns: sketch.patterns,
     })];
     if let Some((extrude_id, distance_mm, symmetric)) = extrude {
         let dist = DimInput::mm(distance_mm)
@@ -1697,6 +1701,7 @@ pub fn build_profile_import_commands(
             name: format!("{sketch_name} Extrude"),
             sketch: NodeId::from(sketch_node_id),
             distance: dist,
+            depth_spec: None,
             direction: None,
             symmetric,
             operation: FeatureBodyOp::NewBody,

@@ -3,7 +3,7 @@
 use cad_ir::{
     CanonicalGraph, Curve3DDef, DatumFrameDef, DatumPlaneDef, DimInput, IntInput, IrNode, IrType,
     IrValue, NodeId, NodeKind, ParamId, ParameterDef, Point3Input, Quantity, SketchConstraint2D,
-    SketchDimValue, SketchEntity2D, SketchPlaneSpec, StructuredSketch2D,
+    SketchDimValue, SketchEntity2D, SketchPattern2D, SketchPlaneSpec, StructuredSketch2D,
 };
 
 use crate::error::SemanticApiError;
@@ -277,6 +277,39 @@ pub(crate) fn check_sketch_bindings(
             require_sketch_dim(graph, value, IrType::Length, "sketch constraint")?;
         }
     }
+    for pattern in &sketch.patterns {
+        match pattern {
+            SketchPattern2D::Polar {
+                count, total_angle, ..
+            } => {
+                require_int(graph, count, "sketch pattern count")?;
+                require_sketch_dim(
+                    graph,
+                    total_angle,
+                    IrType::Angle,
+                    "sketch pattern total_angle",
+                )?;
+            }
+            SketchPattern2D::Linear {
+                count,
+                spacing,
+                second_direction,
+                ..
+            } => {
+                require_int(graph, count, "sketch pattern count")?;
+                require_sketch_dim(graph, spacing, IrType::Length, "sketch pattern spacing")?;
+                if let Some(axis) = second_direction {
+                    require_int(graph, &axis.count, "sketch pattern second count")?;
+                    require_sketch_dim(
+                        graph,
+                        &axis.spacing,
+                        IrType::Length,
+                        "sketch pattern second spacing",
+                    )?;
+                }
+            }
+        }
+    }
     for entity in &sketch.entities {
         if let SketchEntity2D::SplineBlob { blob, .. } = entity
             && !graph.blobs.contains_key(&blob.0)
@@ -417,6 +450,8 @@ pub(crate) fn check_curve_3d_def(
             require_dim(graph, radius, IrType::Length, "curve_3d helix radius")?;
             require_dim(graph, pitch, IrType::Length, "curve_3d helix pitch")?;
         }
+        // The IR validates expression syntax and collects external parameters.
+        Curve3DDef::Parametric { .. } => {}
     }
     Ok(())
 }

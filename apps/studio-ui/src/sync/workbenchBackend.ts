@@ -8,6 +8,7 @@ import {
   createDesktopIpcClient,
   isExportDiscardError,
   isTauriRuntime,
+  type AicadContainerHistoryIpc,
   type AiAgentProgressEvent,
   type AiAgentRunRequest,
   type AiAgentRunResult,
@@ -180,7 +181,19 @@ export interface WorkbenchLspAnalysis extends Omit<LspQueryResponse, "backend">,
   readonly backend: LspQueryResponse["backend"] | AnalyzeKclLspResult["backend"];
 }
 
-export type ExportKind = "step" | "dxf" | "drawing" | "pdf" | "3mf" | "mesh";
+export const STUDIO_WEB_EXPORTS = {
+  iges: { label: "IGES", suffix: ".iges", mimeType: "model/iges", field: "igesContent", base64: false },
+  urdf: { label: "URDF", suffix: ".urdf.zip", mimeType: "application/zip", field: "urdfBase64", base64: true },
+  usda: { label: "OpenUSD (USDA)", suffix: ".usda", mimeType: "model/vnd.usda", field: "usdaContent", base64: false },
+} as const;
+
+export type StudioWebExportKind = keyof typeof STUDIO_WEB_EXPORTS;
+
+export function isStudioWebExportKind(kind: string): kind is StudioWebExportKind {
+  return Object.hasOwn(STUDIO_WEB_EXPORTS, kind);
+}
+
+export type ExportKind = "step" | "dxf" | "drawing" | "pdf" | "3mf" | "mesh" | StudioWebExportKind;
 type HostExportKind = Exclude<ExportKind, "mesh">;
 type HttpExportKind = Exclude<HostExportKind, "pdf">;
 
@@ -192,6 +205,20 @@ export interface WorkbenchExport {
     readonly mimeType: string;
   };
   readonly traceId?: string;
+}
+
+interface AicadRevisionRequest {
+  readonly expectedSeq?: number;
+  readonly expectedBranch?: string;
+  readonly branch?: string;
+}
+
+export interface AicadContainerHistory {
+  readonly canRollback: boolean;
+  readonly oplogLen: number;
+  readonly headSeq: number | null;
+  readonly previousSeq: number | null;
+  readonly branch?: string | null;
 }
 
 export interface PreviewBranchRequest {
@@ -275,7 +302,7 @@ export interface WorkbenchBackend {
     sourceHash?: string;
     source: string;
     graph: CanonicalGraph;
-    history: { canRollback: boolean; oplogLen: number; headSeq: number | null; previousSeq: number | null };
+    history: AicadContainerHistory;
   }>;
   importAicadDocument?(fileName: string, contentsBase64: string): Promise<{
     projectPath: string;
@@ -286,7 +313,7 @@ export interface WorkbenchBackend {
     sourceHash?: string;
     source: string;
     graph: CanonicalGraph;
-    history?: { canRollback: boolean; oplogLen: number; headSeq: number | null; previousSeq: number | null };
+    history?: AicadContainerHistory;
   }>;
   importDroppedAicadDocument?(dropId: string): Promise<{
     projectPath: string;
@@ -297,9 +324,9 @@ export interface WorkbenchBackend {
     sourceHash?: string;
     source: string;
     graph: CanonicalGraph;
-    history?: { canRollback: boolean; oplogLen: number; headSeq: number | null; previousSeq: number | null };
+    history?: AicadContainerHistory;
   }>;
-  saveAicadDocument?(request: {
+  saveAicadDocument?(request: AicadRevisionRequest & {
     projectPath: string;
     projectName: string;
     source: string;
@@ -309,8 +336,6 @@ export interface WorkbenchBackend {
     traceId?: string;
     documentId?: string;
     clientRevision?: number;
-    expectedSeq?: number;
-    branch?: string;
   }): Promise<{
     projectPath: string;
     projectName: string;
@@ -324,9 +349,9 @@ export interface WorkbenchBackend {
     source?: string;
     graph?: CanonicalGraph;
     contentsBase64?: string;
-    history?: { canRollback: boolean; oplogLen: number; headSeq: number | null; previousSeq: number | null };
+    history?: AicadContainerHistory;
   }>;
-  undoAicadContainer?(request: { projectPath: string; expectedSeq?: number; branch?: string }): Promise<{
+  undoAicadContainer?(request: AicadRevisionRequest & { projectPath: string }): Promise<{
     projectPath: string;
     projectName: string;
     documentKind?: "part" | "assembly";
@@ -335,7 +360,7 @@ export interface WorkbenchBackend {
     sourceHash?: string;
     source: string;
     graph: CanonicalGraph;
-    history: { canRollback: boolean; oplogLen: number; headSeq: number | null; previousSeq: number | null };
+    history: AicadContainerHistory;
   }>;
   cancelActiveExports?(): Promise<void>;
   getAppUpdaterInfo?(): Promise<AppUpdaterInfo>;
@@ -470,6 +495,9 @@ interface HttpBuild {
   readonly dxfIsCutProfile?: boolean;
   readonly drawingSvg?: string;
   readonly threemfBase64?: string;
+  readonly igesContent?: string;
+  readonly urdfBase64?: string;
+  readonly usdaContent?: string;
   readonly trace_id?: string;
   readonly traceId?: string;
 }
@@ -568,6 +596,12 @@ export function selectHostExport(
     }
     return { content: build.stepContent, message: "已下载 STEP 文件。" };
   }
+  if (isStudioWebExportKind(kind)) {
+    const { field, label } = STUDIO_WEB_EXPORTS[kind];
+    const content = build[field];
+    if (typeof content !== "string" || !content.trim()) return { error: failure };
+    return { content, message: kind === "urdf" ? "已下载 URDF 和 STL 网格压缩包。" : `已下载 ${label} 文件。` };
+  }
   if (!build.drawingSvg) return { error: failure };
   return { content: build.drawingSvg, message: "已下载工程图 SVG。" };
 }
@@ -641,6 +675,7 @@ export async function compileWorkbenchPreview(backend: WorkbenchBackend, documen
 }
 
 const EXPORT_FILES = {
+  ...STUDIO_WEB_EXPORTS,
   step: { suffix: ".step", mimeType: "application/step" },
   dxf: { suffix: ".dxf", mimeType: "application/dxf" },
   drawing: { suffix: "_drawing.svg", mimeType: "image/svg+xml" },
@@ -706,6 +741,9 @@ export async function exportWorkbenchModel(backend: WorkbenchBackend, kind: Expo
   if (origin === "host") return backend.exportArtifact(kind, document, model, signal, options);
   if (kind === "step") throw new Error("STEP 导出需要已编译模型及支持该格式的工作台服务。");
   if (kind === "3mf") throw new Error("3MF 导出需要已编译模型及支持该格式的工作台服务。");
+  if (isStudioWebExportKind(kind)) {
+    throw new Error(`${STUDIO_WEB_EXPORTS[kind].label} 导出需要已编译模型及支持该格式的网页工作台服务。`);
+  }
   if (kind === "pdf") throw new Error("工程图 PDF 导出需要桌面端已编译的模型。");
   return previewExport(kind, model);
 }
@@ -784,11 +822,10 @@ export function createHttpWorkbenchBackend(fetcher: typeof fetch = fetch): Workb
     return json<HttpBuild>("/api/compile", jsonPost(payload, signal), operation);
   }
 
-  async function loadAicadDocument(path: string, req: { projectPath: string; expectedSeq?: number; branch?: string }, operation: string) {
+  async function loadAicadDocument(path: string, req: AicadRevisionRequest & { projectPath: string }, operation: string) {
     const { value } = await json<AicadDocumentWire>(path, jsonPost({
       project_path: req.projectPath,
-      ...(req.expectedSeq !== undefined ? { expected_seq: req.expectedSeq } : {}),
-      ...(req.branch ? { branch: req.branch } : {}),
+      ...aicadRevisionWire(req, operation),
     }), operation);
     return normalizeAicadDocument(value);
   }
@@ -908,7 +945,8 @@ export function createHttpWorkbenchBackend(fetcher: typeof fetch = fetch): Workb
       if ("error" in selected) {
         throw Object.assign(new Error(selected.error), traceId ? { traceId } : {});
       }
-      const content = kind === "3mf" ? decodeBase64Bytes(selected.content) : selected.content;
+      const isBase64 = kind === "3mf" || (isStudioWebExportKind(kind) && STUDIO_WEB_EXPORTS[kind].base64);
+      const content = isBase64 ? decodeBase64Bytes(selected.content) : selected.content;
       return downloadArtifact(kind, model.sceneMesh.part_name || "model", content, selected.message, traceId);
     },
     async getAiConfig(signal) {
@@ -993,7 +1031,8 @@ export function createHttpWorkbenchBackend(fetcher: typeof fetch = fetch): Workb
         jsonPost({
           relativePath: req.projectPath,
           branchName: req.branchName,
-          ...(req.branchRevision !== undefined ? { expected_revision: req.branchRevision } : {}),
+          ...(req.branchRevision !== undefined ? { branch_revision: req.branchRevision } : {}),
+          ...(req.mainRevision !== undefined ? { main_revision: req.mainRevision } : {}),
         }, signal),
         "preview-commit",
       );
@@ -1005,7 +1044,8 @@ export function createHttpWorkbenchBackend(fetcher: typeof fetch = fetch): Workb
         jsonPost({
           relativePath: req.projectPath,
           branchName: req.branchName,
-          ...(req.branchRevision !== undefined ? { expected_revision: req.branchRevision } : {}),
+          ...(req.branchRevision !== undefined ? { branch_revision: req.branchRevision } : {}),
+          ...(req.mainRevision !== undefined ? { main_revision: req.mainRevision } : {}),
         }, signal),
         "preview-discard",
       );
@@ -1071,7 +1111,7 @@ export function createHttpWorkbenchBackend(fetcher: typeof fetch = fetch): Workb
         source?: string;
         graph?: CanonicalGraph;
         contents_base64?: string;
-        history?: { can_rollback?: boolean; oplog_len?: number; head_seq?: number | null; previous_seq?: number | null };
+        history?: AicadContainerHistoryIpc;
       }>(
         "/api/project/save-aicad",
         jsonPost({
@@ -1084,8 +1124,7 @@ export function createHttpWorkbenchBackend(fetcher: typeof fetch = fetch): Workb
           ...(req.traceId ? { trace_id: req.traceId } : {}),
           ...(req.documentId ? { document_id: req.documentId } : {}),
           ...(req.clientRevision !== undefined ? { client_revision: req.clientRevision } : {}),
-          ...(req.expectedSeq !== undefined ? { expected_seq: req.expectedSeq } : {}),
-          ...(req.branch ? { branch: req.branch } : {}),
+          ...aicadRevisionWire(req, "save-aicad", req.traceId),
         }),
         "save-aicad",
       );
@@ -1107,12 +1146,7 @@ export function createHttpWorkbenchBackend(fetcher: typeof fetch = fetch): Workb
         ...(typeof value.source === "string" ? { source: value.source } : {}),
         ...(value.graph && typeof value.graph === "object" ? { graph: value.graph } : {}),
         ...(typeof value.contents_base64 === "string" ? { contentsBase64: value.contents_base64 } : {}),
-        history: {
-          canRollback: value.history?.can_rollback === true,
-          oplogLen: value.history?.oplog_len ?? 0,
-          headSeq: value.history?.head_seq ?? null,
-          previousSeq: value.history?.previous_seq ?? null,
-        },
+        history: normalizeAicadHistory(value.history),
       };
     },
     async recordUiLog(event, signal) {
@@ -1294,11 +1328,33 @@ interface AicadDocumentWire {
   readonly source_hash?: string;
   readonly source: string;
   readonly graph: CanonicalGraph;
-  readonly history?: {
-    readonly can_rollback?: boolean;
-    readonly oplog_len?: number;
-    readonly head_seq?: number | null;
-    readonly previous_seq?: number | null;
+  readonly history?: AicadContainerHistoryIpc;
+}
+
+function aicadRevisionWire(request: AicadRevisionRequest, operation: string, traceId?: string) {
+  const expectedBranch = request.expectedBranch ?? request.branch;
+  if (request.branch !== undefined && request.branch !== expectedBranch) {
+    const code = DIAGNOSTIC_CODES.E409_REVISION_CONFLICT;
+    throw new WorkbenchTransportError({
+      code,
+      message: `${code}: branch and expectedBranch disagree`,
+      operation,
+      traceId: traceId ?? createTraceId(),
+    });
+  }
+  return {
+    ...(expectedBranch !== undefined ? { expected_branch: expectedBranch } : {}),
+    ...(request.expectedSeq !== undefined ? { expected_seq: request.expectedSeq } : {}),
+  };
+}
+
+function normalizeAicadHistory(history?: AicadContainerHistoryIpc): AicadContainerHistory {
+  return {
+    canRollback: history?.can_rollback === true,
+    oplogLen: history?.oplog_len ?? 0,
+    headSeq: history?.head_seq ?? null,
+    previousSeq: history?.previous_seq ?? null,
+    ...(history?.branch !== undefined ? { branch: history.branch } : {}),
   };
 }
 
@@ -1315,12 +1371,7 @@ function normalizeAicadDocument(value: AicadDocumentWire) {
     ...(typeof value.source_hash === "string" && value.source_hash.trim() ? { sourceHash: value.source_hash } : {}),
     source: value.source,
     graph: value.graph,
-    history: {
-      canRollback: value.history?.can_rollback === true,
-      oplogLen: value.history?.oplog_len ?? 0,
-      headSeq: value.history?.head_seq ?? null,
-      previousSeq: value.history?.previous_seq ?? null,
-    },
+    history: normalizeAicadHistory(value.history),
   };
 }
 
@@ -1357,6 +1408,11 @@ function nativeCompileRequest(document: WorkbenchDocument, traceId: string) {
 
 function rethrowIpc(error: unknown, traceId: string, operation: string): never {
   if (error instanceof WorkbenchTransportError) throw error;
+  const message = error instanceof Error ? error.message : error;
+  const code = DIAGNOSTIC_CODES.E409_REVISION_CONFLICT;
+  if (typeof message === "string" && message.includes(`${code}:`)) {
+    throw new WorkbenchTransportError({ code, message, traceId, operation });
+  }
   throw new WorkbenchTransportError(transportErrorFrom(error, traceId, operation));
 }
 
@@ -1819,6 +1875,9 @@ export function createTauriWorkbenchBackend(
     },
     async exportArtifact(kind, document, model, signal, options) {
       signal.throwIfAborted();
+      if (isStudioWebExportKind(kind)) {
+        throw new Error(`桌面端暂不支持 ${STUDIO_WEB_EXPORTS[kind].label} 导出。`);
+      }
       const traceId = createTraceId();
       try {
         const partName = model.sceneMesh.part_name || "model";
@@ -1834,7 +1893,6 @@ export function createTauriWorkbenchBackend(
               allow_non_authoritative_preview: options?.allowNonAuthoritativePreview,
             }, signal)
           : ipc[NATIVE_EXPORT_METHODS[kind]](request, signal));
-        signal.throwIfAborted();
         if (kind === "step" && result.authoritative === false && !options?.allowNonAuthoritativePreview) {
           throw new Error("当前为解析预览内核，不能将结果作为权威 STEP AP242 导出。若仅需非权威预览 STEP，请在界面确认后再导出。");
         }
@@ -2038,7 +2096,7 @@ export function createTauriWorkbenchBackend(
           project_path: req.projectPath,
           action: "commit_preview",
           branch_name: branch,
-          ...(req.branchRevision !== undefined ? { expected_seq: req.branchRevision } : {}),
+          ...(req.branchRevision !== undefined ? { branch_revision: req.branchRevision } : {}),
           ...(req.mainRevision !== undefined ? { main_revision: req.mainRevision } : {}),
         });
         signal?.throwIfAborted();
@@ -2085,7 +2143,7 @@ export function createTauriWorkbenchBackend(
           project_path: req.projectPath,
           action: "discard_preview",
           branch_name: branch,
-          ...(req.branchRevision !== undefined ? { expected_seq: req.branchRevision } : {}),
+          ...(req.branchRevision !== undefined ? { branch_revision: req.branchRevision } : {}),
           ...(req.mainRevision !== undefined ? { main_revision: req.mainRevision } : {}),
         });
         signal?.throwIfAborted();
@@ -2197,8 +2255,7 @@ export function createTauriWorkbenchBackend(
           trace_id: traceId,
           ...(request.documentId ? { document_id: request.documentId } : {}),
           ...(request.clientRevision !== undefined ? { client_revision: request.clientRevision } : {}),
-          ...(request.expectedSeq !== undefined ? { expected_seq: request.expectedSeq } : {}),
-          ...(request.branch ? { branch: request.branch } : {}),
+          ...aicadRevisionWire(request, "save-aicad", traceId),
         });
         return {
           projectPath: saved.project_path,
@@ -2216,12 +2273,7 @@ export function createTauriWorkbenchBackend(
             : {}),
           ...(typeof saved.source === "string" ? { source: saved.source } : {}),
           ...(saved.graph && typeof saved.graph === "object" ? { graph: saved.graph } : {}),
-          history: {
-            canRollback: saved.history?.can_rollback === true,
-            oplogLen: saved.history?.oplog_len ?? 0,
-            headSeq: saved.history?.head_seq ?? null,
-            previousSeq: saved.history?.previous_seq ?? null,
-          },
+          history: normalizeAicadHistory(saved.history),
         };
       } catch (error) {
         rethrowIpc(error, traceId, "save-aicad");
@@ -2232,8 +2284,7 @@ export function createTauriWorkbenchBackend(
       try {
         const undone = await ipc.undoAicadContainer({
           project_path: request.projectPath,
-          ...(request.expectedSeq !== undefined ? { expected_seq: request.expectedSeq } : {}),
-          ...(request.branch ? { branch: request.branch } : {}),
+          ...aicadRevisionWire(request, "undo-aicad-container", traceId),
         });
         return normalizeAicadDocument(undone);
       } catch (error) {

@@ -1,5 +1,6 @@
 mod agent_cmd;
 mod api_cmd;
+mod build_exchange;
 mod cadpack_cmd;
 mod compare;
 mod daemon;
@@ -9,6 +10,7 @@ mod drawing_cmd;
 mod inspect;
 mod live_proxy;
 mod mcp_cmd;
+mod open_cmd;
 mod progress;
 mod project;
 mod render_export;
@@ -16,6 +18,7 @@ mod repair_cmd;
 mod runtime_host;
 mod split_cmd;
 mod telemetry_cmd;
+mod urdf_archive;
 mod xcaf_cmd;
 
 use cad_evaluator::graph_eval::{
@@ -77,6 +80,8 @@ enum Commands {
     },
     /// Compile a part or assembly and export manufacturing and viewport artifacts
     Build(Box<BuildArgs>),
+    /// Open an .aicad project in the desktop workbench
+    Open(open_cmd::OpenArgs),
     /// Export a GB/T engineering drawing from a model or project
     Drawing(drawing_cmd::DrawingArgs),
     /// Serve the language server or query a source file without evaluating geometry
@@ -117,7 +122,7 @@ enum Commands {
     Daemon(daemon::DaemonArgs),
     /// Serve the MCP gateway, or print its OpenAI tool schema
     Mcp(mcp_cmd::McpArgs),
-    /// Read the headless session context
+    /// Read or export the live or headless session
     Session(agent_cmd::SessionArgs),
     /// Apply a batch of semantic commands
     Api(api_cmd::ApiArgs),
@@ -219,6 +224,15 @@ struct BuildArgs {
     /// Write 3MF triangle mesh
     #[arg(long)]
     out_3mf: Option<PathBuf>,
+    /// Write authoritative IGES geometry (requires OCCT)
+    #[arg(long, value_name = "PATH")]
+    out_iges: Option<PathBuf>,
+    /// Write a ZIP containing a URDF model and its STL meshes
+    #[arg(long, value_name = "PATH")]
+    out_urdf_zip: Option<PathBuf>,
+    /// Write an OpenUSD ASCII stage
+    #[arg(long, value_name = "PATH")]
+    out_usda: Option<PathBuf>,
     /// Write front, top, right, and isometric SVGs (exact HLR for native B-Reps)
     #[arg(long)]
     out_views: Option<PathBuf>,
@@ -285,6 +299,12 @@ struct ArtifactsJson {
     cms2_path: Option<String>,
     #[serde(rename = "3mf_path", skip_serializing_if = "Option::is_none")]
     threemf_path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    iges_path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    urdf_zip_path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    usda_path: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     views_dir: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -364,6 +384,7 @@ fn command_name(command: &Commands) -> &'static str {
     match command {
         Commands::Check { .. } => "check",
         Commands::Build(_) => "build",
+        Commands::Open(_) => "open",
         Commands::Drawing(_) => "drawing",
         Commands::Lsp { .. } => "lsp",
         Commands::Inspect(_) => "inspect",
@@ -449,6 +470,7 @@ fn run_cli(cli: Cli) -> ExitCode {
                 }
             };
         }
+        Commands::Open(args) => return open_cmd::run(args),
         Commands::Doctor(args) => return doctor_cmd::run(args),
         Commands::Telemetry(args) => return telemetry_cmd::run(args),
         command => command,
@@ -505,6 +527,7 @@ fn run_cli(cli: Cli) -> ExitCode {
             | Commands::Mcp(_)
             | Commands::Serve(_)
             | Commands::GeomWorker
+            | Commands::Open(_)
             | Commands::Doctor(_)
             | Commands::Telemetry(_) => {
                 unreachable!()
@@ -789,10 +812,6 @@ fn run_build(args: BuildArgs, kernel: &dyn GeometryKernel) -> ExitCode {
         Ok(mode) => mode,
         Err(e) => return emit_io_error(&file_str, &e, args.json),
     };
-    let (src, resolver) = match read_source(&args.source) {
-        Ok(input) => input,
-        Err(e) => return emit_io_error(&file_str, &e, args.json),
-    };
     let pmi = match args.pmi.as_deref().map(drawing_cmd::read_pmi).transpose() {
         Ok(pmi) => pmi,
         Err(e) => return emit_io_error(&file_str, &e, args.json),
@@ -802,7 +821,31 @@ fn run_build(args: BuildArgs, kernel: &dyn GeometryKernel) -> ExitCode {
         .workspace_root
         .as_deref()
         .unwrap_or_else(|| file_parent(&args.source.file));
-    let unified = evaluate_source_unified(&src, &resolver, Some(ws_root), kernel, mode);
+    let (src, unified) = if args
+        .source
+        .file
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("aicad"))
+    {
+        match build_exchange::evaluate_project(&args.source.file, ws_root, kernel) {
+            Ok(output) => (
+                String::new(),
+                UnifiedEvalResult {
+                    output,
+                    eval_path: EvalPath::GraphEvaluator,
+                    fallback_reasons: Vec::new(),
+                },
+            ),
+            Err(err) => return emit_io_error(&file_str, &err.to_string(), args.json),
+        }
+    } else {
+        let (src, resolver) = match read_source(&args.source) {
+            Ok(input) => input,
+            Err(e) => return emit_io_error(&file_str, &e, args.json),
+        };
+        let unified = evaluate_source_unified(&src, &resolver, Some(ws_root), kernel, mode);
+        (src, unified)
+    };
     let eval_path = unified.eval_path;
     let fallback_reasons = unified.fallback_reasons;
     let mut eval = unified.output;
@@ -884,6 +927,46 @@ fn run_build(args: BuildArgs, kernel: &dyn GeometryKernel) -> ExitCode {
         }
         if let Some(path) = args.out_3mf {
             artifacts.threemf_path = export_3mf_artifact(&mut eval, &mut exports, &path);
+        }
+        if let Some(path) = args.out_iges {
+            let result = build_exchange::write_iges(kernel, &eval.solid, &path);
+            artifacts.iges_path = record_binary_export(
+                &mut eval,
+                &mut exports,
+                "iges",
+                &path,
+                "IGES",
+                result.map_err(|err| err.to_string()),
+            );
+        }
+        if args.out_urdf_zip.is_some() || args.out_usda.is_some() {
+            let mut robot =
+                build_exchange::simulation_robot(&eval, kernel).map_err(|err| err.to_string());
+            for (path, kind, label, write, artifact) in [
+                (
+                    args.out_urdf_zip,
+                    "urdf",
+                    "URDF ZIP",
+                    build_exchange::write_urdf_zip as build_exchange::SimulationWriter,
+                    &mut artifacts.urdf_zip_path,
+                ),
+                (
+                    args.out_usda,
+                    "usda",
+                    "USDA",
+                    build_exchange::write_usda,
+                    &mut artifacts.usda_path,
+                ),
+            ] {
+                if let Some(path) = path {
+                    let result = robot
+                        .as_mut()
+                        .map_err(|err| err.clone())
+                        .and_then(|robot| write(robot, &path).map_err(|err| err.to_string()));
+                    *artifact =
+                        record_binary_export(&mut eval, &mut exports, kind, &path, label, result);
+                }
+            }
         }
         if let Some(dir) = args.out_views {
             let dir_str = dir.to_string_lossy().into_owned();

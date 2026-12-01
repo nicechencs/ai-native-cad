@@ -6,6 +6,9 @@
 
 use std::sync::OnceLock;
 
+use crate::deviation::{DeviationConfig, DeviationReport, analyze_mesh_deviation_cpu};
+#[cfg(feature = "wgpu-compute")]
+use crate::deviation::analyze_mesh_deviation_gpu;
 use crate::dfm_gate::{DfmAnalysisRequest, DfmGateSummary, run_dfm_gate_with_backend, run_gate};
 use crate::dfm_raybeam::{DfmConfig, DfmReport, evaluate_raybeam_dfm, evaluate_rolling_sphere_dfm};
 use crate::interference::InterferenceReport;
@@ -387,5 +390,35 @@ impl GpuComputeBackend {
     #[must_use]
     pub fn evaluate_rolling_sphere_dfm_gate(&self, request: &DfmAnalysisRequest) -> DfmGateSummary {
         run_gate(self, request, true)
+    }
+
+    /// Computes bidirectional surface deviation between two triangle sets,
+    /// dispatching to WebGPU when active and falling back to multi-core CPU LBVH.
+    pub fn analyze_mesh_deviation(
+        &self,
+        source: &[TriRef],
+        target: &[TriRef],
+        config: &DeviationConfig,
+    ) -> Result<DeviationReport, GpuComputeError> {
+        #[cfg(feature = "wgpu-compute")]
+        if let Self::Wgpu(context) = self {
+            match analyze_mesh_deviation_gpu(context, source, target, config) {
+                Err(
+                    error @ (GpuComputeError::WorkloadLimit | GpuComputeError::DfmGeometryRange),
+                ) => {
+                    crate::wgpu_runner::warn_gpu_fallback(
+                        "analyze_mesh_deviation",
+                        crate::wgpu_runner::gpu_error_type(&error),
+                        format!(
+                            "GPU surface deviation fell back to CPU reference ({error}; src={}, tgt={})",
+                            source.len(),
+                            target.len()
+                        ),
+                    );
+                }
+                result => return result,
+            }
+        }
+        Ok(analyze_mesh_deviation_cpu(source, target, config))
     }
 }

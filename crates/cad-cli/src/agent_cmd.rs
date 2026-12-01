@@ -23,6 +23,19 @@ pub(crate) struct SessionArgs {
 
 #[derive(Subcommand)]
 enum SessionCommand {
+    /// Export geometry from the live or headless session.
+    Export {
+        #[arg(long, value_name = "PATH")]
+        project: Option<PathBuf>,
+        #[arg(long, value_name = "DIR", default_value = ".")]
+        workspace: PathBuf,
+        #[arg(long)]
+        headless: bool,
+        #[arg(long)]
+        json: bool,
+        #[command(flatten)]
+        artifact: crate::project::ExportArtifactArgs,
+    },
     /// Print mode, project, revision, branch, viewport, and design contract.
     Status {
         #[arg(long, value_name = "PATH")]
@@ -94,26 +107,42 @@ pub(crate) struct DoctorArgs {
 }
 
 pub(crate) fn run_session(args: SessionArgs) -> ExitCode {
-    let SessionCommand::Status {
-        project,
-        workspace,
-        headless,
-        json,
-    } = args.command;
-    let result =
-        if let Some(live) = runtime_host::try_live_client(&workspace, project.as_deref(), headless)
-        {
-            live.call_tool("cad_session_context", json!({}))
-        } else {
-            let project = match runtime_host::require_project(project.as_deref()) {
-                Ok(project) => project,
-                Err(err) => return fail(json, &err),
+    let (project, workspace, headless, json) = match args.command {
+        SessionCommand::Status {
+            project,
+            workspace,
+            headless,
+            json,
+        } => (project, workspace, headless, json),
+        SessionCommand::Export {
+            project,
+            workspace,
+            headless,
+            json,
+            artifact,
+        } => {
+            let result = if let Some(live) =
+                runtime_host::try_live_client(&workspace, project.as_deref(), headless)
+            {
+                artifact.export_live(&live)
+            } else {
+                runtime_host::require_project(project.as_deref())
+                    .and_then(|project| artifact.export_existing(&workspace, project))
             };
-            match runtime_host::open_existing(&workspace, project) {
-                Ok(session) => runtime_host::mcp_tool_call(session, "cad_session_context", json!({})),
-                Err(err) => Err(err),
-            }
-        };
+            return crate::project::emit_artifact_export(result, json);
+        }
+    };
+    let result = if let Some(live) =
+        runtime_host::try_live_client(&workspace, project.as_deref(), headless)
+    {
+        live.call_tool("cad_session_context", json!({}))
+    } else {
+        runtime_host::require_project(project.as_deref())
+            .and_then(|project| runtime_host::open_existing(&workspace, project))
+            .and_then(|session| {
+                runtime_host::mcp_tool_call(session, "cad_session_context", json!({}))
+            })
+    };
     match result {
         Ok(payload) => finish(json, &payload, || print_session_text(&payload)),
         Err(err) => fail(json, &err),
@@ -908,7 +937,7 @@ fn print_value(value: &impl Serialize) -> ExitCode {
     }
 }
 
-fn fail(json: bool, err: &HostError) -> ExitCode {
+pub(crate) fn fail(json: bool, err: &HostError) -> ExitCode {
     let runtime_code = if err.code == "E_IO" {
         cad_observe::codes::R016_IO_ERROR
     } else {

@@ -10,11 +10,11 @@ use serde::{Deserialize, Deserializer, Serialize, de};
 
 use cad_ir::{
     AngleUnit, BooleanOpKind, ComponentSourceSpec, Curve3DDef, DatumFrameDef, DatumPlaneDef,
-    DesignAssertionKind, DimInput, DirectFaceEditOp, FastenerHoleStandard, FeatureBodyOp,
-    FlangeHoleSpec, HoleDepthSpec, HoleProfileSpec, IntInput, IrType, IrValue, LengthUnit,
-    LinearPatternAxisSpec, MateKindSpec, NodeId, Quantity, SheetMetalBendPosition,
-    SheetMetalBendSide, SheetMetalReliefSpec, SketchConstraint2D, SketchEntity2D, SketchPlaneSpec,
-    SketchProfileLoop, SweepPathSpec, TransformSpec,
+    DesignAssertionKind, DimInput, DirectFaceEditOp, ExtrudeDepthSpec, FastenerHoleStandard,
+    FeatureBodyOp, FlangeHoleSpec, HoleDepthSpec, HoleProfileSpec, IntInput, IrType, IrValue,
+    LengthUnit, LinearPatternAxisSpec, MateKindSpec, NodeId, Quantity, SheetMetalBendPosition,
+    SheetMetalBendSide, SheetMetalReliefSpec, SketchConstraint2D, SketchEntity2D, SketchPattern2D,
+    SketchPlaneSpec, SketchProfileLoop, SweepPathSpec, TransformSpec,
 };
 
 use crate::dto::{InterfacesCheck, MatingSpec};
@@ -26,6 +26,14 @@ fn default_z_axis() -> [f64; 3] {
 
 fn default_neg_z_axis() -> [f64; 3] {
     [0.0, 0.0, -1.0]
+}
+
+fn default_x_axis() -> [f64; 3] {
+    [1.0, 0.0, 0.0]
+}
+
+fn default_spring_end_style() -> String {
+    "closed_ground".to_owned()
 }
 
 const fn default_true() -> bool {
@@ -496,6 +504,8 @@ pub struct CreateSketch {
     pub profiles: Vec<SketchProfileLoop>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub constraints: Vec<SketchConstraint2D>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub patterns: Vec<SketchPattern2D>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -545,12 +555,152 @@ pub struct CreatePrimitiveCylinder {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+pub struct CreatePrimitiveSphere {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node_id: Option<NodeId>,
+    pub name: String,
+    pub radius: DimInput,
+    #[serde(default)]
+    pub origin_mm: [f64; 3],
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CreatePrimitiveTorus {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node_id: Option<NodeId>,
+    pub name: String,
+    pub major_radius: DimInput,
+    pub minor_radius: DimInput,
+    #[serde(default)]
+    pub origin_mm: [f64; 3],
+    #[serde(default = "default_z_axis")]
+    pub axis: [f64; 3],
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CreateSpurGear {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node_id: Option<NodeId>,
+    pub name: String,
+    pub module: DimInput,
+    pub teeth: IntInput,
+    pub face_width: DimInput,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pressure_angle: Option<DimInput>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile_shift_x: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backlash: Option<DimInput>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bore_diameter: Option<DimInput>,
+    #[serde(default)]
+    pub keyway: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hub_diameter: Option<DimInput>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hub_length: Option<DimInput>,
+    #[serde(default)]
+    pub origin_mm: [f64; 3],
+    #[serde(default = "default_z_axis")]
+    pub axis: [f64; 3],
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CreateHelicalGear {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node_id: Option<NodeId>,
+    pub name: String,
+    pub module: DimInput,
+    pub teeth: IntInput,
+    pub face_width: DimInput,
+    pub helix_angle: DimInput,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pressure_angle: Option<DimInput>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile_shift_x: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backlash: Option<DimInput>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bore_diameter: Option<DimInput>,
+    #[serde(default)]
+    pub keyway: bool,
+    #[serde(default)]
+    pub origin_mm: [f64; 3],
+    #[serde(default = "default_z_axis")]
+    pub axis: [f64; 3],
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CreateKeywayBore {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node_id: Option<NodeId>,
+    pub name: String,
+    pub solid: NodeId,
+    #[serde(default)]
+    pub origin_mm: [f64; 3],
+    #[serde(default = "default_neg_z_axis")]
+    pub axis: [f64; 3],
+    #[serde(default = "default_x_axis")]
+    pub key_direction: [f64; 3],
+    pub shaft_diameter: DimInput,
+    pub depth: HoleDepthSpec,
+    #[serde(default = "default_true")]
+    pub standard_din6885: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub custom_width: Option<DimInput>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub custom_depth: Option<DimInput>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CreateHelicalSpring {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node_id: Option<NodeId>,
+    pub name: String,
+    pub wire_diameter: DimInput,
+    pub mean_diameter: DimInput,
+    pub active_coils: f64,
+    pub free_length: DimInput,
+    #[serde(default = "default_spring_end_style")]
+    pub end_style: String,
+    #[serde(default)]
+    pub left_handed: bool,
+    #[serde(default)]
+    pub origin_mm: [f64; 3],
+    #[serde(default = "default_z_axis")]
+    pub axis: [f64; 3],
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SplitBody {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node_id: Option<NodeId>,
+    pub name: String,
+    pub solid: NodeId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plane: Option<SketchPlaneSpec>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_solid: Option<NodeId>,
+    #[serde(default = "default_true")]
+    pub keep_positive: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ExtrudeSketch {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub node_id: Option<NodeId>,
     pub name: String,
     pub sketch: NodeId,
     pub distance: DimInput,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub depth_spec: Option<ExtrudeDepthSpec>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub direction: Option<[f64; 3]>,
     #[serde(default)]
@@ -640,6 +790,8 @@ pub struct FilletEdges {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub edges: Vec<String>,
     pub radius: DimInput,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub end_radius: Option<DimInput>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -979,6 +1131,13 @@ pub enum SemanticCommand {
     UpsertSketchConstraints(UpsertSketchConstraints),
     CreatePrimitiveBox(CreatePrimitiveBox),
     CreatePrimitiveCylinder(CreatePrimitiveCylinder),
+    CreatePrimitiveSphere(CreatePrimitiveSphere),
+    CreatePrimitiveTorus(CreatePrimitiveTorus),
+    CreateSpurGear(CreateSpurGear),
+    CreateHelicalGear(CreateHelicalGear),
+    CreateKeywayBore(CreateKeywayBore),
+    CreateHelicalSpring(CreateHelicalSpring),
+    SplitBody(SplitBody),
     ExtrudeSketch(ExtrudeSketch),
     RevolveSketch(RevolveSketch),
     SweepProfile(SweepProfile),
@@ -1022,6 +1181,13 @@ impl SemanticCommand {
             Self::UpsertSketchConstraints(_) => "upsert_sketch_constraints",
             Self::CreatePrimitiveBox(_) => "create_primitive_box",
             Self::CreatePrimitiveCylinder(_) => "create_primitive_cylinder",
+            Self::CreatePrimitiveSphere(_) => "create_primitive_sphere",
+            Self::CreatePrimitiveTorus(_) => "create_primitive_torus",
+            Self::CreateSpurGear(_) => "create_spur_gear",
+            Self::CreateHelicalGear(_) => "create_helical_gear",
+            Self::CreateKeywayBore(_) => "create_keyway_bore",
+            Self::CreateHelicalSpring(_) => "create_helical_spring",
+            Self::SplitBody(_) => "split_body",
             Self::ExtrudeSketch(_) => "extrude_sketch",
             Self::RevolveSketch(_) => "revolve_sketch",
             Self::SweepProfile(_) => "sweep_profile",

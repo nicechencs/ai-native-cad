@@ -1,6 +1,7 @@
 use std::{
     collections::{BTreeMap, btree_map::Entry},
-    fs,
+    fs, io,
+    io::Write as _,
     path::Path,
 };
 
@@ -19,7 +20,7 @@ use crate::{
 };
 
 use super::{
-    ProjectSnapshot, SqliteContainer,
+    CommittedBranchSnapshot, OplogEntry, ProjectSnapshot, SqliteContainer, StagedSqlite,
     blobs::{
         blob_kind_str, compress_payload, parse_blob_kind, read_raw_blob_by_sha256,
         stream_blob_by_sha256, upsert_content_addressed_blob_at,
@@ -69,20 +70,7 @@ impl SqliteContainer {
         meta: &MetaRow,
     ) -> Result<AicadProject, ContainerError> {
         let materialized = meta.kcl_projection_policy == KclProjectionPolicy::MaterializedSynced;
-        let manifest = ContainerManifest {
-            format_version: meta.format_version,
-            ir_schema_version: meta.ir_schema_version,
-            project_name: meta.project_name.clone(),
-            document_kind: meta.document_kind,
-            created_with_kernel: meta.kernel.clone(),
-            entry_graph: meta.entry_graph.clone(),
-            kcl_view: if materialized {
-                meta.kcl_view_path.clone()
-            } else {
-                None
-            },
-            kcl_projection_policy: meta.kcl_projection_policy,
-        };
+        let manifest = meta.manifest();
         let branch = &meta.active_branch;
         let mut project =
             AicadProject::new(manifest, super::load_branch_graph_from_conn(conn, branch)?);
@@ -128,6 +116,92 @@ impl SqliteContainer {
             head_seq,
             graph,
             blobs,
+        })
+    }
+
+    /// Create an initial document and capture its receipt before publishing the project file.
+    pub fn create_document_snapshot(
+        path: &Path,
+        project: &AicadProject,
+        out_snapshot: Option<&Path>,
+    ) -> Result<CommittedBranchSnapshot, ContainerError> {
+        if let Some(out) = out_snapshot
+            && crate::same_target_path(path, out)?
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "snapshot must differ from the project file",
+            )
+            .into());
+        }
+        let project_file = Self::stage_project(path, project, JournalPolicy::Auto, unix_now_ms())?;
+        let (receipt, export) = {
+            // No other connection can write the private staging file. In particular,
+            // never reopen the public path after it has been published.
+            let staged = Self::open(&project_file.0)?;
+            let tx = staged.conn.unchecked_transaction()?;
+            let receipt = staged.read_document_snapshot(None)?;
+            let export = stage_clean_snapshot(&tx, out_snapshot)?;
+            tx.commit()?;
+            (receipt, export)
+        };
+        project_file.publish_new(path)?;
+        publish_clean_snapshot(export, out_snapshot)?;
+        Ok(receipt)
+    }
+
+    /// Read the active graph, manifest and undo history from one SQLite snapshot.
+    pub fn load_document_snapshot(&self) -> Result<CommittedBranchSnapshot, ContainerError> {
+        self.load_document_snapshot_inner(false)
+    }
+
+    /// Read a document snapshot and verify its graph blobs before releasing the read transaction.
+    pub fn load_verified_document_snapshot(
+        &self,
+    ) -> Result<CommittedBranchSnapshot, ContainerError> {
+        self.load_document_snapshot_inner(true)
+    }
+
+    fn load_document_snapshot_inner(
+        &self,
+        verify_blobs: bool,
+    ) -> Result<CommittedBranchSnapshot, ContainerError> {
+        let tx = self.conn.unchecked_transaction()?;
+        let snapshot = self.read_document_snapshot(None)?;
+        if verify_blobs {
+            load_graph_blobs_from_conn(&tx, &snapshot.graph)?;
+        }
+        tx.commit()?;
+        Ok(snapshot)
+    }
+
+    // Call only inside a transaction on self.conn so history and graph see the same head.
+    pub(super) fn read_document_snapshot(
+        &self,
+        entry: Option<OplogEntry>,
+    ) -> Result<CommittedBranchSnapshot, ContainerError> {
+        let meta = read_meta_row(&self.conn)?;
+        let branch = &meta.active_branch;
+        let graph = load_branch_graph_from_conn(&self.conn, branch)?;
+        crate::lazy::validate_blob_manifest_paths(&graph)?;
+        let history = self.branch_undo_history(branch)?;
+        let oplog_len = self.conn.query_row(
+            "SELECT COUNT(*) FROM oplog WHERE branch_name = ?1",
+            [branch],
+            |row| row.get(0),
+        )?;
+        let manifest = meta.manifest();
+        let kcl_view = (manifest.kcl_projection_policy == KclProjectionPolicy::MaterializedSynced)
+            .then_some(meta.kcl_view_text)
+            .flatten();
+        Ok(CommittedBranchSnapshot {
+            entry,
+            graph,
+            history,
+            oplog_len,
+            manifest,
+            kcl_view,
+            branch: meta.active_branch,
         })
     }
 
@@ -249,18 +323,11 @@ impl SqliteContainer {
 
     /// Update the persisted semantic [`DocumentKind`] (`part` or `assembly`) in place.
     pub fn set_document_kind(&mut self, kind: DocumentKind) -> Result<(), ContainerError> {
-        if !container_meta_has_column(&self.conn, "document_kind")? {
-            self.conn.execute_batch(
-                "ALTER TABLE container_meta
-                 ADD COLUMN document_kind TEXT NOT NULL DEFAULT 'part'
-                 CHECK (document_kind IN ('part', 'assembly'));",
-            )?;
-        }
-        let now_ms = unix_now_ms();
-        self.conn.execute(
-            "UPDATE container_meta SET document_kind = ?1, updated_at_ms = ?2 WHERE singleton_id = 1",
-            params![kind.as_str(), now_ms],
-        )?;
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        set_document_kind_in_tx(&tx, kind)?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -285,6 +352,105 @@ impl SqliteContainer {
         )?;
         Ok(())
     }
+}
+
+pub(super) fn stage_clean_snapshot(
+    conn: &Connection,
+    out: Option<&Path>,
+) -> Result<Option<StagedSqlite>, ContainerError> {
+    let Some(out) = out else { return Ok(None) };
+    StagedSqlite::check_new_target(out)?;
+    let parent = out
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let staging = StagedSqlite::new(parent)?;
+    {
+        let mut file = fs::OpenOptions::new().write(true).open(&staging.0)?;
+        write_sqlite_image(conn, &mut file)?;
+        file.sync_all()?;
+    }
+    let copy = Connection::open_with_flags(&staging.0, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    let integrity: String = copy.query_row("PRAGMA quick_check", [], |row| row.get(0))?;
+    if integrity != "ok" {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "SQLite snapshot failed quick_check",
+        )
+        .into());
+    }
+    Ok(Some(staging))
+}
+
+pub(super) fn publish_clean_snapshot(
+    staging: Option<StagedSqlite>,
+    out: Option<&Path>,
+) -> Result<(), ContainerError> {
+    if let (Some(staging), Some(out)) = (staging, out) {
+        staging.publish_new(out).map_err(|err| {
+            io::Error::other(format!(
+                "project committed, but could not publish SQLite snapshot: {err}"
+            ))
+        })?;
+    }
+    Ok(())
+}
+
+// VACUUM INTO cannot run in a write transaction and the backup API returns BUSY
+// when its source connection is writing. Serialization reads the connection's
+// pager, including its uncommitted pages, instead of the possibly stale main file.
+#[allow(unsafe_code)]
+fn write_sqlite_image(conn: &Connection, file: &mut fs::File) -> io::Result<()> {
+    use rusqlite::ffi;
+    use std::ptr::NonNull;
+
+    struct Image(NonNull<u8>);
+    impl Drop for Image {
+        fn drop(&mut self) {
+            // SAFETY: sqlite3_serialize with flags=0 transfers a sqlite3_malloc allocation.
+            unsafe { ffi::sqlite3_free(self.0.as_ptr().cast()) };
+        }
+    }
+
+    let mut len = 0;
+    // SAFETY: conn is live and not used concurrently, and len and the schema name
+    // remain valid for the duration of the call. No SQLite-owned pointer is borrowed.
+    let ptr = unsafe { ffi::sqlite3_serialize(conn.handle(), c"main".as_ptr(), &mut len, 0) };
+    let image = Image(
+        NonNull::new(ptr)
+            .ok_or_else(|| io::Error::other("SQLite snapshot serialization failed"))?,
+    );
+    let len = isize::try_from(len)
+        .ok()
+        .filter(|n| *n >= 100)
+        .ok_or_else(|| io::Error::other("invalid SQLite snapshot size"))? as usize;
+    // SAFETY: a non-null serialization result owns len initialized bytes; Image
+    // keeps the allocation alive until the last use of this slice.
+    let bytes = unsafe { std::slice::from_raw_parts(image.0.as_ptr(), len) };
+    // The image includes all committed and staged pages, so no WAL is needed.
+    // Set both SQLite header format versions (bytes 18 and 19) to rollback mode.
+    file.write_all(&bytes[..18])?;
+    file.write_all(&[1, 1])?;
+    file.write_all(&bytes[20..])
+}
+
+pub(super) fn set_document_kind_in_tx(
+    conn: &Connection,
+    kind: DocumentKind,
+) -> Result<(), ContainerError> {
+    if !container_meta_has_column(conn, "document_kind")? {
+        conn.execute_batch(
+            "ALTER TABLE container_meta
+             ADD COLUMN document_kind TEXT NOT NULL DEFAULT 'part'
+             CHECK (document_kind IN ('part', 'assembly'));",
+        )?;
+    }
+    conn.execute(
+        "UPDATE container_meta SET document_kind = ?1, updated_at_ms = ?2
+         WHERE singleton_id = 1 AND document_kind <> ?1",
+        params![kind.as_str(), unix_now_ms()],
+    )?;
+    Ok(())
 }
 
 fn load_branch_graph_with_seq_from_conn(
@@ -339,6 +505,23 @@ pub(crate) struct MetaRow {
     pub(crate) kcl_projection_policy: KclProjectionPolicy,
     pub(crate) kcl_view_text: Option<String>,
     pub(crate) cadpack_sha256: Option<String>,
+}
+
+impl MetaRow {
+    fn manifest(&self) -> ContainerManifest {
+        ContainerManifest {
+            format_version: self.format_version,
+            ir_schema_version: self.ir_schema_version,
+            project_name: self.project_name.clone(),
+            document_kind: self.document_kind,
+            created_with_kernel: self.kernel.clone(),
+            entry_graph: self.entry_graph.clone(),
+            kcl_view: (self.kcl_projection_policy == KclProjectionPolicy::MaterializedSynced)
+                .then(|| self.kcl_view_path.clone())
+                .flatten(),
+            kcl_projection_policy: self.kcl_projection_policy,
+        }
+    }
 }
 
 fn container_meta_has_column(conn: &Connection, column: &str) -> Result<bool, ContainerError> {

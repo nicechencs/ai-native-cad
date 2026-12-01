@@ -4,6 +4,7 @@
 //! Angles are counterclockwise from +X. View-relative annotations use the same
 //! units and axes, offset by the corresponding view placement (not scaled).
 
+pub mod auto_dim;
 mod dimensions;
 pub mod dxf_sheet;
 pub mod pdf_sheet;
@@ -15,17 +16,36 @@ mod views;
 use crate::associative_drawing::{
     DimensionStatus, ResolvedDimension, escape_xml, paper_size_mm, resolve_drawing_sheet,
 };
-use cad_ir::{DrawingSheetExt, RoughnessSpec, ToleranceSpec};
+use cad_ir::{
+    AssociativeDimBinding, AssociativeDimState, DrawingSheetExt, FlatPattern2D, LayoutLock,
+    RoughnessSpec, SheetMetalBendSide, ToleranceSpec,
+};
 use cad_kernel_occt::{GeometryKernel, KernelError, SolidShape};
 use cad_topo::{MatchTolerances, TopoSnapshot};
 use serde::{Deserialize, Serialize};
 use std::fmt::Write;
 
+pub use auto_dim::{
+    AutoDraftOptions, AutoDraftOutput, RefreshReport, auto_dimension_existing_document,
+    auto_draft_drawing_sheet, auto_draft_drawing_sheet_with_threads, refresh_drawing_document,
+};
 pub use pdf_sheet::render_svg_to_pdf;
 pub use tables::SpringCharacteristic;
 pub use views::hatch_polygon_loops;
 
 type Point = [f64; 2];
+
+/// Embedded 2D unfolded sheet-metal view placed on a GB/T drawing sheet.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FlatPatternViewSpec {
+    pub view_id: String,
+    #[serde(default)]
+    pub label: String,
+    /// Paper-space origin where the flat pattern's center (`0.5*(bbox_min + bbox_max)`) lands.
+    pub placement_mm: Point,
+    pub scale: f64,
+    pub pattern: FlatPattern2D,
+}
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct GbtDrawingDocument {
@@ -49,6 +69,8 @@ pub struct GbtDrawingDocument {
     pub centerlines: Vec<CenterlineSpec>,
     #[serde(default)]
     pub custom_primitives: Vec<CustomPrimitive>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub flat_pattern: Option<FlatPatternViewSpec>,
 }
 
 impl From<DrawingSheetExt> for GbtDrawingDocument {
@@ -64,6 +86,7 @@ impl From<DrawingSheetExt> for GbtDrawingDocument {
             section_markers: Vec::new(),
             centerlines: Vec::new(),
             custom_primitives: Vec::new(),
+            flat_pattern: None,
         }
     }
 }
@@ -229,6 +252,9 @@ pub struct ExplicitDimensionSpec {
     pub second_line: Option<String>,
     #[serde(default)]
     pub taper_ratio: Option<String>,
+    /// Optional 3D associative topology binding and layout lock.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub binding: Option<AssociativeDimBinding>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -326,8 +352,11 @@ pub enum VectorLayer {
     Visible,
     Hidden,
     Center,
+    BendUp,
+    BendDown,
     Hatch,
     Dim,
+    DimDangling,
     Gdt,
     Roughness,
     Weld,
@@ -339,12 +368,15 @@ pub enum VectorLayer {
 }
 
 impl VectorLayer {
-    pub const ALL: [Self; 13] = [
+    pub const ALL: [Self; 16] = [
         Self::Visible,
         Self::Hidden,
         Self::Center,
+        Self::BendUp,
+        Self::BendDown,
         Self::Hatch,
         Self::Dim,
+        Self::DimDangling,
         Self::Gdt,
         Self::Roughness,
         Self::Weld,
@@ -360,8 +392,11 @@ impl VectorLayer {
             Self::Visible => "VISIBLE",
             Self::Hidden => "HIDDEN",
             Self::Center => "CENTER",
+            Self::BendUp => "BEND_UP",
+            Self::BendDown => "BEND_DOWN",
             Self::Hatch => "HATCH",
             Self::Dim => "DIM",
+            Self::DimDangling => "DIM_DANGLING",
             Self::Gdt => "GDT",
             Self::Roughness => "ROUGHNESS",
             Self::Weld => "WELD",
@@ -370,6 +405,15 @@ impl VectorLayer {
             Self::TitleBlock => "TITLE_BLOCK",
             Self::Table => "TABLE",
             Self::Text => "TEXT",
+        }
+    }
+
+    pub fn svg_color(self) -> &'static str {
+        match self {
+            Self::DimDangling => "#d1242f",
+            Self::BendUp => "#1a7f37",
+            Self::BendDown => "#0969da",
+            _ => "#000",
         }
     }
 
@@ -386,6 +430,7 @@ impl VectorLayer {
         match self {
             Self::Hidden => &[3.0, 1.5],
             Self::Center => &[8.0, 1.5, 1.0, 1.5],
+            Self::BendUp | Self::BendDown => &[4.0, 2.0],
             _ => &[],
         }
     }
@@ -416,6 +461,13 @@ pub enum VectorPrimitive {
         radius_mm: f64,
         filled: bool,
     },
+    Arc {
+        layer: VectorLayer,
+        center_mm: Point,
+        radius_mm: f64,
+        start_deg: f64,
+        end_deg: f64,
+    },
     Text {
         layer: VectorLayer,
         pos_mm: Point,
@@ -430,9 +482,10 @@ pub enum VectorPrimitive {
 impl VectorPrimitive {
     pub fn layer(&self) -> VectorLayer {
         match *self {
-            Self::Path { layer, .. } | Self::Circle { layer, .. } | Self::Text { layer, .. } => {
-                layer
-            }
+            Self::Path { layer, .. }
+            | Self::Circle { layer, .. }
+            | Self::Arc { layer, .. }
+            | Self::Text { layer, .. } => layer,
         }
     }
 }
@@ -479,6 +532,35 @@ impl VectorSheet {
                 radius_mm,
                 filled,
             });
+        }
+    }
+
+    /// Add a counterclockwise circular arc in paper coordinates (degrees, `end_deg > start_deg`).
+    pub fn arc(
+        &mut self,
+        layer: VectorLayer,
+        center_mm: Point,
+        radius_mm: f64,
+        start_deg: f64,
+        end_deg: f64,
+    ) {
+        if valid_point(center_mm)
+            && positive(radius_mm)
+            && start_deg.is_finite()
+            && end_deg.is_finite()
+            && end_deg > start_deg + 1.0e-6
+        {
+            if end_deg - start_deg >= 360.0 - 1.0e-4 {
+                self.circle(layer, center_mm, radius_mm, false);
+            } else {
+                self.items.push(VectorPrimitive::Arc {
+                    layer,
+                    center_mm,
+                    radius_mm,
+                    start_deg,
+                    end_deg,
+                });
+            }
         }
     }
 
@@ -625,6 +707,9 @@ pub fn prepare_vector_sheet_with_kernel(
         );
         return Err(err);
     }
+    if let Some(flat_pattern) = &doc.flat_pattern {
+        render_flat_pattern_view(&mut vector, flat_pattern);
+    }
     if let Some(title) = &doc.gbt_title_block {
         tables::render_standard_title(&mut vector, title, doc.projection, inset);
     } else if let Some(title) = &doc.sheet.title_block {
@@ -651,9 +736,48 @@ pub fn prepare_vector_sheet_with_kernel(
     for primitive in &doc.custom_primitives {
         render_custom(&mut vector, primitive);
     }
+    let mut explicit_dangling = Vec::new();
     for dimension in &doc.explicit_dimensions {
+        if dimension
+            .binding
+            .as_ref()
+            .is_some_and(|b| b.layout_lock == LayoutLock::Suppressed)
+        {
+            continue;
+        }
         if let Some(origin) = view_origin(doc, dimension.view_id.as_deref()) {
-            dimensions::render_dimension(&mut vector, dimension, origin);
+            let dangling_reason = dimension.binding.as_ref().and_then(|b| match &b.state {
+                AssociativeDimState::Resolved => None,
+                AssociativeDimState::Dangling { reason } => Some(reason.clone()),
+                AssociativeDimState::Ambiguous { candidates } => {
+                    Some(format!("ambiguous topology binding ({candidates} matches)"))
+                }
+            });
+            let layer = if dangling_reason.is_some() {
+                VectorLayer::DimDangling
+            } else {
+                VectorLayer::Dim
+            };
+            dimensions::render_dimension(&mut vector, dimension, origin, layer);
+            if let Some(reason) = dangling_reason {
+                explicit_dangling.push(ResolvedDimension {
+                    id: dimension.id.clone(),
+                    label: dimension
+                        .nominal_text
+                        .clone()
+                        .unwrap_or_else(|| dimension.id.clone()),
+                    placement_mm: [
+                        origin[0] + dimension.text_pos_mm[0],
+                        origin[1] + dimension.text_pos_mm[1],
+                    ],
+                    text: dimension
+                        .nominal_text
+                        .clone()
+                        .unwrap_or_else(|| dimensions::number(dimension.nominal)),
+                    status: DimensionStatus::Dangling { reason },
+                    entity_ids: Vec::new(),
+                });
+            }
         }
     }
     for overlay in &doc.sheet.overlays {
@@ -672,10 +796,11 @@ pub fn prepare_vector_sheet_with_kernel(
         snapshot.unwrap_or(&empty),
         &MatchTolerances::default(),
     );
-    let (resolved_dimensions, dangling_dimensions) = resolved
+    let (resolved_dimensions, mut dangling_dimensions) = resolved
         .dimensions
         .into_iter()
         .partition::<Vec<_>, _>(|d| d.status == DimensionStatus::Resolved);
+    dangling_dimensions.extend(explicit_dangling);
     if !dangling_dimensions.is_empty() {
         cad_observe::tracing::warn!(
             component = "cad-render.drawing_sheet",
@@ -686,12 +811,10 @@ pub fn prepare_vector_sheet_with_kernel(
         );
     }
     for dimension in &resolved_dimensions {
-        vector.text(
-            VectorLayer::Dim,
+        dimensions::render_resolved_associative_dimension(
+            &mut vector,
             dimension.placement_mm,
             &dimension.text,
-            3.0,
-            TextAnchor::Middle,
             false,
         );
     }
@@ -739,6 +862,82 @@ fn view_origin(doc: &GbtDrawingDocument, id: Option<&str>) -> Option<Point> {
                 .find(|v| v.view_id == id)
                 .map(|v| v.placement_mm)
         })
+        .or_else(|| {
+            doc.flat_pattern
+                .as_ref()
+                .filter(|fp| fp.view_id == id)
+                .map(|fp| fp.placement_mm)
+        })
+}
+
+/// Transform a 2D model point in a `FlatPatternViewSpec` into paper millimetres.
+pub(crate) fn flat_pattern_to_paper(spec: &FlatPatternViewSpec, model_pt: Point) -> Point {
+    let cx = 0.5 * (spec.pattern.bbox_min_mm[0] + spec.pattern.bbox_max_mm[0]);
+    let cy = 0.5 * (spec.pattern.bbox_min_mm[1] + spec.pattern.bbox_max_mm[1]);
+    [
+        spec.placement_mm[0] + (model_pt[0] - cx) * spec.scale,
+        spec.placement_mm[1] + (model_pt[1] - cy) * spec.scale,
+    ]
+}
+
+fn render_flat_pattern_view(scene: &mut VectorSheet, spec: &FlatPatternViewSpec) {
+    if !positive(spec.scale) || !valid_point(spec.placement_mm) {
+        return;
+    }
+    for poly in &spec.pattern.outer_contours {
+        let pts: Vec<Point> = poly
+            .points_mm
+            .iter()
+            .map(|&p| flat_pattern_to_paper(spec, p))
+            .collect();
+        scene.path(VectorLayer::Visible, pts, poly.closed, false);
+    }
+    for poly in &spec.pattern.hole_contours {
+        let pts: Vec<Point> = poly
+            .points_mm
+            .iter()
+            .map(|&p| flat_pattern_to_paper(spec, p))
+            .collect();
+        scene.path(VectorLayer::Visible, pts, poly.closed, false);
+    }
+    for hole in &spec.pattern.hole_circles {
+        let center = flat_pattern_to_paper(spec, hole.center_mm);
+        let r = hole.radius_mm * spec.scale;
+        if positive(r) {
+            scene.circle(VectorLayer::Visible, center, r, false);
+            let arm = (r + 1.5).max(2.5);
+            scene.line(
+                VectorLayer::Center,
+                [center[0] - arm, center[1]],
+                [center[0] + arm, center[1]],
+            );
+            scene.line(
+                VectorLayer::Center,
+                [center[0], center[1] - arm],
+                [center[0], center[1] + arm],
+            );
+        }
+    }
+    for bend in &spec.pattern.bend_lines {
+        let layer = match bend.bend_side {
+            SheetMetalBendSide::Up => VectorLayer::BendUp,
+            SheetMetalBendSide::Down => VectorLayer::BendDown,
+        };
+        let a = flat_pattern_to_paper(spec, bend.start_mm);
+        let b = flat_pattern_to_paper(spec, bend.end_mm);
+        scene.line(layer, a, b);
+    }
+    if !spec.label.trim().is_empty() {
+        let top_y = spec.placement_mm[1] + 0.5 * spec.pattern.flat_height_mm * spec.scale;
+        scene.text(
+            VectorLayer::Text,
+            [spec.placement_mm[0], top_y + 4.0],
+            &spec.label,
+            3.5,
+            TextAnchor::Middle,
+            true,
+        );
+    }
 }
 
 /// Draw a center feature in lower-left paper coordinates.
@@ -874,12 +1073,14 @@ pub fn render_vector_sheet_svg(sheet: &VectorSheet) -> String {
             }
             let _ = writeln!(
                 svg,
-                r##"<g data-layer="{}" stroke="#000" stroke-width="{}" fill="none">"##,
+                r#"<g data-layer="{}" stroke="{}" stroke-width="{}" fill="none">"#,
                 layer.name(),
+                layer.svg_color(),
                 layer.width_mm()
             );
             previous = Some(layer);
         }
+        let color = layer.svg_color();
         let dash = layer
             .dash_mm()
             .iter()
@@ -900,9 +1101,9 @@ pub fn render_vector_sheet_svg(sheet: &VectorSheet) -> String {
             } => {
                 let tag = if *closed { "polygon" } else { "polyline" };
                 let paint = if *filled {
-                    r##"fill="#000" stroke="none""##
+                    format!(r#"fill="{color}" stroke="none""#)
                 } else {
-                    r#"fill="none""#
+                    r#"fill="none""#.into()
                 };
                 let _ = write!(svg, "<{tag} points=\"");
                 for (i, &[x, y]) in points.iter().enumerate() {
@@ -920,14 +1121,34 @@ pub fn render_vector_sheet_svg(sheet: &VectorSheet) -> String {
                 ..
             } => {
                 let paint = if *filled {
-                    r##"fill="#000" stroke="none""##
+                    format!(r#"fill="{color}" stroke="none""#)
                 } else {
-                    r#"fill="none""#
+                    r#"fill="none""#.into()
                 };
                 let _ = writeln!(
                     svg,
                     r#"<circle cx="{x:.6}" cy="{:.6}" r="{radius_mm:.6}" {paint}{dash_attr}/>"#,
                     h - y
+                );
+            }
+            VectorPrimitive::Arc {
+                center_mm: [cx, cy],
+                radius_mm,
+                start_deg,
+                end_deg,
+                ..
+            } => {
+                let a0 = start_deg.to_radians();
+                let a1 = end_deg.to_radians();
+                let sx = cx + radius_mm * a0.cos();
+                let sy = h - (cy + radius_mm * a0.sin());
+                let ex = cx + radius_mm * a1.cos();
+                let ey = h - (cy + radius_mm * a1.sin());
+                let large = u8::from((end_deg - start_deg) > 180.0);
+                // Paper CCW sweeps visually CCW in SVG y-down coordinates (sweep-flag = 0).
+                let _ = writeln!(
+                    svg,
+                    r#"<path d="M {sx:.6},{sy:.6} A {radius_mm:.6},{radius_mm:.6} 0 {large},0 {ex:.6},{ey:.6}" data-arc="{cx:.6},{cy:.6},{radius_mm:.6},{start_deg:.6},{end_deg:.6}" fill="none"{dash_attr}/>"#,
                 );
             }
             VectorPrimitive::Text {
@@ -958,7 +1179,7 @@ pub fn render_vector_sheet_svg(sheet: &VectorSheet) -> String {
                 };
                 let _ = writeln!(
                     svg,
-                    r##"<text x="{x:.6}" y="{y:.6}" font-size="{size_mm:.6}" text-anchor="{anchor}" font-weight="{weight}" font-family="Arial, 'Microsoft YaHei', 'SimSun', 'PingFang SC', 'Noto Sans CJK SC', sans-serif" fill="#000" stroke="none"{space}{transform}>{}</text>"##,
+                    r#"<text x="{x:.6}" y="{y:.6}" font-size="{size_mm:.6}" text-anchor="{anchor}" font-weight="{weight}" font-family="Arial, 'Microsoft YaHei', 'SimSun', 'PingFang SC', 'Noto Sans CJK SC', sans-serif" fill="{color}" stroke="none"{space}{transform}>{}</text>"#,
                     escape_xml(text)
                 );
             }

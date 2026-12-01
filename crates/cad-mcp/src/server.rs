@@ -293,6 +293,24 @@ impl McpServer {
         self.metrics.snapshot()
     }
 
+    /// Reload the same document while retaining authenticated HTTP sessions and their actor bindings.
+    pub fn replace_document_session(
+        &mut self,
+        mut session: DocumentSession,
+    ) -> Result<(), GatewayError> {
+        if session.path() != self.session.path()
+            || session.workspace_root() != self.session.workspace_root()
+            || session.mode() != self.session.mode()
+        {
+            return Err(GatewayError::invalid(
+                "MCP reload requires the same document and runtime mode",
+            ));
+        }
+        session.clear_live_attach_approvals();
+        self.session = session;
+        Ok(())
+    }
+
     pub fn session(&self) -> &DocumentSession {
         &self.session
     }

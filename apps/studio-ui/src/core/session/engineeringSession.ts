@@ -74,6 +74,8 @@ export interface ChangePreview {
   readonly verificationReport: VerificationReport;
   readonly commands: readonly WorkbenchSessionCommand[];
   readonly projectPath?: string | null;
+  readonly branchRevision?: number;
+  readonly mainRevision?: number;
   readonly candidateSource?: string;
   readonly mode?: "generate" | "edit";
 }
@@ -87,6 +89,8 @@ export interface ChangePreviewInput {
   readonly verificationReport: VerificationReport;
   readonly commands?: readonly WorkbenchSessionCommand[];
   readonly projectPath?: string | null;
+  readonly branchRevision?: number;
+  readonly mainRevision?: number;
   readonly candidateSource?: string;
   readonly mode?: "generate" | "edit";
 }
@@ -96,6 +100,8 @@ export interface EngineeringSessionState {
   readonly activeBranch: string;
   /** `null` for a newly loaded KCL file until its graph is available. */
   readonly graphIr: CanonicalGraph | null;
+  /** The demo outline can be replaced by the first verified graph. */
+  readonly graphIsPlaceholder?: boolean;
   /** True once the in-memory `graphIr` came from an authoritative `.aicad` container or graph edit. */
   readonly graphAuthoritative?: boolean;
   /** A CLI projection can be discarded on source edits only while it has no local graph edits. */
@@ -371,6 +377,7 @@ function createInitialState(): EngineeringSessionState {
     revision: 0,
     activeBranch: MAIN_BRANCH,
     graphIr: createMechanicalSessionGraph(),
+    graphIsPlaceholder: true,
     graphAuthoritative: false,
     kclSource: INITIAL_DEMO_KCL,
     verificationReport: emptyVerificationReport(),
@@ -421,8 +428,11 @@ function reduceDocument(state: EngineeringSessionState, command: WorkbenchSessio
         // Verification must not overwrite local graph edits with a KCL projection.
         return {
           ...state,
-          graphIr: state.graphIr ?? command.graph,
-          verificationGraph: state.graphIr ? state.verificationGraph : command.graph,
+          ...(!state.graphIr || state.graphIsPlaceholder ? {
+            graphIr: command.graph,
+            verificationGraph: command.graph,
+            graphIsPlaceholder: false,
+          } : {}),
           verificationReport: command.report,
         };
       }
@@ -438,6 +448,7 @@ function reduceDocument(state: EngineeringSessionState, command: WorkbenchSessio
         ...state,
         kclSource: command.source,
         graphIr: command.graph ?? null,
+        graphIsPlaceholder: false,
         graphAuthoritative: command.authoritative ?? Boolean(command.graph),
         verificationGraph: command.graph,
         featureRollback: null,
@@ -459,6 +470,7 @@ function reduceDocument(state: EngineeringSessionState, command: WorkbenchSessio
           : null,
         ...(uneditedProjection ? {
           verificationGraph: undefined,
+          graphIsPlaceholder: false,
           featureRollback: null,
           selectedNodeId: null,
           selectedNodeIds: [],
@@ -471,7 +483,7 @@ function reduceDocument(state: EngineeringSessionState, command: WorkbenchSessio
       const existing = graph.parameters[command.value.name];
       const kclSource = projectParameterIntoKclFallback(state.kclSource, command.value);
       if (sameParameter(existing, command.value) && kclSource === state.kclSource) {
-        return state.graphAuthoritative ? state : { ...state, graphAuthoritative: true };
+        return state.graphAuthoritative ? state : { ...state, graphAuthoritative: true, graphIsPlaceholder: false };
       }
       return {
         ...state,
@@ -481,6 +493,7 @@ function reduceDocument(state: EngineeringSessionState, command: WorkbenchSessio
           ops: [{ op: "upsert_parameter", value: command.value }],
         }),
         graphAuthoritative: true,
+        graphIsPlaceholder: false,
         kclSource,
       };
     }
@@ -493,6 +506,7 @@ function reduceDocument(state: EngineeringSessionState, command: WorkbenchSessio
           ops: [{ op: "remove_parameter", value: { name: command.name } }],
         }),
         graphAuthoritative: true,
+        graphIsPlaceholder: false,
       };
     case "apply_graph_patch": {
       const featureRollback = command.featureRollback === undefined
@@ -516,6 +530,7 @@ function reduceDocument(state: EngineeringSessionState, command: WorkbenchSessio
         ...state,
         graphIr,
         graphAuthoritative: true,
+        graphIsPlaceholder: false,
         kclSource,
         ...(command.featureRollback !== undefined ? { featureRollback: command.featureRollback } : {}),
         ...reconcileSelection(graphIr, state.selectedNodeId, state.selectedTopoRefs),
@@ -605,6 +620,7 @@ function sameSession(left: EngineeringSessionState, right: EngineeringSessionSta
   return left.activeBranch === right.activeBranch
     && left.kclSource === right.kclSource
     && left.graphIr === right.graphIr
+    && Boolean(left.graphIsPlaceholder) === Boolean(right.graphIsPlaceholder)
     && Boolean(left.graphAuthoritative) === Boolean(right.graphAuthoritative)
     && left.verificationGraph === right.verificationGraph
     && left.designContract === right.designContract
@@ -646,6 +662,8 @@ function samePreview(left: ChangePreview | null, right: ChangePreview | null): b
     && left.planSummary === right.planSummary
     && left.volumeDeltaMm3 === right.volumeDeltaMm3
     && left.projectPath === right.projectPath
+    && left.branchRevision === right.branchRevision
+    && left.mainRevision === right.mainRevision
     && left.candidateSource === right.candidateSource
     && left.mode === right.mode
     && left.verificationReport === right.verificationReport
@@ -677,14 +695,14 @@ function renameNode(state: EngineeringSessionState, nodeId: string, rawName: str
   const node = graph.nodes[nodeId];
   if (!node) throw new SessionCommandError("NODE_NOT_FOUND", `找不到特征 ${nodeId}。`);
   if (node.name === name) {
-    return state.graphAuthoritative ? state : { ...state, graphAuthoritative: true };
+    return state.graphAuthoritative ? state : { ...state, graphAuthoritative: true, graphIsPlaceholder: false };
   }
   const graphIr = applyLocalGraphPatch(graph, {
     patch_id: `rename-node:${nodeId}:${state.revision + 1}`,
     description: `Rename ${nodeId}`,
     ops: [{ op: "update_node", value: { id: nodeId, name, inputs: null, kind: null } }],
   });
-  return { ...state, graphIr, graphAuthoritative: true, ...reconcileSelection(graphIr, state.selectedNodeId, state.selectedTopoRefs) };
+  return { ...state, graphIr, graphAuthoritative: true, graphIsPlaceholder: false, ...reconcileSelection(graphIr, state.selectedNodeId, state.selectedTopoRefs) };
 }
 
 // Legacy nodes of these kinds can have a backend FeatureSpec without a feature_spec port.
@@ -812,7 +830,7 @@ function reorderFeature(state: EngineeringSessionState, nodeId: string, beforeNo
   const otherOutputs = graph.outputs.filter((id) => id !== "__design_contract"
     && Object.hasOwn(graph.nodes, id) && !isOutlineFeature(graph.nodes[id]!));
   const graphIr = { ...graph, outputs: [...new Set([...next, ...otherOutputs])] };
-  return { ...state, graphIr, graphAuthoritative: true };
+  return { ...state, graphIr, graphAuthoritative: true, graphIsPlaceholder: false };
 }
 
 function setNodeSuppressed(state: EngineeringSessionState, nodeId: string, suppressed: boolean): EngineeringSessionState {
@@ -821,7 +839,7 @@ function setNodeSuppressed(state: EngineeringSessionState, nodeId: string, suppr
   if (!node) throw new SessionCommandError("NODE_NOT_FOUND", `找不到特征 ${nodeId}。`);
   const alreadySuppressed = node.state.status === "suppressed";
   if (suppressed === alreadySuppressed) {
-    return state.graphAuthoritative ? state : { ...state, graphAuthoritative: true };
+    return state.graphAuthoritative ? state : { ...state, graphAuthoritative: true, graphIsPlaceholder: false };
   }
   const nextState: NodeState = suppressed ? { status: "suppressed" } : { status: "stale" };
   const graphIr = applyLocalGraphPatch(graph, {
@@ -833,6 +851,7 @@ function setNodeSuppressed(state: EngineeringSessionState, nodeId: string, suppr
     ...state,
     graphIr,
     graphAuthoritative: true,
+    graphIsPlaceholder: false,
     kclSource: projectSuppressionIntoKcl(state.kclSource, nodeId, suppressed),
     ...reconcileSelection(graphIr, state.selectedNodeId, state.selectedTopoRefs),
   };
@@ -854,6 +873,8 @@ function openPreview(state: EngineeringSessionState, input: ChangePreviewInput):
     verificationReport: input.verificationReport,
     commands: [...(input.commands ?? [])],
     ...(input.projectPath !== undefined ? { projectPath: input.projectPath } : {}),
+    ...(input.branchRevision !== undefined ? { branchRevision: input.branchRevision } : {}),
+    ...(input.mainRevision !== undefined ? { mainRevision: input.mainRevision } : {}),
     ...(input.candidateSource !== undefined ? { candidateSource: input.candidateSource } : {}),
     ...(input.mode !== undefined ? { mode: input.mode } : {}),
   };
@@ -870,6 +891,7 @@ function commitPreview(state: EngineeringSessionState): EngineeringSessionState 
   }
   return {
     ...next,
+    ...(next.graphIsPlaceholder ? { graphIr: null, graphIsPlaceholder: false } : {}),
     activeBranch: preview.returnBranch,
     preview: null,
     verificationReport: preview.verificationReport,

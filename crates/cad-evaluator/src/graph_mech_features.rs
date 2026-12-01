@@ -105,8 +105,8 @@ pub(super) fn eval_hole(
 pub(super) fn eval_std_fastener_hole(
     inputs: &NodeInputs<'_>,
     kernel: &dyn GeometryKernel,
+    spec: FeatureSpec,
 ) -> Result<Evaluated, FeatureError> {
-    let spec = read_spec(inputs)?;
     let FeatureSpec::StdFastenerHole {
         solid,
         target_face,
@@ -722,6 +722,7 @@ pub(super) fn eval_fillet(
         solid,
         edges,
         radius,
+        end_radius,
     } = spec
     else {
         return Err("fillet node is missing a Fillet feature spec".into());
@@ -733,7 +734,35 @@ pub(super) fn eval_fillet(
         edge_indices_for(topo_of(inputs, &solid)?, &shape, &edges)?
     };
     let radius = positive(resolve_dim(inputs, &radius, IrType::Length)?, "fillet radius")?;
-    let solid = apply_fillet_edges(kernel, &shape, radius, &edge_indices, Span::default())?;
+    let span = inputs.node_span();
+    let solid = if let Some(end_radius) = end_radius {
+        let end_radius = positive(
+            resolve_dim(inputs, &end_radius, IrType::Length)?,
+            "fillet end radius",
+        )?;
+        let indices = if edges.is_empty() {
+            (0..shape.edges.len()).collect()
+        } else {
+            edge_indices
+        };
+        if indices.is_empty() {
+            return Err("variable fillet requires at least one edge".into());
+        }
+        let radii = indices
+            .into_iter()
+            .map(|index| u32::try_from(index).map(|index| (index, radius, end_radius)))
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|_| "fillet edge index exceeds the kernel's supported range")?;
+        apply_dressup(
+            &shape,
+            "radius",
+            radius.max(end_radius),
+            "E205_INVALID_FILLET_CHAMFER",
+            kernel.try_variable_fillet_edges(&shape, &radii, span),
+        )?
+    } else {
+        apply_fillet_edges(kernel, &shape, radius, &edge_indices, span)?
+    };
     accept(kernel, solid)
 }
 
@@ -1104,7 +1133,7 @@ fn resolve_edge_expr(
     Ok(matches)
 }
 
-fn resolve_face_expr(
+pub(super) fn resolve_face_expr(
     snapshot: &TopoSnapshot,
     solid: &SolidShape,
     expr: &str,
@@ -1665,7 +1694,7 @@ fn interior_probe(
     None
 }
 
-fn bbox_span(shape: &SolidShape, origin: [f64; 3], axis: [f64; 3]) -> (f64, f64) {
+pub(super) fn bbox_span(shape: &SolidShape, origin: [f64; 3], axis: [f64; 3]) -> (f64, f64) {
     let bounds = shape.csg.bbox();
     let mut t_min = f64::INFINITY;
     let mut t_max = f64::NEG_INFINITY;
@@ -1697,7 +1726,7 @@ fn cross_section_min(shape: &SolidShape, axis: [f64; 3]) -> f64 {
     extent(u_axis).min(extent(v_axis))
 }
 
-fn intersect_solids(
+pub(super) fn intersect_solids(
     kernel: &dyn GeometryKernel,
     left: SolidShape,
     right: SolidShape,
@@ -1802,12 +1831,12 @@ fn is_closed(kernel: &dyn GeometryKernel, solid: &SolidShape) -> bool {
     !solid.faces.is_empty() && valid_bbox(solid.csg.bbox()) && kernel.check_solid(solid).watertight
 }
 
-enum PlaneFrame {
+pub(super) enum PlaneFrame {
     Datum { plane: SketchPlane, offset: f64 },
     General { origin: [f64; 3], normal: [f64; 3] },
 }
 
-fn plane_frame(
+pub(super) fn plane_frame(
     inputs: &NodeInputs<'_>,
     solid_id: &NodeId,
     shape: &SolidShape,
@@ -1864,7 +1893,7 @@ fn plane_frame(
     }
 }
 
-fn datum_origin_normal(plane: SketchPlane, offset: f64) -> ([f64; 3], [f64; 3]) {
+pub(super) fn datum_origin_normal(plane: SketchPlane, offset: f64) -> ([f64; 3], [f64; 3]) {
     match plane {
         SketchPlane::Xy => ([0.0, 0.0, offset], [0.0, 0.0, 1.0]),
         SketchPlane::Xz => ([0.0, offset, 0.0], [0.0, 1.0, 0.0]),
@@ -1959,7 +1988,7 @@ fn topo_of<'a>(inputs: &'a NodeInputs<'a>, id: &NodeId) -> Result<&'a TopoSnapsh
         .ok_or_else(|| format!("node `{id}` has no topology snapshot").into())
 }
 
-fn resolve_dim(inputs: &NodeInputs<'_>, dim: &DimInput, expected: IrType) -> Result<f64, FeatureError> {
+pub(super) fn resolve_dim(inputs: &NodeInputs<'_>, dim: &DimInput, expected: IrType) -> Result<f64, FeatureError> {
     match dim {
         DimInput::Literal(quantity) => quantity_value(quantity, expected),
         DimInput::Param { param_id } => {
@@ -1987,7 +2016,7 @@ fn resolve_dim(inputs: &NodeInputs<'_>, dim: &DimInput, expected: IrType) -> Res
     }
 }
 
-fn resolve_int(inputs: &NodeInputs<'_>, value: &IntInput) -> Result<i64, FeatureError> {
+pub(super) fn resolve_int(inputs: &NodeInputs<'_>, value: &IntInput) -> Result<i64, FeatureError> {
     match value {
         IntInput::Literal { value } => Ok(*value),
         IntInput::Param { param_id } => int_param(inputs, param_id),

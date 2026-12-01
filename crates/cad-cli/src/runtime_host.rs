@@ -99,6 +99,32 @@ pub(crate) fn discovery_matches_explicit_project(
 }
 
 impl LiveClient {
+    pub(crate) fn open_desktop_project(&self, project: &Path) -> Result<(), HostError> {
+        let err = || {
+            HostError::new(
+                cad_observe::codes::R011_IPC_FAILED,
+                "The Live-Attach desktop did not accept the open request",
+            )
+        };
+        let path = project.to_str().ok_or_else(|| {
+            HostError::new(
+                "E400_INVALID_ARGUMENT",
+                "Live-Attach requires a Unicode project path",
+            )
+        })?;
+        let request = json!({
+            "jsonrpc": "2.0", "id": 1, "method": "desktop/open_project", "params": { "path": path },
+        });
+        let raw = post_json_with_timeout(self, &request.to_string(), Some(LIVE_CONNECT_TIMEOUT))
+            .map_err(|_| err())?;
+        let reply: Value = serde_json::from_str(&raw).map_err(|_| err())?;
+        if reply["result"]["accepted"] == true {
+            Ok(())
+        } else {
+            Err(err())
+        }
+    }
+
     pub(crate) fn call_tool(&self, name: &str, arguments: Value) -> Result<Value, HostError> {
         let span = tracing::info_span!(
             "live_mcp_tool",
@@ -463,9 +489,19 @@ fn nonempty_env(name: &str) -> Option<String> {
 }
 
 fn post_json(client: &LiveClient, body: &str) -> std::io::Result<String> {
+    post_json_with_timeout(client, body, None)
+}
+
+fn post_json_with_timeout(
+    client: &LiveClient,
+    body: &str,
+    timeout: Option<Duration>,
+) -> std::io::Result<String> {
     let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, client.port));
     let mut stream = TcpStream::connect_timeout(&addr, LIVE_CONNECT_TIMEOUT)?;
     stream.set_nodelay(true)?;
+    stream.set_read_timeout(timeout)?;
+    stream.set_write_timeout(timeout)?;
     let header = format!(
         "POST {path} HTTP/1.1\r\n\
          Host: 127.0.0.1:{port}\r\n\

@@ -725,7 +725,15 @@ impl SymmetrySearch<'_> {
                     group,
                     [axis, other_axis, u, v, separation_axis]
                         .into_iter()
-                        .chain(XYZ_AXES),
+                        .chain(XYZ_AXES)
+                        .chain([
+                            pose::unit(pose::add(u, v)),
+                            pose::unit(pose::sub(u, v)),
+                            pose::unit(pose::add(axis, u)),
+                            pose::unit(pose::sub(axis, u)),
+                            pose::unit(pose::add(axis, v)),
+                            pose::unit(pose::sub(axis, v)),
+                        ]),
                     distances,
                 );
                 (std::f64::consts::FRAC_PI_2, Some(distances))
@@ -736,7 +744,18 @@ impl SymmetrySearch<'_> {
                 (angle, None)
             }
         };
-        if group.len() == 1 || self.best_norm == 0.0 {
+        if group.len() == 1 {
+            if self.best_norm > self.residual_tol {
+                self.try_rotations(
+                    group,
+                    pivot,
+                    XYZ_AXES.into_iter().chain([axis, other_axis]),
+                    angle,
+                );
+            }
+            return;
+        }
+        if self.best_norm == 0.0 {
             return;
         }
 

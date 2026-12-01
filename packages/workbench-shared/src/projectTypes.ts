@@ -45,6 +45,26 @@ export interface ProjectEmitKclResult {
   readonly kcl: string;
 }
 
+/** A container revision binds the head sequence to the branch it was read from. */
+export interface ProjectExpectedRevision {
+  readonly expected_branch?: string;
+  readonly expected_seq?: number;
+}
+
+export interface ProjectContainerHistory {
+  readonly can_rollback: boolean;
+  readonly oplog_len: number;
+  readonly head_seq?: number | null;
+  readonly previous_seq?: number | null;
+  readonly branch?: string | null;
+}
+
+/** The two heads used to review and approve a preview merge. */
+export interface ProjectPreviewRevisions {
+  readonly branch_revision?: number;
+  readonly main_revision?: number;
+}
+
 export type ProjectBranchPurpose = "main" | "user" | "ai_candidate";
 export type ProjectBranchStatus = "active" | "promoted" | "discarded" | "archived";
 
@@ -181,6 +201,118 @@ export interface TreePageSlice {
   readonly total_count: number;
   readonly prototype_chunks?: PrototypeChunkMap;
   readonly nodes: readonly VirtualTreeNode[];
+}
+
+export type AutoDimDetailLevel = "envelope" | "essential" | "full";
+export type AutoDimStyle = "auto" | "baseline" | "chain";
+export type FlatPatternDrawingMode = "auto" | "combined" | "flat_only" | "disabled";
+export type DimOriginKind =
+  | "auto_envelope"
+  | "auto_parametric"
+  | "auto_brep"
+  | "projected_pmi"
+  | "manual"
+  | "ai_agent";
+export type DimLayoutLock =
+  | "unlocked"
+  | "text_position_locked"
+  | "view_locked"
+  | "fully_locked"
+  | "suppressed";
+
+export interface AutoDimOmittedItemDto {
+  readonly requirement_id: string;
+  readonly label: string;
+  readonly reason: string;
+}
+
+export interface AutoDimSectionSuggestionDto {
+  readonly label: string;
+  readonly plane_origin_mm: readonly [number, number, number];
+  readonly plane_normal: readonly [number, number, number];
+  readonly reason: string;
+  readonly exposed_feature_count: number;
+}
+
+export interface AutoDimReportDto {
+  readonly total_generated: number;
+  readonly envelope_count: number;
+  readonly parametric_count: number;
+  readonly brep_count: number;
+  readonly pmi_projected_count: number;
+  readonly overlap_count: number;
+  readonly out_of_sheet_count: number;
+  readonly hidden_line_dim_count: number;
+  readonly dangling_count: number;
+  readonly bend_line_dim_count?: number;
+  readonly bend_table_row_count?: number;
+  readonly bom_item_count?: number;
+  readonly balloon_count?: number;
+  readonly balloon_crossing_count?: number;
+  readonly occluded_component_count?: number;
+  readonly dims_per_view?: Readonly<Record<string, number>>;
+  readonly omitted_requirements?: readonly AutoDimOmittedItemDto[];
+  readonly section_suggestions?: readonly AutoDimSectionSuggestionDto[];
+}
+
+export interface RefreshDrawingReportDto {
+  readonly updated: number;
+  readonly preserved_locked: number;
+  readonly suppressed: number;
+  readonly dangling: number;
+  readonly unchanged?: number;
+  readonly ambiguous?: number;
+}
+
+export interface AutoDraftDrawingRequest {
+  readonly source: string;
+  readonly fileName: string;
+  readonly paperSize?: string;
+  readonly dimLevel?: AutoDimDetailLevel;
+  readonly dimStyle?: AutoDimStyle;
+  readonly autoSection?: boolean;
+  readonly allowHiddenDims?: boolean;
+  readonly groupPatterns?: boolean;
+  readonly flatPatternMode?: FlatPatternDrawingMode;
+  readonly includeBendTable?: boolean;
+  readonly assemblyBalloons?: boolean;
+  readonly includeBomTable?: boolean;
+  /** When provided, refresh associative bindings on this drawing JSON instead of re-drafting from scratch. */
+  readonly existingDrawingJson?: string;
+  readonly workspaceRoot?: string;
+  readonly traceId?: string;
+}
+
+export interface AutoDraftDrawingDimensionMeta {
+  readonly id: string;
+  readonly label: string;
+  readonly nominalMm: number;
+  readonly toleranceText: string;
+  readonly status: "resolved" | "dangling" | "ambiguous";
+  readonly topoRefId: string;
+  readonly view: string;
+  readonly viewId?: string;
+  readonly origin?: DimOriginKind;
+  readonly layoutLock?: DimLayoutLock;
+}
+
+export interface AutoDraftDrawingResult {
+  readonly status: "ok";
+  readonly sheet_id: string;
+  readonly title: string;
+  readonly paper_size: string;
+  readonly scale_label: string;
+  readonly svg: string;
+  readonly drawing_json: string;
+  readonly resolved_dimensions: number;
+  readonly dangling_dimensions: number;
+  readonly views: readonly { readonly id: string; readonly kind: string; readonly label: string }[];
+  readonly dimensions: readonly AutoDraftDrawingDimensionMeta[];
+  readonly title_block_meta?: Readonly<Record<string, string>>;
+  readonly summary_notes?: readonly string[];
+  readonly auto_dim_report?: AutoDimReportDto;
+  readonly refresh_report?: RefreshDrawingReportDto;
+  readonly trace_id?: string;
 }
 
 /** HTTP or response-shape failure from a project bridge call. */

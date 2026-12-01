@@ -174,6 +174,42 @@ _BAND_RE = re.compile(
 _NUMBER_RE = re.compile(r"(?<![A-Za-z0-9.])(\d+(?:\.\d+)?)(?:\s*mm)?(?![A-Za-z0-9.])", re.IGNORECASE)
 _CSINK_RE = re.compile(r"沉头|埋头|countersink|csink|iso\s*10642", re.IGNORECASE)
 _CBORE_RE = re.compile(r"锪平|counterbore|cbore|iso\s*4762", re.IGNORECASE)
+_MECHANICAL_GUIDANCE = (
+    (
+        re.compile(
+            r'\b(?:gears?|involute|teeth|normal\s+module|iso[\s_-]*53|din[\s_-]*867)\b'
+            r'|\bmodule\b(?="?\s*[:=]?\s*\d)|(?:spur|helical)_gear\b|齿轮|渐开线|齿数|模数',
+            re.IGNORECASE | re.ASCII,
+        ),
+        "gears",
+        {
+            "standard": "ISO 53 / DIN 867",
+            "commands": ["create_spur_gear", "create_helical_gear"],
+            "inputs": "normal module, teeth, face_width, plus helix_angle for helical gears",
+            "default_pressure_angle_deg": 20,
+        },
+    ),
+    (
+        re.compile(r"\bkeyed\s+bore\b|keyways?(?:_bore)?\b|\bdin[\s_-]*6885\b|键槽", re.IGNORECASE | re.ASCII),
+        "keyways",
+        {
+            "standard": "DIN 6885-A",
+            "command": "create_keyway_bore",
+            "lookup": "cad-stdlib lookup_din6885_keyway(shaft_diameter_mm)",
+            "guidance": "Set standard_din6885=true to resolve key width and hub depth from shaft_diameter.",
+        },
+    ),
+    (
+        re.compile(r"\bsprings?\b|helical_spring\b|\bdin[\s_-]*2095\b|弹簧", re.IGNORECASE | re.ASCII),
+        "springs",
+        {
+            "standard": "DIN 2095",
+            "command": "create_helical_spring",
+            "inputs": "wire_diameter, mean_diameter, active_coils, free_length",
+            "end_styles": ["open", "closed", "closed_ground"],
+        },
+    ),
+)
 
 
 class StdlibDigestError(ValueError):
@@ -335,7 +371,9 @@ def build_stdlib_digest(
         payload["standards"] = standards
         if standards and not threads:
             payload["standards_note"] = "standard cited without a catalog thread size; diameters withheld"
-    if not threads and not bearings and not iso_rows and not material_rows and not profile_rows and not absent_threads:
+    mechanical = {key: guidance for pattern, key, guidance in _MECHANICAL_GUIDANCE if pattern.search(haystack)}
+    payload.update(mechanical)
+    if not any((threads, bearings, iso_rows, material_rows, profile_rows, absent_threads, mechanical)):
         payload["note"] = "no catalog citation in the request"
     return _fit_digest(payload)
 

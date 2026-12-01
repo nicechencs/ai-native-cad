@@ -64,9 +64,13 @@ if(OCCT_BRIDGE_WITH_OCCT)
     target_sources(occt_bridge PRIVATE src/occt_hlr.cpp)
     target_sources(occt_bridge PRIVATE src/occt_topology.cpp)
     target_compile_definitions(occt_bridge PRIVATE AI_NATIVE_CAD_HAS_OCCT)
+    if(OpenCASCADE_MAJOR_VERSION GREATER_EQUAL 8)
+        # OCCT 8 emits pragma messages for compatibility headers even as SYSTEM includes.
+        target_compile_definitions(occt_bridge PRIVATE OCCT_NO_DEPRECATED)
+    endif()
     target_include_directories(occt_bridge SYSTEM PRIVATE ${OpenCASCADE_INCLUDE_DIR})
     target_link_libraries(occt_bridge PRIVATE
-        TKernel TKMath TKBRep TKGeomBase TKG3d TKGeomAlgo TKTopAlgo TKPrim TKBO
+        TKernel TKMath TKBRep TKGeomBase TKG2d TKG3d TKGeomAlgo TKTopAlgo TKPrim TKBO
         TKFillet TKOffset TKShHealing TKMesh TKHLR TKCDF TKLCAF TKXCAF TKXSBase TKDESTEP TKDEIGES)
 else()
     target_compile_definitions(occt_bridge PRIVATE AI_NATIVE_CAD_NO_OCCT)
@@ -170,6 +174,9 @@ if(BUILD_TESTING AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/import_abi.cpp")
     if(OCCT_BRIDGE_WITH_OCCT)
         find_package(Threads REQUIRED)
         target_compile_definitions(occt_bridge_import_abi_test PRIVATE AI_NATIVE_CAD_HAS_OCCT)
+        if(OpenCASCADE_MAJOR_VERSION GREATER_EQUAL 8)
+            target_compile_definitions(occt_bridge_import_abi_test PRIVATE OCCT_NO_DEPRECATED)
+        endif()
         target_include_directories(occt_bridge_import_abi_test SYSTEM PRIVATE ${OpenCASCADE_INCLUDE_DIR})
         target_link_libraries(occt_bridge_import_abi_test PRIVATE Threads::Threads
             TKernel TKMath TKBRep TKTopAlgo TKPrim TKCDF TKLCAF TKXCAF TKXSBase TKDESTEP TKDEIGES)

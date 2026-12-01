@@ -15,7 +15,10 @@ use crate::{
     dfm_raybeam::{pull_ray_origin, rolling_sphere_min_thickness_per_face, select_face_samples},
     lbvh::{cross, dot, parallel_worker_count, sub},
     morton::morton_3d,
-    shaders::{DF32_WGSL_LIB, LBVH_BROADPHASE_WGSL, MORTON_WGSL, RAYBEAM_DFM_WGSL, VOXEL_FEA_WGSL},
+    shaders::{
+        DF32_WGSL_LIB, LBVH_BROADPHASE_WGSL, MORTON_WGSL, RAYBEAM_DFM_WGSL,
+        SURFACE_DEVIATION_WGSL, VOXEL_FEA_WGSL,
+    },
     voxel_fea::{
         PreparedVoxelFea, VoxelFeaConfig, VoxelFeaReport, apply_matrix_free_stiffness,
         finalize_voxel_fea_report, l2_norm, prepare_voxel_fea, solve_prepared_voxel_fea_cpu,
@@ -160,6 +163,7 @@ pub struct GpuComputeContext {
     broadphase: wgpu::ComputePipeline,
     dfm_trace: wgpu::ComputePipeline,
     dfm_aggregate: wgpu::ComputePipeline,
+    surface_deviation: wgpu::ComputePipeline,
     fea_bind_layout: wgpu::BindGroupLayout,
     fea_spmv_and_pap: wgpu::ComputePipeline,
     fea_reduce_pap: wgpu::ComputePipeline,
@@ -253,10 +257,12 @@ impl GpuComputeContext {
             &format!("{DF32_WGSL_LIB}{RAYBEAM_DFM_WGSL}"),
         );
         let fea = shader(&device, "Voxel FEA", VOXEL_FEA_WGSL);
+        let surface_dev_shader = shader(&device, "Surface deviation", SURFACE_DEVIATION_WGSL);
         let morton = pipeline(&device, &morton, "main");
         let broadphase = pipeline(&device, &broadphase, "main");
         let dfm_trace = pipeline(&device, &dfm, "main");
         let dfm_aggregate = pipeline(&device, &dfm, "aggregate");
+        let surface_deviation = pipeline(&device, &surface_dev_shader, "main");
 
         let fea_bind_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("voxel-fea-layout"),
@@ -303,6 +309,7 @@ impl GpuComputeContext {
             broadphase,
             dfm_trace,
             dfm_aggregate,
+            surface_deviation,
             fea_bind_layout,
             fea_spmv_and_pap,
             fea_reduce_pap,
@@ -500,6 +507,112 @@ impl GpuComputeContext {
             })?);
         }
         Ok(codes)
+    }
+
+    /// Computes signed closest-point distances `(signed_distance_mm, nearest_tri_idx)`
+    /// from `queries` to `tree` using the WebGPU LBVH surface deviation kernel.
+    pub fn closest_point_distances(
+        &self,
+        tree: &LbvhTree,
+        queries: &[[f64; 3]],
+        roi: RoiAnchor,
+    ) -> Result<Vec<(f64, u32)>, GpuComputeError> {
+        if queries.is_empty() {
+            return Ok(Vec::new());
+        }
+        let triangles = tree.triangles();
+        if triangles.is_empty() {
+            return Err(GpuComputeError::WorkloadLimit);
+        }
+        let gpu_nodes: Vec<GpuNode> = tree
+            .gpu_nodes(roi.origin_mm)
+            .ok_or(GpuComputeError::DfmGeometryRange)?
+            .into_iter()
+            .map(GpuNode::from)
+            .collect();
+        if gpu_nodes.len() > self.page_capacity::<GpuNode>()
+            || triangles.len() > self.page_capacity::<GpuDevTriangle>()
+        {
+            return Err(GpuComputeError::WorkloadLimit);
+        }
+
+        let mut gpu_tris = Vec::with_capacity(triangles.len());
+        for tri in triangles {
+            let a = roi
+                .to_local_f32(tri.a)
+                .ok_or(GpuComputeError::DfmGeometryRange)?;
+            let b = roi
+                .to_local_f32(tri.b)
+                .ok_or(GpuComputeError::DfmGeometryRange)?;
+            let c = roi
+                .to_local_f32(tri.c)
+                .ok_or(GpuComputeError::DfmGeometryRange)?;
+            gpu_tris.push(GpuDevTriangle {
+                a: [a[0], a[1], a[2], 0.0],
+                b: [b[0], b[1], b[2], 0.0],
+                c: [c[0], c[1], c[2], 0.0],
+            });
+        }
+
+        let storage = wgpu::BufferUsages::STORAGE;
+        let nodes_buf = self.upload("Dev LBVH nodes", &gpu_nodes, storage);
+        let tris_buf = self.upload("Dev triangles", &gpu_tris, storage);
+
+        let batch_size = self
+            .dispatch_capacity()
+            .min(self.page_capacity::<[f32; 4]>())
+            .min(self.page_capacity::<GpuDevResult>());
+        let mut out = Vec::with_capacity(queries.len());
+        for chunk in queries.chunks(batch_size) {
+            let mut gpu_queries = Vec::with_capacity(chunk.len());
+            for &q in chunk {
+                let lq = roi
+                    .to_local_f32(q)
+                    .ok_or(GpuComputeError::DfmGeometryRange)?;
+                gpu_queries.push([lq[0], lq[1], lq[2], 0.0]);
+            }
+            let params_buf = self.upload(
+                "Dev params",
+                &[DevParams {
+                    query_count: chunk.len() as u32,
+                    node_count: gpu_nodes.len() as u32,
+                    tri_count: gpu_tris.len() as u32,
+                    _pad: 0,
+                }],
+                wgpu::BufferUsages::UNIFORM,
+            );
+            let queries_buf = self.upload("Dev queries", &gpu_queries, storage);
+            let results_buf = self.buffer(
+                "Dev results",
+                byte_size::<GpuDevResult>(chunk.len()),
+                storage | wgpu::BufferUsages::COPY_SRC,
+            );
+            let bindings = self.bind(
+                &self.surface_deviation,
+                &[
+                    (0, &params_buf),
+                    (1, &queries_buf),
+                    (2, &nodes_buf),
+                    (3, &tris_buf),
+                    (4, &results_buf),
+                ],
+            );
+            let raw: Vec<GpuDevResult> = self.readback(&results_buf, chunk.len(), |encoder| {
+                dispatch(encoder, &self.surface_deviation, &bindings, chunk.len());
+            })?;
+            for (idx, res) in raw.into_iter().enumerate() {
+                if (res.flags & 1) != 0 || res.nearest_tri_idx == u32::MAX {
+                    if let Some(hit) = tree.closest_point(chunk[idx]) {
+                        out.push((hit.signed_distance_mm, hit.triangle_index as u32));
+                    } else {
+                        out.push((f64::INFINITY, u32::MAX));
+                    }
+                } else {
+                    out.push((f64::from(res.signed_dist), res.nearest_tri_idx));
+                }
+            }
+        }
+        Ok(out)
     }
 
     /// Runs GPU LBVH broad-phase candidate filtering across `<= 128 MiB` query and
@@ -1878,6 +1991,32 @@ struct GpuRay {
 struct GpuSample {
     normal: [f32; 4],
     info: [u32; 4],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct DevParams {
+    query_count: u32,
+    node_count: u32,
+    tri_count: u32,
+    _pad: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct GpuDevTriangle {
+    a: [f32; 4],
+    b: [f32; 4],
+    c: [f32; 4],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct GpuDevResult {
+    signed_dist: f32,
+    nearest_tri_idx: u32,
+    flags: u32,
+    _pad: u32,
 }
 
 fn build_dfm_face_metrics(

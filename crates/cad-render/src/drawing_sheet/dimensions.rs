@@ -64,11 +64,11 @@ pub(super) fn arrow(
     );
 }
 
-fn extension(scene: &mut VectorSheet, feature: Point, endpoint: Point) {
+fn extension(scene: &mut VectorSheet, layer: VectorLayer, feature: Point, endpoint: Point) {
     let offset = sub(endpoint, feature);
     if let Some(dir) = unit(offset) {
         scene.line(
-            DIM,
+            layer,
             add(feature, mul(dir, EXTENSION_GAP.min(length(offset) * 0.5))),
             add(endpoint, mul(dir, EXTENSION_OVERHANG)),
         );
@@ -170,13 +170,13 @@ impl Label {
     }
 
     /// `baseline` is the left end of the first line, in the rotated label frame.
-    fn draw(&self, scene: &mut VectorSheet, baseline: Point, x: Point) {
+    fn draw(&self, scene: &mut VectorSheet, layer: VectorLayer, baseline: Point, x: Point) {
         let y = normal(x);
         let at = |left, up| add(add(baseline, mul(x, left)), mul(y, up));
         let angle = x[1].atan2(x[0]).to_degrees();
         if self.taper {
             scene.path(
-                DIM,
+                layer,
                 vec![at(0.0, 0.0), at(4.5, 1.25), at(0.0, 2.5)],
                 true,
                 false,
@@ -184,9 +184,9 @@ impl Label {
         }
         let mut draw = |pos, text: &str, size| {
             if angle.abs() < EPS {
-                scene.text(DIM, pos, text, size, TextAnchor::Start, false);
+                scene.text(layer, pos, text, size, TextAnchor::Start, false);
             } else {
-                scene.rotated_text(DIM, pos, text, size, TextAnchor::Start, false, angle);
+                scene.rotated_text(layer, pos, text, size, TextAnchor::Start, false, angle);
             }
         };
         draw(at(self.symbol_width(), 0.0), &self.main, TEXT_SIZE);
@@ -254,13 +254,41 @@ pub(super) fn render_pmi_dimension(
             tolerance,
         )
     };
-    label.draw(scene, position, [1.0, 0.0]);
+    label.draw(scene, DIM, position, [1.0, 0.0]);
+}
+
+/// Render a legacy resolved associative dimension with a dimension bar and arrows
+/// rather than bare floating text.
+pub(super) fn render_resolved_associative_dimension(
+    scene: &mut VectorSheet,
+    position: Point,
+    text: &str,
+    dangling: bool,
+) {
+    let layer = if dangling {
+        VectorLayer::DimDangling
+    } else {
+        VectorLayer::Dim
+    };
+    let half = (text_width(text, TEXT_SIZE) * 0.5 + ARROW + 1.5).max(6.0);
+    let left = [position[0] - half, position[1]];
+    let right = [position[0] + half, position[1]];
+    dimension_line(scene, layer, left, right, text_width(text, TEXT_SIZE));
+    scene.text(
+        layer,
+        [position[0], position[1] + TEXT_GAP],
+        text,
+        TEXT_SIZE,
+        TextAnchor::Middle,
+        false,
+    );
 }
 
 pub(super) fn render_dimension(
     scene: &mut VectorSheet,
     spec: &ExplicitDimensionSpec,
     origin: Point,
+    layer: VectorLayer,
 ) {
     let first = add(origin, spec.p1_mm);
     let second = spec.p2_mm.map(|p| add(origin, p));
@@ -300,6 +328,7 @@ pub(super) fn render_dimension(
             if let Some(second) = second {
                 linear(
                     scene,
+                    layer,
                     first,
                     second,
                     text,
@@ -313,6 +342,7 @@ pub(super) fn render_dimension(
             if let (Some(second), Some(center)) = (second, center) {
                 if angular(
                     scene,
+                    layer,
                     first,
                     second,
                     center,
@@ -326,12 +356,12 @@ pub(super) fn render_dimension(
         }
         DimDrawKind::Diameter => {
             if let Some(other) = second.or_else(|| center.map(|c| add(c, sub(c, first)))) {
-                diametric(scene, first, other, text, &label);
+                diametric(scene, layer, first, other, text, &label);
                 return;
             }
         }
         DimDrawKind::Radius => {
-            radial(scene, first, center.or(second), text, &label);
+            radial(scene, layer, first, center.or(second), text, &label);
             return;
         }
         DimDrawKind::Chamfer
@@ -339,7 +369,7 @@ pub(super) fn render_dimension(
         | DimDrawKind::HoleCallout
         | DimDrawKind::Leader => {}
     }
-    callout(scene, first, second, text, &label);
+    callout(scene, layer, first, second, text, &label);
 }
 
 fn readable(direction: Point) -> Point {
@@ -350,9 +380,16 @@ fn readable(direction: Point) -> Point {
     }
 }
 
-fn centered_label(scene: &mut VectorSheet, center: Point, axis: Point, label: &Label) {
+fn centered_label(
+    scene: &mut VectorSheet,
+    layer: VectorLayer,
+    center: Point,
+    axis: Point,
+    label: &Label,
+) {
     label.draw(
         scene,
+        layer,
         sub(center, mul(axis, label.primary_width() * 0.5)),
         axis,
     );
@@ -360,6 +397,7 @@ fn centered_label(scene: &mut VectorSheet, center: Point, axis: Point, label: &L
 
 fn linear(
     scene: &mut VectorSheet,
+    layer: VectorLayer,
     first: Point,
     second: Point,
     text: Point,
@@ -368,7 +406,7 @@ fn linear(
 ) {
     let delta = sub(second, first);
     let Some(direction) = unit(delta) else {
-        callout(scene, first, None, text, label);
+        callout(scene, layer, first, None, text, label);
         return;
     };
     let axis = if aligned {
@@ -387,32 +425,40 @@ fn linear(
     let project = |point| add(point, mul(n, dot(sub(text, point), n)));
     let a = project(first);
     let b = project(second);
-    extension(scene, first, a);
-    extension(scene, second, b);
-    dimension_line(scene, a, b, label.width());
-    centered_label(scene, add(text, mul(n, label.clearance())), axis, label);
+    extension(scene, layer, first, a);
+    extension(scene, layer, second, b);
+    dimension_line(scene, layer, a, b, label.width());
+    centered_label(scene, layer, add(text, mul(n, label.clearance())), axis, label);
 }
 
-fn dimension_line(scene: &mut VectorSheet, a: Point, b: Point, text_width: f64) {
+fn dimension_line(
+    scene: &mut VectorSheet,
+    layer: VectorLayer,
+    a: Point,
+    b: Point,
+    text_width: f64,
+) {
     let Some(dir) = unit(sub(b, a)) else {
         return;
     };
-    scene.line(DIM, a, b);
+    scene.line(layer, a, b);
     if length(sub(b, a)) < 2.0 * ARROW + text_width + 2.0 * TEXT_GAP {
         let before = sub(a, mul(dir, ARROW + EXTENSION_OVERHANG));
         let after = add(b, mul(dir, ARROW + EXTENSION_OVERHANG));
-        scene.line(DIM, before, a);
-        scene.line(DIM, b, after);
-        arrow(scene, DIM, a, before, ARROW);
-        arrow(scene, DIM, b, after, ARROW);
+        scene.line(layer, before, a);
+        scene.line(layer, b, after);
+        arrow(scene, layer, a, before, ARROW);
+        arrow(scene, layer, b, after, ARROW);
     } else {
-        arrow(scene, DIM, a, b, ARROW);
-        arrow(scene, DIM, b, a, ARROW);
+        arrow(scene, layer, a, b, ARROW);
+        arrow(scene, layer, b, a, ARROW);
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn angular(
     scene: &mut VectorSheet,
+    layer: VectorLayer,
     first: Point,
     second: Point,
     center: Point,
@@ -447,10 +493,10 @@ fn angular(
     let segments = (sweep.abs() * 18.0).ceil() as usize;
     let a = at(start);
     let b = at(start + sweep);
-    extension(scene, first, a);
-    extension(scene, second, b);
+    extension(scene, layer, first, a);
+    extension(scene, layer, second, b);
     scene.path(
-        DIM,
+        layer,
         (0..=segments)
             .map(|i| at(start + sweep * i as f64 / segments as f64))
             .collect(),
@@ -459,25 +505,32 @@ fn angular(
     );
     let sign = sweep.signum();
     let arrow_size = ARROW.min(radius * sweep.abs() / 3.0);
-    arrow(scene, DIM, a, add(a, mul(normal(u), sign)), arrow_size);
-    arrow(scene, DIM, b, sub(b, mul(normal(v), sign)), arrow_size);
-    centered_label(scene, text, [1.0, 0.0], label);
+    arrow(scene, layer, a, add(a, mul(normal(u), sign)), arrow_size);
+    arrow(scene, layer, b, sub(b, mul(normal(v), sign)), arrow_size);
+    centered_label(scene, layer, text, [1.0, 0.0], label);
     true
 }
 
-fn diametric(scene: &mut VectorSheet, a: Point, b: Point, text: Point, label: &Label) {
+fn diametric(
+    scene: &mut VectorSheet,
+    layer: VectorLayer,
+    a: Point,
+    b: Point,
+    text: Point,
+    label: &Label,
+) {
     let Some(direction) = unit(sub(b, a)) else {
-        callout(scene, a, None, text, label);
+        callout(scene, layer, a, None, text, label);
         return;
     };
     let axis = readable(direction);
     let along = dot(sub(text, a), direction);
     let span = length(sub(b, a));
-    dimension_line(scene, a, b, label.width());
+    dimension_line(scene, layer, a, b, label.width());
     if !(0.0..=span).contains(&along) {
         let end = if along < 0.0 { a } else { b };
         let reach = add(a, mul(direction, along));
-        scene.line(DIM, end, reach);
+        scene.line(layer, end, reach);
     }
     let projected = add(a, mul(direction, along));
     let n = normal(axis);
@@ -488,22 +541,30 @@ fn diametric(scene: &mut VectorSheet, a: Point, b: Point, text: Point, label: &L
             (label.clearance() - dot(sub(text, projected), n)).max(0.0),
         ),
     );
-    centered_label(scene, label_center, axis, label);
+    centered_label(scene, layer, label_center, axis, label);
 }
 
-fn radial(scene: &mut VectorSheet, rim: Point, center: Option<Point>, text: Point, label: &Label) {
+fn radial(
+    scene: &mut VectorSheet,
+    layer: VectorLayer,
+    rim: Point,
+    center: Option<Point>,
+    text: Point,
+    label: &Label,
+) {
     let Some((center, direction)) = center.and_then(|c| unit(sub(rim, c)).map(|dir| (c, dir)))
     else {
-        callout(scene, rim, None, text, label);
+        callout(scene, layer, rim, None, text, label);
         return;
     };
     let radius = length(sub(rim, center));
     if length(sub(text, center)) < radius {
         let axis = readable(direction);
-        scene.line(DIM, center, rim);
-        arrow(scene, DIM, rim, center, ARROW.min(radius * 0.8));
+        scene.line(layer, center, rim);
+        arrow(scene, layer, rim, center, ARROW.min(radius * 0.8));
         centered_label(
             scene,
+            layer,
             add(text, mul(normal(axis), label.clearance())),
             axis,
             label,
@@ -511,12 +572,20 @@ fn radial(scene: &mut VectorSheet, rim: Point, center: Option<Point>, text: Poin
     } else {
         // Even with the text outside the circle, the arrow shaft points radially.
         let run = dot(sub(text, rim), direction).max(ARROW + EXTENSION_OVERHANG);
-        callout(scene, rim, Some(add(rim, mul(direction, run))), text, label);
+        callout(
+            scene,
+            layer,
+            rim,
+            Some(add(rim, mul(direction, run))),
+            text,
+            label,
+        );
     }
 }
 
 fn callout(
     scene: &mut VectorSheet,
+    layer: VectorLayer,
     target: Point,
     knee: Option<Point>,
     text: Point,
@@ -534,12 +603,12 @@ fn callout(
         .filter(|&p| length(sub(p, target)) > EPS)
         .unwrap_or(join);
     if length(sub(first, target)) > EPS {
-        arrow(scene, DIM, target, first, ARROW);
-        scene.line(DIM, target, first);
+        arrow(scene, layer, target, first, ARROW);
+        scene.line(layer, target, first);
     }
     if length(sub(join, first)) > EPS {
-        scene.line(DIM, first, join);
+        scene.line(layer, first, join);
     }
-    scene.line(DIM, baseline, right);
-    label.draw(scene, text, [1.0, 0.0]);
+    scene.line(layer, baseline, right);
+    label.draw(scene, layer, text, [1.0, 0.0]);
 }

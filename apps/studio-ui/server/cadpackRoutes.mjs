@@ -24,13 +24,11 @@ export function createCadpackRoutes({ httpError, readJsonBody, sendJson, isInsid
     if (typeof id !== "string" || id.length === 0 || id.length > 256) {
       throw httpError(400, "Invalid session id");
     }
-    if (id.includes("\0") || id.includes("/") || id.includes("\\") || id.includes("..")) {
-      throw httpError(400, "Invalid session id");
-    }
-    if (id === "." || /^[A-Za-z]:/.test(id) || /[<>:"|?*\u0000-\u001f\u007f]/.test(id)) {
-      throw httpError(400, "Invalid session id");
-    }
-    if (id.endsWith(".") || id.endsWith(" ")) {
+    if (id.toLowerCase().endsWith(".cadpack")) {
+      if (/[<>:"|?*#\\\p{Cc}]/u.test(id) || id.split("/").some((part) => !part || /[. ]$/.test(part))) {
+        throw httpError(400, "Invalid session id");
+      }
+    } else if (/[<>:"|?*/\\\u0000-\u001f\u007f]/.test(id) || id.includes("..") || /[. ]$/.test(id)) {
       throw httpError(400, "Invalid session id");
     }
   }
@@ -599,15 +597,22 @@ export function createCadpackRoutes({ httpError, readJsonBody, sendJson, isInsid
         const seeded = memory.get(id);
         if (seeded) return seeded;
         const root = await workspaceRoot();
-        const sessionsDir = await openWorkspaceDirectory(root, "sessions");
         const hasExtension = id.toLowerCase().endsWith(".cadpack");
-        const fileName = hasExtension ? id : `${id}.cadpack`;
-        const sessionPaths = hasExtension ? [fileName] : [fileName, path.join(id, "scene.cadpack")];
-        let located = (sessionsDir && await locateSessionCadpack(sessionsDir, sessionPaths))
-          ?? await locateSessionCadpack(root, [fileName]);
-        if (!located) {
-          const assetsDir = await openWorkspaceDirectory(root, "assets");
-          located = assetsDir && await locateSessionCadpack(assetsDir, [fileName]);
+        let located;
+        if (hasExtension && id.includes("/")) {
+          located = await locateSessionCadpack(root, [id]);
+        } else {
+          const fileName = hasExtension ? id : `${id}.cadpack`;
+          const directories = hasExtension ? [null, "assets", "sessions"] : ["sessions", null, "assets"];
+          for (const name of directories) {
+            const dir = name === null ? root : await openWorkspaceDirectory(root, name);
+            if (!dir) continue;
+            const relatives = name === "sessions" && !hasExtension
+              ? [fileName, path.join(id, "scene.cadpack")]
+              : [fileName];
+            located = await locateSessionCadpack(dir, relatives);
+            if (located) break;
+          }
         }
         if (!located) throw httpError(404, "Session not found");
         const cacheKey = `${located.filePath}\0${located.mtimeMs}\0${located.size}`;

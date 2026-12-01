@@ -22,6 +22,7 @@
 | Subcommand | What It Does | Example |
 | :--- | :--- | :--- |
 | `project` | Create, inspect, pack/unpack, branch, and export `.aicad` projects (Section 3) | `cad-cli project inspect part.aicad --json` |
+| `open` | Attach to an active Live-Attach session or launch Desktop `--open` when an interactive display is available (reports `R017_NON_INTERACTIVE_DISPLAY` in headless/isolated sessions; supports `--allow-non-interactive` and `--dry-run`) | `cad-cli open part.aicad --dry-run --json` |
 
 ### External Model Inspection, Repair & Splitting
 | Subcommand | What It Does | Example |
@@ -73,6 +74,9 @@ cad-cli build examples/mvp-tier3-advanced/13_bearing_housing_assembly.kcl \
 - `--workspace-root <DIR>`: Sets the asset sandbox root when `.kcl` files and imported models live in different directories.
 - `--component <ID>`: Exports a single assembly component in its local coordinates.
 - `--require-authoritative-step` makes `--out-step` require exact OCCT geometry. For example, `cad-cli build assembly.kcl --out-step assembly.step --require-authoritative-step` exports native OCCT assemblies as XCAF-backed STEP AP242 assemblies, preserving the component hierarchy and placements. Use `--allow-non-authoritative-preview` to explicitly permit analytic preview STEP exports.
+- `--out-iges <PATH>`: Exports exact B-Rep IGES via native OCCT (`occt-ffi`); the pure-Rust analytic backend reports an explicit error without deleting other artifacts in the same `build` call.
+- `--out-urdf-zip <PATH>`: Exports a ZIP bundle containing `<stem>.urdf` (SI metres, exact tetrahedral inertia tensor) and companion binary `.stl` meshes.
+- `--out-usda <PATH>`: Exports deterministic OpenUSD ASCII (`.usda`) with `PhysicsArticulationRootAPI`, `PhysicsMassAPI`, `PhysicsCollisionAPI`, and physics joints.
 - `--out-cms2 <PATH>`: Writes a compact binary `CM2E`/`CMS2` mesh buffer for fast Web and Desktop GPU upload.
 - `--pmi <FILE>`: Adds annotations from a `PmiDocument` JSON file to `--out-mesh` and `--out-cms2` alongside the model's annotations. Use `drawing render --out-step-pmi` to export PMI to STEP.
 - `--out-render <PATH>` (`wgpu-renderer` and `wgpu-compute` are enabled by default in `cad-cli`): Combine with `--render-views iso,front,top,right`, `--render-size 1024x768`, and `--emit-semantic-mask` for multi-view shaded PNGs and face-ID masks.
@@ -116,27 +120,38 @@ cad-cli build examples/mvp-tier3-advanced/13_bearing_housing_assembly.kcl \
 
 ---
 
-## 4. GB/T Drawings & 3D PMI
+## 4. GB/T Drawings, Auto-Dimensioning & 3D PMI
 
-Use `drawing auto-draft` to generate an editable GB/T drawing definition, review the views and annotations, then use `drawing render` to export it. `MODEL` is a `.kcl` source file or an `.aicad` project.
+Use `drawing auto-draft` to generate an editable GB/T drawing with topology-bound associative feature dimensions (hole pattern folding, PCD bolt circles, planar steps, 3D PMI projection, and collision-free layout), `drawing refresh` to update dimensions after 3D edits while preserving user layout locks, and `drawing render` to export SVG/DXF/PDF/STEP AP242. `MODEL` is a `.kcl` source file or an `.aicad` project.
 
 ```text
 cad-cli drawing auto-draft MODEL --out FILE [--paper A4|A3|A2|A1|A0]
     [--scale FLOAT] [--title STR] [--drawing-number STR] [--material STR]
-    [--pmi FILE] [--json]
+    [--pmi FILE] [--dim-level envelope|essential|full]
+    [--dim-style auto|baseline|chain] [--auto-section]
+    [--allow-hidden-dims] [--no-group-patterns]
+    [--flat-pattern auto|combined|flat-only|off] [--no-bend-table]
+    [--no-balloons] [--no-bom] [--dim-report FILE] [--json]
+cad-cli drawing refresh MODEL --drawing FILE [--out FILE] [--json]
 cad-cli drawing render MODEL [--drawing FILE] [--pmi FILE] [--workspace-root DIR]
     [--out-svg FILE] [--out-dxf FILE] [--out-pdf FILE] [--out-step-pmi FILE]
     [--out-aicad FILE] [--json]
 ```
 
-- `auto-draft --out` writes drawing JSON with front, top, right, and isometric views in first-angle layout, overall dimensions, and any PMI notes. Paper defaults to `A3`. The command chooses the largest standard scale that fits unless `--scale` is set (for example, `--scale 1` for 1:1). `--title`, `--drawing-number`, and `--material` set title-block fields.
+- `auto-draft --out` writes a `GbtDrawingDocument` JSON with first-angle front, top, right, and isometric views packed with coupled dimension margins, plus associative envelope, hole/counterbore pattern, PCD bolt-circle, step, fillet/chamfer, and projected 3D PMI dimensions. Paper defaults to `A3`, choosing the largest standard scale that fits unless `--scale` is set.
+  - `--dim-level` selects detail granularity: `envelope` (L/W/H bounds only), `essential` (default), or `full`.
+  - `--dim-style` selects linear style (`auto`, `baseline`, `chain`); `--auto-section` converts the front view to Section A-A when internal features are occluded in all orthographic views; `--no-group-patterns` disables `N×⌀`/`N×R` folding; `--dim-report <FILE>` writes the structured quality audit report (overlaps, out-of-sheet count, binding breakdown, bend/BOM/balloon metrics, and omission reasons).
+  - **Sheet-metal flat pattern & bend table**: `--flat-pattern` supports `auto` (default, unfolds sheet-metal bodies automatically), `combined` (3D folded views + 2D flat pattern on one sheet), `flat-only` (dedicated flat blank sheet), and `off`; emits `BEND_UP`/`BEND_DOWN` dashed bend lines, baseline bend-line datum dimensions, bend direction/angle/radius callouts, folded hole callouts, and a GB/T bend process table (`--no-bend-table` to omit).
+  - **Assembly balloons & GB/T 10609.2 BOM table**: Multi-component assemblies automatically select BVH-verified visible surface anchors, lay out clockwise crossing-free GB/T 4458.2 balloons (folding identical fasteners into one BOM line with quantity), and place a GB/T 10609.2 BOM table directly above the title block (`--no-balloons` / `--no-bom` to disable).
+- `refresh --drawing` re-resolves `TopoRef` bindings on an existing drawing against a modified 3D model, updating nominal values and witness coordinates while preserving `TextPositionLocked`/`UserLocked` placements and `Suppressed` flags. Broken anchors are flagged `Dangling` and rendered in warning red on the `DIM_DANGLING` layer across SVG/DXF/PDF. Omit `--out` to update `--drawing` in place.
 - `render --drawing` accepts a `GbtDrawingDocument` JSON file or a legacy `DrawingSheetExt` or `DrawingSheet` JSON file. Omit the flag to reuse a single stored GB/T drawing, or a single legacy sheet if there is no GB/T drawing. If multiple GB/T drawings are stored, supply a drawing JSON file or use `project render-drawing --sheet <ID>` to select one by ID. A STEP-only export does not need a drawing.
 - `--pmi` takes a `PmiDocument` JSON object with `part_name`; `annotations` defaults to an empty list, and `schema_version`, `material`, and `general_tolerance` are optional. The file's annotations override model annotations with matching IDs. Without a file, the command uses the stored `pmi:document` when present alongside the model's annotations.
 - Specify at least one `render` output. `--out-svg`, `--out-dxf`, and `--out-pdf` write vector drawing sheets. `--out-step-pmi` writes STEP AP242 with PMI and requires native OCCT (`occt-ffi`). For export and round-trip limits, see [Import/Export & Verification](import-export-and-verification.md#4-export-formats--preservation-boundaries).
 - `--out-aicad` saves the drawing and PMI with the model. A `.aicad` output path writes SQLite unless it is an existing directory; an extensionless path writes a directory project. `--workspace-root` sets the root for resolving external assets; `--json` returns a structured command report.
 
 ```sh
-cad-cli drawing auto-draft bracket.kcl --out bracket.drawing.json --paper A3 --title "Bracket"
+cad-cli drawing auto-draft bracket.kcl --out bracket.drawing.json --paper A3 --title "Bracket" --dim-report bracket.report.json
+cad-cli drawing refresh bracket.kcl --drawing bracket.drawing.json --json
 cad-cli drawing render bracket.kcl --drawing bracket.drawing.json \
   --out-svg bracket.svg --out-dxf bracket.dxf --out-pdf bracket.pdf --out-aicad bracket.aicad
 ```

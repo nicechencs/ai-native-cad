@@ -2,13 +2,15 @@
 
 use cad_evaluator::MerkleEvalCache;
 use cad_kernel_occt::{GeometryKernel, default_brep_kernel};
+use cad_observe::{DisplayLaunchDecision, tracing};
+use launch_args::PendingOpenProjectState;
 use serde::{Deserialize, Serialize};
 use std::{
     fs,
     path::{Path, PathBuf},
     sync::Arc,
 };
-use tauri::Manager;
+use tauri::{Emitter, Manager};
 
 #[derive(Clone)]
 pub struct DesktopWorkspace {
@@ -124,6 +126,39 @@ pub struct ExportRequest {
     pub allow_non_authoritative_preview: Option<bool>,
 }
 
+#[derive(Debug, Clone, Copy, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ExchangeFormat {
+    Iges,
+    Urdf,
+    Usda,
+}
+
+impl ExchangeFormat {
+    fn runtime_name(self) -> &'static str {
+        match self {
+            Self::Iges => "iges",
+            Self::Urdf => "urdf",
+            Self::Usda => "usda",
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Iges => "IGES",
+            Self::Urdf => "URDF",
+            Self::Usda => "USDA",
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ExchangeExportRequest {
+    format: ExchangeFormat,
+    #[serde(flatten)]
+    export: ExportRequest,
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct VerifyKclRequest {
@@ -201,6 +236,69 @@ pub struct RenderedSheetDimensionMeta {
     pub view: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub view_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub origin: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub layout_lock: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AutoDraftDrawingSheetRequest {
+    #[serde(default, alias = "trace_id")]
+    pub trace_id: Option<String>,
+    pub source: String,
+    #[serde(alias = "file_name")]
+    pub file_name: String,
+    #[serde(default, alias = "paper_size")]
+    pub paper_size: Option<String>,
+    #[serde(default, alias = "dim_level")]
+    pub dim_level: Option<cad_ir::AutoDimDetailLevel>,
+    #[serde(default, alias = "dim_style")]
+    pub dim_style: Option<cad_ir::AutoDimStyle>,
+    #[serde(default, alias = "auto_section")]
+    pub auto_section: Option<bool>,
+    #[serde(default, alias = "allow_hidden_dims")]
+    pub allow_hidden_dims: Option<bool>,
+    #[serde(default, alias = "group_patterns")]
+    pub group_patterns: Option<bool>,
+    #[serde(default, alias = "flat_pattern_mode")]
+    pub flat_pattern_mode: Option<cad_ir::FlatPatternDrawingMode>,
+    #[serde(default, alias = "include_bend_table")]
+    pub include_bend_table: Option<bool>,
+    #[serde(default, alias = "assembly_balloons")]
+    pub assembly_balloons: Option<bool>,
+    #[serde(default, alias = "include_bom_table")]
+    pub include_bom_table: Option<bool>,
+    #[serde(default, alias = "existing_drawing_json")]
+    pub existing_drawing_json: Option<String>,
+    #[serde(default, alias = "workspace_root")]
+    pub workspace_root: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct AutoDraftDrawingSheetResult {
+    pub status: &'static str,
+    pub sheet_id: String,
+    pub title: String,
+    pub paper_size: String,
+    pub scale_label: String,
+    pub svg: String,
+    pub drawing_json: String,
+    pub resolved_dimensions: usize,
+    pub dangling_dimensions: usize,
+    pub views: Vec<RenderedSheetViewMeta>,
+    pub dimensions: Vec<RenderedSheetDimensionMeta>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub title_block_meta: Option<std::collections::BTreeMap<String, String>>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub summary_notes: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub auto_dim_report: Option<cad_ir::AutoDimReport>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub refresh_report: Option<cad_render::RefreshReport>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub trace_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -294,6 +392,7 @@ fn engine_status_from_runtime() -> EngineStatus {
 
 pub mod ai_bridge;
 pub mod file_drop;
+pub mod launch_args;
 pub mod live_attach;
 pub mod mcp_setup;
 mod observe;
@@ -302,6 +401,8 @@ pub mod project_commands;
 pub mod session_commands;
 pub mod telemetry;
 pub mod updater;
+#[path = "../../../../crates/cad-cli/src/urdf_archive.rs"]
+mod urdf_archive;
 
 const MAX_ASSET_BYTES: usize = 32 * 1024 * 1024;
 
@@ -456,10 +557,11 @@ fn workspace_asset_directory(workspace: &DesktopWorkspace) -> Result<PathBuf, St
 
 pub mod commands {
     use super::{
-        AnalyzeKclLspRequest, CancelActiveExportsRequest, CompileGraphIrRequest, CompileKclRequest,
-        DesktopWorkspace, EXPORT_CLIENT_ABORTED, EngineStatus, ExportControlRequest, ExportRequest,
-        ExportResult, InspectWorkspaceAssetRequest, MAX_ASSET_BYTES,
-        RegisterWorkspaceAssetHandleRequest, RenderProjectDrawingSheetRequest,
+        AnalyzeKclLspRequest, AutoDraftDrawingSheetRequest, AutoDraftDrawingSheetResult,
+        CancelActiveExportsRequest, CompileGraphIrRequest, CompileKclRequest, DesktopWorkspace,
+        EXPORT_CLIENT_ABORTED, EngineStatus, ExchangeExportRequest, ExchangeFormat,
+        ExportControlRequest, ExportRequest, ExportResult, InspectWorkspaceAssetRequest,
+        MAX_ASSET_BYTES, RegisterWorkspaceAssetHandleRequest, RenderProjectDrawingSheetRequest,
         RenderProjectDrawingSheetResult, RenderedSheetDimensionMeta, RenderedSheetViewMeta,
         VerifyKclRequest, describe_asset, describe_asset_at_path, engine_status_from_runtime,
         is_authoritative_kernel_backend, normalized_asset_name, normalized_handle_asset_name,
@@ -1100,6 +1202,12 @@ pub mod commands {
         arm_3mf_export_before_commit,
         clear_3mf_export_before_commit,
         before_3mf_commit
+    );
+    publication_hook!(
+        EXCHANGE_EXPORT_BEFORE_COMMIT,
+        arm_exchange_export_before_commit,
+        clear_exchange_export_before_commit,
+        before_exchange_commit
     );
 
     fn cancel_publication(trace_id: &str) {
@@ -2381,6 +2489,7 @@ pub mod commands {
                     })
                     .collect(),
                 hidden: Vec::new(),
+                curves: Vec::new(),
             }
         }
     }
@@ -2778,7 +2887,7 @@ pub mod commands {
                 }
             }
             guard.ensure_active()?;
-            let drawing = source_drawing_sheet(&eval, views)?;
+            let drawing = source_drawing_sheet(&eval, views, kernel)?;
             let bytes = cad_render::drawing_sheet::render_gbt_sheet_pdf_with_kernel(
                 &drawing,
                 &eval.solid,
@@ -2817,17 +2926,45 @@ pub mod commands {
     fn source_drawing_sheet(
         eval: &EvaluationOutput,
         views: &[DrawingView],
+        kernel: &dyn cad_kernel_occt::GeometryKernel,
     ) -> Result<cad_render::drawing_sheet::GbtDrawingDocument, String> {
-        use cad_ir::{DrawingSheet, DrawingSheetExt, DrawingViewKind, DrawingViewSpec};
+        use cad_ir::{AutoDimPolicy, DrawingSheet, DrawingSheetExt, DrawingViewKind, DrawingViewSpec};
         use cad_render::drawing_sheet::{
-            DimDrawKind, ExplicitDimensionSpec, GbtDrawingDocument, GbtStandardTitleBlock,
-            GeneralRoughnessCorner,
+            AutoDraftOptions, GbtDrawingDocument, GbtStandardTitleBlock, GeneralRoughnessCorner,
+            auto_dimension_existing_document, auto_draft_drawing_sheet,
         };
 
         let bbox = eval.check_report.bbox_mm;
         if !bbox.is_valid() {
             return Err("Model has no solid geometry for drawing sheet".into());
         }
+        let snapshot = cad_evaluator::snapshot_topology_from_solid(
+            &cad_ir::NodeId::from(eval.part_name.as_str()),
+            &eval.solid,
+        );
+        if views.len() == DrawingView::ALL.len()
+            && DrawingView::ALL.iter().all(|v| views.contains(v))
+        {
+            let options = AutoDraftOptions {
+                paper_size: "A3".into(),
+                requested_scale: None,
+                title: eval.part_name.clone(),
+                drawing_number: String::new(),
+                material: String::new(),
+                policy: AutoDimPolicy::default(),
+                flat_pattern: None,
+            };
+            return auto_draft_drawing_sheet(
+                None,
+                &eval.solid,
+                Some(&snapshot),
+                None,
+                kernel,
+                &options,
+            )
+            .map(|output| output.document);
+        }
+
         let [width, depth, height] = std::array::from_fn(|axis| bbox.max[axis] - bbox.min[axis]);
         let iso_width = (width + depth) / 2.0_f64.sqrt();
         let iso_height = (width + depth + 2.0 * height) / 6.0_f64.sqrt();
@@ -2900,52 +3037,15 @@ pub mod commands {
             has_other_surfaces: false,
             placement_mm: None,
         });
-        let [x, y, z] = [width, depth, height].map(|span| span * scale / 2.0);
-        drawing.explicit_dimensions = [
-            (
-                "overall-length",
-                DrawingView::Front,
-                [-x, -z],
-                [x, -z],
-                [0.0, -z - 8.0],
-                width,
-            ),
-            (
-                "overall-width",
-                DrawingView::Top,
-                [x, -y],
-                [x, y],
-                [x + 8.0, 0.0],
-                depth,
-            ),
-            (
-                "overall-height",
-                DrawingView::Front,
-                [x, -z],
-                [x, z],
-                [x + 8.0, 0.0],
-                height,
-            ),
-        ]
-        .into_iter()
-        .filter(|(_, view, _, _, _, nominal)| views.contains(view) && *nominal > 0.0)
-        .map(|(id, view, a, b, text, nominal)| ExplicitDimensionSpec {
-            id: id.into(),
-            view_id: Some(view.name().to_ascii_lowercase()),
-            kind: DimDrawKind::Linear,
-            p1_mm: a,
-            p2_mm: Some(b),
-            arc_center_mm: None,
-            text_pos_mm: text,
-            nominal,
-            nominal_text: None,
-            prefix: None,
-            suffix: None,
-            tolerance: cad_ir::ToleranceSpec::None,
-            second_line: None,
-            taper_ratio: None,
-        })
-        .collect();
+        let _ = auto_dimension_existing_document(
+            &mut drawing,
+            None,
+            &eval.solid,
+            Some(&snapshot),
+            None,
+            kernel,
+            &AutoDimPolicy::default(),
+        )?;
         Ok(drawing)
     }
 
@@ -3079,6 +3179,133 @@ pub mod commands {
     }
 
     #[tauri::command]
+    pub async fn export_exchange_artifact(
+        request: ExchangeExportRequest,
+        workspace: State<'_, DesktopWorkspace>,
+    ) -> Result<ExportResult, String> {
+        let workspace = workspace.inner().clone();
+        tauri::async_runtime::spawn_blocking(move || {
+            export_exchange_artifact_in(request, &workspace)
+        })
+        .await
+        .map_err(|err| err.to_string())?
+    }
+
+    #[tauri::command]
+    pub fn cancel_export_exchange_artifact(request: ExportControlRequest) {
+        cancel_publication(&request.trace_id);
+    }
+
+    #[tauri::command]
+    pub async fn discard_export_exchange_artifact(
+        request: ExportControlRequest,
+        workspace: State<'_, DesktopWorkspace>,
+    ) -> Result<bool, String> {
+        let workspace = workspace.inner().clone();
+        tauri::async_runtime::spawn_blocking(move || {
+            discard_export_exchange_artifact_in(&workspace, &request.trace_id, &request.out_path)
+        })
+        .await
+        .map_err(|err| err.to_string())?
+    }
+
+    pub(super) fn discard_export_exchange_artifact_in(
+        workspace: &DesktopWorkspace,
+        trace_id: &str,
+        out_path: &str,
+    ) -> Result<bool, String> {
+        discard_publication(workspace.root_for(None)?, trace_id, out_path)
+    }
+
+    pub(super) fn export_exchange_artifact_in(
+        request: ExchangeExportRequest,
+        workspace: &DesktopWorkspace,
+    ) -> Result<ExportResult, String> {
+        let ExchangeExportRequest { format, export } = request;
+        let trace = export.trace_id.clone();
+        crate::observe::traced(
+            "export_exchange_artifact",
+            trace.as_deref(),
+            |trace_id| {
+                let root = workspace.root_for(export.workspace_root.as_deref())?;
+                let out_key = resolved_export_path_key(root, &export.out_path)?;
+                let guard = ExportGuard::begin(root, export.trace_id.as_deref(), out_key)?;
+                let file_name = match format {
+                    ExchangeFormat::Iges => "model.igs",
+                    ExchangeFormat::Usda => "model.usda",
+                    ExchangeFormat::Urdf => Path::new(export.out_path.trim())
+                        .file_name()
+                        .and_then(|name| name.to_str())
+                        .and_then(|name| name.strip_suffix(".urdf.zip"))
+                        .filter(|stem| !stem.is_empty())
+                        .ok_or("URDF export requires a .urdf.zip output path")?,
+                };
+                let checked =
+                    cad_kernel_occt::with_occt_cancel_flag(Some(&guard.cancelled), || {
+                        evaluate_require_ok(&export, workspace)
+                    });
+                guard.ensure_active()?;
+                checked?;
+                let stage = crate::project_commands::ExportStage::new(root)?;
+                let snapshot = stage.save_source_snapshot(workspace, &export.source)?;
+                let session = crate::live_attach::open_headless_session_for_export(
+                    root,
+                    &snapshot,
+                    workspace,
+                );
+                guard.ensure_active()?;
+                let session = session?;
+                let staged_name = if matches!(format, ExchangeFormat::Urdf) {
+                    format!("{file_name}.urdf")
+                } else {
+                    file_name.to_owned()
+                };
+                let staged = stage.output(&staged_name);
+                let report = cad_kernel_occt::with_occt_cancel_flag(Some(&guard.cancelled), || {
+                    session.export_artifact_selection(
+                        format.runtime_name(),
+                        &staged,
+                        None,
+                        export.component_id.as_deref(),
+                    )
+                });
+                guard.ensure_active()?;
+                let report =
+                    report.map_err(|err| format!("{} export failed: {err}", format.label()))?;
+                let bytes = if matches!(format, ExchangeFormat::Urdf) {
+                    crate::urdf_archive::encode_urdf_archive(
+                        staged.parent().expect("staged URDF has a parent directory"),
+                        std::iter::once(staged_name.as_str())
+                            .chain(report.companion_files.iter().map(String::as_str)),
+                    )
+                    .map_err(|err| format!("Cannot write URDF ZIP: {err}"))?
+                } else {
+                    fs::read(&staged).map_err(|err| format!("Cannot read staged export: {err}"))?
+                };
+                before_exchange_commit();
+                let bytes_written = commit_publication_bytes_guarded(
+                    root,
+                    Some(&guard),
+                    export.trace_id.as_deref(),
+                    &export.out_path,
+                    &bytes,
+                )?;
+                Ok(ExportResult {
+                    format: format.label(),
+                    out_path: export.out_path,
+                    bytes_written,
+                    pmi_entity_count: 0,
+                    trace_id: Some(trace_id.to_owned()),
+                    message: format!("Exported {} ({} bytes)", format.label(), bytes_written),
+                    authoritative: matches!(format, ExchangeFormat::Iges)
+                        .then_some(report.kernel_authoritative),
+                    kernel_backend: Some(report.kernel_backend),
+                })
+            },
+        )
+    }
+
+    #[tauri::command]
     pub fn window_minimize(window: tauri::WebviewWindow) -> Result<(), String> {
         window.minimize().map_err(|err| err.to_string())
     }
@@ -3107,6 +3334,181 @@ pub mod commands {
     #[tauri::command]
     pub fn window_start_dragging(window: tauri::WebviewWindow) -> Result<(), String> {
         window.start_dragging().map_err(|err| err.to_string())
+    }
+
+    #[tauri::command]
+    pub async fn auto_draft_drawing_sheet(
+        request: AutoDraftDrawingSheetRequest,
+        workspace: State<'_, DesktopWorkspace>,
+    ) -> Result<AutoDraftDrawingSheetResult, String> {
+        let workspace = workspace.inner().clone();
+        tauri::async_runtime::spawn_blocking(move || {
+            auto_draft_drawing_sheet_in(request, &workspace)
+        })
+        .await
+        .map_err(|err| err.to_string())?
+    }
+
+    pub(super) fn auto_draft_drawing_sheet_in(
+        request: AutoDraftDrawingSheetRequest,
+        workspace: &DesktopWorkspace,
+    ) -> Result<AutoDraftDrawingSheetResult, String> {
+        let trace_id = request.trace_id.clone();
+        crate::observe::traced("auto_draft_drawing_sheet", trace_id.as_deref(), |trace_id| {
+            let export_req = ExportRequest {
+                file_name: request.file_name.clone(),
+                source: request.source.clone(),
+                workspace_root: request.workspace_root.clone(),
+                out_path: String::new(),
+                component_id: None,
+                include_pmi: Some(true),
+                views: None,
+                trace_id: Some(trace_id.to_owned()),
+                allow_non_authoritative_preview: Some(true),
+            };
+            let eval_out = evaluate_require_ok(&export_req, workspace)?;
+            let kernel = cad_kernel_occt::default_brep_kernel();
+            let snapshot = cad_evaluator::snapshot_topology_from_solid(
+                &cad_ir::NodeId::from(eval_out.part_name.clone()),
+                &eval_out.solid,
+            );
+
+            let (doc, auto_dim_report, refresh_report) =
+                if let Some(existing_raw) = request
+                    .existing_drawing_json
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    let mut doc: cad_render::drawing_sheet::GbtDrawingDocument =
+                        serde_json::from_str(existing_raw)
+                            .map_err(|err| format!("Invalid drawing JSON: {err}"))?;
+                    let refresh = cad_render::refresh_drawing_document(
+                        &mut doc,
+                        &eval_out.solid,
+                        &snapshot,
+                        kernel.as_ref(),
+                    )?;
+                    (doc, None, Some(refresh))
+                } else {
+                    let mut policy = cad_ir::AutoDimPolicy::default();
+                    if let Some(level) = request.dim_level {
+                        policy.detail_level = level;
+                    }
+                    if let Some(style) = request.dim_style {
+                        policy.style = style;
+                    }
+                    if let Some(auto_sec) = request.auto_section {
+                        policy.auto_add_section = auto_sec;
+                    }
+                    if let Some(allow_hidden) = request.allow_hidden_dims {
+                        policy.allow_hidden_line_dims = allow_hidden;
+                    }
+                    if let Some(group) = request.group_patterns {
+                        policy.group_patterns = group;
+                    }
+                    if let Some(fp_mode) = request.flat_pattern_mode {
+                        policy.flat_pattern_mode = fp_mode;
+                    }
+                    if let Some(include_bend) = request.include_bend_table {
+                        policy.include_bend_table = include_bend;
+                    }
+                    if let Some(balloons) = request.assembly_balloons {
+                        policy.assembly_balloons = balloons;
+                    }
+                    if let Some(include_bom) = request.include_bom_table {
+                        policy.include_bom_table = include_bom;
+                    }
+                    let flat_pattern = if policy.flat_pattern_mode
+                        == cad_ir::FlatPatternDrawingMode::Disabled
+                    {
+                        None
+                    } else {
+                        let allow_brep = matches!(
+                            policy.flat_pattern_mode,
+                            cad_ir::FlatPatternDrawingMode::Combined
+                                | cad_ir::FlatPatternDrawingMode::FlatOnly
+                        );
+                        if allow_brep {
+                            cad_evaluator::recognize_and_unfold_brep(
+                                &eval_out.solid,
+                                &cad_evaluator::BRepUnfoldOptions::default(),
+                            )
+                            .ok()
+                            .map(|(pat, _)| pat)
+                        } else {
+                            None
+                        }
+                    };
+                    let opts = cad_render::AutoDraftOptions {
+                        paper_size: request
+                            .paper_size
+                            .clone()
+                            .filter(|s| !s.trim().is_empty())
+                            .unwrap_or_else(|| "A3".to_owned()),
+                        title: eval_out.part_name.clone(),
+                        policy,
+                        flat_pattern,
+                        ..cad_render::AutoDraftOptions::default()
+                    };
+                    let output = cad_render::auto_draft_drawing_sheet(
+                        None,
+                        &eval_out.solid,
+                        Some(&snapshot),
+                        None,
+                        kernel.as_ref(),
+                        &opts,
+                    )?;
+                    (output.document, Some(output.report), None)
+                };
+
+            let bundle = cad_render::render_drawing_bundle_with_kernel(
+                &doc,
+                &eval_out.solid,
+                Some(&snapshot),
+                kernel.as_ref(),
+            )
+            .map_err(|err| format!("cannot render auto-draft drawing sheet: {err}"))?;
+            let drawing_json = serde_json::to_string(&doc)
+                .map_err(|err| format!("cannot serialize drawing JSON: {err}"))?;
+            let views = collect_rendered_view_meta(&doc);
+            let dimensions = collect_rendered_dimension_meta(&doc, &bundle, &views);
+            let title_block_meta = collect_title_block_meta(&doc);
+            let summary_notes = doc
+                .sheet
+                .technical_notes
+                .as_ref()
+                .map(|notes| notes.notes.clone())
+                .unwrap_or_default();
+            let scale_label = resolve_sheet_scale_label(&doc);
+            let resolved_dimensions = dimensions
+                .iter()
+                .filter(|dim| dim.status == "resolved")
+                .count();
+            let dangling_dimensions = dimensions
+                .iter()
+                .filter(|dim| dim.status != "resolved")
+                .count();
+
+            Ok(AutoDraftDrawingSheetResult {
+                status: "ok",
+                sheet_id: doc.sheet.base.sheet_id.clone(),
+                title: doc.sheet.base.title.clone(),
+                paper_size: doc.sheet.base.paper_size.clone(),
+                scale_label,
+                svg: bundle.svg,
+                drawing_json,
+                resolved_dimensions,
+                dangling_dimensions,
+                views,
+                dimensions,
+                title_block_meta,
+                summary_notes,
+                auto_dim_report,
+                refresh_report,
+                trace_id: Some(trace_id.to_owned()),
+            })
+        })
     }
 
     #[tauri::command]
@@ -3413,6 +3815,17 @@ pub mod commands {
                 label,
             });
         }
+        if let Some(fp) = &doc.flat_pattern {
+            out.push(RenderedSheetViewMeta {
+                id: fp.view_id.clone(),
+                kind: "flat_pattern".to_owned(),
+                label: if fp.label.trim().is_empty() {
+                    "展开图".to_owned()
+                } else {
+                    fp.label.trim().to_owned()
+                },
+            });
+        }
         out
     }
 
@@ -3430,11 +3843,19 @@ pub mod commands {
             .map(|view| (view.id.as_str(), view.kind.as_str()))
             .collect();
         let mut out = Vec::new();
+        let explicit_ids: std::collections::HashSet<&str> = doc
+            .explicit_dimensions
+            .iter()
+            .map(|d| d.id.as_str())
+            .collect();
         for (dims, status) in [
             (&bundle.resolved_dimensions, "resolved"),
             (&bundle.dangling_dimensions, "dangling"),
         ] {
             for dim in dims {
+                if explicit_ids.contains(dim.id.as_str()) {
+                    continue;
+                }
                 let nominal_mm = dim
                     .text
                     .split_whitespace()
@@ -3453,6 +3874,8 @@ pub mod commands {
                         .unwrap_or_default(),
                     view: default_view.clone(),
                     view_id: None,
+                    origin: None,
+                    layout_lock: None,
                 });
             }
         }
@@ -3464,15 +3887,60 @@ pub mod commands {
                 .unwrap_or(default_view.as_str())
                 .to_owned();
             let tolerance_text = format_tolerance_text(&exp.tolerance);
+            let (status, topo_ref_id, origin, layout_lock) = if let Some(binding) = &exp.binding {
+                let st = match &binding.state {
+                    cad_ir::AssociativeDimState::Resolved => "resolved",
+                    cad_ir::AssociativeDimState::Dangling { .. } => "dangling",
+                    cad_ir::AssociativeDimState::Ambiguous { .. } => "ambiguous",
+                };
+                let tref = binding
+                    .anchors
+                    .first()
+                    .and_then(|a| serde_json::to_value(a).ok())
+                    .and_then(|v| {
+                        v.get("Lineage")
+                            .and_then(|l| l.get("ref_id"))
+                            .and_then(|r| r.as_str())
+                            .or_else(|| v.get("SemanticTag").and_then(|t| t.as_str()))
+                            .map(str::to_owned)
+                    })
+                    .unwrap_or_default();
+                let orig = serde_json::to_value(binding.origin)
+                    .ok()
+                    .and_then(|v| v.as_str().map(str::to_owned));
+                let lock = serde_json::to_value(binding.layout_lock)
+                    .ok()
+                    .and_then(|v| v.as_str().map(str::to_owned));
+                (st, tref, orig, lock)
+            } else {
+                ("resolved", String::new(), None, None)
+            };
+            let label = exp.nominal_text.clone().unwrap_or_else(|| {
+                let num = if (exp.nominal - exp.nominal.round()).abs() <= 1e-6 {
+                    format!("{}", exp.nominal.round() as i64)
+                } else {
+                    format!("{:.2}", exp.nominal)
+                        .trim_end_matches('0')
+                        .trim_end_matches('.')
+                        .to_owned()
+                };
+                format!(
+                    "{}{num}{}",
+                    exp.prefix.as_deref().unwrap_or(""),
+                    exp.suffix.as_deref().unwrap_or("")
+                )
+            });
             out.push(RenderedSheetDimensionMeta {
                 id: exp.id.clone(),
-                label: exp.nominal_text.clone().unwrap_or_else(|| exp.id.clone()),
+                label,
                 nominal_mm: exp.nominal,
                 tolerance_text,
-                status: "resolved",
-                topo_ref_id: String::new(),
+                status,
+                topo_ref_id,
                 view: view_kind,
                 view_id: exp.view_id.clone(),
+                origin,
+                layout_lock,
             });
         }
         out
@@ -3575,12 +4043,113 @@ pub mod commands {
     }
 }
 
+const DESKTOP_OPEN_PROJECT_EVENT: &str = "desktop://open-project";
+
+mod launch_commands {
+    use cad_observe::DisplayEnvironmentProbe;
+    use serde::Serialize;
+    use tauri::State;
+
+    use crate::launch_args::{PendingOpenProject, PendingOpenProjectState};
+
+    #[derive(Serialize)]
+    pub struct DisplayEnvironmentInfo {
+        interactive: bool,
+        session_label: String,
+        warning: Option<String>,
+    }
+
+    #[tauri::command]
+    pub fn get_display_environment(
+        probe: State<'_, DisplayEnvironmentProbe>,
+    ) -> DisplayEnvironmentInfo {
+        DisplayEnvironmentInfo {
+            interactive: probe.interactive,
+            session_label: probe.session_label.clone(),
+            warning: probe.warning.clone(),
+        }
+    }
+
+    #[tauri::command]
+    pub fn take_pending_open_project(
+        state: State<'_, PendingOpenProjectState>,
+    ) -> Option<PendingOpenProject> {
+        state.take_pending()
+    }
+}
+
+fn focus_main_window(app: &tauri::AppHandle) {
+    if let Some(win) = app.get_webview_window("main") {
+        let _ = win.unminimize();
+        let _ = win.show();
+        let _ = win.set_focus();
+    }
+}
+
+fn publish_native_open(app: &tauri::AppHandle, path: &Path, source: &str) {
+    let state = app.state::<PendingOpenProjectState>();
+    match launch_args::authorize_native_open_project(&state, path, source) {
+        Ok(open) => {
+            if let Err(err) = app.emit(DESKTOP_OPEN_PROJECT_EVENT, open) {
+                tracing::warn!(error = %err, "Could not emit native project open event");
+            }
+        }
+        Err(err) => tracing::warn!(error = %err, source, "Could not authorize native project open"),
+    }
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let _observe_guard = observe::init();
+    let launch = match launch_args::parse_launch_args(std::env::args_os()) {
+        Ok(launch) => launch,
+        Err(message) => {
+            tracing::error!(%message, "Invalid desktop launch arguments");
+            eprintln!("{message}");
+            std::process::exit(2);
+        }
+    };
+    let probe = cad_observe::probe_interactive_display();
+    match cad_observe::evaluate_display_launch_policy(
+        &probe,
+        launch.allow_non_interactive,
+        std::env::var(cad_observe::ENV_ALLOW_NON_INTERACTIVE_GUI).ok().as_deref(),
+    ) {
+        DisplayLaunchDecision::Proceed => {}
+        DisplayLaunchDecision::Block { code, message } => {
+            tracing::error!(code, "{message}");
+            eprintln!("[{code}] {message}");
+            std::process::exit(2);
+        }
+        DisplayLaunchDecision::ProceedWithWarning { code, message } => {
+            tracing::warn!(code, "{message}");
+        }
+    }
+
     tauri::Builder::default()
+        .manage(PendingOpenProjectState::default())
+        .plugin(tauri_plugin_single_instance::init(|app, argv, cwd| {
+            focus_main_window(app);
+            let open_path = launch_args::parse_launch_args(argv).and_then(|launch| {
+                launch.open_project
+                    .map(|path| launch_args::resolve_forwarded_open_path(path, Path::new(&cwd)))
+                    .transpose()
+            });
+            match open_path {
+                Ok(Some(path)) => publish_native_open(app, &path, "single_instance"),
+                Ok(None) => {}
+                Err(err) => tracing::warn!(error = %err, "Invalid second instance launch arguments"),
+            }
+        }))
         .plugin(updater::build_updater_plugin())
-        .setup(|app| {
+        .manage(probe)
+        .setup(move |app| {
+            if let Some(path) = launch.open_project {
+                let state = app.state::<PendingOpenProjectState>();
+                if let Err(err) = launch_args::authorize_native_open_path(&state, &path) {
+                    tracing::warn!(error = %err, "Could not authorize the launch project");
+                }
+            }
             if let Ok(resource_dir) = app.path().resource_dir() {
                 ai_bridge::register_resource_dir(resource_dir);
             }
@@ -3618,6 +4187,8 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             commands::get_engine_status,
+            launch_commands::get_display_environment,
+            launch_commands::take_pending_open_project,
             commands::list_workspace_assets,
             commands::upload_workspace_asset,
             commands::register_workspace_asset_handle,
@@ -3644,7 +4215,11 @@ pub fn run() {
             commands::export_3mf,
             commands::cancel_export_3mf,
             commands::discard_export_3mf,
+            commands::export_exchange_artifact,
+            commands::cancel_export_exchange_artifact,
+            commands::discard_export_exchange_artifact,
             commands::cancel_active_exports,
+            commands::auto_draft_drawing_sheet,
             commands::render_project_drawing_sheet,
             ai_bridge::get_ai_config,
             ai_bridge::get_ai_profiles,
@@ -3700,6 +4275,16 @@ pub fn run() {
             commands::window_close,
             commands::window_start_dragging,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running tauri application");
+        .build(tauri::generate_context!())
+        .expect("error while building tauri application")
+        .run(|_app, _event| {
+            // Finder delivers associated files as native file URLs, including on cold launch.
+            #[cfg(target_os = "macos")]
+            if let tauri::RunEvent::Opened { urls, .. } = _event {
+                if let Some(path) = urls.iter().find_map(|url| url.to_file_path().ok()) {
+                    focus_main_window(_app);
+                    publish_native_open(_app, &path, "file_association");
+                }
+            }
+        });
 }

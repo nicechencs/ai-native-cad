@@ -192,6 +192,21 @@ export type NodeState =
   | { readonly status: "suppressed" }
   | { readonly status: "stale" };
 
+/** Extended engineering feature specs serialized in `inputs.feature_spec` on `std_lib_call` nodes. */
+export type EngineeringFeatureSpec = {
+  [K in keyof EngineeringFeatureArgs]: { readonly feature: K } & Omit<EngineeringFeatureArgs[K], "node_id" | "name">;
+}[keyof EngineeringFeatureArgs];
+
+type EngineeringFeatureArgs = {
+  primitive_sphere: import("./apiCommands.ts").CreatePrimitiveSphereCommandArgs;
+  primitive_torus: import("./apiCommands.ts").CreatePrimitiveTorusCommandArgs;
+  spur_gear: import("./apiCommands.ts").CreateSpurGearCommandArgs;
+  helical_gear: import("./apiCommands.ts").CreateHelicalGearCommandArgs;
+  keyway_bore: import("./apiCommands.ts").CreateKeywayBoreCommandArgs;
+  helical_spring: import("./apiCommands.ts").CreateHelicalSpringCommandArgs;
+  split_body: import("./apiCommands.ts").SplitBodyCommandArgs;
+};
+
 export interface IrNode {
   readonly id: string;
   readonly name: string;

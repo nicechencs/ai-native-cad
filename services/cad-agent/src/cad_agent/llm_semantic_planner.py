@@ -25,6 +25,7 @@ from .multiview_drawing import (
     assess_reference_drawings,
     extract_multiview_drawing_spec,
 )
+from .prompt_support import SEMANTIC_FEATURE_GUIDANCE
 from .semantic_agent import (
     SEMANTIC_COMMAND_NAMES,
     SemanticCommandError,
@@ -81,7 +82,7 @@ _INSPECT_TOOL = {
 
 _SYSTEM_PROMPT = (
     "You are the semantic planner for an AI-native CAD kernel. {output}"
-
+    f"{SEMANTIC_FEATURE_GUIDANCE}"
     "Copy fastener, counterbore, countersink, bearing, ISO 286, and material "
     "numbers from the stdlib digest verbatim. Never calculate a missing size. "
     "If the digest marks a size absent, do not guess its dimensions. "
@@ -464,17 +465,24 @@ def semantic_command_contract() -> str:
         "create_datum_frame": "parent_frame",
         "create_curve_3d": "parent_frame",
         "transform_solid": "copy",
-        "create_sketch": "entities, profiles, constraints",
+        "create_sketch": "entities, profiles, constraints, patterns",
         "upsert_sketch_entities": "replace",
         "upsert_sketch_constraints": "replace",
         "create_primitive_box": "origin_mm",
         "create_primitive_cylinder": "origin_mm, axis",
-        "extrude_sketch": "direction, symmetric, operation, target",
+        "create_primitive_sphere": "origin_mm",
+        "create_primitive_torus": "origin_mm, axis",
+        "create_spur_gear": "pressure_angle, profile_shift_x, backlash, bore_diameter, keyway, hub_diameter, hub_length, origin_mm, axis",
+        "create_helical_gear": "pressure_angle, profile_shift_x, backlash, bore_diameter, keyway, origin_mm, axis",
+        "create_keyway_bore": "origin_mm, axis, key_direction, standard_din6885, custom_width, custom_depth",
+        "create_helical_spring": "end_style, left_handed, origin_mm, axis",
+        "split_body": "exactly one of plane or tool_solid, keep_positive",
+        "extrude_sketch": "direction, symmetric, operation, target, depth_spec",
         "revolve_sketch": "axis_origin_mm,axis_direction,axis_frame?,axis_point?,operation,target",
         "sweep_profile": "keep_normal,twist_angle?,end_scale?",
         "loft_sections": "guides, closed, as_surface",
         "create_hole": "target_face, origin_mm, axis",
-        "fillet_edges": "edges",
+        "fillet_edges": "edges, end_radius",
         "chamfer_edges": "edges, distance2, angle",
         "shell_solid": "open_faces, inward",
         "mirror_feature": "keep_original",
@@ -517,7 +525,10 @@ def semantic_command_contract() -> str:
         '{mode:"offset_datum",plane,offset}|{mode:"through_three_points",origin:Pt3,x_point:Pt3,xy_point:Pt3}|'
         '{mode:"normal_to_curve",curve,parameter?,up_hint?}.',
         'Curve3D def:{kind:"spline_interpolate"|"polyline",points:[Pt3,...],closed?}|'
-        '{kind:"helix",radius:DimInput,pitch:DimInput,turns,origin_mm?,left_handed?}.',
+        '{kind:"helix",radius:DimInput,pitch:DimInput,turns,origin_mm?,left_handed?}|'
+        '{kind:"parametric",z_expr,...FormulaCurve}.',
+        'FormulaCurve:{t_param?:"t",t_min,t_max,x_expr,y_expr,closed?,chord_tolerance_mm?,max_samples?}. '
+        'Bounds and coordinate expressions are strings.',
         'transform:{mode:"translate_rotate",translation_mm?,rotation_deg?}|'
         '{mode:"rotate_axis", axis_origin_mm?, axis_direction, angle:DimInput}|'
         '{mode:"frame_to_frame", from_frame?, to_frame}|{mode:"matrix",matrix:4x4}.',
@@ -527,13 +538,21 @@ def semantic_command_contract() -> str:
         'offset:{"binding":"literal","dimension":"length","value":5,"unit":"mm"}|'
         '{"binding":"param","param_id":"name"}. Draft faces=selectors; mirror keep_original=true.',
         'Sketch(id,kind,[x,y]):line(start_mm,end_mm),arc(center_mm,start_mm,end_mm,ccw?),'
-        'circle(center_mm,radius_mm),rectangle(origin_mm,width_mm,height_mm). '
+        'circle(center_mm,radius_mm),rectangle(origin_mm,width_mm,height_mm),'
+        'ellipse(center_mm,rx_mm,ry_mm,rotation_deg?,start_angle_deg?,end_angle_deg?,segments?),'
+        'parametric_curve(...FormulaCurve). Ellipse arcs require both start and end angles. '
         'Profiles:[{"id":"outer","entity_ids":["rect"],"is_outer":true},'
         '{"id":"hole","entity_ids":["circle"],"is_outer":false}]. '
         'Constraint:{"kind":"diameter","name":"hole_d","entity":"circle",'
         '"value":{"binding":"param","param_id":"bore_d"}}.',
-        'Extrude/revolve op:new_body|join|cut|intersect(target). '
-        'Boolean op:union|subtract|intersect. DimInput for lengths/angles.',
+        'sketch_pattern in patterns:[{kind:"polar",id,source_entity_ids,center_mm,count,total_angle,include_end?,join_into_closed_loop?}|'
+        '{kind:"linear",id,source_entity_ids,direction,count,spacing,second_direction?:{direction,count,spacing}}]. '
+        'Sketch total_angle and spacing use binding:literal|param like offset.',
+        'Extrude/revolve op:new_body|join|cut|intersect(target). Extrude depth_spec:'
+        '{mode:"blind",distance:DimInput}|{mode:"through_all"}|{mode:"up_to_next"}|{mode:"up_to_face",face:selector}. '
+        'Supply target for through_all and up_to_next. Keep distance as a length DimInput.',
+        'Boolean op:union|subtract|intersect. DimInput for lengths/angles, including fillet end_radius. '
+        'Gear teeth use the count format below. Keyway depth uses the hole depth format.',
         'sweep_profile path: {"path":"sketch","node_id":"path_sketch"} or {path:"polyline", points_mm:[...]}'
         ' or {"path":"curve_3d","node_id":"curve"}. Loft guides=sketch|curve_3d.',
         'Hole def:{hole:"standard",standard:"iso4762_counterbore"|"iso10642_countersink"|'

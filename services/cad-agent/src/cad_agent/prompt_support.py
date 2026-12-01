@@ -14,6 +14,17 @@ _RULES = tuple(
 )
 
 
+SEMANTIC_FEATURE_GUIDANCE = (
+    "Prefer create_spur_gear or create_helical_gear for involute gears, "
+    "create_keyway_bore for keyed bores, and create_helical_spring for compression springs. "
+    "Use ellipse or parametric_curve for analytic sketch curves, kind=parametric in create_curve_3d "
+    "for spatial formula curves, and sketch_pattern entries in create_sketch.patterns for repeated entities. "
+    "Keep these features analytic and editable. Avoid approximations made of segmented polygons. "
+    "Use extrude_sketch.depth_spec with through_all, up_to_next, or up_to_face for geometric termination. "
+    "Avoid guessing an oversized extrusion distance. Retain the required distance DimInput. "
+)
+
+
 class UnsupportedFeaturesError(ValueError):
     def __init__(self, features: list[str], labels: list[str]) -> None:
         self.features = features

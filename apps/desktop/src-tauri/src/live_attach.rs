@@ -35,6 +35,19 @@ use cad_runtime::{
 };
 // Runtime-owned CADPACK queries enter through the desktop runtime host seam.
 pub(crate) use cad_runtime::inspect_cadpack_roi_digest;
+
+pub(crate) fn open_headless_session_for_export(
+    root: &Path,
+    snapshot: &Path,
+    workspace: &crate::DesktopWorkspace,
+) -> Result<cad_runtime::DocumentSession, String> {
+    DocumentRuntime::headless(root)
+        .map(|runtime| runtime.with_kernel(Arc::clone(&workspace.kernel)))
+        .and_then(|runtime| {
+            runtime.open_session_with_shared_cache(snapshot, Arc::clone(&workspace.merkle_cache))
+        })
+        .map_err(|err| err.to_string())
+}
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tauri::{AppHandle, Emitter, State};
@@ -259,6 +272,7 @@ enum ControlJob {
         workspace_root: PathBuf,
         project_path: PathBuf,
         allow_create: bool,
+        admission: Arc<StartAdmission>,
         reply: Sender<Result<(LiveAttachStarted, u64), String>>,
     },
     Apply {
@@ -299,6 +313,47 @@ enum ControlJob {
     RefreshBranchStatus {
         generation: u64,
     },
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StartPhase {
+    Pending,
+    Aborted,
+    Publishing,
+}
+
+struct StartAdmission {
+    deadline: Instant,
+    phase: Mutex<StartPhase>,
+}
+
+impl StartAdmission {
+    fn check_pending(&self) -> Result<(), String> {
+        self.require_pending(*lock_mutex(&self.phase))
+    }
+
+    fn require_pending(&self, phase: StartPhase) -> Result<(), String> {
+        if phase != StartPhase::Pending || Instant::now() >= self.deadline {
+            return Err(control_wait_error(mpsc::RecvTimeoutError::Timeout));
+        }
+        Ok(())
+    }
+
+    fn admit_publication(&self) -> Result<(), String> {
+        let mut phase = lock_mutex(&self.phase);
+        self.require_pending(*phase)?;
+        *phase = StartPhase::Publishing;
+        Ok(())
+    }
+
+    fn abort(&self) -> bool {
+        let mut phase = lock_mutex(&self.phase);
+        if *phase == StartPhase::Publishing {
+            return false;
+        }
+        *phase = StartPhase::Aborted;
+        true
+    }
 }
 
 // The deadline and commit admission share a lock. After the final SQLite
@@ -654,12 +709,26 @@ impl LiveAttachState {
                 self.stop()?;
             }
         }
-        self.roundtrip(|reply| ControlJob::Start {
+        let admission = Arc::new(StartAdmission {
+            deadline: Instant::now() + CONTROL_WAIT_TIMEOUT,
+            phase: Mutex::new(StartPhase::Pending),
+        });
+        let (reply, result) = mpsc::channel();
+        self.enqueue_control(ControlJob::Start {
             workspace_root: workspace_root.to_path_buf(),
             project_path: project_path.to_path_buf(),
             allow_create,
+            admission: Arc::clone(&admission),
             reply,
-        })
+        })?;
+        match result.recv_timeout(admission.deadline.saturating_duration_since(Instant::now())) {
+            Ok(result) => result,
+            // Once publication is admitted, wait for its outcome and any cleanup.
+            Err(mpsc::RecvTimeoutError::Timeout) if !admission.abort() => result
+                .recv()
+                .map_err(|_| control_wait_error(mpsc::RecvTimeoutError::Disconnected))?,
+            Err(err) => Err(control_wait_error(err)),
+        }
     }
 
     /// Stop the listener and delete `.aicad-runtime.json` without blocking on slow evaluations.
@@ -885,17 +954,20 @@ impl LiveAttachState {
         job: impl FnOnce(Sender<Result<T, String>>) -> ControlJob,
     ) -> Result<T, String> {
         let (reply_tx, reply_rx) = mpsc::channel();
-        {
-            let mut state = lock_mutex(&self.inner.mailbox.state);
-            if state.exit {
-                return Err("live attach worker has stopped".to_owned());
-            }
-            state.control_queue.push_back(job(reply_tx));
-            self.inner.mailbox.condvar.notify_all();
-        }
+        self.enqueue_control(job(reply_tx))?;
         reply_rx
             .recv_timeout(CONTROL_WAIT_TIMEOUT)
             .map_err(control_wait_error)?
+    }
+
+    fn enqueue_control(&self, job: ControlJob) -> Result<(), String> {
+        let mut state = lock_mutex(&self.inner.mailbox.state);
+        if state.exit {
+            return Err("live attach worker has stopped".to_owned());
+        }
+        state.control_queue.push_back(job);
+        self.inner.mailbox.condvar.notify_all();
+        Ok(())
     }
 }
 
@@ -1146,9 +1218,12 @@ fn worker_loop(
                     workspace_root,
                     project_path,
                     allow_create,
+                    admission,
                     reply,
                 } => {
-                    let result = if active.is_some() {
+                    let result = if let Err(err) = admission.check_pending() {
+                        Err(err)
+                    } else if active.is_some() {
                         Err("live attach is already running".into())
                     } else {
                         next_generation = next_generation.wrapping_add(1).max(1);
@@ -1159,6 +1234,7 @@ fn worker_loop(
                             &workspace_root,
                             &project_path,
                             allow_create,
+                            &admission,
                             next_generation,
                             &mailbox,
                             desktop_workspace,
@@ -1166,12 +1242,12 @@ fn worker_loop(
                             &mcp_metrics_sink,
                         ) {
                             Ok((started, session, stop_handle)) => {
-                                lock_mutex(&host).token =
-                                    Some(session.security.bearer_token.clone());
                                 let status = snapshot_status(&session);
                                 let viewport =
                                     Arc::new(session.server.session().viewport().clone());
                                 let mut handle_slot = lock_mutex(&active_handle);
+                                lock_mutex(&host).token =
+                                    Some(session.security.bearer_token.clone());
                                 *handle_slot = Some(Arc::clone(&stop_handle));
                                 lock_mutex(&mailbox.state).active_generation =
                                     Some(stop_handle.generation);
@@ -1457,19 +1533,23 @@ fn reload_attached_session(
         .open_session_with_shared_cache(&disk_path, cache)
         .map_err(error_text)?;
     new_session.set_viewport(old_viewport);
+    let changed = new_session.revision() != old_rev || new_session.active_branch() != old_branch;
+    let new_cancel = new_session.cancel_token();
+    attach.flush_mcp_metrics();
+    attach
+        .server
+        .replace_document_session(new_session)
+        .map_err(|err| err.to_string())?;
     if let Some(handle) = active_stop {
-        let new_cancel = new_session.cancel_token();
         let mut cancel = lock_mutex(&handle.session_cancel);
         if handle.cancelled.load(Ordering::SeqCst) {
             new_cancel.cancel();
         }
         *cancel = new_cancel;
     }
-    if new_session.revision() != old_rev || new_session.active_branch() != old_branch {
+    if changed {
         attach.pending_review = None;
     }
-    attach.flush_mcp_metrics();
-    attach.server = McpServer::from_session(new_session);
     Ok(())
 }
 
@@ -1484,6 +1564,7 @@ fn open_attach(
     workspace_root: &Path,
     project_path: &Path,
     allow_create: bool,
+    admission: &StartAdmission,
     generation: u64,
     mailbox: &Arc<WorkerMailbox>,
     desktop_workspace: Option<&crate::DesktopWorkspace>,
@@ -1502,13 +1583,17 @@ fn open_attach(
     };
     let project =
         resolve_in_workspace(runtime.workspace_root(), project_path).map_err(error_text)?;
-    // The project owns this worker while opening, even before its initial snapshot exists.
-    mailbox
-        .fast_path
-        .write()
-        .unwrap_or_else(|err| err.into_inner())
-        .active_project = Some((generation, Arc::from(project.as_path())));
-    let session = if project.is_file() {
+    let exists = project.is_file();
+    {
+        let mut fast_path = mailbox
+            .fast_path
+            .write()
+            .unwrap_or_else(|err| err.into_inner());
+        admission.check_pending()?;
+        // Reserve the project while opening it, before its initial snapshot exists.
+        fast_path.active_project = Some((generation, Arc::from(project.as_path())));
+    }
+    let session = if exists {
         runtime
             .open_session_with_shared_cache(&project, cache)
             .map_err(error_text)?
@@ -1521,6 +1606,7 @@ fn open_attach(
             .and_then(|stem| stem.to_str())
             .filter(|stem| !stem.is_empty())
             .ok_or("E400_INVALID_ARGUMENT: project path needs a file name")?;
+        admission.check_pending()?;
         runtime
             .create_session_with_shared_cache(&project, name, cache)
             .map_err(error_text)?
@@ -1528,6 +1614,7 @@ fn open_attach(
         return Err("找不到当前 .aicad 工程。".into());
     };
 
+    admission.check_pending()?;
     let tcp = bind_streamable_http().map_err(|err| format!("E_IO: {err}"))?;
     let addr = tcp.local_addr().map_err(|err| format!("E_IO: {err}"))?;
     let endpoint = format!("http://127.0.0.1:{}/mcp", addr.port());
@@ -1535,6 +1622,8 @@ fn open_attach(
     let project_label = session.path().display().to_string();
     let revision = session.revision();
     let active_branch = session.active_branch().to_owned();
+    // Discovery is the first externally visible part of publication.
+    admission.admit_publication()?;
     let published =
         publish_runtime_discovery(&workspace, &endpoint, &project_label).map_err(error_text)?;
     let mut discovery = DiscoveryGuard {
@@ -1935,7 +2024,20 @@ fn serve_attach_http(
         write_503_and_close(&mut request.stream, HTTP_503_STOPPING);
         return false;
     }
-    let tool = http_body(&request.raw).and_then(tool_call_of_body);
+    let envelope =
+        http_body(&request.raw).and_then(|body| serde_json::from_str::<Value>(body).ok());
+    if let Some(response) = envelope
+        .as_ref()
+        .and_then(|body| desktop_open_response(body, active.server.session(), notify))
+    {
+        write_http_and_linger(
+            &mut request.stream,
+            response.as_bytes(),
+            &stop_handle.cancelled,
+        );
+        return false;
+    }
+    let tool = envelope.as_ref().and_then(tool_call_of_request);
     let review_revisions = match &tool {
         Some(ToolHookKind::RequestReview { branch }) => {
             let session = active.server.session();
@@ -2080,6 +2182,41 @@ fn bind_review_response(response: &str, review: Option<&PendingReview>) -> Optio
         result["isError"] = Value::Bool(true);
     }
     Some(http_ok_json(&envelope.to_string()))
+}
+
+// Only requests already authenticated by receive_attach_http reach this control method.
+fn desktop_open_response(
+    request: &Value,
+    session: &cad_runtime::DocumentSession,
+    notify: &PreviewNotify,
+) -> Option<String> {
+    if request["jsonrpc"] != "2.0" || request["method"] != "desktop/open_project" {
+        return None;
+    }
+    let accepted = (|| {
+        let app = lock_mutex(&notify.app).clone()?;
+        let requested = Path::new(request["params"]["path"].as_str()?);
+        let path = resolve_in_workspace(session.workspace_root(), requested).ok()?;
+        if !path
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("aicad"))
+        {
+            return None;
+        }
+        cad_container::detect_storage_kind(&path).ok()?;
+        let already_open = same_project_path(&path, session.path());
+        let main_app = app.clone();
+        app.run_on_main_thread(move || {
+            crate::focus_main_window(&main_app);
+            if !already_open {
+                crate::publish_native_open(&main_app, &path, "live_attach");
+            }
+        })
+        .ok()
+    })()
+    .is_some();
+    let response = serde_json::json!({ "jsonrpc": "2.0", "id": request["id"], "result": { "accepted": accepted } });
+    Some(http_ok_json(&response.to_string()))
 }
 
 fn relative_project_path(session: &cad_runtime::DocumentSession) -> Option<String> {
@@ -2245,12 +2382,7 @@ fn parse_tool_payload(response: &str) -> ToolPayloadParse {
     }
 }
 
-fn tool_call_of_body(body: &str) -> Option<ToolHookKind> {
-    let body = body.trim();
-    if body.is_empty() {
-        return None;
-    }
-    let value: Value = serde_json::from_str(body).ok()?;
+fn tool_call_of_request(value: &Value) -> Option<ToolHookKind> {
     if value.get("method").and_then(Value::as_str) != Some("tools/call") {
         return None;
     }

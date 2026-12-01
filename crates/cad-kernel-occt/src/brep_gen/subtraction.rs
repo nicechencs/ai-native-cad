@@ -82,8 +82,13 @@ pub fn subtract_solids(mut base: SolidShape, tools: Vec<SolidShape>) -> SolidSha
                     radius,
                     height,
                 };
-                let Some(hits) = cylinder.overlap(&base) else {
-                    continue;
+                let hits = match cylinder.overlap(&base) {
+                    ToolOverlap::Disjoint => continue,
+                    ToolOverlap::Mesh(hits) => hits,
+                    ToolOverlap::CurvedBoundary => {
+                        unsupported_edge_cut = true;
+                        break;
+                    }
                 };
                 if !cut_round_hole(&mut base, &cylinder, &hits, t_idx, &tags, span, exact_brep)
                     && !cut_cylinder_boundary(&mut base, &cylinder, &hits, t_idx, &tags, span)
@@ -374,8 +379,13 @@ pub fn subtract_solids(mut base: SolidShape, tools: Vec<SolidShape>) -> SolidSha
                 }
                 let prism =
                     PrismClip::new([u_dir, v_dir, axis], &polygon_2d, offset_min, offset_max);
-                let Some(hits) = prism.overlap(&base, &csg) else {
-                    continue;
+                let hits = match prism.overlap(&base, &csg) {
+                    ToolOverlap::Disjoint => continue,
+                    ToolOverlap::Mesh(hits) => hits,
+                    ToolOverlap::CurvedBoundary => {
+                        unsupported_edge_cut = true;
+                        break;
+                    }
                 };
                 if !cut_prism_hole(&mut base, &prism, &polygon_2d, &hits, t_idx, &tags, span)
                     && !(base.components.is_empty()
@@ -391,7 +401,7 @@ pub fn subtract_solids(mut base: SolidShape, tools: Vec<SolidShape>) -> SolidSha
                             &csg,
                             &tags,
                             span,
-                            true,
+                            0.0,
                         ))
                 {
                     unsupported_edge_cut = true;
@@ -599,19 +609,62 @@ fn point_along(p: Point, axis: Point, t: f64) -> Point {
     std::array::from_fn(|i| p[i] + t * axis[i])
 }
 
-fn face_triangles(face: &BRepFace) -> impl Iterator<Item = [Point; 3]> + '_ {
-    let verts = face.vertices.as_chunks::<3>().0;
-    face.indices
+enum ToolOverlap {
+    Disjoint,
+    Mesh(Vec<FaceHit>),
+    CurvedBoundary,
+}
+
+// Keep uncertain analytic overlaps separate from mesh witnesses. A witness
+// in an expanded facet cannot be used to punch a hole or stitch a planar cut.
+fn curved_boundary_may_overlap(
+    faces: &[BRepFace],
+    (lo, hi): (Point, Point),
+    hits: &[FaceHit],
+    separated: impl Fn(&BRepFace) -> bool,
+    intersects: impl Fn([Point; 3], f64) -> bool,
+) -> bool {
+    faces.iter().enumerate().any(|(index, face)| {
+        // boundary_hits is ordered by face index. Hits elsewhere in a multi-part
+        // stock do not rule out an undetected overlap on this face.
+        if matches!(face.surface_type, SurfaceType::Plane | SurfaceType::Mesh)
+            || hits.binary_search_by_key(&index, |&(face, _)| face).is_ok()
+            || separated(face)
+        {
+            return false;
+        }
+        face.mesh_triangles().any(|tri| {
+            let bound = face.curved_triangle_deflection_mm(tri);
+            bound.is_infinite()
+                || (bound > 0.0
+                    && (0..3).all(|i| {
+                        tri.iter().any(|p| p[i] + bound >= lo[i])
+                            && tri.iter().any(|p| p[i] - bound <= hi[i])
+                    })
+                    && intersects(tri, bound))
+        })
+    })
+}
+
+fn parallel_cylinder_face(face: &BRepFace, axis: Point) -> Option<(Point, f64)> {
+    if face.surface_type != SurfaceType::Cylinder
+        || norm(cross(face.axis_dir()?, axis)) > f64::EPSILON
+    {
+        return None;
+    }
+    let center = face.axis_origin()?;
+    let radius = face.radius_hint?;
+    // Transformed previews may carry a radius hint from before scaling. Only
+    // use the exact parallel test when the face samples support that radius.
+    face.vertices
         .as_chunks::<3>()
         .0
         .iter()
-        .filter_map(|&[a, b, c]| {
-            Some([
-                *verts.get(a as usize)?,
-                *verts.get(b as usize)?,
-                *verts.get(c as usize)?,
-            ])
+        .all(|&p| {
+            let d = sub(p, center);
+            (norm(cross(d, axis)) - radius).abs() <= CUT_EPS
         })
+        .then_some((center, radius))
 }
 
 fn boundary_hits(
@@ -624,7 +677,7 @@ fn boundary_hits(
         .enumerate()
         .flat_map(|(index, face)| {
             let witness = &witness;
-            face_triangles(face).filter_map(move |tri| {
+            face.mesh_triangles().filter_map(move |tri| {
                 if (0..3).any(|i| {
                     tri.iter().all(|p| p[i] < lo[i] - CUT_EPS)
                         || tri.iter().all(|p| p[i] > hi[i] + CUT_EPS)
@@ -661,19 +714,22 @@ impl Cylinder {
         }
     }
 
-    fn overlap(self, base: &SolidShape) -> Option<Vec<FaceHit>> {
+    fn overlap(self, base: &SolidShape) -> ToolOverlap {
         if self.radius <= CUT_EPS || self.height <= 2.0 * CUT_EPS || self.already_removed(&base.csg) {
-            return None;
+            return ToolOverlap::Disjoint;
         }
-        let bounds = bbox_overlap(&base.csg.bbox(), &self.csg().bbox(), CUT_EPS)?;
+        let Some(bounds) = bbox_overlap(&base.csg.bbox(), &self.csg().bbox(), CUT_EPS) else {
+            return ToolOverlap::Disjoint;
+        };
         let (u, v) = ortho_basis(self.axis);
-        let hits = boundary_hits(&base.faces, bounds, |tri, margin| {
+        let witness = |tri: [Point; 3], margin: f64| {
             let local = tri.map(|p| {
                 let p = sub(p, self.origin);
                 [dot3(p, u), dot3(p, v), dot3(p, self.axis)]
             });
-            let slab = clip_polygon(&local, |p| p[2] - CUT_EPS);
-            let slab = clip_polygon(&slab, |p| self.height - CUT_EPS - p[2]);
+            let cap_margin = margin.min(CUT_EPS);
+            let slab = clip_polygon(&local, |p| p[2] - cap_margin);
+            let slab = clip_polygon(&slab, |p| self.height - cap_margin - p[2]);
             let p = closest_to_cylinder_axis(&slab)?;
             (p[0].hypot(p[1]) < self.radius - margin).then(|| {
                 point_along(
@@ -682,9 +738,26 @@ impl Cylinder {
                     p[1],
                 )
             })
-        });
+        };
+        let hits = boundary_hits(&base.faces, bounds, witness);
+        let separated = |face: &BRepFace| {
+            parallel_cylinder_face(face, self.axis).is_some_and(|(center, radius)| {
+                let distance = norm(cross(sub(self.origin, center), self.axis));
+                // Exact radial separation also preserves exterior tangency.
+                distance >= radius + self.radius - CUT_EPS
+                    || distance + self.radius <= radius + CUT_EPS
+            })
+        };
         let interior = point_along(self.origin, self.axis, 0.5 * self.height);
-        (!hits.is_empty() || base.csg.contains(interior)).then_some(hits)
+        if curved_boundary_may_overlap(&base.faces, bounds, &hits, separated, |tri, bound| {
+            witness(tri, CUT_EPS - bound).is_some()
+        }) {
+            ToolOverlap::CurvedBoundary
+        } else if !hits.is_empty() || base.csg.contains(interior) {
+            ToolOverlap::Mesh(hits)
+        } else {
+            ToolOverlap::Disjoint
+        }
     }
 
     fn already_removed(self, stock: &CsgNode) -> bool {
@@ -722,14 +795,16 @@ fn cylinder_intersects_csg(
     radius: f64,
     height: f64,
 ) -> bool {
-    Cylinder {
-        origin,
-        axis,
-        radius,
-        height,
-    }
-    .overlap(base)
-    .is_some()
+    !matches!(
+        Cylinder {
+            origin,
+            axis,
+            radius,
+            height
+        }
+        .overlap(base),
+        ToolOverlap::Disjoint
+    )
 }
 
 // Intersect a convex polygon with a half-space. The same clipping handles
@@ -806,12 +881,15 @@ impl PrismClip {
         std::array::from_fn(|i| local[0] * u[i] + local[1] * v[i] + local[2] * w[i])
     }
 
-    fn overlap(&self, base: &SolidShape, csg: &CsgNode) -> Option<Vec<FaceHit>> {
-        let bounds = bbox_overlap(&base.csg.bbox(), &csg.bbox(), CUT_EPS)?;
-        let hits = boundary_hits(&base.faces, bounds, |tri, margin| {
+    fn overlap(&self, base: &SolidShape, csg: &CsgNode) -> ToolOverlap {
+        let Some(bounds) = bbox_overlap(&base.csg.bbox(), &csg.bbox(), CUT_EPS) else {
+            return ToolOverlap::Disjoint;
+        };
+        let witness = |tri: [Point; 3], margin: f64| {
             let local = tri.map(|p| self.basis.map(|dir| dot3(dir, p)));
-            let slab = clip_polygon(&local, |p| p[2] - self.min - CUT_EPS);
-            let slab = clip_polygon(&slab, |p| self.max - CUT_EPS - p[2]);
+            let cap_margin = margin.min(CUT_EPS);
+            let slab = clip_polygon(&local, |p| p[2] - self.min - cap_margin);
+            let slab = clip_polygon(&slab, |p| self.max - cap_margin - p[2]);
             // A concave profile is the union of its triangular prisms.
             self.profile_triangles.iter().find_map(|profile| {
                 let mut piece = slab.clone();
@@ -823,14 +901,34 @@ impl PrismClip {
                 }
                 piece.first().map(|&p| self.world(p))
             })
-        });
-        let inside = || {
-            self.profile_triangles.iter().any(|tri| {
+        };
+        let hits = boundary_hits(&base.faces, bounds, witness);
+        let [u, v, axis] = self.basis;
+        let separated = |face: &BRepFace| {
+            parallel_cylinder_face(face, axis).is_some_and(|(center, radius)| {
+                let (x, y) = (dot3(center, u), dot3(center, v));
+                self.profile_triangles.iter().all(|tri| {
+                    let local = tri.map(|p| [p[0] - x, p[1] - y, 0.0]);
+                    local.iter().all(|p| p[0].hypot(p[1]) <= radius + CUT_EPS)
+                        || closest_to_cylinder_axis(&local)
+                            .is_some_and(|p| p[0].hypot(p[1]) >= radius - CUT_EPS)
+                })
+            })
+        };
+        if curved_boundary_may_overlap(&base.faces, bounds, &hits, separated, |tri, bound| {
+            witness(tri, CUT_EPS - bound).is_some()
+        }) {
+            ToolOverlap::CurvedBoundary
+        } else if !hits.is_empty()
+            || self.profile_triangles.iter().any(|tri| {
                 base.csg
                     .contains(self.profile_point(*tri, (self.min + self.max) * 0.5))
             })
-        };
-        (!hits.is_empty() || inside()).then_some(hits)
+        {
+            ToolOverlap::Mesh(hits)
+        } else {
+            ToolOverlap::Disjoint
+        }
     }
 
     fn profile_point(&self, [a, b, c]: [[f64; 2]; 3], z: f64) -> Point {
@@ -846,7 +944,7 @@ fn hole_axis_intervals(
 ) -> Vec<(f64, f64)> {
     let (u, v) = ortho_basis(axis);
     let mut knots = vec![0.0, height];
-    for tri in base.faces.iter().flat_map(face_triangles) {
+    for tri in base.faces.iter().flat_map(BRepFace::mesh_triangles) {
         let n = cross(sub(tri[1], tri[0]), sub(tri[2], tri[0]));
         let denom = dot3(n, axis);
         if denom.abs() <= 1e-20 {
@@ -1125,6 +1223,19 @@ fn cut_cylinder_boundary(
         angles.pop();
     }
     let (ox, oy, z) = (dot3(origin, u), dot3(origin, v), dot3(origin, axis));
+    let max_angle = angles
+        .iter()
+        .copied()
+        .zip(
+            angles
+                .iter()
+                .copied()
+                .skip(1)
+                .chain([angles[0] + std::f64::consts::TAU]),
+        )
+        .map(|(a, b)| b - a)
+        .fold(0.0, f64::max);
+    let deflection_mm = 2.0 * radius * (0.25 * max_angle).sin().powi(2);
     let polygon: Vec<_> = angles
         .iter()
         .map(|&angle| {
@@ -1161,7 +1272,7 @@ fn cut_cylinder_boundary(
         &proxy,
         tags,
         span,
-        false,
+        deflection_mm,
     )
 }
 
@@ -1732,7 +1843,7 @@ fn try_planar_cut_prism(
     cutter_csg: &CsgNode,
     tags: &[String],
     span: Span,
-    exact_walls: bool,
+    deflection_mm: f64,
 ) -> bool {
     let mut poly = polygon_2d.to_vec();
     if signed_area_2d(&poly) < 0.0 {
@@ -1790,7 +1901,8 @@ fn try_planar_cut_prism(
             span,
         );
         wf.provenance_tags = tags.to_vec();
-        wf.exact_interface = exact_walls;
+        wf.exact_interface = deflection_mm == 0.0;
+        wf.set_discretization_deflection_mm(deflection_mm);
         cutter_faces.push(wf);
     }
 

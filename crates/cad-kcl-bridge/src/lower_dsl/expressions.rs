@@ -118,6 +118,32 @@ impl Lowering {
             .map_or(value, |parameter| &parameter.value)
     }
 
+    pub(super) fn feature_text(&self, value: &IrValue) -> Option<String> {
+        match self.nominal(value) {
+            IrValue::String(text) => Some(text.clone()),
+            _ => None,
+        }
+    }
+
+    pub(super) fn feature_scalar(&self, value: &IrValue) -> Option<f64> {
+        match self.nominal(value) {
+            IrValue::Scalar(value) => Some(*value),
+            IrValue::Int(value) => Some(*value as f64),
+            _ => None,
+        }
+    }
+
+    pub(super) fn feature_bool(&self, value: &IrValue) -> Option<bool> {
+        match self.nominal(value) {
+            IrValue::Bool(value) => Some(*value),
+            _ => None,
+        }
+    }
+
+    pub(super) fn curve_sample_count(&self, value: &IrValue) -> Option<u32> {
+        whole_u32(self.nominal(value))
+    }
+
     pub(super) fn parameter_default(
         &mut self,
         expr: &IrExpr,
@@ -534,11 +560,20 @@ fn as_number(value: &IrValue, span: Span) -> Result<f64> {
     }
 }
 
-fn integer(value: f64, span: Span) -> Result<IrValue> {
-    if value.fract() != 0.0 || !(0.0..=f64::from(u32::MAX)).contains(&value) {
-        return Err(at(span, "expected a whole number in the u32 range"));
+pub(super) fn whole_u32(value: &IrValue) -> Option<u32> {
+    match value {
+        IrValue::Int(n) => u32::try_from(*n).ok(),
+        IrValue::Scalar(n) if n.fract() == 0.0 && (0.0..=f64::from(u32::MAX)).contains(n) => {
+            Some(*n as u32)
+        }
+        _ => None,
     }
-    Ok(IrValue::Int(value as i64))
+}
+
+fn integer(value: f64, span: Span) -> Result<IrValue> {
+    whole_u32(&IrValue::Scalar(value))
+        .map(|value| IrValue::Int(i64::from(value)))
+        .ok_or_else(|| at(span, "expected a whole number in the u32 range"))
 }
 
 fn number(value: f64, ty: &DimType, span: Span) -> Result<IrValue> {

@@ -883,7 +883,32 @@ pub fn try_transform_solid(shape: &SolidShape, matrix: Mat4) -> Result<SolidShap
     if let KernelPayload::Occt(handle) = &shape.payload {
         return occt_ffi::transform(shape, handle, matrix);
     }
-    Ok(brep_gen::transform_preview(shape, matrix))
+    let mut out = brep_gen::transform_preview(shape, matrix);
+    if out
+        .faces
+        .iter()
+        .any(|face| face.discretization_deflection_mm() > 0.0)
+    {
+        // The largest absolute row sum of AᵀA bounds the squared stretch.
+        let columns = [0, 1, 2].map(|i| [matrix.m[0][i], matrix.m[1][i], matrix.m[2][i]]);
+        let scale = columns
+            .iter()
+            .map(|&a| {
+                columns
+                    .iter()
+                    .map(|&b| cad_math::dot3(a, b).abs())
+                    .sum::<f64>()
+            })
+            .fold(0.0, f64::max)
+            .sqrt();
+        for face in &mut out.faces {
+            let bound = face.discretization_deflection_mm();
+            if bound > 0.0 {
+                face.set_discretization_deflection_mm(bound * scale);
+            }
+        }
+    }
+    Ok(out)
 }
 
 fn check_boolean_operands<'a>(
@@ -1216,6 +1241,17 @@ pub trait GeometryKernel {
 
     fn export_step(&self, shape: &SolidShape) -> Result<String, String>;
 
+    /// Export an authoritative native solid as IGES.
+    fn try_export_iges(
+        &self,
+        _solid: &SolidShape,
+        _path: &std::path::Path,
+    ) -> Result<(), KernelOperationError> {
+        Err(KernelOperationError::Unsupported(
+            "authoritative IGES export requires native OCCT kernel".into(),
+        ))
+    }
+
     /// Computes visible and hidden curves in the camera plane, in millimetres.
     /// `toward_eye` and `view_x` define the camera Z and X directions.
     /// Returns `Ok(None)` when this kernel cannot project the supplied shape.
@@ -1364,7 +1400,7 @@ pub trait GeometryKernel {
         )))
     }
 
-    /// Construct an exact sphere.
+    /// Construct a sphere at the given center.
     fn try_make_sphere(
         &self,
         _center_mm: [f64; 3],
@@ -1377,7 +1413,7 @@ pub trait GeometryKernel {
         )))
     }
 
-    /// Construct an exact torus around the given axis.
+    /// Construct a torus around the given axis.
     fn try_make_torus(
         &self,
         _center_mm: [f64; 3],
@@ -1768,9 +1804,8 @@ pub trait GeometryKernel {
     }
 
     /// Fallible single-sided or symmetric extrusion of a planar multi-loop
-    /// profile with exact 2D lines, circular arcs, and full circles plus inner
-    /// cavities. The default implementation falls back to polygon extrusion
-    /// and Booleans for the analytic preview kernel.
+    /// profile with curves and inner cavities. The default implementation
+    /// uses polygon extrusion and Booleans for the analytic preview.
     fn try_extrude_profile(
         &self,
         plane: SketchPlane,
@@ -1786,15 +1821,28 @@ pub trait GeometryKernel {
             )
             .into());
         }
-        let mut indexed: Vec<(f64, &ProfileLoop2D)> = loops
-            .iter()
-            .map(|l| (polygon_area_2d_abs(&l.polygon_2d), l))
-            .collect();
-        if !indexed.iter().any(|(_, l)| l.is_outer) {
+        if !loops.iter().any(|lp| lp.is_outer) {
             return Err(KernelError::OperationFailed(
                 "extrude_profile requires at least one outer loop".into(),
             )
             .into());
+        }
+        let mut indexed = Vec::with_capacity(loops.len());
+        for lp in loops {
+            let (polygon, curved) = if lp.segments.iter().any(ProfileSegment2D::uses_profile_aux)
+                || (lp.polygon_2d.len() < 3 && !lp.segments.is_empty())
+            {
+                let (polygon, curved) =
+                    brep_gen::sample_profile_segments(&lp.segments, brep_gen::PROFILE_CHORD_TOL_MM)
+                        .map_err(KernelError::OperationFailed)?;
+                (std::borrow::Cow::Owned(polygon), curved)
+            } else {
+                (
+                    std::borrow::Cow::Borrowed(lp.polygon_2d.as_slice()),
+                    Vec::new(),
+                )
+            };
+            indexed.push((polygon_area_2d_abs(&polygon), lp.is_outer, polygon, curved));
         }
         // Sort largest-to-smallest so nested islands (`(outer \ hole) U island`)
         // evaluate in exact planar Boolean order on AnalyticKernel too.
@@ -1802,9 +1850,12 @@ pub trait GeometryKernel {
 
         let mut body: Option<SolidShape> = None;
         let mut pending_holes: Vec<SolidShape> = Vec::new();
-        for (_, loop_spec) in indexed {
-            let prism = self.try_extrude(plane, &loop_spec.polygon_2d, height, symmetric, span)?;
-            if loop_spec.is_outer {
+        for (_, is_outer, polygon, curved) in indexed {
+            let mut prism = self.try_extrude(plane, &polygon, height, symmetric, span)?;
+            if curved.contains(&true) {
+                brep_gen::tag_sampled_extrude(&mut prism, &polygon, &curved);
+            }
+            if is_outer {
                 if let Some(current) = body.take() {
                     let base = if pending_holes.is_empty() {
                         current
@@ -2564,6 +2615,46 @@ impl GeometryKernel for AnalyticKernel {
         make_box_shape(size, origin, span)
     }
 
+    fn try_make_sphere(
+        &self,
+        center_mm: [f64; 3],
+        radius_mm: f64,
+        span: Span,
+    ) -> Result<SolidShape, KernelOperationError> {
+        if center_mm.iter().any(|v| !v.is_finite()) || !radius_mm.is_finite() || radius_mm <= 0.0 {
+            return Err(KernelError::OperationFailed(
+                "sphere requires a finite center and positive finite radius".into(),
+            )
+            .into());
+        }
+        Ok(brep_gen::make_sphere_shape(center_mm, radius_mm, span))
+    }
+
+    fn try_make_torus(
+        &self,
+        center_mm: [f64; 3],
+        axis_dir: [f64; 3],
+        major_r_mm: f64,
+        minor_r_mm: f64,
+        span: Span,
+    ) -> Result<SolidShape, KernelOperationError> {
+        if center_mm.iter().any(|v| !v.is_finite())
+            || !(major_r_mm > minor_r_mm && minor_r_mm > 0.0)
+            || !(major_r_mm + minor_r_mm).is_finite()
+        {
+            return Err(KernelError::OperationFailed(
+                "torus requires a finite center and finite radii with major > minor > 0".into(),
+            )
+            .into());
+        }
+        let axis = cad_math::normalize3(axis_dir).map_err(|_| {
+            KernelError::OperationFailed("torus requires a finite nonzero axis".into())
+        })?;
+        Ok(brep_gen::make_torus_shape(
+            center_mm, axis, major_r_mm, minor_r_mm, span,
+        ))
+    }
+
     fn try_make_cone_axis(
         &self,
         d1: f64,
@@ -2615,6 +2706,35 @@ impl GeometryKernel for AnalyticKernel {
         span: Span,
     ) -> SolidShape {
         revolve_polygon_shape(plane, polygon_2d, axis, angle_deg, span)
+    }
+
+    fn try_revolve_profile(
+        &self,
+        frame: ProfileFrame3D,
+        segments: &[ProfileSegment2D],
+        axis_origin_mm: [f64; 3],
+        axis_dir: [f64; 3],
+        angle_deg: f64,
+        span: Span,
+    ) -> Result<SolidShape, KernelOperationError> {
+        let solid = brep_gen::revolve_profile_shape(
+            frame,
+            segments,
+            axis_origin_mm,
+            axis_dir,
+            angle_deg,
+            span,
+        )
+        .map_err(KernelError::OperationFailed)?;
+        let report = self.check_solid(&solid);
+        if !report.watertight {
+            return Err(KernelError::OperationFailed(format!(
+                "analytic profile revolve could not produce a watertight solid: {}",
+                report.issues.join("; ")
+            ))
+            .into());
+        }
+        Ok(solid)
     }
 
     fn fillet(&self, shape: &SolidShape, radius: f64, span: Span) -> Result<SolidShape, String> {
@@ -2896,11 +3016,6 @@ impl GeometryKernel for AnalyticKernel {
         }
         let mut issues = Vec::new();
         let bbox_mm = shape.csg.bbox();
-        let volume_mm3 = if shape.components.is_empty() {
-            shape.csg.compute_volume()
-        } else {
-            shape.components.iter().map(|c| c.volume_mm3).sum()
-        };
         let surface_area_mm2: f64 = shape.faces.iter().map(|f| f.area_mm2).sum();
 
         let mut has_nan = false;
@@ -2991,16 +3106,26 @@ impl GeometryKernel for AnalyticKernel {
                 "non-manifold union: {internal_union_face_count} internal penetrating face(s) remain from unstitched overlapping solids (use the OCCT kernel for exact boolean union)"
             ));
         }
-        if volume_mm3 <= 1e-6 {
-            issues.push("solid has zero or negative volume".to_string());
-        }
-        let watertight = !has_nan
+        let closed_boundary = !has_nan
             && !shape.faces.is_empty()
             && !missing_loop
             && open_edge_count == 0
             && non_manifold_edge_count == 0
-            && internal_union_face_count == 0
-            && volume_mm3 > 1e-6;
+            && internal_union_face_count == 0;
+        let volume_mm3 = if closed_boundary && matches!(shape.csg, CsgNode::Subtract { .. }) {
+            shape.csg.exact_subtraction_volume().unwrap_or_else(|| {
+                // A coarse lattice can miss thin, widely separated pieces.
+                signed_mesh_volume(shape.faces.iter().flat_map(BRepFace::mesh_triangles))
+            })
+        } else if !shape.components.is_empty() {
+            shape.components.iter().map(|c| c.volume_mm3).sum()
+        } else {
+            shape.csg.compute_volume()
+        };
+        if volume_mm3 <= 1e-6 {
+            issues.push("solid has zero or negative volume".to_string());
+        }
+        let watertight = closed_boundary && volume_mm3 > 1e-6;
 
         CheckReport {
             watertight,

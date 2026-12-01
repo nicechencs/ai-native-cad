@@ -2,11 +2,11 @@
 
 use cad_ir::{
     Curve3DDef, DatumFrameDef, DatumPlaneDef, DesignAssertionKind, DimInput, DirectFaceEditOp,
-    FeatureBodyOp, FeatureSpec, FlangeHoleSpec, HoleDepthSpec, HoleProfileSpec, IntInput, IrNode,
-    LinearPatternAxisSpec, MateKindSpec, OUTPUT_PORT, Point3Input, SheetMetalBendPosition,
-    SheetMetalBendSide, SheetMetalReliefKind, SheetMetalReliefSpec, SketchAnchor,
-    SketchConstraint2D, SketchDimValue, SketchEntity2D, SketchPlaneSpec, SketchPointRef,
-    SweepPathSpec, TransformSpec,
+    ExtrudeDepthSpec, FeatureBodyOp, FeatureSpec, FlangeHoleSpec, HoleDepthSpec, HoleProfileSpec,
+    IntInput, IrNode, LinearPatternAxisSpec, MateKindSpec, OUTPUT_PORT, Point3Input,
+    SheetMetalBendPosition, SheetMetalBendSide, SheetMetalReliefKind, SheetMetalReliefSpec,
+    SketchAnchor, SketchConstraint2D, SketchDimValue, SketchEntity2D, SketchPattern2D,
+    SketchPlaneSpec, SketchPointRef, SweepPathSpec, TransformSpec,
 };
 
 use crate::model::{
@@ -17,6 +17,7 @@ use crate::model::{
 const ZERO: [f64; 3] = [0.0, 0.0, 0.0];
 const Z_AXIS: [f64; 3] = [0.0, 0.0, 1.0];
 const NEG_Z: [f64; 3] = [0.0, 0.0, -1.0];
+const X_AXIS: [f64; 3] = [1.0, 0.0, 0.0];
 
 /// Emit `node` as a feature block when it is exactly a `from_feature_spec` node.
 ///
@@ -49,6 +50,13 @@ fn render_let(id: &str, spec: &FeatureSpec) -> String {
 fn feature_operator(spec: &FeatureSpec) -> &'static str {
     match spec {
         FeatureSpec::StdFastenerHole { .. } => "std_fastener_hole",
+        FeatureSpec::SpurGear { .. } => "spur_gear",
+        FeatureSpec::HelicalGear { .. } => "helical_gear",
+        FeatureSpec::KeywayBore { .. } => "keyway_bore",
+        FeatureSpec::HelicalSpring { .. } => "helical_spring",
+        FeatureSpec::PrimitiveSphere { .. } => "primitive_sphere",
+        FeatureSpec::PrimitiveTorus { .. } => "primitive_torus",
+        FeatureSpec::SplitBody { .. } => "split_body",
         other => operator_name(&other.node_kind()),
     }
 }
@@ -170,6 +178,14 @@ fn fields_of(spec: &FeatureSpec) -> Vec<Field> {
                     .collect::<Vec<_>>();
                 fields.push(field("constraints", render_lines(&items)));
             }
+            if !sketch.patterns.is_empty() {
+                let items = sketch
+                    .patterns
+                    .iter()
+                    .map(emit_sketch_pattern)
+                    .collect::<Vec<_>>();
+                fields.push(field("patterns", render_lines(&items)));
+            }
             if let Some(dof) = sketch.remaining_dof {
                 fields.push(field("dof", dof.to_string()));
             }
@@ -178,6 +194,7 @@ fn fields_of(spec: &FeatureSpec) -> Vec<Field> {
         FeatureSpec::Extrude {
             sketch,
             distance,
+            depth_spec,
             direction,
             symmetric,
             operation,
@@ -187,6 +204,19 @@ fn fields_of(spec: &FeatureSpec) -> Vec<Field> {
                 field("sketch", emit_node(sketch)),
                 field("distance", emit_dim(distance)),
             ];
+            if let Some(depth) = depth_spec {
+                let text = match depth {
+                    ExtrudeDepthSpec::Blind { distance } => {
+                        format!("blind({})", emit_dim(distance))
+                    }
+                    ExtrudeDepthSpec::ThroughAll => "through_all".to_owned(),
+                    ExtrudeDepthSpec::UpToNext => "up_to_next".to_owned(),
+                    ExtrudeDepthSpec::UpToFace { face } => {
+                        format!("up_to_face({})", emit_topo(face))
+                    }
+                };
+                fields.push(field("depth_spec", text));
+            }
             if let Some(direction) = direction {
                 fields.push(field("direction", emit_vec3(direction)));
             }
@@ -319,11 +349,16 @@ fn fields_of(spec: &FeatureSpec) -> Vec<Field> {
             solid,
             edges,
             radius,
-        } => vec![
-            field("solid", emit_node(solid)),
-            field("edges", emit_topo_list(edges)),
-            field("radius", emit_dim(radius)),
-        ],
+            end_radius,
+        } => {
+            let mut fields = vec![
+                field("solid", emit_node(solid)),
+                field("edges", emit_topo_list(edges)),
+                field("radius", emit_dim(radius)),
+            ];
+            push_dim(&mut fields, "end_radius", end_radius.as_ref());
+            fields
+        }
         FeatureSpec::Chamfer {
             solid,
             edges,
@@ -554,6 +589,142 @@ fn fields_of(spec: &FeatureSpec) -> Vec<Field> {
             fields.push(field("rule", emit_rule(kind)));
             fields
         }
+        FeatureSpec::SpurGear {
+            module,
+            teeth,
+            face_width,
+            pressure_angle,
+            profile_shift_x,
+            backlash,
+            bore_diameter,
+            keyway,
+            origin_mm,
+            axis,
+            ..
+        }
+        | FeatureSpec::HelicalGear {
+            module,
+            teeth,
+            face_width,
+            pressure_angle,
+            profile_shift_x,
+            backlash,
+            bore_diameter,
+            keyway,
+            origin_mm,
+            axis,
+            ..
+        } => {
+            let mut fields = vec![
+                field("module", emit_dim(module)),
+                field("teeth", emit_int(teeth)),
+                field("face_width", emit_dim(face_width)),
+            ];
+            if let FeatureSpec::HelicalGear { helix_angle, .. } = spec {
+                fields.push(field("helix_angle", emit_dim(helix_angle)));
+            }
+            push_dim(&mut fields, "pressure_angle", pressure_angle.as_ref());
+            if let Some(value) = profile_shift_x {
+                fields.push(field("profile_shift_x", format_scalar(*value)));
+            }
+            push_dim(&mut fields, "backlash", backlash.as_ref());
+            push_dim(&mut fields, "bore_diameter", bore_diameter.as_ref());
+            push_bool(&mut fields, "keyway", *keyway, false);
+            if let FeatureSpec::SpurGear {
+                hub_diameter,
+                hub_length,
+                ..
+            } = spec
+            {
+                push_dim(&mut fields, "hub_diameter", hub_diameter.as_ref());
+                push_dim(&mut fields, "hub_length", hub_length.as_ref());
+            }
+            push_vec3(&mut fields, "origin", origin_mm, ZERO);
+            push_vec3(&mut fields, "axis", axis, Z_AXIS);
+            fields
+        }
+        FeatureSpec::KeywayBore {
+            solid,
+            origin_mm,
+            axis,
+            key_direction,
+            shaft_diameter,
+            depth,
+            standard_din6885,
+            custom_width,
+            custom_depth,
+        } => {
+            let depth = emit_depth(depth).unwrap_or_else(|| "through_all".to_owned());
+            let mut fields = vec![
+                field("solid", emit_node(solid)),
+                field("shaft_diameter", emit_dim(shaft_diameter)),
+                field("depth", depth),
+            ];
+            push_vec3(&mut fields, "origin", origin_mm, ZERO);
+            push_vec3(&mut fields, "axis", axis, NEG_Z);
+            push_vec3(&mut fields, "key_direction", key_direction, X_AXIS);
+            push_bool(&mut fields, "standard_din6885", *standard_din6885, true);
+            push_dim(&mut fields, "custom_width", custom_width.as_ref());
+            push_dim(&mut fields, "custom_depth", custom_depth.as_ref());
+            fields
+        }
+        FeatureSpec::HelicalSpring {
+            wire_diameter,
+            mean_diameter,
+            active_coils,
+            free_length,
+            end_style,
+            left_handed,
+            origin_mm,
+            axis,
+        } => {
+            let mut fields = vec![
+                field("wire_diameter", emit_dim(wire_diameter)),
+                field("mean_diameter", emit_dim(mean_diameter)),
+                field("active_coils", format_scalar(*active_coils)),
+                field("free_length", emit_dim(free_length)),
+                field("end_style", format_string(end_style)),
+            ];
+            push_bool(&mut fields, "left_handed", *left_handed, false);
+            push_vec3(&mut fields, "origin", origin_mm, ZERO);
+            push_vec3(&mut fields, "axis", axis, Z_AXIS);
+            fields
+        }
+        FeatureSpec::PrimitiveSphere { radius, origin_mm } => {
+            let mut fields = vec![field("radius", emit_dim(radius))];
+            push_vec3(&mut fields, "origin", origin_mm, ZERO);
+            fields
+        }
+        FeatureSpec::PrimitiveTorus {
+            major_radius,
+            minor_radius,
+            origin_mm,
+            axis,
+        } => {
+            let mut fields = vec![
+                field("major_radius", emit_dim(major_radius)),
+                field("minor_radius", emit_dim(minor_radius)),
+            ];
+            push_vec3(&mut fields, "origin", origin_mm, ZERO);
+            push_vec3(&mut fields, "axis", axis, Z_AXIS);
+            fields
+        }
+        FeatureSpec::SplitBody {
+            solid,
+            plane,
+            tool_solid,
+            keep_positive,
+        } => {
+            let mut fields = vec![field("solid", emit_node(solid))];
+            if let Some(plane) = plane {
+                fields.push(field("plane", emit_plane(plane)));
+            }
+            if let Some(tool) = tool_solid {
+                fields.push(field("tool_solid", emit_node(tool)));
+            }
+            push_bool(&mut fields, "keep_positive", *keep_positive, true);
+            fields
+        }
         FeatureSpec::SheetMetalBaseFlange {
             sketch,
             thickness,
@@ -672,6 +843,12 @@ fn fields_of(spec: &FeatureSpec) -> Vec<Field> {
             }
             fields
         }
+    }
+}
+
+fn push_dim(fields: &mut Vec<Field>, key: &'static str, value: Option<&DimInput>) {
+    if let Some(value) = value {
+        fields.push(field(key, emit_dim(value)));
     }
 }
 
@@ -965,6 +1142,61 @@ fn emit_curve_definition(definition: &Curve3DDef) -> String {
             text.push(')');
             text
         }
+        Curve3DDef::Parametric {
+            t_param,
+            t_min,
+            t_max,
+            x_expr,
+            y_expr,
+            z_expr,
+            closed,
+            chord_tolerance_mm,
+            max_samples,
+        } => {
+            let expressions = emit_curve_expressions(t_param, t_min, t_max, x_expr, y_expr);
+            let mut text = format!(
+                "parametric_curve({expressions}, z_expr = {}",
+                format_string(z_expr)
+            );
+            push_curve_sampling(&mut text, *closed, *chord_tolerance_mm, *max_samples);
+            text.push(')');
+            text
+        }
+    }
+}
+
+fn emit_curve_expressions(
+    t_param: &str,
+    t_min: &str,
+    t_max: &str,
+    x_expr: &str,
+    y_expr: &str,
+) -> String {
+    format!(
+        "t_param = {}, t_min = {}, t_max = {}, x_expr = {}, y_expr = {}",
+        format_string(t_param),
+        format_string(t_min),
+        format_string(t_max),
+        format_string(x_expr),
+        format_string(y_expr),
+    )
+}
+
+fn push_curve_sampling(
+    text: &mut String,
+    closed: bool,
+    tolerance: Option<f64>,
+    max_samples: Option<u32>,
+) {
+    push_call_flag(text, "closed", closed);
+    if let Some(tolerance) = tolerance {
+        text.push_str(&format!(
+            ", chord_tolerance_mm = {}",
+            format_scalar(tolerance)
+        ));
+    }
+    if let Some(samples) = max_samples {
+        text.push_str(&format!(", max_samples = {samples}"));
     }
 }
 
@@ -1172,6 +1404,9 @@ fn emit_entity(entity: &SketchEntity2D) -> String {
             center_mm,
             rx_mm,
             ry_mm,
+            rotation_deg,
+            start_angle_deg,
+            end_angle_deg,
             segments,
             construction,
         } => {
@@ -1179,9 +1414,18 @@ fn emit_entity(entity: &SketchEntity2D) -> String {
                 "ellipse({}, center = {}, rx = {}, ry = {}",
                 emit_id(id),
                 emit_vec2(center_mm),
-                format_f64(*rx_mm),
-                format_f64(*ry_mm)
+                emit_ellipse_radius(*rx_mm),
+                emit_ellipse_radius(*ry_mm)
             );
+            if *rotation_deg != 0.0 {
+                text.push_str(&format!(", rotation = {}", format_scalar(*rotation_deg)));
+            }
+            if let Some(angle) = start_angle_deg {
+                text.push_str(&format!(", start_angle = {}", format_scalar(*angle)));
+            }
+            if let Some(angle) = end_angle_deg {
+                text.push_str(&format!(", end_angle = {}", format_scalar(*angle)));
+            }
             if let Some(segments) = segments {
                 text.push_str(&format!(", segments = {segments}"));
             }
@@ -1208,6 +1452,94 @@ fn emit_entity(entity: &SketchEntity2D) -> String {
             }
             push_call_flag(&mut text, "closed", *closed);
             push_call_flag(&mut text, "construction", *construction);
+            text.push(')');
+            text
+        }
+        SketchEntity2D::ParametricCurve {
+            id,
+            t_param,
+            t_min,
+            t_max,
+            x_expr,
+            y_expr,
+            closed,
+            chord_tolerance_mm,
+            max_samples,
+            construction,
+        } => {
+            let expressions = emit_curve_expressions(t_param, t_min, t_max, x_expr, y_expr);
+            let mut text = format!("parametric_curve({}, {expressions}", emit_id(id));
+            push_curve_sampling(&mut text, *closed, *chord_tolerance_mm, *max_samples);
+            push_call_flag(&mut text, "construction", *construction);
+            text.push(')');
+            text
+        }
+    }
+}
+
+fn emit_ellipse_radius(radius: f64) -> String {
+    let text = format_f64(radius);
+    // Keep the original integer spelling when the feature parser can read it exactly.
+    if radius >= (1_u64 << 53) as f64
+        && !text
+            .parse::<i64>()
+            .is_ok_and(|value| value == radius as i64 && value as f64 == radius)
+    {
+        return format_scalar(radius);
+    }
+    text
+}
+
+fn emit_sketch_pattern(pattern: &SketchPattern2D) -> String {
+    let sources =
+        |ids: &[String]| render_inline(&ids.iter().map(|id| emit_id(id)).collect::<Vec<_>>());
+    match pattern {
+        SketchPattern2D::Polar {
+            id,
+            source_entity_ids,
+            center_mm,
+            count,
+            total_angle,
+            include_end,
+            join_into_closed_loop,
+        } => {
+            let mut text = format!(
+                "polar({}, sources = {}, center = {}, count = {}, total_angle = {}",
+                emit_id(id),
+                sources(source_entity_ids),
+                emit_vec2(center_mm),
+                emit_int(count),
+                emit_sketch_dim(total_angle),
+            );
+            push_call_flag(&mut text, "include_end", *include_end);
+            push_call_flag(&mut text, "join_into_closed_loop", *join_into_closed_loop);
+            text.push(')');
+            text
+        }
+        SketchPattern2D::Linear {
+            id,
+            source_entity_ids,
+            direction,
+            count,
+            spacing,
+            second_direction,
+        } => {
+            let mut text = format!(
+                "linear({}, sources = {}, direction = {}, count = {}, spacing = {}",
+                emit_id(id),
+                sources(source_entity_ids),
+                emit_vec2(direction),
+                emit_int(count),
+                emit_sketch_dim(spacing),
+            );
+            if let Some(axis) = second_direction {
+                text.push_str(&format!(
+                    ", second_direction = axis(direction = {}, count = {}, spacing = {})",
+                    emit_vec2(&axis.direction),
+                    emit_int(&axis.count),
+                    emit_sketch_dim(&axis.spacing),
+                ));
+            }
             text.push(')');
             text
         }

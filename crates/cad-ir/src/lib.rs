@@ -19,8 +19,24 @@ pub mod units;
 pub mod validation;
 pub mod verification;
 
-mod ports;
+#[path = "ports.rs"]
+mod builtin_ports;
 mod wire;
+
+mod ports {
+    pub(crate) use super::builtin_ports::{InputType, output_types, required_inputs};
+    use super::{IrType, NodeKind, builtin_ports};
+
+    pub(crate) fn input_type(kind: &NodeKind, port: &str) -> Option<InputType> {
+        match (kind, port) {
+            (NodeKind::Sketch2D, "pattern_counts") => Some(InputType::List(&[IrType::Int])),
+            (NodeKind::Extrude, "depth_distance") | (NodeKind::Fillet, "end_radius") => {
+                Some(InputType::Value(&[IrType::Length]))
+            }
+            _ => builtin_ports::input_type(kind, port),
+        }
+    }
+}
 
 pub use cad_math::{
     CoordFrame3D, Line3D, LineClosestPoints, Mat3, Mat4, Plane3D, Quat, RigidFitResult,
@@ -96,6 +112,11 @@ pub enum IrError {
     FormulaDimensionMismatch { param: ParamId, message: String },
     #[error("formula evaluation error on parameter `{param}`: {message}")]
     FormulaEvalError { param: ParamId, message: String },
+    #[error("{operation}() domain error: {message}")]
+    FormulaDomainError {
+        operation: &'static str,
+        message: &'static str,
+    },
     #[error("parameter formula cycle detected involving {params:?}")]
     ParameterCycle { params: Vec<ParamId> },
     #[error("invalid feature_spec on node `{node_id}`: {message}")]

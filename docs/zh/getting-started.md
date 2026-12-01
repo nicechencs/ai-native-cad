@@ -156,6 +156,7 @@ CAD_STUDIO_API_PROXY=http://127.0.0.1:4173 pnpm dev
 桌面端直接内置核心引擎（含 STEP / 3MF / DXF / SVG 导出和外部 AI 联动服务），不用单独启动 Node 服务。
 
 - **Windows x64 一键打包（含 OCCT）**：直接双击仓库根目录的 `build.cmd`，会在 `dist/build/` 生成桌面端、命令行工具、OCCT 动态库与便携压缩包。首次构建会自动通过 `PATH` 中的 `micromamba` 或 `conda` 拉取 OCCT；缺少编译工具时会直接报错中止，不会悄悄退回纯 Rust 版。
+- **Windows 启动桌面端**：双击 `start-desktop.cmd`。它按 EXE 的修改时间，从 `dist/build/` 和 `dist/release/` 中启动最新的完整包。改动源码后，先运行 `build.cmd` 重新打包。
 - **纯 Rust 模式构建桌面端**或 **本地打便携包**：
 
 ```sh

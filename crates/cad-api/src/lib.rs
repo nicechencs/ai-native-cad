@@ -32,11 +32,11 @@ pub use profile_import::{
 pub use cad_ir::{
     AngleUnit, BooleanOpKind, CanonicalGraph, ComponentSourceSpec, CoordFrame3D, Curve3DDef,
     DatumFrameDef, DatumPlane, DatumPlaneDef, DesignAssertionKind, DimInput, DirectFaceEditOp,
-    FastenerHoleStandard, FeatureBodyOp, FeatureSpec, FlangeHoleSpec, FlatPattern2D,
-    FlatPatternBendLine, FlatPatternCircle, FlatPatternPolyline, GraphPatch, HoleDepthSpec,
-    HoleProfileSpec, IntInput, IrType, IrValue, LengthUnit, LinearPatternAxisSpec, Mat4,
-    MateKindSpec, NodeId, NodeState, ParamId, Point3Input, Quantity, SheetMetalBendPosition,
+    ExtrudeDepthSpec, FastenerHoleStandard, FeatureBodyOp, FeatureSpec, FlangeHoleSpec,
+    FlatPattern2D, FlatPatternBendLine, FlatPatternCircle, FlatPatternPolyline, GraphPatch,
+    HoleDepthSpec, HoleProfileSpec, IntInput, IrType, IrValue, LengthUnit, LinearPatternAxisSpec,
+    Mat4, MateKindSpec, NodeId, NodeState, ParamId, Point3Input, Quantity, SheetMetalBendPosition,
     SheetMetalBendSide, SheetMetalReliefKind, SheetMetalReliefSpec, SketchAnchor,
-    SketchConstraint2D, SketchDimValue, SketchEntity2D, SketchPlaneSpec, SketchPointRef,
-    SketchProfileLoop, StructuredSketch2D, TransformSpec,
+    SketchConstraint2D, SketchDimValue, SketchEntity2D, SketchLinearPatternAxis2D, SketchPattern2D,
+    SketchPlaneSpec, SketchPointRef, SketchProfileLoop, StructuredSketch2D, TransformSpec,
 };

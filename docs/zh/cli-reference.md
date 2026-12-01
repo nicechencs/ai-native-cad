@@ -22,6 +22,7 @@
 | 子命令 | 用来做什么 | 常用写法 |
 | :--- | :--- | :--- |
 | `project` | 管理 `.aicad` 工程的创建、查看、打包、分支与导出（详见第 3 节） | `cad-cli project inspect part.aicad --json` |
+| `open` | 优先通过活跃 Live-Attach 打开，或在交互显示环境中唤起桌面端 `--open`（隔离/无头环境输出 `R017_NON_INTERACTIVE_DISPLAY`，可用 `--allow-non-interactive` 放行或 `--dry-run` 预检） | `cad-cli open part.aicad --dry-run --json` |
 
 ### 外部模型检查、修复与拆分
 | 子命令 | 用来做什么 | 常用写法 |
@@ -73,6 +74,9 @@ cad-cli build examples/mvp-tier3-advanced/13_bearing_housing_assembly.kcl \
 - `--workspace-root <DIR>`：指定导入资产的根目录（当脚本与外部模型不在同一目录时使用）。
 - `--component <ID>`：从装配体中按局部坐标单独导出指定子零件。
 - `--require-authoritative-step` 要求 `--out-step` 使用精确 OCCT 几何。例如，`cad-cli build assembly.kcl --out-step assembly.step --require-authoritative-step` 会通过 XCAF 将原生 OCCT 装配体导出为 STEP AP242，保留组件层级、位置和朝向。使用 `--allow-non-authoritative-preview` 可明确允许导出解析内核生成的预览 STEP。
+- `--out-iges <PATH>`：使用原生 OCCT（`occt-ffi`）导出精确 IGES B-Rep（纯 Rust 解析后端会如实拒绝且不破坏同次调用中的其他格式输出）。
+- `--out-urdf-zip <PATH>`：打包导出 SI 单位（米）的 `<stem>.urdf`、精确四面体积分惯性张量与伴随二进制 `.stl` 网格压缩包。
+- `--out-usda <PATH>`：导出带 `PhysicsArticulationRootAPI`、`PhysicsMassAPI`、`PhysicsCollisionAPI` 与物理关节的 OpenUSD ASCII（`.usda`）文件。
 - `--out-cms2 <PATH>`：输出紧凑二进制 `CM2E`/`CMS2` 网格包（含去重顶点缓冲与拓扑元数据，供工作台视口快速加载）。
 - `--pmi <FILE>`：读取 `PmiDocument` JSON，将文件中的标注与模型自身的标注一起写入 `--out-mesh` 和 `--out-cms2`。要把 PMI 导出到 STEP，请用 `drawing render --out-step-pmi`。
 - `--out-render <PATH>`（默认已开启离线渲染与 GPU 计算）：配合 `--render-views iso,front,top,right`、`--render-size 1024x768` 与 `--emit-semantic-mask`，生成多视角 PNG 与面 ID 语义掩码图。
@@ -116,27 +120,38 @@ cad-cli build examples/mvp-tier3-advanced/13_bearing_housing_assembly.kcl \
 
 ---
 
-## 4. GB/T 工程图与 3D PMI
+## 4. GB/T 工程图、自动标注与 3D PMI
 
-用 `drawing auto-draft` 生成可编辑的 GB/T 工程图定义，检查视图和标注后，再用 `drawing render` 导出。`MODEL` 可以是 `.kcl` 源文件或 `.aicad` 工程。
+用 `drawing auto-draft` 从 `.kcl` 或 `.aicad` 模型自动生成第一角投影 GB/T 工程图与语义关联尺寸（含孔阵列折叠、PCD 分度圆、台阶高度、3D PMI 投影与无碰撞排版）；修改 3D 模型后可用 `drawing refresh` 联动刷新尺寸（保留锁定文本位置，失效尺寸标红）；检查无误后用 `drawing render` 导出 SVG/DXF/PDF/STEP AP242。
 
 ```text
 cad-cli drawing auto-draft MODEL --out FILE [--paper A4|A3|A2|A1|A0]
     [--scale FLOAT] [--title STR] [--drawing-number STR] [--material STR]
-    [--pmi FILE] [--json]
+    [--pmi FILE] [--dim-level envelope|essential|full]
+    [--dim-style auto|baseline|chain] [--auto-section]
+    [--allow-hidden-dims] [--no-group-patterns]
+    [--flat-pattern auto|combined|flat-only|off] [--no-bend-table]
+    [--no-balloons] [--no-bom] [--dim-report FILE] [--json]
+cad-cli drawing refresh MODEL --drawing FILE [--out FILE] [--json]
 cad-cli drawing render MODEL [--drawing FILE] [--pmi FILE] [--workspace-root DIR]
     [--out-svg FILE] [--out-dxf FILE] [--out-pdf FILE] [--out-step-pmi FILE]
     [--out-aicad FILE] [--json]
 ```
 
-- `auto-draft --out` 写出工程图 JSON，按第一角投影布局放置主视图、俯视图和右视图，并加入等轴测图、外形尺寸和已有的 PMI 说明。默认图幅为 `A3`。不指定 `--scale` 时，选用能放入图幅的最大标准比例；例如 `--scale 1` 指定 1:1。`--title`、`--drawing-number`、`--material` 设置标题栏字段。
+- `auto-draft --out` 写出带拓扑锚点绑定（`binding`）的 `GbtDrawingDocument` JSON，按第一角投影耦合排布主视图、俯视图、右视图与等轴测图，并自动提取外形、孔/沉头孔阵列、PCD 分度圆、台阶、圆角/倒角及 3D PMI 标注。默认图幅为 `A3`，不指定 `--scale` 时选用能容纳全部视图与标注轨道的最大标准比例。
+  - `--dim-level` 控制标注详细度：`envelope`（仅长宽高外形）、`essential`（默认，主要制造特征与定位尺寸）、`full`（全量细化）。
+  - `--dim-style` 控制线性标注风格（`auto` / `baseline` / `chain`）；`--auto-section` 在存在全视图遮挡的内部特征时自动将主视图转为 `A-A` 全剖视图；`--no-group-patterns` 关闭 `N×⌀` / `N×R` 阵列折叠；`--dim-report <FILE>` 写出结构化标注质量审计报告（重叠数、越界数、关联状态、折弯/BOM 球标指标与省略原因）。
+  - **钣金展开图与折弯工艺表**：`--flat-pattern` 支持 `auto`（默认，钣金件自动展开并附折弯表）、`combined`（3D 折弯三视图 + 展开图同幅排版）、`flat-only`（独立展开下料图）与 `off`；自动生成 `BEND_UP`/`BEND_DOWN` 折弯虚线、折弯线基准坐标、折弯方向/角度/内 R 标注与国标折弯工艺表（`--no-bend-table` 可关闭）。
+  - **装配图自动球标与 GB/T 10609.2 明细栏**：多组件装配体默认通过 BVH 表面可见性求解自动生成顺时针编号、无引线交叉的 GB/T 4458.2 球标（相同紧固件/标准件自动归并数量）并在标题栏上方生成明细栏（`--no-balloons` / `--no-bom` 可分别关闭）。
+- `refresh --drawing` 针对修改后的 3D 模型重新解析已有图纸中的 `TopoRef` 锚点并更新名义尺寸与界线坐标：保留 `TextPositionLocked` / `UserLocked` 的用户排版位置、跳过 `Suppressed` 尺寸，并将因特征删除而失效的标注标记为 `Dangling`（渲染到 SVG/DXF/PDF 时自动输出在告警红图层 `DIM_DANGLING`）。不传 `--out` 时原地更新 `--drawing` 文件。
 - `render --drawing` 接受 `GbtDrawingDocument` JSON 文件，也兼容旧版 `DrawingSheetExt` 或 `DrawingSheet` JSON 文件。省略该选项时，使用工程中唯一的 GB/T 图纸；没有 GB/T 图纸时，可使用唯一的旧版图纸。如果有多张 GB/T 图纸，请指定图纸 JSON，或用 `project render-drawing --sheet <ID>` 按 ID 选择。只导出 STEP 时不需要图纸。
 - `--pmi` 接收 `PmiDocument` JSON 对象，必填 `part_name`，`annotations` 默认为空列表；`schema_version`、`material` 和 `general_tolerance` 可选。文件中的标注覆盖模型内 ID 相同的标注。不指定文件时，使用模型自身的标注和工程已有的 `pmi:document`（如果有）。
 - `render` 至少需要指定一种输出。`--out-svg`、`--out-dxf`、`--out-pdf` 写出矢量工程图；`--out-step-pmi` 写出带 PMI 的 STEP AP242，需要原生 OCCT（`occt-ffi`）。导出和往返交换的限制见[导入导出与五级验证](import-export-and-verification.md#4-导出格式与保留边界)。
 - `--out-aicad` 将工程图和 PMI 随模型保存。以 `.aicad` 结尾的路径默认写为 SQLite 文件，已有目录除外；无扩展名的路径写为目录工程。`--workspace-root` 指定外部资产的解析根目录；`--json` 返回结构化命令报告。
 
 ```sh
-cad-cli drawing auto-draft bracket.kcl --out bracket.drawing.json --paper A3 --title "支架"
+cad-cli drawing auto-draft bracket.kcl --out bracket.drawing.json --paper A3 --title "支架" --dim-report bracket.report.json
+cad-cli drawing refresh bracket.kcl --drawing bracket.drawing.json --json
 cad-cli drawing render bracket.kcl --drawing bracket.drawing.json \
   --out-svg bracket.svg --out-dxf bracket.dxf --out-pdf bracket.pdf --out-aicad bracket.aicad
 ```

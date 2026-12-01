@@ -7,6 +7,7 @@ use cad_ir::{
     LengthUnit, Quantity, SketchAnchor, SketchConstraint2D, SketchDimValue, SketchEntity2D,
     SketchEntityId, SketchPlaneSpec, SketchPointRef, SketchProfileLoop, StructuredSketch2D,
 };
+use cad_kernel_occt::{ProfileLoop2D, ProfileSegment2D};
 use serde::{Deserialize, Serialize};
 
 use crate::aag::{Vec3, cross, dot, scale, sub, unit};
@@ -111,19 +112,13 @@ pub fn recover_sketch_profile(
         let mut ids = Vec::new();
         for (i, piece) in pieces.into_iter().enumerate() {
             let id = format!("rim_{}_{}", index + 1, i + 1);
-            let entity = match piece {
+            match piece {
                 Piece::Circle((center, radius)) => {
                     let edge = system.add_circle(center[0], center[1], radius, false);
                     if let SketchGeom::Circle { radius_fixed, .. } = &mut system.geoms[edge] {
                         *radius_fixed = false;
                     }
                     push_radius(&mut candidates, &id, edge, radius);
-                    SketchEntity2D::Circle {
-                        id: id.clone(),
-                        center_mm: center,
-                        radius_mm: radius,
-                        construction: false,
-                    }
                 }
                 Piece::Segment { start, end, arc } => {
                     let p1 = system.add_point(start[0], start[1], false);
@@ -137,14 +132,6 @@ pub fn recover_sketch_profile(
                             Some(ccw),
                         );
                         push_radius(&mut candidates, &id, edge, distance(start, center));
-                        SketchEntity2D::Arc {
-                            id: id.clone(),
-                            center_mm: center,
-                            start_mm: start,
-                            end_mm: end,
-                            ccw,
-                            construction: false,
-                        }
                     } else {
                         system.add_line(p1, p2);
                         lines.push(Line {
@@ -153,16 +140,10 @@ pub fn recover_sketch_profile(
                             p2,
                             delta: delta(start, end),
                         });
-                        SketchEntity2D::Line {
-                            id: id.clone(),
-                            start_mm: start,
-                            end_mm: end,
-                            construction: false,
-                        }
                     }
                 }
-            };
-            sketch.entities.push(entity);
+            }
+            sketch.entities.push(piece.into_entity(id.clone()));
             ids.push(id);
         }
         for (i, (a, _, p1)) in anchors.iter().enumerate() {
@@ -209,6 +190,150 @@ pub fn recover_sketch_profile(
     })
 }
 
+/// Recover already ordered kernel loops in the supplied sketch plane. Keep conics
+/// editable and use chord-tolerance-bounded line segments for B-splines, whose
+/// knots and weights have no representation in the sketch IR.
+pub(crate) fn recover_kernel_profile(
+    plane: SketchPlaneSpec,
+    loops: &[ProfileLoop2D],
+    chord_tolerance_mm: f64,
+) -> Option<RecoveredSketchProfile> {
+    if !loops.first()?.is_outer || !chord_tolerance_mm.is_finite() || chord_tolerance_mm <= 0.0 {
+        return None;
+    }
+    let mut sketch = StructuredSketch2D::new(plane);
+    for (index, lp) in loops.iter().enumerate() {
+        let range_start = sketch.entities.len();
+        let rim_id = format!("rim_{}", index + 1);
+        let entity_id = |index: usize| format!("{rim_id}_{}", index - range_start + 1);
+        let mut polygon = Vec::new();
+        let mut last = None;
+        if lp.segments.is_empty() {
+            polygon.clone_from(&lp.polygon_2d);
+            if polygon.len() > 1 && distance(polygon[0], *polygon.last()?) <= RELATION_TOL {
+                polygon.pop();
+            }
+            let spans = polygon
+                .iter()
+                .copied()
+                .zip(polygon.iter().copied().cycle().skip(1));
+            for (start, end) in spans {
+                let id = entity_id(sketch.entities.len());
+                sketch.entities.push(
+                    Piece::Segment {
+                        start,
+                        end,
+                        arc: None,
+                    }
+                    .into_entity(id),
+                );
+            }
+        }
+        for segment in &lp.segments {
+            let samples = segment.sample_points(chord_tolerance_mm, 4096);
+            let (&end, points) = samples.split_last()?;
+            let start = *points.first()?;
+            if last.is_some_and(|prev| distance(prev, start) > RELATION_TOL)
+                || (distance(start, end) <= RELATION_TOL && lp.segments.len() != 1)
+            {
+                return None;
+            }
+            last = Some(end);
+            polygon.extend_from_slice(points);
+            let id = entity_id(sketch.entities.len());
+            let entity = match *segment {
+                ProfileSegment2D::Line { start, end } => Piece::Segment {
+                    start,
+                    end,
+                    arc: None,
+                }
+                .into_entity(id),
+                ProfileSegment2D::Arc { start, mid, end } => {
+                    arc_piece(start, mid, end)?.into_entity(id)
+                }
+                ProfileSegment2D::Circle { center, radius, .. } => {
+                    Piece::Circle((center, radius)).into_entity(id)
+                }
+                ProfileSegment2D::EllipseArc {
+                    center,
+                    rx,
+                    ry,
+                    rotation_rad,
+                    start_rad,
+                    end_rad,
+                    full,
+                    ccw,
+                } => {
+                    // The IR stores counterclockwise angles. The evaluator restores
+                    // traversal direction by connecting adjacent profile entities.
+                    let (start, end) = if ccw {
+                        (start_rad, end_rad)
+                    } else {
+                        (end_rad, start_rad)
+                    };
+                    SketchEntity2D::Ellipse {
+                        id,
+                        center_mm: center,
+                        rx_mm: rx,
+                        ry_mm: ry,
+                        rotation_deg: rotation_rad.to_degrees(),
+                        start_angle_deg: (!full)
+                            .then(|| (start % std::f64::consts::TAU).to_degrees()),
+                        end_angle_deg: (!full).then(|| (end % std::f64::consts::TAU).to_degrees()),
+                        segments: None,
+                        construction: false,
+                    }
+                }
+                ProfileSegment2D::BSpline2D { .. } => {
+                    for p in samples.windows(2) {
+                        let id = entity_id(sketch.entities.len());
+                        sketch.entities.push(
+                            Piece::Segment {
+                                start: p[0],
+                                end: p[1],
+                                arc: None,
+                            }
+                            .into_entity(id),
+                        );
+                    }
+                    continue;
+                }
+            };
+            sketch.entities.push(entity);
+        }
+        if polygon.len() < 3
+            || last.is_some_and(|end| distance(end, polygon[0]) > RELATION_TOL)
+            || polygon
+                .iter()
+                .zip(polygon.iter().cycle().skip(1))
+                .any(|(&a, &b)| distance(a, b) <= RELATION_TOL)
+        {
+            return None;
+        }
+        let area = signed_area(&polygon);
+        if !area.is_finite() || area.abs() <= RELATION_TOL.powi(2) {
+            return None;
+        }
+        sketch.profiles.push(SketchProfileLoop {
+            id: rim_id,
+            entity_ids: sketch.entities[range_start..]
+                .iter()
+                .map(|entity| entity.id().to_owned())
+                .collect(),
+            is_outer: lp.is_outer,
+        });
+    }
+    sketch.validate(&"kernel_profile".into()).ok()?;
+    Some(RecoveredSketchProfile {
+        sketch,
+        solver_constraints: Vec::new(),
+        variable_count: 0,
+        equation_count: 0,
+        jacobian_rank: 0,
+        remaining_dof: 0,
+    })
+}
+
 fn retain_independent(
     system: &mut SketchSystem,
     sketch: &mut StructuredSketch2D,
@@ -250,6 +375,61 @@ enum Piece {
         end: Point,
         arc: Option<(Point, bool)>,
     },
+}
+
+impl Piece {
+    fn into_entity(self, id: SketchEntityId) -> SketchEntity2D {
+        match self {
+            Self::Circle((center_mm, radius_mm)) => SketchEntity2D::Circle {
+                id,
+                center_mm,
+                radius_mm,
+                construction: false,
+            },
+            Self::Segment {
+                start,
+                end,
+                arc: Some((center_mm, ccw)),
+            } => SketchEntity2D::Arc {
+                id,
+                center_mm,
+                start_mm: start,
+                end_mm: end,
+                ccw,
+                construction: false,
+            },
+            Self::Segment {
+                start,
+                end,
+                arc: None,
+            } => SketchEntity2D::Line {
+                id,
+                start_mm: start,
+                end_mm: end,
+                construction: false,
+            },
+        }
+    }
+}
+
+fn arc_piece(start: Point, mid: Point, end: Point) -> Option<Piece> {
+    let [u, v] = delta(start, mid);
+    let [x, y] = delta(start, end);
+    let cross = u * y - v * x;
+    if cross == 0.0 {
+        return None;
+    }
+    let mid_sq = u * u + v * v;
+    let end_sq = x * x + y * y;
+    let center = [
+        start[0] + (mid_sq * y - end_sq * v) / (2.0 * cross),
+        start[1] + (end_sq * u - mid_sq * x) / (2.0 * cross),
+    ];
+    Some(Piece::Segment {
+        start,
+        end,
+        arc: Some((center, cross > 0.0)),
+    })
 }
 
 fn make_pieces(points: &[Point], spans: &[Option<Circle>], tolerance: f64) -> Option<Vec<Piece>> {

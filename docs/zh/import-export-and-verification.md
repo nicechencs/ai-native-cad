@@ -63,10 +63,13 @@
 | 格式 | 几何类型 | 会保留什么 | 不保证或不会保留什么 |
 | :--- | :---: | :--- | :--- |
 | **STEP AP242** | 精确实体（OCCT）/ 基础写出 | 实体边界、孔环、组件关系与基础描述 | 第三方商业软件专有语义 PMI、完整材质与装配运动副 |
+| **IGES**（`--out-iges`） | 精确实体（需 `occt-ffi`） | 毫米制精确 B-Rep 实体与 NURBS 曲面 | 纯 Rust 解析内核不支持；商业软件专有装配约束 |
+| **URDF**（`--out-urdf-zip`） | SI 刚体链 + 二进制 `.stl` | 连杆质量、质心、正定惯性张量、树状关节轴向与限位 | 闭环并联机构需外层处理；精确 B-Rep 曲面不进 `.stl` |
+| **OpenUSD（`.usda`）**（`--out-usda`） | SI 刚体 + 凸包碰撞 + 物理关节 | `PhysicsArticulationRootAPI`、`PhysicsMassAPI`（主惯量与主轴）与关节限位 | 仅写 ASCII `.usda`（不依赖外部 USD SDK），不含贴图渲染材质 |
 | **3MF** | 三角网格 | 三角面片与毫米坐标 | 精确解析曲面、建模步骤历史与配合约束 |
 | **DXF**（`--out-dxf` / `--out-dxf-view`） | `APPROXIMATE`（`0.05 mm` 弦高折线离散投影） | 1:1 毫米切割轮廓（`--out-dxf-view` 含实/虚线工程视图） | 精确 B-Rep / 解析圆弧曲线、任意 3D 展平或机床刀路（钣金 2D 展开请用 `cad-cli project unfold --mode auto\|history\|brep --out-dxf`，输出标准分层 DXF） |
 | **SVG 工程图**（`build --out-drawing` / `--out-views`） | 原生 OCCT HLR 成功时为 `EXACT`，回退路径为 `APPROXIMATE` | 正投影和等轴测投影 | 不替代国标或 ISO 出图合规认证 |
-| **GB/T 工程图**（`drawing render --out-svg`、`--out-dxf`、`--out-pdf`） | 按设定图幅和视图比例输出二维矢量图 | 图纸布局、视图、尺寸和标注符号 | 不是 DXF 切割轮廓或机床刀路，也不代表通过出图合规认证 |
+| **GB/T 工程图**（`drawing auto-draft`、`drawing refresh`、`drawing render --out-svg` / `--out-dxf` / `--out-pdf`） | 按设定图幅和视图比例输出二维矢量图；原生 OCCT HLR 精确输出解析圆与圆弧（DXF `AcDbCircle` / `AcDbArc`、SVG `<circle>` / `<path>`） | 图纸布局、多视图、自动关联标注（支持改参刷新与锁定保留）和国标标注符号 | 不是 DXF 切割轮廓或机床刀路，也不代表通过出图合规认证 |
 | **带 PMI 的 STEP AP242**（`drawing render --out-step-pmi`） | 原生 OCCT（`occt-ffi`） | 模型几何和支持的 PMI 标注 | 不保证所有标注及其几何关联都能作为语义 PMI 被第三方 CAD 读回 |
 | **SceneMesh JSON / CMS2** | 三角网格 | 视口渲染三角网格、拓扑槽位与编辑手柄 | 仅用于界面显示和拾取，不作加工交付 |
 

@@ -1,7 +1,11 @@
+use super::sweep_loft::{profile_frame_axes, sample_profile_segments};
+use crate::ProfileFrame3D;
+use crate::types::{ProfileSegment2D, chord_angle};
+
 use super::{
-    BRepEdge, BRepFace, CsgNode, CurveType, KernelPayload, Mat4, SketchPlane, SolidShape, Span,
-    SurfaceType, cross, cross_norm, dot3, norm, ortho_basis, project_to_2d, signed_area_2d, sub,
-    triangle_area, triangulate_polygon_2d,
+    BRepEdge, BRepFace, CsgNode, CurveType, KernelPayload, Mat4, PROFILE_CHORD_TOL_MM, SketchPlane,
+    SolidShape, Span, SurfaceType, cross, cross_norm, dot3, norm, ortho_basis, project_to_2d,
+    signed_area_2d, sub, transform_preview, triangle_area, triangulate_polygon_2d,
 };
 
 pub fn extrude_polygon_shape(
@@ -194,12 +198,156 @@ pub fn extrude_polygon_shape(
     }
 }
 
+pub(crate) fn tag_sampled_extrude(
+    solid: &mut SolidShape,
+    polygon: &[[f64; 2]],
+    curved_edges: &[bool],
+) {
+    let CsgNode::Prism { polygon_2d, .. } = &solid.csg else {
+        return;
+    };
+    if curved_edges.len() != polygon_2d.len() || solid.faces.len() != curved_edges.len() + 2 {
+        return;
+    }
+    let reversed = polygon_2d != polygon;
+    solid.exact_brep = !curved_edges.contains(&true);
+    for (i, face) in solid.faces[2..].iter_mut().enumerate() {
+        if edge_is_curved(curved_edges, i, reversed) {
+            face.exact_interface = false;
+            face.set_discretization_deflection_mm(PROFILE_CHORD_TOL_MM);
+        }
+    }
+}
+
+fn edge_is_curved(curved: &[bool], i: usize, reversed: bool) -> bool {
+    let n = curved.len();
+    n > 0 && curved[if reversed { (2 * n - i - 2) % n } else { i }]
+}
+
+pub(crate) fn revolve_profile_shape(
+    frame: ProfileFrame3D,
+    segments: &[ProfileSegment2D],
+    axis_origin: [f64; 3],
+    axis_dir: [f64; 3],
+    angle_deg: f64,
+    span: Span,
+) -> Result<SolidShape, String> {
+    use cad_math::{add3, normalize3, scale3};
+    if axis_origin.iter().any(|v| !v.is_finite())
+        || !angle_deg.is_finite()
+        || angle_deg == 0.0
+        || angle_deg.abs() > 360.0
+    {
+        return Err(
+            "profile revolve requires a finite axis origin and a nonzero angle in ±360 degrees"
+                .into(),
+        );
+    }
+    let axis =
+        normalize3(axis_dir).map_err(|_| "profile revolve requires a finite nonzero axis")?;
+    let (u, v, normal) = profile_frame_axes(&frame)?;
+    if dot3(axis, normal).abs() > 1e-9
+        || dot3(sub(axis_origin, frame.origin_mm), normal).abs() > 1e-7
+    {
+        return Err("analytic profile revolve requires an axis in the profile plane".into());
+    }
+    let mut radial = cross_norm(normal, axis);
+    let (points, curved_edges) = sample_profile_segments(segments, PROFILE_CHORD_TOL_MM / 2.0)?;
+    let mut profile: Vec<_> = points
+        .into_iter()
+        .map(|[x, y]| {
+            let p = add3(
+                sub(frame.origin_mm, axis_origin),
+                add3(scale3(u, x), scale3(v, y)),
+            );
+            [dot3(p, radial), dot3(p, axis)]
+        })
+        .collect();
+    let (min, max) = profile
+        .iter()
+        .fold((f64::INFINITY, f64::NEG_INFINITY), |(min, max), p| {
+            (min.min(p[0]), max.max(p[0]))
+        });
+    if min < -1e-7 && max > 1e-7 {
+        return Err("analytic profile revolve requires the profile on one side of the axis".into());
+    }
+    if min.abs() > max.abs() {
+        radial = scale3(radial, -1.0);
+        for p in &mut profile {
+            p[0] = -p[0];
+        }
+    }
+    for p in &mut profile {
+        if p[0].abs() <= 1e-7 {
+            p[0] = 0.0;
+        }
+    }
+    let tangent = cross(axis, radial);
+    let placement = Mat4 {
+        m: [
+            [radial[0], tangent[0], axis[0], axis_origin[0]],
+            [radial[1], tangent[1], axis[1], axis_origin[1]],
+            [radial[2], tangent[2], axis[2], axis_origin[2]],
+            [0.0, 0.0, 0.0, 1.0],
+        ],
+    };
+    let radius = min.abs().max(max.abs());
+    let angular_steps =
+        (angle_deg.to_radians().abs() / chord_angle(radius, PROFILE_CHORD_TOL_MM / 2.0)).ceil();
+    if !angular_steps.is_finite() || angular_steps > 8192.0 {
+        return Err("profile revolve exceeds the angular sampling budget".into());
+    }
+    let z = [0.0, 0.0, 1.0];
+    let placement = if angle_deg < 0.0 {
+        placement.mul_mat(Mat4::rotate_axis(z, angle_deg.to_radians()))
+    } else {
+        placement
+    };
+    let mut solid = revolve_sampled_polygon(
+        SketchPlane::Xz,
+        &profile,
+        z,
+        angle_deg.abs(),
+        span,
+        &curved_edges,
+        angular_steps.max(8.0) as usize,
+    );
+    solid.exact_brep = !curved_edges.contains(&true);
+    if is_approx_identity(&placement) {
+        Ok(solid)
+    } else {
+        Ok(transform_preview(&solid, placement))
+    }
+}
+
+fn is_approx_identity(mat: &Mat4) -> bool {
+    (0..4).all(|r| {
+        (0..4).all(|c| {
+            let expected = if r == c { 1.0 } else { 0.0 };
+            (mat.m[r][c] - expected).abs() <= 1e-12
+        })
+    })
+}
+
 pub fn revolve_polygon_shape(
     plane: SketchPlane,
     polygon_2d: &[[f64; 2]],
     axis: [f64; 3],
     angle_deg: f64,
     span: Span,
+) -> SolidShape {
+    let steps = ((angle_deg.abs() / 360.0) * 32.0).ceil().max(8.0) as usize;
+    revolve_sampled_polygon(plane, polygon_2d, axis, angle_deg, span, &[], steps)
+}
+
+fn revolve_sampled_polygon(
+    plane: SketchPlane,
+    polygon_2d: &[[f64; 2]],
+    axis: [f64; 3],
+    angle_deg: f64,
+    span: Span,
+    curved_edges: &[bool],
+    segs: usize,
 ) -> SolidShape {
     let axis_len = norm(axis);
     let axis_dir = if axis_len > 1e-12 {
@@ -228,8 +376,8 @@ pub fn revolve_polygon_shape(
     if area_rz < 0.0 {
         poly.reverse();
     }
-    let segs = ((angle_deg.abs() / 360.0) * 32.0).ceil().max(8.0) as usize;
-    let is_full_rev = (angle_deg.abs() - 360.0).abs() < 1e-3;
+    let full_epsilon = if curved_edges.is_empty() { 1e-3 } else { 1e-9 };
+    let is_full_rev = (angle_deg.abs() - 360.0).abs() < full_epsilon;
     let total_rad = angle_deg.to_radians();
 
     let mut faces = Vec::new();
@@ -350,7 +498,7 @@ pub fn revolve_polygon_shape(
             axis_dir
         };
 
-        faces.push(BRepFace {
+        let mut face = BRepFace {
             face_id: format!("revolve_face_{i}"),
             surface_type: surf_ty,
             normal_hint: cap_normal,
@@ -375,7 +523,12 @@ pub fn revolve_polygon_shape(
             exact_interface: true,
             component_id: None,
             ast_span: span,
-        });
+        };
+        if edge_is_curved(curved_edges, i, area_rz < 0.0) {
+            face.exact_interface = false;
+            face.set_discretization_deflection_mm(PROFILE_CHORD_TOL_MM);
+        }
+        faces.push(face);
 
         edges.push(BRepEdge {
             edge_id: format!("revolve_edge_{i}"),
