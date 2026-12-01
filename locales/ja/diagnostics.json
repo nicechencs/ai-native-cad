@@ -1,0 +1,6 @@
+{
+  "diag.e102.unit_mismatch": "単位が適合しません。期待値は {expectedUnit}、実際の値は {actualUnit} です。",
+  "diag.e404.node_not_found": "ノード {nodeId} が見つかりません。",
+  "diag.e400.invalid_command": "コマンド {command} は無効です。理由：{reason}。",
+  "diag.e422.validation_failed": "モデルの検証に失敗しました。理由：{reason}。"
+}

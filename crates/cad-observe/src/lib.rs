@@ -8,6 +8,7 @@ pub mod codes;
 pub mod display_env;
 pub mod env;
 pub mod gpu_gate;
+pub mod i18n_catalog;
 pub mod ids;
 pub mod log_dir;
 pub mod sanitize;

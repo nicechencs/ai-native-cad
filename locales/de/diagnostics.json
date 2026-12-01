@@ -1,0 +1,6 @@
+{
+  "diag.e102.unit_mismatch": "Nicht kompatible Einheiten: {expectedUnit} erwartet, {actualUnit} erhalten.",
+  "diag.e404.node_not_found": "Knoten {nodeId} wurde nicht gefunden.",
+  "diag.e400.invalid_command": "Der Befehl {command} ist ungültig: {reason}.",
+  "diag.e422.validation_failed": "Die Modellprüfung ist fehlgeschlagen: {reason}."
+}

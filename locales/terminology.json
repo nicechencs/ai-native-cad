@@ -1,0 +1,957 @@
+{
+  "concepts": {
+    "fillet": {
+      "terms": {
+        "en": {
+          "preferred": "Fillet",
+          "aliases": [
+            "round",
+            "edge rounding"
+          ]
+        },
+        "zh-CN": {
+          "preferred": "圆角",
+          "aliases": [
+            "倒圆角",
+            "倒圆"
+          ]
+        },
+        "ja": {
+          "preferred": "フィレット",
+          "aliases": [
+            "丸み",
+            "R付け"
+          ]
+        },
+        "de": {
+          "preferred": "Verrundung",
+          "aliases": [
+            "Abrundung",
+            "Kantenrundung"
+          ]
+        }
+      }
+    },
+    "chamfer": {
+      "terms": {
+        "en": {
+          "preferred": "Chamfer",
+          "aliases": [
+            "bevel"
+          ]
+        },
+        "zh-CN": {
+          "preferred": "倒角",
+          "aliases": [
+            "斜角"
+          ]
+        },
+        "ja": {
+          "preferred": "面取り",
+          "aliases": [
+            "C面取り"
+          ]
+        },
+        "de": {
+          "preferred": "Fase",
+          "aliases": [
+            "Anfasung",
+            "Abschrägung"
+          ]
+        }
+      }
+    },
+    "extrude": {
+      "terms": {
+        "en": {
+          "preferred": "Extrude",
+          "aliases": [
+            "extrusion"
+          ]
+        },
+        "zh-CN": {
+          "preferred": "拉伸",
+          "aliases": [
+            "拉伸成形"
+          ]
+        },
+        "ja": {
+          "preferred": "押し出し",
+          "aliases": [
+            "押出し"
+          ]
+        },
+        "de": {
+          "preferred": "Extrusion",
+          "aliases": [
+            "Extrudieren",
+            "Austragung"
+          ]
+        }
+      }
+    },
+    "revolve": {
+      "terms": {
+        "en": {
+          "preferred": "Revolve",
+          "aliases": [
+            "revolved feature"
+          ]
+        },
+        "zh-CN": {
+          "preferred": "旋转成形",
+          "aliases": [
+            "回转成形"
+          ]
+        },
+        "ja": {
+          "preferred": "回転",
+          "aliases": [
+            "回転フィーチャー"
+          ]
+        },
+        "de": {
+          "preferred": "Rotation",
+          "aliases": [
+            "Drehkörper",
+            "Rotationskörper"
+          ]
+        }
+      }
+    },
+    "sweep": {
+      "terms": {
+        "en": {
+          "preferred": "Sweep",
+          "aliases": [
+            "swept feature"
+          ]
+        },
+        "zh-CN": {
+          "preferred": "扫掠",
+          "aliases": [
+            "路径扫掠"
+          ]
+        },
+        "ja": {
+          "preferred": "スイープ",
+          "aliases": [
+            "スイープ形状"
+          ]
+        },
+        "de": {
+          "preferred": "Pfadaustragung",
+          "aliases": [
+            "Austragung entlang eines Pfads"
+          ]
+        }
+      }
+    },
+    "loft": {
+      "terms": {
+        "en": {
+          "preferred": "Loft",
+          "aliases": [
+            "lofted feature"
+          ]
+        },
+        "zh-CN": {
+          "preferred": "放样",
+          "aliases": [
+            "截面放样"
+          ]
+        },
+        "ja": {
+          "preferred": "ロフト",
+          "aliases": [
+            "断面ロフト"
+          ]
+        },
+        "de": {
+          "preferred": "Profilaustragung",
+          "aliases": [
+            "Loft",
+            "Übergang zwischen Profilen"
+          ]
+        }
+      }
+    },
+    "shell": {
+      "terms": {
+        "en": {
+          "preferred": "Shell",
+          "aliases": [
+            "hollow out"
+          ]
+        },
+        "zh-CN": {
+          "preferred": "抽壳",
+          "aliases": [
+            "抽空"
+          ]
+        },
+        "ja": {
+          "preferred": "シェル",
+          "aliases": [
+            "中空化"
+          ]
+        },
+        "de": {
+          "preferred": "Aushöhlung",
+          "aliases": [
+            "Schalenfunktion"
+          ]
+        }
+      }
+    },
+    "draft": {
+      "terms": {
+        "en": {
+          "preferred": "Draft",
+          "aliases": [
+            "draft angle"
+          ]
+        },
+        "zh-CN": {
+          "preferred": "拔模",
+          "aliases": [
+            "拔模斜度"
+          ]
+        },
+        "ja": {
+          "preferred": "抜き勾配",
+          "aliases": [
+            "抜き角"
+          ]
+        },
+        "de": {
+          "preferred": "Formschräge",
+          "aliases": [
+            "Entformungsschräge"
+          ]
+        }
+      }
+    },
+    "hole": {
+      "terms": {
+        "en": {
+          "preferred": "Hole",
+          "aliases": [
+            "bore"
+          ]
+        },
+        "zh-CN": {
+          "preferred": "孔",
+          "aliases": [
+            "钻孔"
+          ]
+        },
+        "ja": {
+          "preferred": "穴",
+          "aliases": [
+            "穴あけ"
+          ]
+        },
+        "de": {
+          "preferred": "Bohrung",
+          "aliases": [
+            "Loch"
+          ]
+        }
+      }
+    },
+    "through_hole": {
+      "terms": {
+        "en": {
+          "preferred": "Through hole",
+          "aliases": [
+            "through-hole"
+          ]
+        },
+        "zh-CN": {
+          "preferred": "通孔",
+          "aliases": [
+            "贯通孔"
+          ]
+        },
+        "ja": {
+          "preferred": "貫通穴",
+          "aliases": [
+            "通し穴"
+          ]
+        },
+        "de": {
+          "preferred": "Durchgangsbohrung",
+          "aliases": [
+            "Durchgangsloch"
+          ]
+        }
+      }
+    },
+    "counterbore": {
+      "terms": {
+        "en": {
+          "preferred": "Counterbore",
+          "aliases": [
+            "flat-bottom recess"
+          ]
+        },
+        "zh-CN": {
+          "preferred": "圆柱沉孔",
+          "aliases": [
+            "柱形沉孔",
+            "平底沉孔"
+          ]
+        },
+        "ja": {
+          "preferred": "円筒座ぐり",
+          "aliases": [
+            "平座ぐり",
+            "円筒ザグリ"
+          ]
+        },
+        "de": {
+          "preferred": "Zylindersenkung",
+          "aliases": [
+            "Flachsenkung"
+          ]
+        }
+      }
+    },
+    "countersink": {
+      "terms": {
+        "en": {
+          "preferred": "Countersink",
+          "aliases": [
+            "conical recess"
+          ]
+        },
+        "zh-CN": {
+          "preferred": "锥形沉孔",
+          "aliases": [
+            "锥面沉孔"
+          ]
+        },
+        "ja": {
+          "preferred": "皿座ぐり",
+          "aliases": [
+            "皿ざぐり",
+            "円すい座ぐり"
+          ]
+        },
+        "de": {
+          "preferred": "Kegelsenkung",
+          "aliases": [
+            "Senkkopfbohrung"
+          ]
+        }
+      }
+    },
+    "tapped_hole": {
+      "terms": {
+        "en": {
+          "preferred": "Tapped hole",
+          "aliases": [
+            "threaded hole"
+          ]
+        },
+        "zh-CN": {
+          "preferred": "螺纹孔",
+          "aliases": [
+            "攻丝孔",
+            "内螺纹孔"
+          ]
+        },
+        "ja": {
+          "preferred": "タップ穴",
+          "aliases": [
+            "ねじ穴"
+          ]
+        },
+        "de": {
+          "preferred": "Gewindebohrung",
+          "aliases": [
+            "Gewindeloch"
+          ]
+        }
+      }
+    },
+    "datum": {
+      "terms": {
+        "en": {
+          "preferred": "Datum",
+          "aliases": [
+            "geometric datum"
+          ]
+        },
+        "zh-CN": {
+          "preferred": "基准",
+          "aliases": [
+            "几何基准"
+          ]
+        },
+        "ja": {
+          "preferred": "データム",
+          "aliases": [
+            "幾何基準"
+          ]
+        },
+        "de": {
+          "preferred": "Bezug",
+          "aliases": [
+            "geometrischer Bezug"
+          ]
+        }
+      }
+    },
+    "datum_plane": {
+      "terms": {
+        "en": {
+          "preferred": "Datum plane",
+          "aliases": [
+            "reference plane"
+          ]
+        },
+        "zh-CN": {
+          "preferred": "基准平面",
+          "aliases": [
+            "基准面"
+          ]
+        },
+        "ja": {
+          "preferred": "基準平面",
+          "aliases": [
+            "基準面"
+          ]
+        },
+        "de": {
+          "preferred": "Bezugsebene",
+          "aliases": [
+            "Referenzebene"
+          ]
+        }
+      }
+    },
+    "datum_frame": {
+      "terms": {
+        "en": {
+          "preferred": "Datum coordinate system",
+          "aliases": [
+            "reference coordinate system",
+            "datum CSYS"
+          ]
+        },
+        "zh-CN": {
+          "preferred": "基准坐标系",
+          "aliases": [
+            "参考坐标系"
+          ]
+        },
+        "ja": {
+          "preferred": "基準座標系",
+          "aliases": [
+            "参照座標系"
+          ]
+        },
+        "de": {
+          "preferred": "Bezugskoordinatensystem",
+          "aliases": [
+            "Referenzkoordinatensystem"
+          ]
+        }
+      }
+    },
+    "sketch": {
+      "terms": {
+        "en": {
+          "preferred": "Sketch",
+          "aliases": [
+            "profile sketch"
+          ]
+        },
+        "zh-CN": {
+          "preferred": "草图",
+          "aliases": [
+            "轮廓草图"
+          ]
+        },
+        "ja": {
+          "preferred": "スケッチ",
+          "aliases": [
+            "断面スケッチ"
+          ]
+        },
+        "de": {
+          "preferred": "Skizze",
+          "aliases": [
+            "Profilskizze"
+          ]
+        }
+      }
+    },
+    "wall_thickness": {
+      "terms": {
+        "en": {
+          "preferred": "Wall thickness",
+          "aliases": [
+            "shell thickness"
+          ]
+        },
+        "zh-CN": {
+          "preferred": "壁厚",
+          "aliases": [
+            "壁厚度"
+          ]
+        },
+        "ja": {
+          "preferred": "肉厚",
+          "aliases": [
+            "壁厚"
+          ]
+        },
+        "de": {
+          "preferred": "Wandstärke",
+          "aliases": [
+            "Wanddicke"
+          ]
+        }
+      }
+    },
+    "spur_gear": {
+      "terms": {
+        "en": {
+          "preferred": "Spur gear",
+          "aliases": [
+            "straight-tooth gear"
+          ]
+        },
+        "zh-CN": {
+          "preferred": "直齿圆柱齿轮",
+          "aliases": [
+            "直齿轮"
+          ]
+        },
+        "ja": {
+          "preferred": "平歯車",
+          "aliases": [
+            "平歯ギヤ"
+          ]
+        },
+        "de": {
+          "preferred": "geradverzahntes Stirnrad",
+          "aliases": [
+            "Stirnrad mit Geradverzahnung"
+          ]
+        }
+      }
+    },
+    "helical_gear": {
+      "terms": {
+        "en": {
+          "preferred": "Helical gear",
+          "aliases": [
+            "helical-tooth gear"
+          ]
+        },
+        "zh-CN": {
+          "preferred": "斜齿圆柱齿轮",
+          "aliases": [
+            "斜齿轮"
+          ]
+        },
+        "ja": {
+          "preferred": "はすば歯車",
+          "aliases": [
+            "ヘリカルギヤ"
+          ]
+        },
+        "de": {
+          "preferred": "schrägverzahntes Stirnrad",
+          "aliases": [
+            "Schrägzahnrad"
+          ]
+        }
+      }
+    },
+    "keyway": {
+      "terms": {
+        "en": {
+          "preferred": "Keyway",
+          "aliases": [
+            "key slot"
+          ]
+        },
+        "zh-CN": {
+          "preferred": "键槽",
+          "aliases": [
+            "平键槽"
+          ]
+        },
+        "ja": {
+          "preferred": "キー溝",
+          "aliases": [
+            "キーみぞ"
+          ]
+        },
+        "de": {
+          "preferred": "Passfedernut",
+          "aliases": [
+            "Keilnut"
+          ]
+        }
+      }
+    },
+    "helical_spring": {
+      "terms": {
+        "en": {
+          "preferred": "Helical spring",
+          "aliases": [
+            "coil spring"
+          ]
+        },
+        "zh-CN": {
+          "preferred": "螺旋弹簧",
+          "aliases": [
+            "螺旋形弹簧"
+          ]
+        },
+        "ja": {
+          "preferred": "コイルばね",
+          "aliases": [
+            "つる巻ばね"
+          ]
+        },
+        "de": {
+          "preferred": "Schraubenfeder",
+          "aliases": [
+            "Wendelfeder"
+          ]
+        }
+      }
+    },
+    "sheet_metal": {
+      "terms": {
+        "en": {
+          "preferred": "Sheet metal",
+          "aliases": [
+            "sheet-metal part"
+          ]
+        },
+        "zh-CN": {
+          "preferred": "钣金",
+          "aliases": [
+            "钣金件"
+          ]
+        },
+        "ja": {
+          "preferred": "板金",
+          "aliases": [
+            "板金部品"
+          ]
+        },
+        "de": {
+          "preferred": "Blech",
+          "aliases": [
+            "Blechteil"
+          ]
+        }
+      }
+    },
+    "flange": {
+      "terms": {
+        "en": {
+          "preferred": "Flange",
+          "aliases": [
+            "flanged edge"
+          ]
+        },
+        "zh-CN": {
+          "preferred": "翻边",
+          "aliases": [
+            "法兰",
+            "凸缘"
+          ]
+        },
+        "ja": {
+          "preferred": "フランジ",
+          "aliases": [
+            "折り曲げ縁"
+          ]
+        },
+        "de": {
+          "preferred": "Flansch",
+          "aliases": [
+            "Blechlasche"
+          ]
+        }
+      }
+    },
+    "tolerance": {
+      "terms": {
+        "en": {
+          "preferred": "Tolerance",
+          "aliases": [
+            "permissible deviation"
+          ]
+        },
+        "zh-CN": {
+          "preferred": "公差",
+          "aliases": [
+            "允许偏差"
+          ]
+        },
+        "ja": {
+          "preferred": "公差",
+          "aliases": [
+            "許容差"
+          ]
+        },
+        "de": {
+          "preferred": "Toleranz",
+          "aliases": [
+            "zulässige Abweichung"
+          ]
+        }
+      }
+    },
+    "roughness": {
+      "terms": {
+        "en": {
+          "preferred": "Surface roughness",
+          "aliases": [
+            "roughness"
+          ]
+        },
+        "zh-CN": {
+          "preferred": "表面粗糙度",
+          "aliases": [
+            "粗糙度"
+          ]
+        },
+        "ja": {
+          "preferred": "表面粗さ",
+          "aliases": [
+            "粗さ"
+          ]
+        },
+        "de": {
+          "preferred": "Oberflächenrauheit",
+          "aliases": [
+            "Rauheit"
+          ]
+        }
+      }
+    },
+    "assembly": {
+      "terms": {
+        "en": {
+          "preferred": "Assembly",
+          "aliases": [
+            "assembly model"
+          ]
+        },
+        "zh-CN": {
+          "preferred": "装配体",
+          "aliases": [
+            "装配模型"
+          ]
+        },
+        "ja": {
+          "preferred": "アセンブリ",
+          "aliases": [
+            "組立品"
+          ]
+        },
+        "de": {
+          "preferred": "Baugruppe",
+          "aliases": [
+            "Baugruppenmodell"
+          ]
+        }
+      }
+    },
+    "mate": {
+      "terms": {
+        "en": {
+          "preferred": "Mate",
+          "aliases": [
+            "assembly constraint"
+          ]
+        },
+        "zh-CN": {
+          "preferred": "配合",
+          "aliases": [
+            "装配约束"
+          ]
+        },
+        "ja": {
+          "preferred": "合致",
+          "aliases": [
+            "アセンブリ拘束"
+          ]
+        },
+        "de": {
+          "preferred": "Verknüpfung",
+          "aliases": [
+            "Baugruppenabhängigkeit"
+          ]
+        }
+      }
+    },
+    "material": {
+      "terms": {
+        "en": {
+          "preferred": "Material",
+          "aliases": [
+            "engineering material"
+          ]
+        },
+        "zh-CN": {
+          "preferred": "材料",
+          "aliases": [
+            "工程材料"
+          ]
+        },
+        "ja": {
+          "preferred": "材料",
+          "aliases": [
+            "材質"
+          ]
+        },
+        "de": {
+          "preferred": "Werkstoff",
+          "aliases": [
+            "Material"
+          ]
+        }
+      }
+    },
+    "unit_mm": {
+      "terms": {
+        "en": {
+          "preferred": "millimetre",
+          "aliases": [
+            "millimeter",
+            "mm"
+          ]
+        },
+        "zh-CN": {
+          "preferred": "毫米",
+          "aliases": [
+            "公厘",
+            "mm"
+          ]
+        },
+        "ja": {
+          "preferred": "ミリメートル",
+          "aliases": [
+            "ミリ",
+            "mm"
+          ]
+        },
+        "de": {
+          "preferred": "Millimeter",
+          "aliases": [
+            "mm"
+          ]
+        }
+      }
+    },
+    "unit_cm": {
+      "terms": {
+        "en": {
+          "preferred": "centimetre",
+          "aliases": [
+            "centimeter",
+            "cm"
+          ]
+        },
+        "zh-CN": {
+          "preferred": "厘米",
+          "aliases": [
+            "公分",
+            "cm"
+          ]
+        },
+        "ja": {
+          "preferred": "センチメートル",
+          "aliases": [
+            "センチ",
+            "cm"
+          ]
+        },
+        "de": {
+          "preferred": "Zentimeter",
+          "aliases": [
+            "cm"
+          ]
+        }
+      }
+    },
+    "unit_m": {
+      "terms": {
+        "en": {
+          "preferred": "metre",
+          "aliases": [
+            "meter",
+            "m"
+          ]
+        },
+        "zh-CN": {
+          "preferred": "米",
+          "aliases": [
+            "公尺",
+            "m"
+          ]
+        },
+        "ja": {
+          "preferred": "メートル",
+          "aliases": [
+            "m"
+          ]
+        },
+        "de": {
+          "preferred": "Meter",
+          "aliases": [
+            "m"
+          ]
+        }
+      }
+    },
+    "unit_deg": {
+      "terms": {
+        "en": {
+          "preferred": "degree",
+          "aliases": [
+            "deg",
+            "°"
+          ]
+        },
+        "zh-CN": {
+          "preferred": "度",
+          "aliases": [
+            "角度单位",
+            "deg",
+            "°"
+          ]
+        },
+        "ja": {
+          "preferred": "度",
+          "aliases": [
+            "角度の度",
+            "deg",
+            "°"
+          ]
+        },
+        "de": {
+          "preferred": "Grad",
+          "aliases": [
+            "Winkelgrad",
+            "deg",
+            "°"
+          ]
+        }
+      }
+    }
+  }
+}

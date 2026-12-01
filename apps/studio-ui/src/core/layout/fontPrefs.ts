@@ -32,8 +32,43 @@ export interface FontScaleMeta {
 export const DEFAULT_UI_FONT_STACK =
   '"HarmonyOS Sans SC", "MiSans", "PingFang SC", "Segoe UI Variable", "Microsoft YaHei UI", "Microsoft YaHei", system-ui, sans-serif';
 
+export const DEFAULT_JA_UI_FONT_STACK =
+  '"Yu Gothic UI", "Hiragino Kaku Gothic ProN", "Hiragino Sans", "Meiryo", "Noto Sans JP", "Segoe UI Variable", system-ui, sans-serif';
+
+export const DEFAULT_LATIN_UI_FONT_STACK =
+  '"Segoe UI Variable", "Inter", "SF Pro Text", "Noto Sans", "Segoe UI", system-ui, sans-serif';
+
 export const DEFAULT_MONO_FONT_STACK =
   '"JetBrains Mono", "Cascadia Code", "Fira Code", "SF Mono", Consolas, monospace';
+
+type LocalizedUiFontStacks = Readonly<Record<Exclude<UiFontPresetId, "custom">, string>>;
+
+const JAPANESE_UI_FONT_STACKS: LocalizedUiFontStacks = {
+  system: DEFAULT_JA_UI_FONT_STACK,
+  humanist: '"Source Han Sans JP", "Noto Sans JP", "Hiragino Sans", "Yu Gothic UI", system-ui, sans-serif',
+  classic: '"Segoe UI", "Meiryo", "Yu Gothic UI", "Hiragino Kaku Gothic ProN", system-ui, sans-serif',
+  "mono-tech": '"JetBrains Mono", "Cascadia Code", "Sarasa Mono J", "Yu Gothic UI", monospace',
+};
+
+const LATIN_UI_FONT_STACKS: LocalizedUiFontStacks = {
+  system: DEFAULT_LATIN_UI_FONT_STACK,
+  humanist: '"Source Sans 3", "Noto Sans", "Segoe UI Variable", system-ui, sans-serif',
+  classic: '"Segoe UI", "Helvetica Neue", Arial, system-ui, sans-serif',
+  "mono-tech": DEFAULT_MONO_FONT_STACK,
+};
+
+function resolveLocalizedUiFontStacks(locale?: string): LocalizedUiFontStacks | undefined {
+  switch (locale?.split("-")[0].toLowerCase()) {
+    case "ja": return JAPANESE_UI_FONT_STACKS;
+    case "de":
+    case "en": return LATIN_UI_FONT_STACKS;
+    default: return undefined;
+  }
+}
+
+export function resolveDefaultUiFontStack(locale?: string): string {
+  return resolveLocalizedUiFontStacks(locale)?.system ?? DEFAULT_UI_FONT_STACK;
+}
 
 export const UI_FONT_PRESETS: readonly FontPresetMeta<Exclude<UiFontPresetId, "custom">>[] = [
   {
@@ -104,15 +139,18 @@ export function sanitizeFontFamilyName(raw: string): string {
   return cleaned.slice(0, 80);
 }
 
-export function resolveUiFontFamily(prefs: Pick<FontPrefs, "uiFontPreset" | "customUiFont">): string {
+export function resolveUiFontFamily(
+  prefs: Pick<FontPrefs, "uiFontPreset" | "customUiFont">,
+  locale?: string,
+): string {
+  const localizedStacks = resolveLocalizedUiFontStacks(locale);
+  const defaultStack = localizedStacks?.system ?? DEFAULT_UI_FONT_STACK;
   if (prefs.uiFontPreset === "custom") {
     const custom = sanitizeFontFamilyName(prefs.customUiFont);
-    if (custom) {
-      return `"${custom}", ${DEFAULT_UI_FONT_STACK}`;
-    }
-    return DEFAULT_UI_FONT_STACK;
+    return custom ? `"${custom}", ${defaultStack}` : defaultStack;
   }
-  return UI_FONT_PRESETS.find((item) => item.id === prefs.uiFontPreset)?.stack ?? DEFAULT_UI_FONT_STACK;
+  const preset = UI_FONT_PRESETS.find((item) => item.id === prefs.uiFontPreset);
+  return preset ? localizedStacks?.[preset.id] ?? preset.stack : defaultStack;
 }
 
 export function resolveMonoFontFamily(prefs: Pick<FontPrefs, "monoFontPreset" | "customMonoFont">): string {
@@ -133,11 +171,16 @@ export function resolveFontScaleFactor(scale: FontScaleId): number {
 export function applyFontPrefsToDocument(
   prefs: FontPrefs,
   doc: Document | null | undefined = typeof document !== "undefined" ? document : null,
+  locale?: string,
 ): void {
   if (!doc?.documentElement) return;
   const root = doc.documentElement;
-  root.style.setProperty("--font-sans", resolveUiFontFamily(prefs));
+  root.style.setProperty("--font-sans", resolveUiFontFamily(prefs, locale));
   root.style.setProperty("--font-mono", resolveMonoFontFamily(prefs));
   root.style.setProperty("--ui-font-scale", String(resolveFontScaleFactor(prefs.fontScale)));
   root.dataset.fontScale = prefs.fontScale;
+  if (locale !== undefined) {
+    root.lang = locale;
+    root.dir = /^(ar|he|fa|ur)(?:-|$)/i.test(locale) ? "rtl" : "ltr";
+  }
 }

@@ -5,6 +5,21 @@ All notable user-facing changes to **AI-Native CAD** are documented in this file
 
 ---
 
+## [0.1.3] - 2026-12-01
+
+### Highlights / 核心更新
+
+- **Parametric CAD, Mechanical Standard Parts & Simulation / 参数化造型、标准件与仿真导出**
+  - Includes 2D B-Spline NURBS & elliptical arc sketches, formula-driven 2D/3D curves, linear/polar sketch patterns, `ExtrudeDepthSpec`, variable-radius fillets, `split_body`, ISO 53 spur & helical gears, DIN 6885 keyway bores, DIN 2095 helical springs, GB/T 2D associative auto-dimensioning (SVG/DXF/vector PDF), plus IGES, URDF, and OpenUSD (`.usda`) export.
+- **Desktop Workbench & Signed Auto-Updates / 桌面工作台与签名自动更新**
+  - Includes single-instance `cad-cli open`, `.aicad` file associations, SQLite CAS snapshots, bundled OCCT 7.9+ & standalone Python 3.12 runtime, and cryptographic Ed25519 signed Tauri v2 updates (`latest.json` + `.sig`).
+- **Cross-Platform Packaging & Portability Fixes / 跨平台打包与可移植性修复**
+  - Resolved Windows OCCT prebuilt fetcher executable lookup when PowerShell module wrapper functions shadow `micromamba.exe`.
+  - Replaced floating-point `std::from_chars` / `std::to_chars` calls in `occt_xcaf.cpp` and `format_adapters.cpp` with locale-independent strict parsing/formatting for AppleClang libc++ (`macos-arm64`) compatibility.
+  - Sanitized release signing secret handling against accidental UTF-8 BOM injection across Windows, Linux, and macOS release workflows.
+
+---
+
 ## [0.1.2] - 2026-12-01
 
 ### Highlights / 核心更新

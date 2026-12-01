@@ -1,6 +1,6 @@
 [package]
 name = "ai-native-cad-desktop"
-version = "0.1.2"
+version = "0.1.3"
 edition = "2024"
 description = "Tauri v2 desktop host shell for AI-Native CAD Studio Workbench"
 license = "LGPL-2.1-or-later"

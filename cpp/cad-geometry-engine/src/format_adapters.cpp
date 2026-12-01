@@ -14,6 +14,7 @@
 #include <mutex>
 #include <sstream>
 #include <stdexcept>
+#include <type_traits>
 #include <utility>
 
 #if CAD_GEOMD_HAS_OCCT
@@ -563,14 +564,59 @@ Affine3mf transform_3mf(const XmlNode& node, const Affine3mf& parent) {
     return transform;
 }
 
+bool parse_strict_decimal(std::string_view token, double& value) {
+    if (token.empty()) return false;
+    std::size_t i = 0;
+    if (token[i] == '-') ++i;
+    bool has_digits = false;
+    while (i < token.size() && token[i] >= '0' && token[i] <= '9') {
+        has_digits = true;
+        ++i;
+    }
+    if (i < token.size() && token[i] == '.') {
+        ++i;
+        while (i < token.size() && token[i] >= '0' && token[i] <= '9') {
+            has_digits = true;
+            ++i;
+        }
+    }
+    if (!has_digits) return false;
+    if (i < token.size() && (token[i] == 'e' || token[i] == 'E')) {
+        ++i;
+        if (i < token.size() && (token[i] == '+' || token[i] == '-')) ++i;
+        const std::size_t exp_start = i;
+        while (i < token.size() && token[i] >= '0' && token[i] <= '9') ++i;
+        if (i == exp_start) return false;
+    }
+    if (i != token.size()) return false;
+    std::istringstream input{std::string(token)};
+    input.imbue(std::locale::classic());
+    double parsed = 0.0;
+    if (!(input >> std::noskipws >> parsed) ||
+        input.peek() != std::char_traits<char>::eof() ||
+        !std::isfinite(parsed)) {
+        return false;
+    }
+    value = parsed;
+    return true;
+}
+
 template <typename T>
 T number_attribute(const XmlNode& node, const char* name) {
     const auto text = attribute(node, name);
-    const auto value_text = text.starts_with('+') ? std::string_view(text).substr(1) : std::string_view(text);
+    const auto value_text = (text.starts_with('+') && text.size() > 1 && text[1] != '-')
+        ? std::string_view(text).substr(1)
+        : std::string_view(text);
     T value{};
-    const auto result = std::from_chars(value_text.data(), value_text.data() + value_text.size(), value);
-    require_3mf(result.ec == std::errc{} && result.ptr == value_text.data() + value_text.size(),
-                "invalid numeric 3MF attribute");
+    if constexpr (std::is_floating_point_v<T>) {
+        double parsed = 0.0;
+        require_3mf(parse_strict_decimal(value_text, parsed), "invalid numeric 3MF attribute");
+        value = static_cast<T>(parsed);
+    } else {
+        const auto result = std::from_chars(value_text.data(), value_text.data() + value_text.size(), value);
+        require_3mf(result.ec == std::errc{} && result.ptr == value_text.data() + value_text.size(),
+                    "invalid numeric 3MF attribute");
+    }
     return value;
 }
 

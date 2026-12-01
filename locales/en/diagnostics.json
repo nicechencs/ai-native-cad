@@ -1,0 +1,6 @@
+{
+  "diag.e102.unit_mismatch": "Incompatible units: expected {expectedUnit}, got {actualUnit}.",
+  "diag.e404.node_not_found": "Node {nodeId} was not found.",
+  "diag.e400.invalid_command": "Command {command} is invalid: {reason}.",
+  "diag.e422.validation_failed": "Model validation failed: {reason}."
+}

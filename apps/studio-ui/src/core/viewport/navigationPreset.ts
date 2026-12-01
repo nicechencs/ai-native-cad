@@ -3,6 +3,8 @@
  * semantics, and 8-way NX-style Radial Menu gesture geometry.
  */
 
+import { normalizeCommandCategoryId } from "../commands/commandRegistry.ts";
+
 export type NavigationPresetId = "nx-creo" | "solidworks" | "web-trackpad";
 
 export interface NavigationPresetMeta {
@@ -233,7 +235,7 @@ export function resolveRadialMenuSlots(
       commandId: command.id,
       label: command.title,
       icon: command.icon ?? "command",
-      ...(command.category === "AI" ? { accent: "ai" as const } : {}),
+      ...(normalizeCommandCategoryId(command.category ?? "") === "ai" ? { accent: "ai" as const } : {}),
     };
   });
 }

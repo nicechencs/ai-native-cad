@@ -1,0 +1,16 @@
+{
+  "ai.panel.title": "CAD Assistant",
+  "ai.panel.inputLabel": "Describe your CAD task",
+  "ai.panel.send": "Send",
+  "ai.panel.stop": "Stop",
+  "ai.panel.applyChanges": "Apply changes",
+  "ai.defaultPrompt": "Create a 60 × 40 × 5 mm plate with a centered Ø10 mm through hole.",
+  "ai.status.idle": "Ready",
+  "ai.status.cancelled": "Cancelled",
+  "ai.status.completed": "Completed",
+  "ai.status.failed": "Task failed: {reason}",
+  "ai.progress.understanding": "Interpreting request…",
+  "ai.progress.planning": "Planning modeling steps…",
+  "ai.progress.executing": "Running modeling steps…",
+  "ai.progress.verifying": "Verifying the result…"
+}

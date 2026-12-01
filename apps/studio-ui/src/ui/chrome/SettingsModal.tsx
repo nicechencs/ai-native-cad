@@ -1,6 +1,16 @@
 import { useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
+import {
+  formatDisplayNumber,
+  LOCALE_OPTIONS,
+  type DecimalSeparatorMode,
+  type DrawingStandardId,
+  type I18nMessageKey,
+  type LocalePreference,
+  type SupportedLocale,
+} from "../../../../../packages/workbench-shared/src/i18n/index.ts";
 import type { CommandDefinition } from "../../core/commands/commandRegistry.ts";
+import { useI18n } from "../../core/i18n/i18nContext.tsx";
 import { useModalFocusTrap } from "../../hooks/useModalFocusTrap.ts";
 import {
   DEFAULT_WORKBENCH_UI_PREFS,
@@ -936,6 +946,14 @@ function ControlPrefsEditor({ defaultCommands, shortcutOverrides, radialMenuOver
   );
 }
 
+const DRAWING_STANDARD_LABELS = {
+  auto: "workbench.settings.language.drawingStandardAuto",
+  gbt: "workbench.settings.language.drawingStandardGbt",
+  din_iso: "workbench.settings.language.drawingStandardDinIso",
+  jis: "workbench.settings.language.drawingStandardJis",
+  asme: "workbench.settings.language.drawingStandardAsme",
+} as const satisfies Record<DrawingStandardId, I18nMessageKey>;
+
 export interface SettingsModalProps extends Partial<ControlPrefsEditorProps> {
   readonly open: boolean;
   readonly initialTab?: SettingsTabId;
@@ -945,6 +963,13 @@ export interface SettingsModalProps extends Partial<ControlPrefsEditorProps> {
   readonly fontPrefs?: FontPrefs;
   readonly onChangeFontPrefs?: (patch: Partial<FontPrefs>) => void;
   readonly onResetFontPrefs?: () => void;
+  readonly localePreference?: LocalePreference;
+  readonly resolvedLocale?: SupportedLocale;
+  readonly decimalSeparator?: DecimalSeparatorMode;
+  readonly defaultDrawingStandard?: DrawingStandardId;
+  readonly onChangeLocalePreference?: (pref: LocalePreference) => void;
+  readonly onChangeDecimalSeparator?: (mode: DecimalSeparatorMode) => void;
+  readonly onChangeDefaultDrawingStandard?: (std: DrawingStandardId) => void;
   readonly navigationPreset: NavigationPresetId;
   readonly onChangeNavigationPreset: (preset: NavigationPresetId) => void;
   readonly selectionIntent: SelectionIntentRule;
@@ -989,6 +1014,13 @@ export function SettingsModal({
   fontPrefs = DEFAULT_FONT_PREFS,
   onChangeFontPrefs,
   onResetFontPrefs,
+  localePreference,
+  resolvedLocale,
+  decimalSeparator,
+  defaultDrawingStandard,
+  onChangeLocalePreference,
+  onChangeDecimalSeparator,
+  onChangeDefaultDrawingStandard,
   navigationPreset,
   onChangeNavigationPreset,
   selectionIntent,
@@ -1018,6 +1050,13 @@ export function SettingsModal({
   onFlushTelemetryNow,
   onMcpTelemetry,
 }: SettingsModalProps) {
+  const i18n = useI18n();
+  const { t } = i18n;
+  const activeLocale = resolvedLocale ?? i18n.resolvedLocale;
+  const activeDecimalSeparator = decimalSeparator ?? i18n.decimalSeparator;
+  const setLocalePreference = onChangeLocalePreference ?? i18n.setLocalePreference;
+  const setDecimalSeparator = onChangeDecimalSeparator ?? i18n.setDecimalSeparator;
+  const setDefaultDrawingStandard = onChangeDefaultDrawingStandard ?? i18n.setDefaultDrawingStandard;
   const [activeTab, setActiveTab] = useState<SettingsTabId>(initialTab);
   const [localFonts, setLocalFonts] = useState<readonly string[]>([]);
   const [loadingFonts, setLoadingFonts] = useState(false);
@@ -1163,6 +1202,65 @@ export function SettingsModal({
                     </div>
                   </button>
                 </div>
+
+                <section className="backstage-font-card" lang={activeLocale} aria-label={t("workbench.settings.language.cardTitle")}>
+                  <div className="backstage-preset-head">
+                    <strong>{t("workbench.settings.language.cardTitle")}</strong>
+                  </div>
+
+                  <label className="backstage-font-section">
+                    <span className="backstage-font-label">{t("workbench.settings.language.uiLanguageLabel")}</span>
+                    <select
+                      className="text-input"
+                      data-testid="settings-locale-select"
+                      value={localePreference ?? i18n.localePreference}
+                      onChange={(event) => setLocalePreference(event.currentTarget.value as LocalePreference)}
+                    >
+                      <option value="system">{t("workbench.settings.language.systemAuto")}</option>
+                      {LOCALE_OPTIONS.map(({ code, nativeLabel }) => (
+                        <option key={code} value={code} lang={code}>{nativeLabel}</option>
+                      ))}
+                    </select>
+                  </label>
+
+                  <div className="backstage-font-section" role="group" aria-label={t("workbench.settings.language.decimalSeparatorLabel")}>
+                    <span className="backstage-font-label">{t("workbench.settings.language.decimalSeparatorLabel")}</span>
+                    <div className="backstage-font-inline-row">
+                      <button
+                        type="button"
+                        className={`backstage-font-chip${activeDecimalSeparator === "dot" ? " is-active" : ""}`}
+                        aria-pressed={activeDecimalSeparator === "dot"}
+                        onClick={() => setDecimalSeparator("dot")}
+                      >
+                        <strong>{t("workbench.settings.language.decimalDotOption")}</strong>
+                      </button>
+                      <button
+                        type="button"
+                        className={`backstage-font-chip${activeDecimalSeparator === "locale" ? " is-active" : ""}`}
+                        aria-pressed={activeDecimalSeparator === "locale"}
+                        onClick={() => setDecimalSeparator("locale")}
+                      >
+                        <strong>{t("workbench.settings.language.decimalLocaleOption", {
+                          example: formatDisplayNumber(12.5, { locale: activeLocale, decimalSeparator: "locale" }),
+                        })}</strong>
+                      </button>
+                    </div>
+                    <p className="backstage-desc">{t("workbench.settings.language.decimalCoreNote")}</p>
+                  </div>
+
+                  <label className="backstage-font-section">
+                    <span className="backstage-font-label">{t("workbench.settings.language.drawingStandardLabel")}</span>
+                    <select
+                      className="text-input"
+                      value={defaultDrawingStandard ?? i18n.defaultDrawingStandard}
+                      onChange={(event) => setDefaultDrawingStandard(event.currentTarget.value as DrawingStandardId)}
+                    >
+                      {Object.entries(DRAWING_STANDARD_LABELS).map(([standard, key]) => (
+                        <option key={standard} value={standard}>{t(key)}</option>
+                      ))}
+                    </select>
+                  </label>
+                </section>
 
                 <div className="backstage-font-card">
                   <div className="backstage-preset-head">
@@ -1322,7 +1420,7 @@ export function SettingsModal({
 
                   <div
                     className="backstage-font-preview"
-                    style={{ fontFamily: resolveUiFontFamily(fontPrefs) }}
+                    style={{ fontFamily: resolveUiFontFamily(fontPrefs, activeLocale) }}
                   >
                     <span className="backstage-font-preview-title">实时效果预览</span>
                     <div>法兰轴承座 · 孔径与倒角设置（中文、English 123）</div>

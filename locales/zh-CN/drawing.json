@@ -1,0 +1,22 @@
+{
+  "drawing.titleBlock.title": "标题栏",
+  "drawing.titleBlock.partName": "零件名称",
+  "drawing.titleBlock.drawingNumber": "图样代号",
+  "drawing.titleBlock.material": "材料",
+  "drawing.titleBlock.scale": "比例",
+  "drawing.titleBlock.mass": "质量",
+  "drawing.titleBlock.designer": "设计",
+  "drawing.titleBlock.checker": "审核",
+  "drawing.titleBlock.approver": "批准",
+  "drawing.titleBlock.revision": "修订版次",
+  "drawing.titleBlock.date": "日期",
+  "drawing.titleBlock.sheetCount": "第 {index} 张，共 {total} 张",
+  "drawing.notes.heading": "技术要求",
+  "drawing.notes.units": "除另有说明外，尺寸单位为 {unit}。",
+  "drawing.projection.firstAngle": "第一角画法",
+  "drawing.projection.thirdAngle": "第三角画法",
+  "drawing.dimension.tolerance": "公差",
+  "drawing.dimension.roughness": "表面粗糙度",
+  "drawing.view.section": "剖视图 {label}",
+  "drawing.view.detail": "局部放大图 {label}"
+}

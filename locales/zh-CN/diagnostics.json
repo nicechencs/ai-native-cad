@@ -1,0 +1,6 @@
+{
+  "diag.e102.unit_mismatch": "单位不相容：应为 {expectedUnit}，实际为 {actualUnit}。",
+  "diag.e404.node_not_found": "找不到节点 {nodeId}。",
+  "diag.e400.invalid_command": "命令 {command} 无效：{reason}。",
+  "diag.e422.validation_failed": "模型验证失败：{reason}。"
+}

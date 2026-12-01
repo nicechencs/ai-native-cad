@@ -1,0 +1,22 @@
+{
+  "drawing.titleBlock.title": "表題欄",
+  "drawing.titleBlock.partName": "部品名",
+  "drawing.titleBlock.drawingNumber": "図面番号",
+  "drawing.titleBlock.material": "材質",
+  "drawing.titleBlock.scale": "尺度",
+  "drawing.titleBlock.mass": "質量",
+  "drawing.titleBlock.designer": "設計",
+  "drawing.titleBlock.checker": "照査",
+  "drawing.titleBlock.approver": "承認",
+  "drawing.titleBlock.revision": "改訂番号",
+  "drawing.titleBlock.date": "日付",
+  "drawing.titleBlock.sheetCount": "全 {total} 枚中 {index} 枚目",
+  "drawing.notes.heading": "注記",
+  "drawing.notes.units": "特記のない寸法の単位は {unit} とする。",
+  "drawing.projection.firstAngle": "第一角法",
+  "drawing.projection.thirdAngle": "第三角法",
+  "drawing.dimension.tolerance": "公差",
+  "drawing.dimension.roughness": "表面粗さ",
+  "drawing.view.section": "断面図 {label}",
+  "drawing.view.detail": "詳細図 {label}"
+}

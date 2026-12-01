@@ -1,0 +1,22 @@
+{
+  "drawing.titleBlock.title": "Title block",
+  "drawing.titleBlock.partName": "Part name",
+  "drawing.titleBlock.drawingNumber": "Drawing number",
+  "drawing.titleBlock.material": "Material",
+  "drawing.titleBlock.scale": "Scale",
+  "drawing.titleBlock.mass": "Mass",
+  "drawing.titleBlock.designer": "Designed by",
+  "drawing.titleBlock.checker": "Checked by",
+  "drawing.titleBlock.approver": "Approved by",
+  "drawing.titleBlock.revision": "Revision",
+  "drawing.titleBlock.date": "Date",
+  "drawing.titleBlock.sheetCount": "Sheet {index} of {total}",
+  "drawing.notes.heading": "Notes",
+  "drawing.notes.units": "Dimensions are in {unit} unless otherwise specified.",
+  "drawing.projection.firstAngle": "First-angle projection",
+  "drawing.projection.thirdAngle": "Third-angle projection",
+  "drawing.dimension.tolerance": "Tolerance",
+  "drawing.dimension.roughness": "Surface roughness",
+  "drawing.view.section": "Section {label}",
+  "drawing.view.detail": "Detail {label}"
+}

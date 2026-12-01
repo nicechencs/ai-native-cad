@@ -2,13 +2,20 @@ use super::{ViewKind, bbox_corners, hlr};
 use cad_kernel_occt::{
     BBox3, CheckReport, GeometryKernel, PmiRecord, SolidShape, hlr::HlrProjection,
 };
-use std::fmt::Write;
+use std::{collections::BTreeMap, fmt::Write};
 
 #[derive(Debug, Clone, Copy, Default)]
 pub struct DrawingOptions<'a> {
     pub material: Option<&'a str>,
     pub manufacturing: Option<&'a str>,
     pub additional_pmi: &'a [PmiRecord],
+}
+
+impl DrawingOptions<'_> {
+    /// Resolve a catalog material designation to a name suitable for a drawing.
+    pub fn localized_material_name(material: &str, locale: &str) -> Option<String> {
+        localized_material_name(material, locale)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -529,6 +536,12 @@ struct MaterialCatalogEntry {
     id: String,
     #[serde(default)]
     aliases: Vec<String>,
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    english_name: Option<String>,
+    #[serde(default)]
+    display_names: BTreeMap<String, String>,
     density_g_cm3: f64,
 }
 
@@ -542,22 +555,51 @@ fn material_catalog() -> &'static [MaterialCatalogEntry] {
     })
 }
 
+fn find_material(material: &str) -> Option<&'static MaterialCatalogEntry> {
+    let key = material.trim();
+    if key.is_empty() {
+        return None;
+    }
+    material_catalog().iter().find(|entry| {
+        entry.id.eq_ignore_ascii_case(key)
+            || entry
+                .aliases
+                .iter()
+                .any(|alias| alias.eq_ignore_ascii_case(key))
+    })
+}
+
 /// Handbook density in g/cm³ for the drawing title block.
 ///
 /// Loaded from `schemas/materials.json`, the single source of truth shared with
 /// the Studio workbench presets. Unknown designations stay unavailable.
 pub(crate) fn known_density(material: &str) -> Option<f64> {
-    let key = material.trim();
-    if key.is_empty() {
-        return None;
-    }
-    material_catalog()
-        .iter()
-        .find(|entry| {
-            entry.id.eq_ignore_ascii_case(key)
-                || entry.aliases.iter().any(|alias| alias.eq_ignore_ascii_case(key))
-        })
-        .map(|entry| entry.density_g_cm3)
+    find_material(material).map(|entry| entry.density_g_cm3)
+}
+
+/// Resolve a catalog material by its id or alias, with a locale fallback.
+pub fn localized_material_name(material: &str, locale: &str) -> Option<String> {
+    let entry = find_material(material)?;
+    let locale = locale.trim().replace('_', "-");
+    let language = locale.split('-').next().unwrap_or_default();
+    let base = if language.eq_ignore_ascii_case("zh") {
+        "zh-CN"
+    } else {
+        language
+    };
+    let find = |tag: &str| {
+        entry
+            .display_names
+            .iter()
+            .find(|(key, _)| key.eq_ignore_ascii_case(tag))
+            .map(|(_, name)| name.as_str())
+    };
+    let name = find(&locale)
+        .or_else(|| find(base))
+        .or_else(|| find("en"))
+        .or(entry.english_name.as_deref())
+        .unwrap_or(&entry.name);
+    Some(name.to_owned())
 }
 
 pub(super) fn escape_xml(value: &str) -> String {

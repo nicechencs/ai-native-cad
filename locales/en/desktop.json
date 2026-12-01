@@ -1,0 +1,15 @@
+{
+  "window.title": "AI-Native CAD",
+  "window.documentTitle": "{documentName} — AI-Native CAD",
+  "fileFilter.project": "AI-Native CAD projects",
+  "fileFilter.step": "STEP files",
+  "fileFilter.dxf": "DXF drawings",
+  "fileFilter.pdf": "PDF documents",
+  "updater.checking": "Checking for updates…",
+  "updater.available": "Version {version} is available.",
+  "updater.upToDate": "You have the latest version.",
+  "updater.install": "Install update",
+  "updater.failed": "Update failed: {reason}",
+  "error.openFailed": "Could not open {fileName}: {reason}",
+  "error.saveFailed": "Could not save {fileName}: {reason}"
+}

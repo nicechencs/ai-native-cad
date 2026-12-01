@@ -1,0 +1,16 @@
+{
+  "ai.panel.title": "CAD-Assistent",
+  "ai.panel.inputLabel": "CAD-Aufgabe beschreiben",
+  "ai.panel.send": "Senden",
+  "ai.panel.stop": "Stoppen",
+  "ai.panel.applyChanges": "Änderungen anwenden",
+  "ai.defaultPrompt": "Erstelle eine Platte mit 60 × 40 × 5 mm und einer mittigen Durchgangsbohrung mit Ø10 mm.",
+  "ai.status.idle": "Bereit",
+  "ai.status.cancelled": "Abgebrochen",
+  "ai.status.completed": "Abgeschlossen",
+  "ai.status.failed": "Aufgabe fehlgeschlagen: {reason}",
+  "ai.progress.understanding": "Anfrage wird ausgewertet…",
+  "ai.progress.planning": "Modellierungsschritte werden geplant…",
+  "ai.progress.executing": "Modellierungsschritte werden ausgeführt…",
+  "ai.progress.verifying": "Ergebnis wird geprüft…"
+}

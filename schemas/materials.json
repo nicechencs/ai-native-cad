@@ -1,11 +1,23 @@
 {
-  "$comment": "Single source of truth for engineering material properties, workbench presets, and drawing title-block densities shared by Rust (cad-stdlib, cad-render), TypeScript (studio-ui), and Python (cad-agent).",
+  "$comment": "Single source of truth for engineering material properties, workbench presets, and drawing title-block densities shared by Rust (cad-stdlib, cad-render), TypeScript (studio-ui), and Python (cad-agent). Standard equivalents are regional grade or classification references. Product form and temper affect applicability.",
   "materials": [
     {
       "id": "Al-6061-T6",
-      "aliases": [],
+      "aliases": ["EN AW-6061", "EN AW-6061-T6", "A6061", "A6061-T6", "アルミ 6061"],
       "name": "6061-T6 航空铝合金",
       "english_name": "Aluminum 6061-T6",
+      "display_names": {
+        "en": "Aluminum 6061-T6",
+        "zh-CN": "6061-T6 航空铝合金",
+        "ja": "アルミニウム合金 A6061-T6",
+        "de": "Aluminiumlegierung EN AW-6061-T6"
+      },
+      "standard_equivalents": {
+        "GB": "GB/T 3190 6061",
+        "JIS": "JIS H 4000 A6061-T6",
+        "DIN_EN": "DIN EN 573-3 EN AW-6061",
+        "ASTM": "ASTM B209/B209M 6061-T6"
+      },
       "density_g_cm3": 2.7,
       "youngs_modulus_gpa": 68.9,
       "poissons_ratio": 0.33,
@@ -18,9 +30,21 @@
     },
     {
       "id": "Al-7075-T651",
-      "aliases": ["Al-7075-T6"],
+      "aliases": ["Al-7075-T6", "EN AW-7075", "EN AW-7075-T651", "A7075", "A7075-T651"],
       "name": "7075-T651 超硬铝合金",
       "english_name": "Aluminum 7075-T651",
+      "display_names": {
+        "en": "Aluminum 7075-T651",
+        "zh-CN": "7075-T651 超硬铝合金",
+        "ja": "超々ジュラルミン A7075-T651",
+        "de": "Hochfeste Aluminiumlegierung EN AW-7075-T651"
+      },
+      "standard_equivalents": {
+        "GB": "GB/T 3190 7075",
+        "JIS": "JIS H 4000 A7075-T651",
+        "DIN_EN": "DIN EN 573-3 EN AW-7075",
+        "ASTM": "ASTM B209/B209M 7075-T651"
+      },
       "density_g_cm3": 2.81,
       "youngs_modulus_gpa": 71.7,
       "poissons_ratio": 0.33,
@@ -33,9 +57,21 @@
     },
     {
       "id": "SUS304",
-      "aliases": ["SS-304"],
+      "aliases": ["SS-304", "1.4301", "X5CrNi18-10", "AISI 304", "06Cr19Ni10", "S30400"],
       "name": "SUS304 奥氏体不锈钢",
       "english_name": "Stainless steel 304, annealed",
+      "display_names": {
+        "en": "Stainless steel 304, annealed",
+        "zh-CN": "SUS304 奥氏体不锈钢",
+        "ja": "オーステナイト系ステンレス鋼 SUS304（焼なまし）",
+        "de": "Austenitischer Edelstahl 1.4301 (geglüht)"
+      },
+      "standard_equivalents": {
+        "GB": "GB/T 20878 06Cr19Ni10",
+        "JIS": "JIS G 4305 SUS304",
+        "DIN_EN": "DIN EN 10088-1 X5CrNi18-10 (1.4301)",
+        "ASTM": "ASTM A240/A240M Type 304 (S30400)"
+      },
       "density_g_cm3": 7.93,
       "youngs_modulus_gpa": 193.0,
       "poissons_ratio": 0.29,
@@ -48,9 +84,21 @@
     },
     {
       "id": "Ti-6Al-4V",
-      "aliases": [],
+      "aliases": ["TC4", "3.7165", "TiAl6V4", "TAP6400", "Titanium Grade 5"],
       "name": "TC4 钛合金 (Ti-6Al-4V)",
       "english_name": "Titanium Ti-6Al-4V, annealed",
+      "display_names": {
+        "en": "Titanium Ti-6Al-4V, annealed",
+        "zh-CN": "TC4 钛合金 (Ti-6Al-4V)",
+        "ja": "チタン合金 Ti-6Al-4V（焼なまし）",
+        "de": "Titanlegierung TiAl6V4 (geglüht)"
+      },
+      "standard_equivalents": {
+        "GB": "GB/T 3620.1 TC4",
+        "JIS": "JIS H 4600 TAP6400",
+        "DIN_EN": "DIN 17851 TiAl6V4 (3.7165)",
+        "ASTM": "ASTM B265 Grade 5"
+      },
       "density_g_cm3": 4.43,
       "youngs_modulus_gpa": 113.8,
       "poissons_ratio": 0.342,
@@ -63,9 +111,21 @@
     },
     {
       "id": "45# Steel",
-      "aliases": ["Steel-45"],
+      "aliases": ["Steel-45", "S45C", "C45", "1.0503", "AISI 1045"],
       "name": "45# 优质碳素结构钢",
       "english_name": "Carbon steel 45",
+      "display_names": {
+        "en": "Carbon steel 45",
+        "zh-CN": "45# 优质碳素结构钢",
+        "ja": "機械構造用炭素鋼 S45C",
+        "de": "Unlegierter Vergütungsstahl C45 (1.0503)"
+      },
+      "standard_equivalents": {
+        "GB": "GB/T 699 45",
+        "JIS": "JIS G 4051 S45C",
+        "DIN_EN": "DIN EN ISO 683-1 C45 (1.0503)",
+        "ASTM": "ASTM A29/A29M 1045"
+      },
       "density_g_cm3": 7.85,
       "youngs_modulus_gpa": 209.0,
       "poissons_ratio": 0.29,
@@ -78,9 +138,21 @@
     },
     {
       "id": "Steel-4140",
-      "aliases": [],
+      "aliases": ["42CrMo4", "1.7225", "SCM440", "42CrMo", "AISI 4140"],
       "name": "4140 合金结构钢 (退火)",
       "english_name": "AISI 4140 steel, annealed",
+      "display_names": {
+        "en": "AISI 4140 steel, annealed",
+        "zh-CN": "4140 合金结构钢 (退火)",
+        "ja": "クロムモリブデン鋼 SCM440（焼なまし）",
+        "de": "Vergütungsstahl 42CrMo4 (weichgeglüht)"
+      },
+      "standard_equivalents": {
+        "GB": "GB/T 3077 42CrMo",
+        "JIS": "JIS G 4053 SCM440",
+        "DIN_EN": "DIN EN ISO 683-2 42CrMo4 (1.7225)",
+        "ASTM": "ASTM A29/A29M 4140"
+      },
       "density_g_cm3": 7.85,
       "youngs_modulus_gpa": 205.0,
       "poissons_ratio": 0.29,
@@ -93,9 +165,21 @@
     },
     {
       "id": "SS-316L",
-      "aliases": ["SUS316L"],
+      "aliases": ["SUS316L", "1.4404", "X2CrNiMo17-12-2", "022Cr17Ni12Mo2", "AISI 316L", "S31603"],
       "name": "316L 奥氏体不锈钢 (退火)",
       "english_name": "Stainless steel 316L, annealed",
+      "display_names": {
+        "en": "Stainless steel 316L, annealed",
+        "zh-CN": "316L 奥氏体不锈钢 (退火)",
+        "ja": "低炭素オーステナイト系ステンレス鋼 SUS316L（焼なまし）",
+        "de": "Austenitischer Edelstahl 1.4404 (geglüht)"
+      },
+      "standard_equivalents": {
+        "GB": "GB/T 20878 022Cr17Ni12Mo2",
+        "JIS": "JIS G 4305 SUS316L",
+        "DIN_EN": "DIN EN 10088-1 X2CrNiMo17-12-2 (1.4404)",
+        "ASTM": "ASTM A240/A240M Type 316L (S31603)"
+      },
       "density_g_cm3": 8.0,
       "youngs_modulus_gpa": 193.0,
       "poissons_ratio": 0.27,
@@ -108,9 +192,21 @@
     },
     {
       "id": "Brass-C360",
-      "aliases": [],
+      "aliases": ["C36000", "C3604", "HPb62-3", "CuZn36Pb3", "CW603N"],
       "name": "C36000 易切削黄铜",
       "english_name": "Free-cutting brass C36000",
+      "display_names": {
+        "en": "Free-cutting brass C36000",
+        "zh-CN": "C36000 易切削黄铜",
+        "ja": "快削黄銅 C3604",
+        "de": "Automatenmessing CuZn36Pb3 (CW603N)"
+      },
+      "standard_equivalents": {
+        "GB": "GB/T 5231 HPb62-3",
+        "JIS": "JIS H 3250 C3604",
+        "DIN_EN": "DIN EN 12164 CuZn36Pb3 (CW603N)",
+        "ASTM": "ASTM B16/B16M C36000"
+      },
       "density_g_cm3": 8.5,
       "youngs_modulus_gpa": 97.0,
       "poissons_ratio": 0.31,
@@ -123,9 +219,20 @@
     },
     {
       "id": "POM-Delrin",
-      "aliases": [],
+      "aliases": ["POM-H", "Delrin"],
       "name": "POM-H 赛钢 (Delrin)",
       "english_name": "POM-H acetal (Delrin)",
+      "display_names": {
+        "en": "POM-H acetal (Delrin)",
+        "zh-CN": "POM-H 赛钢 (Delrin)",
+        "ja": "ポリアセタールホモポリマー（POM-H、デルリン）",
+        "de": "Polyoxymethylen-Homopolymer (POM-H, Delrin)"
+      },
+      "standard_equivalents": {
+        "JIS": "JIS K 7364-1 POM-H",
+        "DIN_EN": "DIN EN ISO 29988-1 POM-H",
+        "ASTM": "ASTM D6778 POM homopolymer"
+      },
       "density_g_cm3": 1.42,
       "youngs_modulus_gpa": 3.1,
       "poissons_ratio": 0.35,
@@ -138,9 +245,19 @@
     },
     {
       "id": "PA12-SLS",
-      "aliases": [],
+      "aliases": ["SLS PA12", "SLS Nylon 12"],
       "name": "PA12 尼龙 (SLS 烧结)",
       "english_name": "PA12, SLS nylon",
+      "display_names": {
+        "en": "PA12, SLS nylon",
+        "zh-CN": "PA12 尼龙 (SLS 烧结)",
+        "ja": "ポリアミド12（PA12、レーザー焼結品）",
+        "de": "Polyamid 12 (PA12, lasergesintert)"
+      },
+      "standard_equivalents": {
+        "JIS": "JIS K 6920-1 PA 12 (base polymer)",
+        "DIN_EN": "DIN EN ISO 16396-1 PA 12 (base polymer)"
+      },
       "density_g_cm3": 1.01,
       "youngs_modulus_gpa": 1.7,
       "poissons_ratio": 0.4,
@@ -153,9 +270,19 @@
     },
     {
       "id": "PEEK",
-      "aliases": [],
+      "aliases": ["Unfilled PEEK"],
       "name": "PEEK 聚醚醚酮 (纯料)",
       "english_name": "PEEK, unfilled",
+      "display_names": {
+        "en": "PEEK, unfilled",
+        "zh-CN": "PEEK 聚醚醚酮 (纯料)",
+        "ja": "ポリエーテルエーテルケトン（PEEK、無充填）",
+        "de": "Polyetheretherketon (PEEK, ungefüllt)"
+      },
+      "standard_equivalents": {
+        "DIN_EN": "DIN EN ISO 23153-1 PEEK",
+        "ASTM": "ASTM D6262 unfilled PEEK"
+      },
       "density_g_cm3": 1.31,
       "youngs_modulus_gpa": 3.6,
       "poissons_ratio": 0.38,
@@ -168,9 +295,21 @@
     },
     {
       "id": "Al-6063-T5",
-      "aliases": ["6063", "6063-T5", "Al6063", "AA6063-T5"],
+      "aliases": ["6063", "6063-T5", "Al6063", "AA6063-T5", "EN AW-6063", "EN AW-6063-T5", "A6063", "A6063-T5"],
       "name": "6063-T5 工业铝型材挤压铝合金",
       "english_name": "Aluminum 6063-T5 extrusion alloy",
+      "display_names": {
+        "en": "Aluminum 6063-T5 extrusion alloy",
+        "zh-CN": "6063-T5 工业铝型材挤压铝合金",
+        "ja": "押出用アルミニウム合金 A6063-T5",
+        "de": "Strangpresslegierung EN AW-6063-T5"
+      },
+      "standard_equivalents": {
+        "GB": "GB/T 3190 6063",
+        "JIS": "JIS H 4100 A6063-T5",
+        "DIN_EN": "DIN EN 573-3 EN AW-6063",
+        "ASTM": "ASTM B221/B221M 6063-T5"
+      },
       "density_g_cm3": 2.70,
       "youngs_modulus_gpa": 68.9,
       "poissons_ratio": 0.33,
@@ -183,9 +322,21 @@
     },
     {
       "id": "H65-Y2",
-      "aliases": ["H65Y2", "H65", "CuZn35", "C27000", "C2700"],
+      "aliases": ["H65Y2", "H65", "CuZn35", "C27000", "C2700", "C26800", "CW507L"],
       "name": "H65-Y2 半硬黄铜带",
       "english_name": "Yellow brass H65-Y2 (CuZn35, half-hard)",
+      "display_names": {
+        "en": "Yellow brass H65-Y2 (CuZn35, half-hard)",
+        "zh-CN": "H65-Y2 半硬黄铜带",
+        "ja": "半硬質黄銅条 C2700",
+        "de": "Halbhartes Messingband CuZn35"
+      },
+      "standard_equivalents": {
+        "GB": "GB/T 2059 H65-Y2",
+        "JIS": "JIS H 3100 C2700-1/2H",
+        "DIN_EN": "DIN EN 1652 CuZn36 (CW507L)",
+        "ASTM": "ASTM B36/B36M C26800 H02"
+      },
       "density_g_cm3": 8.47,
       "youngs_modulus_gpa": 105.0,
       "poissons_ratio": 0.34,
@@ -198,9 +349,21 @@
     },
     {
       "id": "CuZn37-R350",
-      "aliases": ["CuZn37", "H62", "H62Y2", "CW508L", "C27200"],
+      "aliases": ["CuZn37", "H62", "H62Y2", "CW508L", "C27200", "C2720", "H62-Y2"],
       "name": "CuZn37-R350 冲压黄铜",
       "english_name": "Cartridge brass CuZn37-R350",
+      "display_names": {
+        "en": "Cartridge brass CuZn37-R350",
+        "zh-CN": "CuZn37-R350 冲压黄铜",
+        "ja": "プレス加工用黄銅条 CuZn37-R350",
+        "de": "Messingband CuZn37-R350 zum Stanzen"
+      },
+      "standard_equivalents": {
+        "GB": "GB/T 2059 H62-Y2",
+        "JIS": "JIS H 3100 C2720",
+        "DIN_EN": "DIN EN 1652 CuZn37-R350 (CW508L)",
+        "ASTM": "ASTM B36/B36M C27200"
+      },
       "density_g_cm3": 8.44,
       "youngs_modulus_gpa": 110.0,
       "poissons_ratio": 0.34,
@@ -213,9 +376,21 @@
     },
     {
       "id": "T2-Y2",
-      "aliases": ["T2Y2", "T2", "Cu-ETP", "C11000", "C1100"],
+      "aliases": ["T2Y2", "T2", "Cu-ETP", "C11000", "C1100", "CW004A"],
       "name": "T2-Y2 半硬紫铜",
       "english_name": "Electrolytic tough-pitch copper T2-Y2",
+      "display_names": {
+        "en": "Electrolytic tough-pitch copper T2-Y2",
+        "zh-CN": "T2-Y2 半硬紫铜",
+        "ja": "半硬質タフピッチ銅 C1100",
+        "de": "Halbhartes Kupferband Cu-ETP (CW004A)"
+      },
+      "standard_equivalents": {
+        "GB": "GB/T 2059 T2-Y2",
+        "JIS": "JIS H 3100 C1100-1/2H",
+        "DIN_EN": "DIN EN 1652 Cu-ETP (CW004A)",
+        "ASTM": "ASTM B152/B152M C11000 H02"
+      },
       "density_g_cm3": 8.94,
       "youngs_modulus_gpa": 117.0,
       "poissons_ratio": 0.34,
@@ -228,9 +403,20 @@
     },
     {
       "id": "PA6-GF30",
-      "aliases": ["PA6+GF30", "PA6-30GF", "Nylon6-GF30"],
+      "aliases": ["PA6+GF30", "PA6-30GF", "Nylon6-GF30", "PA 6-GF30"],
       "name": "PA6-GF30 玻纤增强尼龙",
       "english_name": "Polyamide 6, 30% glass fiber reinforced",
+      "display_names": {
+        "en": "Polyamide 6, 30% glass fiber reinforced",
+        "zh-CN": "PA6-GF30 玻纤增强尼龙",
+        "ja": "ガラス繊維30％強化ポリアミド6（PA6-GF30）",
+        "de": "Polyamid 6 mit 30 % Glasfaser (PA6-GF30)"
+      },
+      "standard_equivalents": {
+        "JIS": "JIS K 6920-1 PA 6-GF30",
+        "DIN_EN": "DIN EN ISO 16396-1 PA 6-GF30",
+        "ASTM": "ASTM D6779 PA 6, 30% glass fiber"
+      },
       "density_g_cm3": 1.36,
       "youngs_modulus_gpa": 8.5,
       "poissons_ratio": 0.38,
@@ -243,9 +429,19 @@
     },
     {
       "id": "Steel-35K",
-      "aliases": ["35K", "35# Steel", "Steel-35"],
+      "aliases": ["35K", "35# Steel", "Steel-35", "ML35", "SWRCH35K"],
       "name": "35K 冷镦碳素钢",
       "english_name": "Cold-heading carbon steel 35K",
+      "display_names": {
+        "en": "Cold-heading carbon steel 35K",
+        "zh-CN": "35K 冷镦碳素钢",
+        "ja": "冷間圧造用炭素鋼 SWRCH35K",
+        "de": "Kohlenstoffstahl zum Kaltstauchen (35K)"
+      },
+      "standard_equivalents": {
+        "GB": "GB/T 6478 ML35",
+        "JIS": "JIS G 3507-1 SWRCH35K"
+      },
       "density_g_cm3": 7.85,
       "youngs_modulus_gpa": 206.0,
       "poissons_ratio": 0.29,
@@ -258,9 +454,21 @@
     },
     {
       "id": "SPCC",
-      "aliases": ["DC01", "AISI-1008", "CRS"],
+      "aliases": ["DC01", "AISI-1008", "CRS", "1.0330"],
       "name": "SPCC 冷轧低碳钢板",
       "english_name": "Cold-rolled carbon steel sheet SPCC",
+      "display_names": {
+        "en": "Cold-rolled carbon steel sheet SPCC",
+        "zh-CN": "SPCC 冷轧低碳钢板",
+        "ja": "冷間圧延鋼板 SPCC",
+        "de": "Kaltgewalztes Stahlblech DC01"
+      },
+      "standard_equivalents": {
+        "GB": "GB/T 5213 DC01",
+        "JIS": "JIS G 3141 SPCC",
+        "DIN_EN": "DIN EN 10130 DC01 (1.0330)",
+        "ASTM": "ASTM A1008/A1008M CS Type B"
+      },
       "density_g_cm3": 7.85,
       "youngs_modulus_gpa": 205.0,
       "poissons_ratio": 0.29,

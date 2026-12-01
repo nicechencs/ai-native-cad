@@ -33,8 +33,11 @@ $ManifestPath = Join-Path $TargetDir ".occt-prebuilt-manifest.json"
 $VersionHeader = Join-Path $IncludeDir "Standard_Version.hxx"
 
 function Find-CondaTool {
+    if (-not [string]::IsNullOrWhiteSpace($env:MAMBA_EXE) -and (Test-Path -LiteralPath $env:MAMBA_EXE -PathType Leaf)) {
+        return @{ Name = "micromamba"; Path = $env:MAMBA_EXE }
+    }
     foreach ($candidate in @("micromamba", "conda")) {
-        $cmd = Get-Command $candidate -ErrorAction SilentlyContinue
+        $cmd = Get-Command $candidate -CommandType Application -TotalCount 1 -ErrorAction SilentlyContinue
         if ($null -ne $cmd) {
             return @{ Name = $candidate; Path = $cmd.Source }
         }

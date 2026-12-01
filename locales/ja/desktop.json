@@ -1,0 +1,15 @@
+{
+  "window.title": "AI-Native CAD",
+  "window.documentTitle": "{documentName} — AI-Native CAD",
+  "fileFilter.project": "AI-Native CAD プロジェクト",
+  "fileFilter.step": "STEP ファイル",
+  "fileFilter.dxf": "DXF 図面",
+  "fileFilter.pdf": "PDF ドキュメント",
+  "updater.checking": "更新を確認中…",
+  "updater.available": "バージョン {version} が利用できます。",
+  "updater.upToDate": "最新版を使用しています。",
+  "updater.install": "更新をインストール",
+  "updater.failed": "更新に失敗しました。理由：{reason}",
+  "error.openFailed": "{fileName} を開けませんでした。理由：{reason}",
+  "error.saveFailed": "{fileName} を保存できませんでした。理由：{reason}"
+}

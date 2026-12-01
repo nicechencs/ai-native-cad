@@ -1,7 +1,23 @@
 import type { NavigationPresetId, SelectionIntentRule } from "../viewport/navigationPreset.ts";
 import type { FeatureDashboardKind } from "../modeling/featureDashboardModel.ts";
 
-export type CommandCategory =
+export type CommandCategoryId =
+  | "file"
+  | "edit"
+  | "model"
+  | "sketch"
+  | "assembly"
+  | "analysis"
+  | "check"
+  | "annotate"
+  | "view"
+  | "tools"
+  | "ai"
+  | "settings"
+  | "window"
+  | "help";
+
+export type LegacyCommandCategory =
   | "文件"
   | "编辑"
   | "建模"
@@ -16,6 +32,47 @@ export type CommandCategory =
   | "设置"
   | "窗口"
   | "帮助";
+
+export type CommandCategory = CommandCategoryId | LegacyCommandCategory;
+
+type CommandCategoryLocale = "en" | "zh-CN" | "ja" | "de";
+type CommandCategoryLabels = Record<CommandCategoryLocale, string> & { "zh-CN": LegacyCommandCategory };
+
+const COMMAND_CATEGORY_LABELS: Record<CommandCategoryId, CommandCategoryLabels> = {
+  file: { en: "File", "zh-CN": "文件", ja: "ファイル", de: "Datei" },
+  edit: { en: "Edit", "zh-CN": "编辑", ja: "編集", de: "Bearbeiten" },
+  model: { en: "Model", "zh-CN": "建模", ja: "モデリング", de: "Modellierung" },
+  sketch: { en: "Sketch", "zh-CN": "草图", ja: "スケッチ", de: "Skizze" },
+  assembly: { en: "Assembly", "zh-CN": "装配", ja: "アセンブリ", de: "Baugruppe" },
+  analysis: { en: "Analysis", "zh-CN": "分析", ja: "解析", de: "Analyse" },
+  check: { en: "Check", "zh-CN": "检查", ja: "検査", de: "Prüfung" },
+  annotate: { en: "Annotate", "zh-CN": "标注", ja: "注釈", de: "Beschriften" },
+  view: { en: "View", "zh-CN": "视图", ja: "表示", de: "Ansicht" },
+  tools: { en: "Tools", "zh-CN": "工具", ja: "ツール", de: "Werkzeuge" },
+  ai: { en: "AI", "zh-CN": "AI", ja: "AI", de: "KI" },
+  settings: { en: "Settings", "zh-CN": "设置", ja: "設定", de: "Einstellungen" },
+  window: { en: "Window", "zh-CN": "窗口", ja: "ウィンドウ", de: "Fenster" },
+  help: { en: "Help", "zh-CN": "帮助", ja: "ヘルプ", de: "Hilfe" },
+};
+
+const COMMAND_CATEGORY_IDS = new Map<string, CommandCategoryId>();
+for (const id of Object.keys(COMMAND_CATEGORY_LABELS) as CommandCategoryId[]) {
+  COMMAND_CATEGORY_IDS.set(id, id);
+  COMMAND_CATEGORY_IDS.set(COMMAND_CATEGORY_LABELS[id]["zh-CN"].toLowerCase(), id);
+}
+
+export function normalizeCommandCategoryId(category: CommandCategory | string): CommandCategoryId {
+  return COMMAND_CATEGORY_IDS.get(category.trim().toLowerCase()) ?? "tools";
+}
+
+function resolveCommandCategoryLocale(locale?: string): CommandCategoryLocale {
+  const language = locale?.split("-")[0].toLowerCase();
+  return language === "en" || language === "ja" || language === "de" ? language : "zh-CN";
+}
+
+export function getCommandCategoryLabel(category: CommandCategory | string, locale?: string): string {
+  return COMMAND_CATEGORY_LABELS[normalizeCommandCategoryId(category)][resolveCommandCategoryLocale(locale)];
+}
 
 export type ShortcutScope = "global" | "viewport";
 
@@ -84,18 +141,23 @@ export function searchCommands(
   commands: readonly CommandDefinition[],
   query: string,
   ctx: CommandContext,
+  locale = "zh-CN",
 ): readonly CommandDefinition[] {
   const normalized = query.trim().toLowerCase();
   if (!normalized) {
     return commands;
   }
   const tokens = normalized.split(/\s+/);
+  const categoryLocale = resolveCommandCategoryLocale(locale);
   const scored: { readonly cmd: CommandDefinition; readonly score: number }[] = [];
 
   for (const cmd of commands) {
+    const categoryId = normalizeCommandCategoryId(cmd.category);
     const haystack = [
       cmd.title,
       cmd.category,
+      categoryId,
+      COMMAND_CATEGORY_LABELS[categoryId][categoryLocale],
       cmd.ribbonPath ?? "",
       cmd.id,
       cmd.description ?? "",
@@ -120,7 +182,7 @@ export function searchCommands(
   }
 
   return scored
-    .sort((a, b) => b.score - a.score || a.cmd.title.localeCompare(b.cmd.title, "zh-CN"))
+    .sort((a, b) => b.score - a.score || a.cmd.title.localeCompare(b.cmd.title, locale))
     .map((entry) => entry.cmd);
 }
 

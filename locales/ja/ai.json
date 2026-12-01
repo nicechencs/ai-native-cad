@@ -1,0 +1,16 @@
+{
+  "ai.panel.title": "CAD アシスタント",
+  "ai.panel.inputLabel": "CAD 作業の内容を入力",
+  "ai.panel.send": "送信",
+  "ai.panel.stop": "停止",
+  "ai.panel.applyChanges": "変更を適用",
+  "ai.defaultPrompt": "60 × 40 × 5 mm の板を作成し、中央に直径 10 mm の貫通穴を開けてください。",
+  "ai.status.idle": "待機中",
+  "ai.status.cancelled": "キャンセル済み",
+  "ai.status.completed": "完了",
+  "ai.status.failed": "タスクに失敗しました。理由：{reason}",
+  "ai.progress.understanding": "要求を解釈中…",
+  "ai.progress.planning": "モデリング手順を計画中…",
+  "ai.progress.executing": "モデリング手順を実行中…",
+  "ai.progress.verifying": "結果を検証中…"
+}

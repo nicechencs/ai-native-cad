@@ -1,0 +1,69 @@
+{
+  "source_locale": "en",
+  "supported_locales": [
+    {
+      "code": "en",
+      "native_name": "English",
+      "english_name": "English",
+      "dir": "ltr",
+      "default_drawing_standard": "asme",
+      "default_decimal_separator": "dot",
+      "locale_decimal_separator": ".",
+      "font_stack_hint": [
+        "Noto Sans",
+        "sans-serif"
+      ]
+    },
+    {
+      "code": "zh-CN",
+      "native_name": "简体中文",
+      "english_name": "Chinese (Simplified)",
+      "dir": "ltr",
+      "default_drawing_standard": "gbt",
+      "default_decimal_separator": "dot",
+      "locale_decimal_separator": ".",
+      "font_stack_hint": [
+        "Noto Sans SC",
+        "Noto Sans",
+        "sans-serif"
+      ]
+    },
+    {
+      "code": "ja",
+      "native_name": "日本語",
+      "english_name": "Japanese",
+      "dir": "ltr",
+      "default_drawing_standard": "jis",
+      "default_decimal_separator": "dot",
+      "locale_decimal_separator": ".",
+      "font_stack_hint": [
+        "Noto Sans JP",
+        "Noto Sans",
+        "sans-serif"
+      ]
+    },
+    {
+      "code": "de",
+      "native_name": "Deutsch",
+      "english_name": "German",
+      "dir": "ltr",
+      "default_drawing_standard": "din_iso",
+      "default_decimal_separator": "dot",
+      "locale_decimal_separator": ",",
+      "font_stack_hint": [
+        "Noto Sans",
+        "sans-serif"
+      ]
+    }
+  ],
+  "namespaces": [
+    "common",
+    "workbench",
+    "commands",
+    "modeling",
+    "drawing",
+    "diagnostics",
+    "desktop",
+    "ai"
+  ]
+}

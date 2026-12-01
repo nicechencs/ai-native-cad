@@ -1,0 +1,13 @@
+{
+  "ok": "OK",
+  "cancel": "Abbrechen",
+  "save": "Speichern",
+  "close": "Schließen",
+  "reset": "Zurücksetzen",
+  "apply": "Anwenden",
+  "search": "Suchen",
+  "loading": "Wird geladen…",
+  "retry": "Erneut versuchen",
+  "select": "Auswählen",
+  "selectionCount": "{count, plural, =0 {Keine Elemente ausgewählt} one {# Element ausgewählt} other {# Elemente ausgewählt}}"
+}

@@ -3,6 +3,13 @@ import { INITIAL_DEMO_KCL, MATERIAL_PRESETS, NEW_ASSEMBLY_KCL, NEW_PART_KCL } fr
 import { parameterFromDimension, type WorkbenchSessionCommand } from "../core/session/engineeringSession.ts";
 import { workbenchCommandsToCadApi } from "../core/session/cadApiAdapter.ts";
 import { isTauriRuntime } from "../../../desktop/src/ipcBridge.ts";
+import {
+  resolveLocale,
+  type DecimalSeparatorMode,
+  type DrawingStandardId,
+  type LocalePreference,
+} from "../../../../packages/workbench-shared/src/i18n/index.ts";
+import { I18nProvider } from "../core/i18n/i18nContext.tsx";
 import { materialIdInSource, sourceWithMaterial } from "../sync/materialAnnotation.ts";
 import {
   buildBrowserDragOverlay,
@@ -205,6 +212,10 @@ export function WorkbenchLayout({
   const featureTree = useFeatureTreeMount();
   const assemblyPreview = useAssemblyTreeMount()?.assemblyPreview;
   const [initialUiPrefs] = useState(loadWorkbenchUiPrefs);
+  const [localePreference, setLocalePreference] = useState<LocalePreference>(initialUiPrefs.locale);
+  const [decimalSeparator, setDecimalSeparator] = useState<DecimalSeparatorMode>(initialUiPrefs.decimalSeparator);
+  const [defaultDrawingStandard, setDefaultDrawingStandard] = useState<DrawingStandardId>(initialUiPrefs.defaultDrawingStandard);
+  const resolvedLocale = resolveLocale(localePreference, typeof navigator !== "undefined" ? navigator.languages : undefined, "zh-CN");
   const [layoutPrefs, setLayoutPrefs] = useState(loadLayoutPrefs);
   const [leftTab, setLeftTab] = useState<PersistedLeftTab>(initialUiPrefs.leftTab);
   const [rightTab, setRightTab] = useState<PersistedRightTab>(initialUiPrefs.rightTab);
@@ -254,9 +265,13 @@ export function WorkbenchLayout({
   }, [layoutPrefs]);
 
   useEffect(() => {
-    applyFontPrefsToDocument(fontPrefs);
+    applyFontPrefsToDocument(fontPrefs, undefined, resolvedLocale);
     updateWorkbenchUiPrefs(fontPrefs);
-  }, [fontPrefs]);
+  }, [fontPrefs, resolvedLocale]);
+
+  useEffect(() => {
+    updateWorkbenchUiPrefs({ locale: localePreference, decimalSeparator, defaultDrawingStandard });
+  }, [localePreference, decimalSeparator, defaultDrawingStandard]);
 
   useEffect(() => {
     updateWorkbenchUiPrefs(controlPrefs);
@@ -619,6 +634,9 @@ export function WorkbenchLayout({
 
   const handleResetAllUiPrefs = useCallback(() => {
     setFontPrefs(DEFAULT_FONT_PREFS);
+    setLocalePreference(DEFAULT_WORKBENCH_UI_PREFS.locale);
+    setDecimalSeparator(DEFAULT_WORKBENCH_UI_PREFS.decimalSeparator);
+    setDefaultDrawingStandard(DEFAULT_WORKBENCH_UI_PREFS.defaultDrawingStandard);
     setControlPrefs({ shortcutOverrides: {}, radialMenuOverrides: {} });
     setLayoutPrefs(DEFAULT_LAYOUT_PREFS);
     setRibbonExpanded(true);
@@ -1575,8 +1593,7 @@ export function WorkbenchLayout({
     [designContract?.part_name, evaluated.sceneMesh.part_name, kclSource],
   );
 
-  return (
-    <ValidationVerifyProvider onRunVerify={handleQuickVerify} verifying={verifying}>
+  const workbench = (
     <div className="studio-shell">
       <input
         ref={sourceFileInput}
@@ -2137,6 +2154,13 @@ export function WorkbenchLayout({
         fontPrefs={fontPrefs}
         onChangeFontPrefs={handleChangeFontPrefs}
         onResetFontPrefs={handleResetFontPrefs}
+        localePreference={localePreference}
+        resolvedLocale={resolvedLocale}
+        decimalSeparator={decimalSeparator}
+        defaultDrawingStandard={defaultDrawingStandard}
+        onChangeLocalePreference={setLocalePreference}
+        onChangeDecimalSeparator={setDecimalSeparator}
+        onChangeDefaultDrawingStandard={setDefaultDrawingStandard}
         defaultCommands={defaultCommands}
         {...controlPrefs}
         onChangeControlPrefs={handleChangeControlPrefs}
@@ -2338,6 +2362,21 @@ export function WorkbenchLayout({
         </div>
       )}
     </div>
-    </ValidationVerifyProvider>
+  );
+
+  return (
+    <I18nProvider
+      localePreference={localePreference}
+      resolvedLocale={resolvedLocale}
+      decimalSeparator={decimalSeparator}
+      defaultDrawingStandard={defaultDrawingStandard}
+      onChangeLocalePreference={setLocalePreference}
+      onChangeDecimalSeparator={setDecimalSeparator}
+      onChangeDefaultDrawingStandard={setDefaultDrawingStandard}
+    >
+      <ValidationVerifyProvider onRunVerify={handleQuickVerify} verifying={verifying}>
+        {workbench}
+      </ValidationVerifyProvider>
+    </I18nProvider>
   );
 }

@@ -11,6 +11,7 @@ import json
 import os
 import re
 import sys
+import unicodedata
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
@@ -513,22 +514,23 @@ def _cited_fits(
 
 
 def _cited_materials(text: str, materials: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    folded = text.casefold()
+    normalized = _normalize_material_text(text)
     found: list[dict[str, Any]] = []
     seen: set[str] = set()
     for row in materials:
         material_id = str(row.get("id") or "")
         if not material_id or material_id in seen:
             continue
-        tokens = [material_id]
+        tokens = [material_id, row.get("name"), row.get("english_name")]
         aliases = row.get("aliases")
         if isinstance(aliases, list):
-            tokens.extend(str(alias) for alias in aliases if str(alias).strip())
-        name = row.get("name")
-        if isinstance(name, str) and name.strip():
-            tokens.append(name)
+            tokens.extend(aliases)
+        for key in ("standard_equivalents", "display_names"):
+            values = row.get(key)
+            if isinstance(values, Mapping):
+                tokens.extend(values.values())
         tokens.extend(_MATERIAL_SEARCH_EXTRAS.get(material_id, ()))
-        if any(_token_in(folded, token) for token in tokens):
+        if any(_token_in(normalized, token) for token in tokens if isinstance(token, str)):
             seen.add(material_id)
             found.append(_material_payload(row))
     return found
@@ -843,25 +845,40 @@ def _token_pattern(token: str) -> re.Pattern[str]:
     return re.compile(rf"(?<![A-Za-z0-9]){body}(?![A-Za-z0-9])", re.IGNORECASE)
 
 
-def _token_in(folded_haystack: str, token: str) -> bool:
-    needle = token.casefold()
+def _normalize_material_text(text: str) -> str:
+    return " ".join(unicodedata.normalize("NFKC", text).casefold().split())
+
+
+def _token_in(haystack: str, token: str) -> bool:
+    needle = _normalize_material_text(token)
     if not needle:
         return False
     start = 0
     while True:
-        index = folded_haystack.find(needle, start)
+        index = haystack.find(needle, start)
         if index < 0:
             return False
         end = index + len(needle)
-        before = folded_haystack[index - 1] if index else ""
-        after = folded_haystack[end] if end < len(folded_haystack) else ""
-        if _is_boundary(before) and _is_boundary(after):
+        if _is_material_boundary(haystack, index - 1, -1) and _is_material_boundary(haystack, end, 1):
             return True
         start = index + 1
 
 
-def _is_boundary(char: str) -> bool:
-    return not char or not (char.isalnum() or char in "._-")
+def _is_material_boundary(text: str, index: int, direction: int) -> bool:
+    if not 0 <= index < len(text):
+        return True
+    char = text[index]
+    if char == ".":
+        # A sentence-ending period is a boundary, but a dot inside a grade is not.
+        adjacent = index + direction
+        return not (0 <= adjacent < len(text) and text[adjacent].isalnum())
+    # Kana and Han characters can run directly into a grade or material name.
+    codepoint = ord(char)
+    return (
+        (not char.isalnum() and char not in "_-")
+        or 0x3040 <= codepoint <= 0x30FF
+        or 0x3400 <= codepoint <= 0x9FFF
+    )
 
 
 def _is_positive_number(value: Any) -> bool:

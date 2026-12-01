@@ -469,6 +469,9 @@ export interface DesignContract {
 export interface MaterialPreset {
   readonly id: string;
   readonly name: string;
+  readonly display_names?: Readonly<Record<string, string>>;
+  readonly standard_equivalents?: Readonly<Record<string, string>>;
+  readonly aliases?: readonly string[];
   readonly density_g_cm3: number;
   readonly yield_strength_mpa: number;
   readonly machinability_index: number;

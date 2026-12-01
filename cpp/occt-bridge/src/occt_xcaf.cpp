@@ -51,6 +51,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <iomanip>
 #include <iterator>
 #include <locale>
 #include <memory>
@@ -303,12 +304,47 @@ private:
         invalid("Unterminated string in STEP export JSON");
     }
 
+    static bool parse_strict_decimal(std::string_view token, double& value) {
+        if (token.empty()) return false;
+        size_t i = 0;
+        if (token[i] == '-') ++i;
+        bool has_digits = false;
+        while (i < token.size() && token[i] >= '0' && token[i] <= '9') {
+            has_digits = true;
+            ++i;
+        }
+        if (i < token.size() && token[i] == '.') {
+            ++i;
+            while (i < token.size() && token[i] >= '0' && token[i] <= '9') {
+                has_digits = true;
+                ++i;
+            }
+        }
+        if (!has_digits) return false;
+        if (i < token.size() && (token[i] == 'e' || token[i] == 'E')) {
+            ++i;
+            if (i < token.size() && (token[i] == '+' || token[i] == '-')) ++i;
+            const size_t exp_start = i;
+            while (i < token.size() && token[i] >= '0' && token[i] <= '9') ++i;
+            if (i == exp_start) return false;
+        }
+        if (i != token.size()) return false;
+        std::istringstream input{std::string(token)};
+        input.imbue(std::locale::classic());
+        double parsed = 0.0;
+        if (!(input >> std::noskipws >> parsed) ||
+            input.peek() != std::char_traits<char>::eof() ||
+            !std::isfinite(parsed)) {
+            return false;
+        }
+        value = parsed;
+        return true;
+    }
+
     static double decimal(std::string_view token) {
         if (token.starts_with('+') && token.size() > 1 && token[1] != '-') token.remove_prefix(1);
-        double value;
-        const auto end = token.data() + token.size();
-        const auto result = std::from_chars(token.data(), end, value);
-        if (result.ec != std::errc{} || result.ptr != end || !std::isfinite(value)) {
+        double value = 0.0;
+        if (!parse_strict_decimal(token, value)) {
             invalid("Expected a finite number in STEP export specification");
         }
         return value;
@@ -868,10 +904,17 @@ void write_string(std::ostream& json, std::string_view text) {
 
 std::string number_text(double value) {
     if (!std::isfinite(value)) return {};
+#if !defined(__APPLE__)
     char buffer[64];
     const auto result = std::to_chars(buffer, buffer + sizeof buffer, value);
     if (result.ec != std::errc{}) throw std::runtime_error("Could not format STEP numeric metadata");
     return {buffer, result.ptr};
+#else
+    std::ostringstream out;
+    out.imbue(std::locale::classic());
+    out << std::setprecision(15) << (value == 0.0 ? 0.0 : value);
+    return out.str();
+#endif
 }
 
 void write_number(std::ostream& json, double value) {

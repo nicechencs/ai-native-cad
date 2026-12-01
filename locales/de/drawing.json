@@ -1,0 +1,22 @@
+{
+  "drawing.titleBlock.title": "Schriftfeld",
+  "drawing.titleBlock.partName": "Teilebenennung",
+  "drawing.titleBlock.drawingNumber": "Zeichnungsnummer",
+  "drawing.titleBlock.material": "Werkstoff",
+  "drawing.titleBlock.scale": "Maßstab",
+  "drawing.titleBlock.mass": "Masse",
+  "drawing.titleBlock.designer": "Konstruiert",
+  "drawing.titleBlock.checker": "Geprüft",
+  "drawing.titleBlock.approver": "Freigegeben",
+  "drawing.titleBlock.revision": "Änderungsstand",
+  "drawing.titleBlock.date": "Datum",
+  "drawing.titleBlock.sheetCount": "Blatt {index} von {total}",
+  "drawing.notes.heading": "Hinweise",
+  "drawing.notes.units": "Maße in {unit}, sofern nicht anders angegeben.",
+  "drawing.projection.firstAngle": "Projektionsmethode 1",
+  "drawing.projection.thirdAngle": "Projektionsmethode 3",
+  "drawing.dimension.tolerance": "Toleranz",
+  "drawing.dimension.roughness": "Oberflächenrauheit",
+  "drawing.view.section": "Schnitt {label}",
+  "drawing.view.detail": "Einzelheit {label}"
+}

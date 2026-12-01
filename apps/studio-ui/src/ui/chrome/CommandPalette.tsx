@@ -1,5 +1,12 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { isCommandEnabled, searchCommands, type CommandContext, type CommandDefinition } from "../../core/commands/commandRegistry.ts";
+import {
+  getCommandCategoryLabel,
+  isCommandEnabled,
+  searchCommands,
+  type CommandContext,
+  type CommandDefinition,
+} from "../../core/commands/commandRegistry.ts";
+import { useI18n } from "../../core/i18n/i18nContext.tsx";
 import { useModalFocusTrap } from "../../hooks/useModalFocusTrap.ts";
 import type { CanonicalGraph } from "../../types/graphIr.ts";
 import { CadIcon, type CadIconName } from "../icons/CadIcons.tsx";
@@ -32,6 +39,7 @@ export function CommandPalette({
   onClose,
   onExecute,
 }: CommandPaletteProps) {
+  const { resolvedLocale } = useI18n();
   const [query, setQuery] = useState("");
   const [activeIndex, setActiveIndex] = useState(0);
   const inputRef = useRef<HTMLInputElement>(null);
@@ -44,7 +52,7 @@ export function CommandPalette({
   useModalFocusTrap({ open, dialogRef, initialFocusRef: inputRef });
 
   const entries = useMemo<readonly FinderEntry[]>(() => {
-    const cmdEntries: FinderEntry[] = searchCommands(commands, query, context).map((cmd) => ({
+    const cmdEntries: FinderEntry[] = searchCommands(commands, query, context, resolvedLocale).map((cmd) => ({
       kind: "command",
       cmd,
     }));
@@ -72,7 +80,7 @@ export function CommandPalette({
       }));
 
     return [...cmdEntries, ...nodeEntries, ...paramEntries];
-  }, [commands, query, context, graphIr]);
+  }, [commands, query, context, graphIr, resolvedLocale]);
 
   useEffect(() => {
     if (!open) return;
@@ -94,7 +102,7 @@ export function CommandPalette({
 
   useEffect(() => {
     setActiveIndex(0);
-  }, [query]);
+  }, [query, resolvedLocale]);
 
   useEffect(() => {
     if (!open || !keyboardNavRef.current) return;
@@ -248,7 +256,7 @@ export function CommandPalette({
                     )}
                   </span>
                   <span className="palette-item-meta">
-                    <span className="palette-category-tag">{cmd.category}</span>
+                    <span className="palette-category-tag">{getCommandCategoryLabel(cmd.category, resolvedLocale)}</span>
                     {cmd.shortcut && <kbd className="shortcut-kbd">{cmd.shortcut}</kbd>}
                   </span>
                 </button>

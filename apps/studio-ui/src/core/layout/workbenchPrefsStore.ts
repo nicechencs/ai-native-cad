@@ -33,6 +33,9 @@ export type PersistedKclEditMode = "highlighted" | "raw";
 export type PersistedAiSubTab = "compose" | "run" | "config";
 export type PersistedDiagnosticFilter = "all" | "error" | "warning" | "info";
 export type PersistedNotificationFilter = "all" | "info" | "success" | "warning" | "error";
+export type PersistedLocalePref = "system" | "en" | "zh-CN" | "ja" | "de";
+export type PersistedDecimalSeparator = "dot" | "locale";
+export type PersistedDrawingStandard = "auto" | "gbt" | "din_iso" | "jis" | "asme";
 
 export interface PersistedSectionCut {
   readonly enabled: boolean;
@@ -76,6 +79,9 @@ export interface WorkbenchUiPrefs extends Partial<WorkbenchControlPrefs> {
   readonly monoFontPreset: MonoFontPresetId;
   readonly customMonoFont: string;
   readonly fontScale: FontScaleId;
+  readonly locale: PersistedLocalePref;
+  readonly decimalSeparator: PersistedDecimalSeparator;
+  readonly defaultDrawingStandard: PersistedDrawingStandard;
   readonly quickStartBannerDismissed?: boolean;
 }
 
@@ -111,11 +117,28 @@ export const DEFAULT_WORKBENCH_UI_PREFS: WorkbenchUiPrefs & WorkbenchControlPref
   monoFontPreset: DEFAULT_FONT_PREFS.monoFontPreset,
   customMonoFont: DEFAULT_FONT_PREFS.customMonoFont,
   fontScale: DEFAULT_FONT_PREFS.fontScale,
+  locale: "zh-CN",
+  decimalSeparator: "dot",
+  defaultDrawingStandard: "auto",
   quickStartBannerDismissed: false,
 };
 
 function oneOf<T extends string>(value: unknown, allowed: readonly T[], fallback: T): T {
   return typeof value === "string" && (allowed as readonly string[]).includes(value) ? (value as T) : fallback;
+}
+
+type WorkbenchRegionalPrefs = Pick<WorkbenchUiPrefs, "locale" | "decimalSeparator" | "defaultDrawingStandard">;
+
+function normalizeRegionalPrefs(prefs: Partial<WorkbenchRegionalPrefs>): WorkbenchRegionalPrefs {
+  return {
+    locale: oneOf(prefs.locale, ["system", "en", "zh-CN", "ja", "de"], DEFAULT_WORKBENCH_UI_PREFS.locale),
+    decimalSeparator: oneOf(prefs.decimalSeparator, ["dot", "locale"], DEFAULT_WORKBENCH_UI_PREFS.decimalSeparator),
+    defaultDrawingStandard: oneOf(
+      prefs.defaultDrawingStandard,
+      ["auto", "gbt", "din_iso", "jis", "asme"],
+      DEFAULT_WORKBENCH_UI_PREFS.defaultDrawingStandard,
+    ),
+  };
 }
 
 function migrateRibbonTab(value: unknown): PersistedRibbonTab {
@@ -258,7 +281,8 @@ export function loadWorkbenchUiPrefs(storage?: Pick<Storage, "getItem"> | null):
     const raw = target.getItem(STORAGE_KEY);
     if (!raw) return DEFAULT_WORKBENCH_UI_PREFS;
     const parsed = JSON.parse(raw) as Partial<WorkbenchUiPrefs>;
-    return {
+    const regionalPrefs = normalizeRegionalPrefs(parsed);
+    const prefs: WorkbenchUiPrefs = {
       leftTab: oneOf(parsed.leftTab, ["model", "assembly", "source", "checks"] as const, DEFAULT_WORKBENCH_UI_PREFS.leftTab),
       rightTab: migrateRightTab(parsed.rightTab),
       ribbonTab: migrateRibbonTab(parsed.ribbonTab),
@@ -311,10 +335,16 @@ export function loadWorkbenchUiPrefs(storage?: Pick<Storage, "getItem"> | null):
         ["compact", "standard", "comfortable", "large"] as const,
         DEFAULT_WORKBENCH_UI_PREFS.fontScale,
       ),
+      ...regionalPrefs,
       ...(typeof parsed.quickStartBannerDismissed === "boolean"
         ? { quickStartBannerDismissed: parsed.quickStartBannerDismissed }
         : {}),
     };
+    // Expose defaults without changing the enumerable shape of older saved records.
+    for (const key of Object.keys(regionalPrefs)) {
+      if (!Object.hasOwn(parsed, key)) Object.defineProperty(prefs, key, { enumerable: false });
+    }
+    return prefs;
   } catch {
     return DEFAULT_WORKBENCH_UI_PREFS;
   }
@@ -344,8 +374,12 @@ export function updateWorkbenchUiPrefs(
   patch: Partial<WorkbenchUiPrefs>,
   storage?: Pick<Storage, "getItem" | "setItem"> | null,
 ): WorkbenchUiPrefs {
-  const merged: WorkbenchUiPrefs = { ...loadWorkbenchUiPrefs(storage), ...patch };
-  const next: WorkbenchUiPrefs = { ...merged, ...normalizeControlPrefs(merged) };
+  const merged = { ...loadWorkbenchUiPrefs(storage), ...patch };
+  const next: WorkbenchUiPrefs = {
+    ...merged,
+    ...normalizeControlPrefs(merged),
+    ...normalizeRegionalPrefs(merged),
+  };
   saveWorkbenchUiPrefs(next, storage);
   return next;
 }

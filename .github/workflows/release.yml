@@ -150,7 +150,7 @@ jobs:
         if: runner.os == 'Windows' && steps.opts.outputs.with_occt == 'true' && steps.occt-cache.outputs.cache-hit != 'true'
         shell: pwsh
         run: |
-          if (-not (Get-Command micromamba -ErrorAction SilentlyContinue) -and $env:MAMBA_EXE) {
+          if (-not (Get-Command micromamba -CommandType Application -TotalCount 1 -ErrorAction SilentlyContinue) -and $env:MAMBA_EXE) {
             $mambaDir = Split-Path -Parent $env:MAMBA_EXE
             if ($mambaDir -and (Test-Path -LiteralPath $mambaDir)) {
               $env:PATH = "$mambaDir;$env:PATH"
@@ -307,6 +307,12 @@ jobs:
           } else {
             $stageArgs += "--without-occt"
           }
+          if ($env:TAURI_SIGNING_PRIVATE_KEY) {
+            $env:TAURI_SIGNING_PRIVATE_KEY = $env:TAURI_SIGNING_PRIVATE_KEY.TrimStart([char]0xFEFF).Trim()
+          }
+          if ($env:TAURI_SIGNING_PRIVATE_KEY_PASSWORD) {
+            $env:TAURI_SIGNING_PRIVATE_KEY_PASSWORD = $env:TAURI_SIGNING_PRIVATE_KEY_PASSWORD.TrimStart([char]0xFEFF).TrimEnd("`r", "`n")
+          }
           $embeddedPubkey = (Get-Content -Raw apps/desktop/src-tauri/tauri.conf.json | ConvertFrom-Json).plugins.updater.pubkey
           $effectivePubkey = if ($env:TAURI_SIGNING_PUBLIC_KEY) { $env:TAURI_SIGNING_PUBLIC_KEY.Trim() } elseif ($embeddedPubkey) { $embeddedPubkey.Trim() } else { "" }
           if ($env:TAURI_SIGNING_PRIVATE_KEY -and $effectivePubkey) {
@@ -377,6 +383,14 @@ jobs:
             FEATURES="custom-protocol,occt-ffi"
           else
             STAGE_ARGS+=(--without-occt)
+          fi
+          if [[ -n "${TAURI_SIGNING_PRIVATE_KEY:-}" ]]; then
+            TAURI_SIGNING_PRIVATE_KEY=$("$PY_BIN" -c 'import os; print(os.environ["TAURI_SIGNING_PRIVATE_KEY"].lstrip("\ufeff").strip(), end="")')
+            export TAURI_SIGNING_PRIVATE_KEY
+          fi
+          if [[ -n "${TAURI_SIGNING_PRIVATE_KEY_PASSWORD:-}" ]]; then
+            TAURI_SIGNING_PRIVATE_KEY_PASSWORD=$("$PY_BIN" -c 'import os; print(os.environ["TAURI_SIGNING_PRIVATE_KEY_PASSWORD"].lstrip("\ufeff").rstrip("\r\n"), end="")')
+            export TAURI_SIGNING_PRIVATE_KEY_PASSWORD
           fi
           EMBEDDED_PUBKEY=$(node -p "(require('./apps/desktop/src-tauri/tauri.conf.json').plugins?.updater?.pubkey || '').trim()")
           EFFECTIVE_PUBKEY="${TAURI_SIGNING_PUBLIC_KEY:-$EMBEDDED_PUBKEY}"

@@ -5,7 +5,7 @@
 //! starting points for mass, stiffness, and thermal estimates. They are not a
 //! certified material certificate.
 
-use std::sync::OnceLock;
+use std::{collections::BTreeMap, sync::OnceLock};
 
 use serde::{Deserialize, Serialize};
 
@@ -18,6 +18,12 @@ pub struct MaterialSpec {
     pub id: String,
     /// Short display name.
     pub name: String,
+    /// Display names keyed by BCP 47 language tag.
+    #[serde(default)]
+    pub display_names: BTreeMap<String, String>,
+    /// Regional material designations keyed by standards family.
+    #[serde(default)]
+    pub standard_equivalents: BTreeMap<String, String>,
     /// Mass density, kilograms per cubic metre.
     pub density_kg_m3: f64,
     /// Young's modulus, gigapascals.
@@ -34,6 +40,29 @@ pub struct MaterialSpec {
     pub cte_um_mk: f64,
 }
 
+impl MaterialSpec {
+    /// Resolve a locale by exact tag, base language, and then English.
+    pub fn display_name_for(&self, locale: &str) -> &str {
+        let locale = locale.trim().replace('_', "-");
+        let language = locale.split('-').next().unwrap_or_default();
+        let base = if language.eq_ignore_ascii_case("zh") {
+            "zh-CN"
+        } else {
+            language
+        };
+        let find = |tag: &str| {
+            self.display_names
+                .iter()
+                .find(|(key, _)| key.eq_ignore_ascii_case(tag))
+                .map(|(_, name)| name.as_str())
+        };
+        find(&locale)
+            .or_else(|| find(base))
+            .or_else(|| find("en"))
+            .unwrap_or(&self.name)
+    }
+}
+
 #[derive(Deserialize)]
 struct MaterialCatalog {
     materials: Vec<MaterialCatalogEntry>,
@@ -47,6 +76,10 @@ struct MaterialCatalogEntry {
     name: String,
     #[serde(default)]
     english_name: Option<String>,
+    #[serde(default)]
+    pub display_names: BTreeMap<String, String>,
+    #[serde(default)]
+    pub standard_equivalents: BTreeMap<String, String>,
     density_g_cm3: f64,
     youngs_modulus_gpa: f64,
     poissons_ratio: f64,
@@ -69,10 +102,9 @@ fn material_catalog() -> &'static [MaterialCatalogEntry] {
 fn spec_from(row: &MaterialCatalogEntry) -> MaterialSpec {
     MaterialSpec {
         id: row.id.clone(),
-        name: row
-            .english_name
-            .clone()
-            .unwrap_or_else(|| row.name.clone()),
+        name: row.english_name.clone().unwrap_or_else(|| row.name.clone()),
+        display_names: row.display_names.clone(),
+        standard_equivalents: row.standard_equivalents.clone(),
         density_kg_m3: row.density_g_cm3 * 1000.0,
         youngs_modulus_gpa: row.youngs_modulus_gpa,
         poissons_ratio: row.poissons_ratio,

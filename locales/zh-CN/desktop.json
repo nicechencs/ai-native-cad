@@ -1,0 +1,15 @@
+{
+  "window.title": "AI-Native CAD",
+  "window.documentTitle": "{documentName} — AI-Native CAD",
+  "fileFilter.project": "AI-Native CAD 项目",
+  "fileFilter.step": "STEP 文件",
+  "fileFilter.dxf": "DXF 工程图",
+  "fileFilter.pdf": "PDF 文档",
+  "updater.checking": "正在检查更新…",
+  "updater.available": "版本 {version} 已可用。",
+  "updater.upToDate": "当前已是最新版本。",
+  "updater.install": "安装更新",
+  "updater.failed": "更新失败：{reason}",
+  "error.openFailed": "无法打开 {fileName}：{reason}",
+  "error.saveFailed": "无法保存 {fileName}：{reason}"
+}

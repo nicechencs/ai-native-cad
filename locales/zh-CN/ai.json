@@ -1,0 +1,16 @@
+{
+  "ai.panel.title": "CAD 助手",
+  "ai.panel.inputLabel": "描述你的 CAD 任务",
+  "ai.panel.send": "发送",
+  "ai.panel.stop": "停止",
+  "ai.panel.applyChanges": "应用修改",
+  "ai.defaultPrompt": "创建一块 60 × 40 × 5 mm 的板，并在中心加工一个直径 10 mm 的通孔。",
+  "ai.status.idle": "就绪",
+  "ai.status.cancelled": "已取消",
+  "ai.status.completed": "已完成",
+  "ai.status.failed": "任务失败：{reason}",
+  "ai.progress.understanding": "正在理解请求…",
+  "ai.progress.planning": "正在规划建模步骤…",
+  "ai.progress.executing": "正在执行建模步骤…",
+  "ai.progress.verifying": "正在验证结果…"
+}

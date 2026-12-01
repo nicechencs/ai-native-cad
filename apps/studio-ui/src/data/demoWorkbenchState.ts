@@ -14,10 +14,25 @@ export const MATERIAL_PRESETS: readonly MaterialPreset[] = materialsCatalog.mate
   .map((entry) => ({
     id: entry.id,
     name: entry.name,
+    display_names: entry.display_names,
+    standard_equivalents: Object.fromEntries<string>(Object.entries(entry.standard_equivalents)),
+    aliases: entry.aliases,
     density_g_cm3: entry.density_g_cm3,
     yield_strength_mpa: entry.yield_strength_mpa,
     machinability_index: entry.machinability_index,
   }));
+
+export function resolveMaterialDisplayName(
+  preset: Pick<MaterialPreset, "id" | "name" | "display_names">,
+  locale: string,
+): string {
+  const normalized = locale.trim().replaceAll("_", "-").toLowerCase();
+  const language = normalized.split("-", 1)[0];
+  const base = language === "zh" ? "zh-cn" : language;
+  const names = Object.entries(preset.display_names ?? {});
+  const find = (tag: string) => names.find(([key]) => key.toLowerCase() === tag)?.[1];
+  return find(normalized) ?? find(base) ?? find("en") ?? (preset.name || preset.id);
+}
 
 export const NEW_PART_KCL = `@unit(length = "mm", angle = "deg", force = "N")
 @material("Al-6061-T6")
