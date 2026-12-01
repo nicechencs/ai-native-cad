@@ -394,19 +394,48 @@ def _pip_platform_for_os(target_os: str) -> str:
 
 
 def _find_pip_python() -> str:
-    candidates = [sys.executable]
+    raw_candidates: list[str] = [sys.executable]
+    py_loc = os.environ.get("pythonLocation", "").strip()
+    if py_loc:
+        py_loc_dir = Path(py_loc)
+        rel_names = ("python.exe", "bin/python3") if os.name == "nt" else ("bin/python3", "python.exe")
+        for rel in rel_names:
+            cand = py_loc_dir / rel
+            if cand.is_file():
+                raw_candidates.append(str(cand))
     for name in ("python3", "python"):
         found = shutil.which(name)
-        if found and found not in candidates:
-            candidates.append(found)
+        if found:
+            raw_candidates.append(found)
+    exe_names = ("python.exe", "python3.exe") if os.name == "nt" else ("python3", "python")
+    for entry in os.environ.get("PATH", "").split(os.pathsep):
+        if not entry:
+            continue
+        directory = Path(entry)
+        for exe_name in exe_names:
+            cand = directory / exe_name
+            if cand.is_file():
+                raw_candidates.append(str(cand))
+
+    candidates: list[str] = []
+    seen: set[str] = set()
+    for candidate in raw_candidates:
+        norm = os.path.normcase(os.path.abspath(candidate)) if os.name == "nt" else os.path.abspath(candidate)
+        if norm not in seen:
+            seen.add(norm)
+            candidates.append(candidate)
+
     for candidate in candidates:
-        probe = subprocess.run(
-            [candidate, "-m", "pip", "--version"],
-            capture_output=True,
-            text=True,
-            timeout=15,
-            check=False,
-        )
+        try:
+            probe = subprocess.run(
+                [candidate, "-m", "pip", "--version"],
+                capture_output=True,
+                text=True,
+                timeout=15,
+                check=False,
+            )
+        except OSError:
+            continue
         if probe.returncode == 0:
             return candidate
     raise RuntimeError("No Python interpreter with pip available to stage [pdf] dependencies.")

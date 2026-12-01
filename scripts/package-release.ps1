@@ -150,34 +150,70 @@ function Test-HasPdfDeps {
     return ($HasFitz -and $HasPil)
 }
 
+function Get-HostPythonCandidates {
+    $Candidates = @()
+    $Seen = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+
+    if ($env:pythonLocation -and $env:pythonLocation.Trim()) {
+        $SetupPy = Join-Path $env:pythonLocation.Trim() "python.exe"
+        if ((Test-Path -LiteralPath $SetupPy -PathType Leaf) -and $Seen.Add($SetupPy)) {
+            $Candidates += $SetupPy
+        }
+    }
+
+    foreach ($Cmd in @("python", "python3")) {
+        $Found = @(Get-Command $Cmd -CommandType Application -All -ErrorAction SilentlyContinue)
+        foreach ($Item in $Found) {
+            if ($Item.Source -and (Test-Path -LiteralPath $Item.Source -PathType Leaf) -and $Seen.Add($Item.Source)) {
+                $Candidates += $Item.Source
+            }
+        }
+    }
+    return $Candidates
+}
+
 function Get-PdfRequirements {
     param([string]$BaseRoot)
 
-    $Python = Get-Command python -CommandType Application -TotalCount 1 -ErrorAction SilentlyContinue
-    if (-not $Python) {
+    $Candidates = @(Get-HostPythonCandidates)
+    if ($Candidates.Count -eq 0) {
         throw "Python 3.11+ is required to read the [pdf] packaging requirements."
     }
     $OriginalOutputEncoding = [Console]::OutputEncoding
+    $StageScript = Join-Path $BaseRoot "scripts/stage-tauri-bundle.py"
     try {
         [Console]::OutputEncoding = New-Object System.Text.UTF8Encoding $false
-        $Requirements = @(& $Python.Source -X utf8 (Join-Path $BaseRoot "scripts/stage-tauri-bundle.py") --print-pdf-requirements)
-        if ($LASTEXITCODE -ne 0 -or $Requirements.Count -eq 0) {
-            throw "Failed to read the [pdf] packaging requirements from stage-tauri-bundle.py."
+        foreach ($PyExe in $Candidates) {
+            $PrevEap = $ErrorActionPreference
+            $ErrorActionPreference = "Continue"
+            try {
+                $Requirements = @(& $PyExe -X utf8 $StageScript --print-pdf-requirements 2>$null)
+                $ExitCode = $LASTEXITCODE
+            } finally {
+                $ErrorActionPreference = $PrevEap
+            }
+            if ($ExitCode -eq 0 -and $Requirements.Count -gt 0) {
+                return $Requirements
+            }
         }
-        return $Requirements
+        throw "Failed to read the [pdf] packaging requirements from stage-tauri-bundle.py."
     } finally {
         [Console]::OutputEncoding = $OriginalOutputEncoding
     }
 }
 
 function Find-HostPipPython {
-    foreach ($Cmd in @("python", "python3")) {
-        $Found = Get-Command $Cmd -CommandType Application -TotalCount 1 -ErrorAction SilentlyContinue
-        if ($Found) {
-            $ProbeOut = & $Found.Source -m pip --version 2>&1
-            if ($LASTEXITCODE -eq 0) {
-                return $Found.Source
-            }
+    foreach ($PyExe in @(Get-HostPythonCandidates)) {
+        $PrevEap = $ErrorActionPreference
+        $ErrorActionPreference = "Continue"
+        try {
+            $null = & $PyExe -m pip --version 2>&1
+            $ExitCode = $LASTEXITCODE
+        } finally {
+            $ErrorActionPreference = $PrevEap
+        }
+        if ($ExitCode -eq 0) {
+            return $PyExe
         }
     }
     throw "No Python interpreter with pip available to stage [pdf] dependencies."

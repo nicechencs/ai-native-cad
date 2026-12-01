@@ -31,7 +31,7 @@ dependencies = [
 
 [[package]]
 name = "ai-native-cad-desktop"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "cad-cadpack",
  "cad-container",
@@ -459,7 +459,7 @@ dependencies = [
 
 [[package]]
 name = "cad-api"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "cad-ir",
  "cad-stdlib",
@@ -469,7 +469,7 @@ dependencies = [
 
 [[package]]
 name = "cad-assembly-solver"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "cad-math",
  "serde",
@@ -480,7 +480,7 @@ dependencies = [
 
 [[package]]
 name = "cad-cadpack"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "serde",
  "serde_json",
@@ -490,7 +490,7 @@ dependencies = [
 
 [[package]]
 name = "cad-container"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "cad-ir",
  "cad-observe",
@@ -505,7 +505,7 @@ dependencies = [
 
 [[package]]
 name = "cad-decompiler"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "cad-container",
  "cad-evaluator",
@@ -523,7 +523,7 @@ dependencies = [
 
 [[package]]
 name = "cad-evaluator"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "cad-assembly-solver",
  "cad-container",
@@ -551,7 +551,7 @@ dependencies = [
 
 [[package]]
 name = "cad-gcs"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "cad-math",
  "serde",
@@ -561,7 +561,7 @@ dependencies = [
 
 [[package]]
 name = "cad-gpu-compute"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "bytemuck",
  "cad-math",
@@ -576,7 +576,7 @@ dependencies = [
 
 [[package]]
 name = "cad-hir"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "cad-syntax",
  "serde",
@@ -585,7 +585,7 @@ dependencies = [
 
 [[package]]
 name = "cad-ir"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "cad-math",
  "cad-topo",
@@ -597,7 +597,7 @@ dependencies = [
 
 [[package]]
 name = "cad-kcl-bridge"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "cad-hir",
  "cad-ir",
@@ -610,7 +610,7 @@ dependencies = [
 
 [[package]]
 name = "cad-kernel-occt"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "cad-math",
  "cad-observe",
@@ -624,7 +624,7 @@ dependencies = [
 
 [[package]]
 name = "cad-lsp"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "cad-hir",
  "cad-observe",
@@ -635,11 +635,11 @@ dependencies = [
 
 [[package]]
 name = "cad-math"
-version = "0.1.3"
+version = "0.1.4"
 
 [[package]]
 name = "cad-mcp"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "cad-api",
  "cad-decompiler",
@@ -655,7 +655,7 @@ dependencies = [
 
 [[package]]
 name = "cad-mesh-io"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "base64 0.22.1",
  "roxmltree",
@@ -667,7 +667,7 @@ dependencies = [
 
 [[package]]
 name = "cad-observe"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "serde_json",
  "tracing",
@@ -677,7 +677,7 @@ dependencies = [
 
 [[package]]
 name = "cad-render"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "bytemuck",
  "cad-ir",
@@ -696,7 +696,7 @@ dependencies = [
 
 [[package]]
 name = "cad-runtime"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "cad-api",
  "cad-cadpack",
@@ -722,7 +722,7 @@ dependencies = [
 
 [[package]]
 name = "cad-scene-mesh"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "cad-ir",
  "cad-kernel-occt",
@@ -732,7 +732,7 @@ dependencies = [
 
 [[package]]
 name = "cad-stdlib"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "serde",
  "serde_json",
@@ -741,7 +741,7 @@ dependencies = [
 
 [[package]]
 name = "cad-syntax"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "serde",
  "thiserror 2.0.21",
@@ -749,7 +749,7 @@ dependencies = [
 
 [[package]]
 name = "cad-telemetry"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "cad-observe",
  "getrandom 0.4.3",
@@ -766,7 +766,7 @@ dependencies = [
 
 [[package]]
 name = "cad-topo"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "cad-math",
  "serde",

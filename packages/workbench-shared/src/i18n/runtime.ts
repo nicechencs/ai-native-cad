@@ -1,4 +1,4 @@
-import { formatDisplayNumber, formatIcuMessage, parseEngineeringNumber } from "./format.ts";
+import { formatDisplayNumber, formatIcuMessage, parseEngineeringNumber, pseudolocalizeMessage } from "./format.ts";
 import { SUPPORTED_LOCALES } from "./locale.ts";
 import type { DecimalSeparatorMode, SupportedLocale } from "./locale.ts";
 
@@ -14,6 +14,8 @@ export interface I18nEngine {
   setLocale(locale: SupportedLocale): void;
   getDecimalSeparator(): DecimalSeparatorMode;
   setDecimalSeparator(mode: DecimalSeparatorMode): void;
+  isPseudo(): boolean;
+  setPseudo(enabled: boolean): void;
   mergeMessages(locale: SupportedLocale, messages: I18nMessages): void;
   t(key: string, params?: MessageParams): string;
   formatNumber(value: number, options?: NumberFormatOptions): string;
@@ -21,15 +23,19 @@ export interface I18nEngine {
   subscribe(listener: () => void): () => void;
 }
 
+export interface CreateI18nEngineOptions {
+  readonly catalog: I18nCatalog;
+  readonly initialLocale?: SupportedLocale;
+  readonly decimalSeparator?: DecimalSeparatorMode;
+  readonly pseudo?: boolean;
+}
+
 export function createI18nEngine({
   catalog,
   initialLocale = "en",
   decimalSeparator = "dot",
-}: {
-  catalog: I18nCatalog;
-  initialLocale?: SupportedLocale;
-  decimalSeparator?: DecimalSeparatorMode;
-}): I18nEngine {
+  pseudo = false,
+}: CreateI18nEngineOptions): I18nEngine {
   let locale = initialLocale;
   const messagesByLocale = new Map<SupportedLocale, Map<string, string>>();
   for (const code of SUPPORTED_LOCALES) {
@@ -55,6 +61,12 @@ export function createI18nEngine({
       decimalSeparator = mode;
       notify();
     },
+    isPseudo: () => pseudo,
+    setPseudo(enabled) {
+      if (enabled === pseudo) return;
+      pseudo = enabled;
+      notify();
+    },
     mergeMessages(code, messages) {
       const current = messagesByLocale.get(code) ?? new Map<string, string>();
       let changed = false;
@@ -69,9 +81,12 @@ export function createI18nEngine({
     },
     t(key, params) {
       const message = messagesByLocale.get(locale)?.get(key);
-      if (message !== undefined) return formatIcuMessage(message, params, locale);
-      const fallback = messagesByLocale.get("en")?.get(key);
-      return fallback === undefined ? key : formatIcuMessage(fallback, params, "en");
+      const english = messagesByLocale.get("en")?.get(key);
+      if (english !== undefined && (pseudo || message === undefined)) {
+        return formatIcuMessage(english, params, "en", pseudo);
+      }
+      if (message !== undefined) return formatIcuMessage(message, params, locale, pseudo);
+      return pseudo ? pseudolocalizeMessage(key) : key;
     },
     formatNumber(value, options) {
       return formatDisplayNumber(value, {

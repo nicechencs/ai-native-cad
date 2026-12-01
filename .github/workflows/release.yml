@@ -203,7 +203,7 @@ jobs:
           if ("${{ steps.opts.outputs.with_occt }}" -eq "true") {
             $bridgeDir = (Resolve-Path build/occt-bridge/Release).Path
             $env:OCCT_BRIDGE_LIB_DIR = $bridgeDir
-            $env:PATH = "$bridgeDir;$(Resolve-Path cpp/occt-prebuilt/Library/bin);$(Resolve-Path cpp/occt-prebuilt);$env:PATH"
+            $env:PATH = "$env:PATH;$bridgeDir;$(Resolve-Path cpp/occt-prebuilt/Library/bin);$(Resolve-Path cpp/occt-prebuilt)"
             $pkgArgs += "-WithOcct"
           } else {
             $pkgArgs += "-WithoutOcct"
@@ -288,6 +288,7 @@ jobs:
           TAURI_SIGNING_PUBLIC_KEY: ${{ secrets.TAURI_SIGNING_PUBLIC_KEY }}
           AICAD_UPDATER_PUBKEY: ${{ secrets.TAURI_SIGNING_PUBLIC_KEY }}
         run: |
+          $hostPython = (Get-Command python -CommandType Application -TotalCount 1).Source
           $stageArgs = @(
             "scripts/stage-tauri-bundle.py",
             "--platform", "windows",
@@ -301,7 +302,7 @@ jobs:
           if ("${{ steps.opts.outputs.with_occt }}" -eq "true") {
             $bridgeDir = (Resolve-Path build/occt-bridge/Release).Path
             $env:OCCT_BRIDGE_LIB_DIR = $bridgeDir
-            $env:PATH = "$bridgeDir;$(Resolve-Path cpp/occt-prebuilt/Library/bin);$(Resolve-Path cpp/occt-prebuilt);$env:PATH"
+            $env:PATH = "$env:PATH;$bridgeDir;$(Resolve-Path cpp/occt-prebuilt/Library/bin);$(Resolve-Path cpp/occt-prebuilt)"
             $stageArgs += @("--with-occt", "--bridge-lib-dir", $bridgeDir)
             $features = "custom-protocol,occt-ffi"
           } else {
@@ -325,7 +326,7 @@ jobs:
           } else {
             Write-Host "::warning::TAURI_SIGNING_PRIVATE_KEY or updater pubkey not configured; building unsigned NSIS installer without auto-updater signature."
           }
-          python @stageArgs
+          & $hostPython @stageArgs
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
           Push-Location apps/desktop
@@ -341,7 +342,7 @@ jobs:
           } else {
             "apps/desktop/src-tauri/target/release/bundle"
           }
-          python scripts/stage-tauri-bundle.py `
+          & $hostPython scripts/stage-tauri-bundle.py `
             --collect-from $bundleFrom `
             --collect-to dist/publish `
             --target-name "${{ matrix.target_name }}" `

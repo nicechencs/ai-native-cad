@@ -5,6 +5,19 @@ All notable user-facing changes to **AI-Native CAD** are documented in this file
 
 ---
 
+## [0.1.4] - 2026-12-01
+
+### Highlights / 核心更新
+
+- **Parametric CAD, Standard Parts, Multi-Language & Simulation / 参数化造型、标准件、多语言与仿真**
+  - Ships full 2D/3D parametric modeling (NURBS & elliptical arc sketches, formula-driven curves, sketch patterns, variable-radius fillets, `split_body`), ISO 53 gears, DIN 6885 keyways, DIN 2095 springs, GB/T 2D associative auto-dimensioning (SVG/DXF/vector PDF), IGES/URDF/OpenUSD export, and localized workbench/CLI/agent UI (`en`, `zh-CN`, `ja`, `de`).
+- **Desktop Workbench & Cryptographically Signed Auto-Updates / 桌面工作台与签名自动更新**
+  - Includes single-instance `cad-cli open`, `.aicad` file associations, SQLite CAS snapshots, bundled OCCT 7.9+ & standalone Python 3.12 runtime, and Ed25519-signed Tauri v2 updates (`latest.json` + `.sig`) across Windows, Linux, and macOS.
+- **Windows Packaging Fix / Windows 打包修复**
+  - Fixed Windows release bundling so OCCT runtime directories are appended rather than prepended to `PATH`, and host `python`/`pip` resolution safely skips minimal `pip`-less Python executables shipped inside prebuilt OCCT environments.
+
+---
+
 ## [0.1.3] - 2026-12-01
 
 ### Highlights / 核心更新

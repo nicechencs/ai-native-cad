@@ -2,6 +2,31 @@ import type { DecimalSeparatorMode, SupportedLocale } from "./locale.ts";
 
 type MessageParams = Readonly<Record<string, string | number | boolean | null | undefined>>;
 
+const PSEUDO_LETTERS = "åḃçďéḟğĥïĵķļṁñöṕɋŕšţûṽŵẋýž";
+
+function accentText(text: string): string {
+  return text.replace(/[A-Za-z]/g, (letter) => {
+    const lower = letter.toLowerCase();
+    const accented = PSEUDO_LETTERS[lower.charCodeAt(0) - "a".charCodeAt(0)];
+    return letter === lower ? accented : accented.toUpperCase();
+  });
+}
+
+function wrapPseudoMessage(text: string): string {
+  return `[${text}${"~".repeat(Math.ceil(text.length * 0.35))}]`;
+}
+
+export function pseudolocalizeMessage(text: string): string {
+  let depth = 0;
+  const accented = text.replace(/[{}]|[^{}]+/g, (part) => {
+    if (part === "{") depth += 1;
+    else if (part === "}") depth = Math.max(0, depth - 1);
+    else if (depth === 0) return accentText(part);
+    return part;
+  });
+  return wrapPseudoMessage(accented);
+}
+
 type MessagePart = string | {
   readonly name: string;
   readonly source: string;
@@ -88,8 +113,9 @@ export function formatIcuMessage(
   template: string,
   params?: MessageParams,
   locale: SupportedLocale = "en",
+  pseudo = false,
 ): string {
-  if (!/[{}]/.test(template)) return template;
+  if (!/[{}]/.test(template)) return pseudo ? pseudolocalizeMessage(template) : template;
 
   let pluralRules: Intl.PluralRules | undefined;
   let numberFormat: Intl.NumberFormat | undefined;
@@ -97,9 +123,10 @@ export function formatIcuMessage(
   function render(parts: readonly MessagePart[], pluralCount?: number): string {
     return parts.map((part) => {
       if (typeof part === "string") {
-        if (pluralCount === undefined || !part.includes("#")) return part;
+        const text = pseudo ? accentText(part) : part;
+        if (pluralCount === undefined || !text.includes("#")) return text;
         const count = (numberFormat ??= new Intl.NumberFormat(locale)).format(pluralCount);
-        return part.replaceAll("#", count);
+        return text.replaceAll("#", count);
       }
 
       const value = params && Object.hasOwn(params, part.name) ? params[part.name] : undefined;
@@ -121,9 +148,10 @@ export function formatIcuMessage(
   }
 
   try {
-    return render(parseMessage(template));
+    const message = render(parseMessage(template));
+    return pseudo ? wrapPseudoMessage(message) : message;
   } catch {
-    return template;
+    return pseudo ? pseudolocalizeMessage(template) : template;
   }
 }
 
