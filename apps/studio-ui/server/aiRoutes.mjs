@@ -5,6 +5,8 @@ import os from "node:os";
 import path from "node:path";
 import { StringDecoder } from "node:string_decoder";
 import { checkTemplatePrompt } from "../src/utils/promptSupport.ts";
+import { translateStudio } from "../src/core/i18n/catalog.ts";
+import { normalizeBcp47Locale } from "../../../packages/workbench-shared/src/i18n/index.ts";
 import {
   loadClientAiProfileStore,
   resolveLlmWithSavedProfile,
@@ -17,6 +19,7 @@ const MAX_AGENT_GENERATE_JSON_BYTES = 60 * 1024 * 1024;
 const MAX_REFERENCE_IMAGES = 4;
 const MAX_REFERENCE_IMAGE_BYTES = 10 * 1024 * 1024;
 const VALID_AGENT_MODES = new Set(["generate", "edit"]);
+const SAFE_AGENT_LOCALE = /^[A-Za-z][A-Za-z0-9_-]{1,34}$/;
 const VALID_LLM_PROVIDERS = new Set(["auto", "template", "openai", "gemini", "deterministic"]);
 const MAX_SELECTED_REFS = 64;
 const MAX_SELECTED_REF_LEN = 256;
@@ -53,8 +56,82 @@ function getServerAiConfig(env = process.env) {
   };
 }
 
-export function resolveSubprocessLlmEnv(baseEnv, provider, llm) {
+function isValidAgentLocale(locale) {
+  return typeof locale === "string" && SAFE_AGENT_LOCALE.test(locale);
+}
+
+function resolveAgentMessageLocale(locale) {
+  if (typeof locale !== "string" || !locale.trim()) return "zh-CN";
+  return normalizeBcp47Locale(locale) ?? "en";
+}
+
+const AGENT_SERVER_MESSAGES = {
+  "zh-CN": {
+    editRequiresLlm: "修改模型 (edit) 需要配置真实 LLM（OpenAI / Gemini），已禁用离线假模板静默回退。",
+    generateRequiresLlm: "AI 建模需要配置真实 LLM（OpenAI / Gemini）API Key 或兼容接口，已禁用离线假模板静默回退。",
+    initEdit: "正在启动 AI V2 语义增量修改流程...",
+    initGenerate: "正在启动 AI V2 语义参数化建模流程...",
+    editNoPreview: "AI V2 语义修改未返回有效模型预览，已保留当前工程状态。",
+    generateNoResult: ({ provider }) =>
+      `AI V2 语义建模 (${provider}) 未返回有效几何结果，已中止（不静默回退到离线假模板）。请检查 API Key、模型配置与后端日志。`,
+    compiling: "正在编译 V2 预览几何体并生成视口网格...",
+    compileFailed: "V2 预览模型未通过编译校验，已保留当前工程状态。",
+    completedEdit: "V2 语义修改与预览网格生成完成",
+    completedGenerate: "V2 语义建模与预览网格生成完成",
+  },
+  en: {
+    editRequiresLlm: "Editing a model requires a configured real LLM (OpenAI / Gemini); silent offline template fallback is disabled.",
+    generateRequiresLlm: "AI modeling requires a configured real LLM (OpenAI / Gemini) API key or compatible endpoint; silent offline template fallback is disabled.",
+    initEdit: "Starting AI V2 semantic incremental edit pipeline...",
+    initGenerate: "Starting AI V2 semantic parametric modeling pipeline...",
+    editNoPreview: "AI V2 semantic edit returned no valid model preview; the current project state was preserved.",
+    generateNoResult: ({ provider }) =>
+      `AI V2 semantic modeling (${provider}) returned no valid geometry and stopped without falling back to an offline template. Check your API key, model settings, and backend logs.`,
+    compiling: "Compiling V2 preview geometry and generating viewport mesh...",
+    compileFailed: "V2 preview model failed compilation checks; the current project state was preserved.",
+    completedEdit: "V2 semantic edit and preview mesh generation complete",
+    completedGenerate: "V2 semantic modeling and preview mesh generation complete",
+  },
+  ja: {
+    editRequiresLlm: "モデルの編集 (edit) には有効な LLM（OpenAI / Gemini）の設定が必要です。オフラインテンプレートへのフォールバックは無効化されています。",
+    generateRequiresLlm: "AI モデリングには有効な LLM（OpenAI / Gemini）の API キーまたは互換エンドポイントの設定が必要です。オフラインテンプレートへのフォールバックは無効化されています。",
+    initEdit: "AI V2 セマンティック増分編集フローを開始しています...",
+    initGenerate: "AI V2 セマンティックパラメトリックモデリングフローを開始しています...",
+    editNoPreview: "AI V2 セマンティック編集で有効なモデルプレビューが返されませんでした。現在のプロジェクト状態を保持しました。",
+    generateNoResult: ({ provider }) =>
+      `AI V2 セマンティックモデリング (${provider}) は有効な形状結果を返さなかったため中止しました（オフラインテンプレートにはフォールバックしません）。API キー、モデル設定、バックエンドログを確認してください。`,
+    compiling: "V2 プレビュー形状をコンパイルし、ビューポートメッシュを生成しています...",
+    compileFailed: "V2 プレビューモデルがコンパイル検証に合格しませんでした。現在のプロジェクト状態を保持しました。",
+    completedEdit: "V2 セマンティック編集とプレビューメッシュの生成が完了しました",
+    completedGenerate: "V2 セマンティックモデリングとプレビューメッシュの生成が完了しました",
+  },
+  de: {
+    editRequiresLlm: "Für die Modellbearbeitung (edit) ist ein konfiguriertes echtes LLM (OpenAI / Gemini) erforderlich; ein stiller Offline-Vorlagen-Fallback ist deaktiviert.",
+    generateRequiresLlm: "Für die KI-Modellierung ist ein konfigurierter API-Schlüssel oder kompatibler Endpunkt für ein echtes LLM (OpenAI / Gemini) erforderlich; ein stiller Offline-Vorlagen-Fallback ist deaktiviert.",
+    initEdit: "Starte inkrementellen semantischen KI-V2-Bearbeitungsablauf...",
+    initGenerate: "Starte parametrischen semantischen KI-V2-Modellierungsablauf...",
+    editNoPreview: "Die semantische KI-V2-Bearbeitung hat keine gültige Modellvorschau zurückgegeben; der aktuelle Projektzustand wurde beibehalten.",
+    generateNoResult: ({ provider }) =>
+      `Semantische KI-V2-Modellierung (${provider}) hat kein gültiges Geometrieergebnis zurückgegeben und abgebrochen (kein stiller Fallback auf Offline-Vorlagen). Prüfen Sie API-Schlüssel, Modellkonfiguration und Backend-Protokolle.`,
+    compiling: "Kompiliere V2-Vorschaugeometrie und erzeuge Viewport-Netz...",
+    compileFailed: "Das V2-Vorschaumodell hat die Kompilierungsprüfung nicht bestanden; der aktuelle Projektzustand wurde beibehalten.",
+    completedEdit: "Semantische V2-Bearbeitung und Vorschaunetz-Erzeugung abgeschlossen",
+    completedGenerate: "Semantische V2-Modellierung und Vorschaunetz-Erzeugung abgeschlossen",
+  },
+};
+
+function agentServerMessage(key, locale, params) {
+  const resolved = resolveAgentMessageLocale(locale);
+  const table = AGENT_SERVER_MESSAGES[resolved] ?? AGENT_SERVER_MESSAGES.en;
+  const entry = table[key] ?? AGENT_SERVER_MESSAGES.en[key];
+  return typeof entry === "function" ? entry(params) : entry;
+}
+
+export function resolveSubprocessLlmEnv(baseEnv, provider, llm, locale) {
   const env = { ...baseEnv };
+  if (isValidAgentLocale(locale)) {
+    env.AICAD_LOCALE = locale;
+  }
   const apiKey = typeof llm?.api_key === "string" ? llm.api_key.trim() : "";
   const model = typeof llm?.model === "string" ? llm.model.trim() : "";
   const baseUrl = typeof llm?.base_url === "string" ? llm.base_url.trim() : "";
@@ -138,8 +215,8 @@ function isUnconfiguredTemplateRequest(mode, provider, llm, baseEnv = process.en
 
 const NATIVE_SUPPORTED_FEATURES = new Set(["ellipse", "spline", "spatial_curve"]);
 
-function checkUnsupportedTemplateFeatures(prompt) {
-  const res = checkTemplatePrompt(prompt);
+function checkUnsupportedTemplateFeatures(prompt, locale) {
+  const res = checkTemplatePrompt(prompt, locale);
   if (!res) {
     return null;
   }
@@ -250,6 +327,7 @@ export function buildAgentCliArgs({
   existingKclPath,
   imagePaths = [],
   llm,
+  locale,
   includeDrawings = true,
   progressStderr = false,
 }) {
@@ -314,6 +392,14 @@ export function buildAgentCliArgs({
   }
   if (progressStderr) {
     args.push("--progress-stderr");
+  }
+  if (isValidAgentLocale(locale)) {
+    if (locale.startsWith("-")) {
+      // Keep a leading dash in the locale value when argparse reads argv.
+      args.push(`--locale=${locale}`);
+    } else {
+      args.push("--locale", locale);
+    }
   }
   return args;
 }
@@ -956,13 +1042,15 @@ export function createAiRoutes({
       process.env,
       provider,
       llm,
+      options.locale,
     );
 
     // Never silently fabricate KCL with offline hardcoded templates when LLM is unconfigured.
     if (!hasConfiguredRealLlm(resolvedProvider, llmEnv, llm)) {
-      const msg = mode === "edit"
-        ? "修改模型 (edit) 需要配置真实 LLM（OpenAI / Gemini），已禁用离线假模板静默回退。"
-        : "AI 建模需要配置真实 LLM（OpenAI / Gemini）API Key 或兼容接口，已禁用离线假模板静默回退。";
+      const msg = agentServerMessage(
+        mode === "edit" ? "editRequiresLlm" : "generateRequiresLlm",
+        options.locale,
+      );
       const err = new Error(msg);
       err.statusCode = 422;
       err.payload = {
@@ -1016,10 +1104,10 @@ export function createAiRoutes({
       if (streamProgress) {
         emitProgress({
           stage: "init",
-          message:
-            mode === "edit"
-              ? "正在启动 AI V2 语义增量修改流程..."
-              : "正在启动 AI V2 语义参数化建模流程...",
+          message: agentServerMessage(
+            mode === "edit" ? "initEdit" : "initGenerate",
+            options.locale,
+          ),
         });
       }
       if (signal?.aborted) {
@@ -1096,6 +1184,7 @@ export function createAiRoutes({
             contextAsset: contextAsset || undefined,
             imagePaths: stagedImagePaths,
             llm,
+            locale: options.locale,
             includeDrawings: caps.hasOutDxf && caps.hasOutDrawing,
             progressStderr: supportsProgress,
           });
@@ -1177,9 +1266,13 @@ export function createAiRoutes({
                 ...payload,
                 error: typeof payload.explanation === "string" && payload.explanation.trim()
                   ? payload.explanation
-                  : (mode === "edit"
-                      ? "V2 语义修改未通过几何门禁校验，已保留原分支。"
-                      : "V2 语义建模未通过几何门禁校验。"),
+                  : translateStudio(
+                      mode === "edit"
+                        ? "workbench.backend.semanticEditGateFailed"
+                        : "workbench.backend.semanticModelGateFailed",
+                      undefined,
+                      resolveAgentMessageLocale(options.locale),
+                    ),
                 error_code: mode === "edit" ? "edit_validation_failed" : "verification_failed",
               };
               break;
@@ -1254,8 +1347,8 @@ export function createAiRoutes({
 
       if (!v2Payload || !generatedSource.trim()) {
         const msg = mode === "edit"
-          ? "AI V2 语义修改未返回有效模型预览，已保留当前工程状态。"
-          : `AI V2 语义建模 (${resolvedProvider}) 未返回有效几何结果，已中止（不静默回退到离线假模板）。请检查 API Key、模型配置与后端日志。`;
+          ? agentServerMessage("editNoPreview", options.locale)
+          : agentServerMessage("generateNoResult", options.locale, { provider: resolvedProvider });
         const err = new Error(msg);
         err.statusCode = 422;
         err.payload = {
@@ -1271,7 +1364,7 @@ export function createAiRoutes({
       if (streamProgress) {
         emitProgress({
           stage: "compiling",
-          message: "正在编译 V2 预览几何体并生成视口网格...",
+          message: agentServerMessage("compiling", options.locale),
         });
       }
       if (signal?.aborted) {
@@ -1293,7 +1386,7 @@ export function createAiRoutes({
       if (!compileResult.ok) {
         const diagMsg = compileResult.diagnostics?.diagnostics?.[0]?.message || "";
         const safeErrMsg = sanitizeSecrets(
-          diagMsg || "V2 预览模型未通过编译校验，已保留当前工程状态。",
+          diagMsg || agentServerMessage("compileFailed", options.locale),
           secretsToRedact,
         );
         const err = new Error(safeErrMsg);
@@ -1315,10 +1408,10 @@ export function createAiRoutes({
       if (streamProgress) {
         emitProgress({
           stage: "completed",
-          message:
-            mode === "edit"
-              ? "V2 语义修改与预览网格生成完成"
-              : "V2 语义建模与预览网格生成完成",
+          message: agentServerMessage(
+            mode === "edit" ? "completedEdit" : "completedGenerate",
+            options.locale,
+          ),
           passed: compileResult.ok && agentSummary?.passed !== false,
         });
       }
@@ -1383,6 +1476,15 @@ export function createAiRoutes({
         ok: false,
         status: 400,
         payload: { ok: false, error: "Missing JSON request body", error_code: "invalid_request" },
+      };
+    }
+    const rawLocale = body.locale;
+    const locale = rawLocale === "" || rawLocale === null ? undefined : rawLocale;
+    if (locale !== undefined && !isValidAgentLocale(locale)) {
+      return {
+        ok: false,
+        status: 400,
+        payload: { ok: false, error: "Invalid 'locale'", error_code: "invalid_request" },
       };
     }
     const rawReferenceImages = body.referenceImages !== undefined
@@ -1604,7 +1706,7 @@ export function createAiRoutes({
     }
     const provider = llm.provider || "auto";
     if (isUnconfiguredTemplateRequest(mode, provider, llm)) {
-      const unsupported = checkUnsupportedTemplateFeatures(rawPrompt);
+      const unsupported = checkUnsupportedTemplateFeatures(rawPrompt, locale);
       if (unsupported) {
         return {
           ok: false,
@@ -1631,6 +1733,7 @@ export function createAiRoutes({
       contextAsset,
       previewBranch,
       llm,
+      locale,
     };
   }
 
@@ -1746,6 +1849,7 @@ export function createAiRoutes({
             contextAsset: validated.contextAsset,
             previewBranch: validated.previewBranch,
             llm: resolvedLlm,
+            locale: validated.locale,
             agentCliRunner,
             mcpToolRunner,
             cadCliRunner,
@@ -1866,6 +1970,7 @@ export function createAiRoutes({
             contextAsset: validated.contextAsset,
             previewBranch: validated.previewBranch,
             llm: resolvedLlm,
+            locale: validated.locale,
             streamProgress: true,
             signal: abortController.signal,
             agentCliRunner,

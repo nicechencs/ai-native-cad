@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import {
   getCommandCategoryLabel,
   isCommandEnabled,
+  isImeComposingEvent,
   searchCommands,
   type CommandContext,
   type CommandDefinition,
@@ -39,7 +40,7 @@ export function CommandPalette({
   onClose,
   onExecute,
 }: CommandPaletteProps) {
-  const { resolvedLocale } = useI18n();
+  const { resolvedLocale, t } = useI18n();
   const [query, setQuery] = useState("");
   const [activeIndex, setActiveIndex] = useState(0);
   const inputRef = useRef<HTMLInputElement>(null);
@@ -88,6 +89,7 @@ export function CommandPalette({
     setActiveIndex(0);
     const frame = window.requestAnimationFrame(() => inputRef.current?.focus());
     const handleWindowKeyDown = (event: KeyboardEvent) => {
+      if (isImeComposingEvent(event)) return;
       if (event.key === "Escape") {
         event.preventDefault();
         onCloseRef.current();
@@ -138,7 +140,7 @@ export function CommandPalette({
       className="modal-backdrop"
       role="dialog"
       aria-modal="true"
-      aria-label="全局命令与特征搜索"
+      aria-label={t("workbench.commandPalette.dialogLabel")}
       onMouseDown={(event) => {
         if (event.target === event.currentTarget) onClose();
       }}
@@ -150,10 +152,17 @@ export function CommandPalette({
             ref={inputRef}
             type="text"
             className="palette-input"
-            placeholder="搜索工具、零件特征或尺寸参数…"
+            placeholder={t("workbench.commandPalette.placeholder")}
             value={query}
             onChange={(event) => setQuery(event.target.value)}
             onKeyDown={(event) => {
+              if (isImeComposingEvent({
+                isComposing: event.nativeEvent.isComposing,
+                key: event.key,
+                keyCode: event.keyCode,
+              })) {
+                return;
+              }
               if (event.key === "Escape") {
                 event.preventDefault();
                 event.stopPropagation();
@@ -174,12 +183,12 @@ export function CommandPalette({
               }
             }}
           />
-          <kbd className="shortcut-kbd">Esc</kbd>
+          <kbd className="shortcut-kbd">{t("workbench.commandPalette.escapeKey")}</kbd>
         </div>
 
-        <div ref={listRef} className="palette-list" role="listbox" aria-label="匹配命令列表">
+        <div ref={listRef} className="palette-list" role="listbox" aria-label={t("workbench.commandPalette.resultsLabel")}>
           {entries.length === 0 ? (
-            <div className="palette-empty">未找到匹配命令或特征，可按 / 在底部命令行输入 /ai 指令。</div>
+            <div className="palette-empty">{t("workbench.commandPalette.empty")}</div>
           ) : (
             entries.map((entry, index) => {
               const selected = index === activeIndex;
@@ -199,10 +208,12 @@ export function CommandPalette({
                     </span>
                     <span className="palette-item-main">
                       <span className="palette-item-title">{entry.name}</span>
-                      <span className="palette-item-desc">模型树特征节点 · {entry.nodeKind} ({entry.nodeId})</span>
+                      <span className="palette-item-desc">
+                        {t("workbench.commandPalette.featureDescription", { kind: entry.nodeKind, id: entry.nodeId })}
+                      </span>
                     </span>
                     <span className="palette-item-meta">
-                      <span className="palette-category-tag">特征</span>
+                      <span className="palette-category-tag">{t("workbench.commandPalette.featureTag")}</span>
                     </span>
                   </button>
                 );
@@ -223,10 +234,12 @@ export function CommandPalette({
                     </span>
                     <span className="palette-item-main">
                       <span className="palette-item-title">{entry.name}</span>
-                      <span className="palette-item-desc">工程参数 · {entry.detail}</span>
+                      <span className="palette-item-desc">
+                        {t("workbench.commandPalette.parameterDescription", { detail: entry.detail })}
+                      </span>
                     </span>
                     <span className="palette-item-meta">
-                      <span className="palette-category-tag">参数 fx</span>
+                      <span className="palette-category-tag">{t("workbench.commandPalette.parameterTag")}</span>
                     </span>
                   </button>
                 );
@@ -251,7 +264,9 @@ export function CommandPalette({
                     <span className="palette-item-title">{cmd.title}</span>
                     {(cmd.ribbonPath || cmd.description) && (
                       <span className="palette-item-desc">
-                        {cmd.ribbonPath ? `${cmd.ribbonPath}${cmd.description ? ` · ${cmd.description}` : ""}` : cmd.description}
+                        {cmd.ribbonPath && cmd.description
+                          ? t("workbench.commandPalette.commandDescription", { path: cmd.ribbonPath, description: cmd.description })
+                          : cmd.ribbonPath || cmd.description}
                       </span>
                     )}
                   </span>
@@ -266,10 +281,10 @@ export function CommandPalette({
         </div>
 
         <div className="palette-footer">
-          <span>↑↓ 选择</span>
-          <span>Enter 执行 / 跳转</span>
-          <span>支持搜索工具、建模步骤与参数</span>
-          <span>Esc 关闭</span>
+          <span>{t("workbench.commandPalette.navigateHint")}</span>
+          <span>{t("workbench.commandPalette.executeHint")}</span>
+          <span>{t("workbench.commandPalette.searchHint")}</span>
+          <span>{t("workbench.commandPalette.closeHint")}</span>
         </div>
       </div>
     </div>

@@ -1,5 +1,12 @@
-import { formatDisplayNumber, formatIcuMessage, parseEngineeringNumber, pseudolocalizeMessage } from "./format.ts";
-import { SUPPORTED_LOCALES } from "./locale.ts";
+import {
+  formatDisplayNumber,
+  formatIcuMessage,
+  parseEngineeringNumber,
+  parseEngineeringNumberDetailed,
+  pseudolocalizeMessage,
+} from "./format.ts";
+import type { EngineeringNumberParseResult } from "./format.ts";
+import { getLocaleDecimalSeparator, SUPPORTED_LOCALES } from "./locale.ts";
 import type { DecimalSeparatorMode, SupportedLocale } from "./locale.ts";
 
 export type I18nMessages = Readonly<Record<string, string>>;
@@ -20,6 +27,7 @@ export interface I18nEngine {
   t(key: string, params?: MessageParams): string;
   formatNumber(value: number, options?: NumberFormatOptions): string;
   parseNumber(raw: string, options?: NumberParseOptions): number | null;
+  parseNumberDetailed(raw: string, options?: NumberParseOptions): EngineeringNumberParseResult;
   subscribe(listener: () => void): () => void;
 }
 
@@ -83,9 +91,9 @@ export function createI18nEngine({
       const message = messagesByLocale.get(locale)?.get(key);
       const english = messagesByLocale.get("en")?.get(key);
       if (english !== undefined && (pseudo || message === undefined)) {
-        return formatIcuMessage(english, params, "en", pseudo);
+        return formatIcuMessage(english, params, "en", pseudo, decimalSeparator);
       }
-      if (message !== undefined) return formatIcuMessage(message, params, locale, pseudo);
+      if (message !== undefined) return formatIcuMessage(message, params, locale, pseudo, decimalSeparator);
       return pseudo ? pseudolocalizeMessage(key) : key;
     },
     formatNumber(value, options) {
@@ -96,9 +104,23 @@ export function createI18nEngine({
       });
     },
     parseNumber(raw, options) {
+      const effectiveLocale = options?.locale ?? locale;
+      const effectiveSeparator = options?.decimalSeparator
+        ?? (decimalSeparator === "locale" && getLocaleDecimalSeparator(effectiveLocale) === "," ? "locale" : "dot");
       return parseEngineeringNumber(raw, {
         ...options,
-        locale: options?.locale ?? (decimalSeparator === "dot" ? "en" : locale),
+        locale: effectiveLocale,
+        decimalSeparator: effectiveSeparator,
+      });
+    },
+    parseNumberDetailed(raw, options) {
+      const effectiveLocale = options?.locale ?? locale;
+      const effectiveSeparator = options?.decimalSeparator
+        ?? (decimalSeparator === "locale" && getLocaleDecimalSeparator(effectiveLocale) === "," ? "locale" : "dot");
+      return parseEngineeringNumberDetailed(raw, {
+        ...options,
+        locale: effectiveLocale,
+        decimalSeparator: effectiveSeparator,
       });
     },
     subscribe(listener) {

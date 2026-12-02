@@ -1,3 +1,4 @@
+import { useI18n } from "../../core/i18n/i18nContext.tsx";
 /**
  * Shows why a selected feature or dimension has its current value.
  * Formula dependencies come first, then the upstream features, contract clauses, and TopoRef lineage.
@@ -20,54 +21,55 @@ export function ExplainModelPanel({
   parameterName = null,
   contract = null,
 }: ExplainModelPanelProps) {
+  const { t } = useI18n();
   const model = useMemo(
     () => explainModel({ graph, nodeId, parameterName, contract }),
     [contract, graph, nodeId, parameterName],
   );
   if (!model.nodeId && !model.parameterName) {
     return (
-      <section className="panel-card inspector-section explain-model-panel" aria-label="模型解释">
-        <h3 className="panel-card-title">模型解释</h3>
-        <p className="workbench-panel-empty">选择特征或尺寸后，可以查看公式、上游节点、契约条款和拓扑血缘。</p>
+      <section className="panel-card inspector-section explain-model-panel" aria-label={t("modeling.explain.title")}>
+        <h3 className="panel-card-title">{t("modeling.explain.title")}</h3>
+        <p className="workbench-panel-empty">{t("modeling.explain.selectFeature")}</p>
       </section>
     );
   }
 
   return (
-    <section className="panel-card inspector-section explain-model-panel" aria-label="模型解释">
+    <section className="panel-card inspector-section explain-model-panel" aria-label={t("modeling.explain.title")}>
       <header className="panel-card-header">
-        <h3 className="panel-card-title">模型解释</h3>
+        <h3 className="panel-card-title">{t("modeling.explain.title")}</h3>
         <span className="mini-badge">{model.nodeName ?? model.parameterName}</span>
       </header>
-      <h4 className="explain-heading">参数公式链</h4>
+      <h4 className="explain-heading">{t("modeling.explain.formulaChain")}</h4>
       {model.formulaChain.length === 0 ? (
-        <p className="workbench-panel-empty">这个选择没有绑定参数公式。</p>
+        <p className="workbench-panel-empty">{t("modeling.explain.noFormula")}</p>
       ) : (
-        <ol className="explain-list" aria-label="参数公式链">
+        <ol className="explain-list" aria-label={t("modeling.explain.formulaChain")}>
           {model.formulaChain.map((link) => (
             <li key={link.name}>
               <code>{link.name}</code>
               <span> = {link.formula ?? link.valueText}</span>
-              {link.dependsOn.length > 0 ? <span className="mini-badge">依赖 {link.dependsOn.join(", ")}</span> : null}
+              {link.dependsOn.length > 0 ? <span className="mini-badge">{t("modeling.explain.dependencies", { names: link.dependsOn.join(", ") })}</span> : null}
             </li>
           ))}
         </ol>
       )}
-      <h4 className="explain-heading">上游输入</h4>
+      <h4 className="explain-heading">{t("modeling.explain.upstreamInputs")}</h4>
       {model.upstreamNodes.length === 0 ? (
-        <p className="workbench-panel-empty">没有上游特征。</p>
+        <p className="workbench-panel-empty">{t("modeling.explain.noUpstream")}</p>
       ) : (
-        <ul className="explain-list" aria-label="上游输入节点">
+        <ul className="explain-list" aria-label={t("modeling.explain.upstreamNodes")}>
           {model.upstreamNodes.map((node) => (
             <li key={node.id}>{node.name} <code>{node.id}</code></li>
           ))}
         </ul>
       )}
-      <h4 className="explain-heading">设计契约条款</h4>
+      <h4 className="explain-heading">{t("modeling.explain.contractClauses")}</h4>
       {model.contractClauses.length === 0 ? (
-        <p className="workbench-panel-empty">未绑定设计契约。</p>
+        <p className="workbench-panel-empty">{t("modeling.explain.noContract")}</p>
       ) : (
-        <ul className="explain-list" aria-label="设计契约条款">
+        <ul className="explain-list" aria-label={t("modeling.explain.contractClauses")}>
           {model.contractClauses.map((clause) => (
             <li key={`${clause.kind}-${clause.clauseId}`}>
               <span className="mini-badge">{clause.kind}</span> {clause.text}
@@ -75,11 +77,11 @@ export function ExplainModelPanel({
           ))}
         </ul>
       )}
-      <h4 className="explain-heading">TopoRef 血缘</h4>
+      <h4 className="explain-heading">{t("modeling.explain.lineage")}</h4>
       {model.topoLineage.length === 0 ? (
-        <p className="workbench-panel-empty">没有记录拓扑血缘。</p>
+        <p className="workbench-panel-empty">{t("modeling.explain.noLineage")}</p>
       ) : (
-        <ul className="explain-list" aria-label="TopoRef 血缘">
+        <ul className="explain-list" aria-label={t("modeling.explain.lineage")}>
           {model.topoLineage.map((entry) => (
             <li key={`${entry.role}-${entry.topoRef}`}>
               <span className="topo-chip">{entry.topoRef}</span>

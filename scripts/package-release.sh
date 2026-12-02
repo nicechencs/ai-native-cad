@@ -47,6 +47,8 @@ python_deps_dir=
 python_wheelhouse=
 skip_python_deps=false
 require_python_deps=false
+with_pdf_fonts=
+pdf_fonts_dir=
 no_zip=false
 dry_run=false
 
@@ -106,6 +108,16 @@ while (($#)); do
             ;;
         --skip-python-deps) skip_python_deps=true; shift ;;
         --require-python-deps) require_python_deps=true; shift ;;
+        --with-pdf-fonts|--without-pdf-fonts)
+            [[ -z "$with_pdf_fonts" ]] || fail "Pass only one of --with-pdf-fonts or --without-pdf-fonts."
+            with_pdf_fonts=$1
+            shift
+            ;;
+        --pdf-fonts-dir)
+            (($# >= 2)) && [[ -n "$2" && "$2" != --* ]] || fail "--pdf-fonts-dir requires a path"
+            pdf_fonts_dir=$2
+            shift 2
+            ;;
         --no-zip) no_zip=true; shift ;;
         --dry-run) dry_run=true; shift ;;
         *) fail "Unknown option: $1" ;;
@@ -180,6 +192,21 @@ if [[ "$with_python" != "false" ]]; then
         resolved_python_dir=$default_python_dir
     elif [[ "$with_python" == "true" ]] && ! $dry_run; then
         fail "Standalone Python runtime not found under $default_python_dir. Run scripts/fetch-python-standalone.py --platform $platform-$arch or pass --python-runtime-dir."
+    fi
+fi
+
+resolved_pdf_fonts_dir=
+if [[ "$with_pdf_fonts" != --without-pdf-fonts ]]; then
+    font_candidate=$(resolve_path_from_repo "${pdf_fonts_dir:-runtime/pdf-fonts}")
+    for font in "$font_candidate"/*.[tT][tT][fF]; do
+        if [[ -f "$font" ]]; then
+            resolved_pdf_fonts_dir=$font_candidate
+            break
+        fi
+    done
+    if [[ -z "$resolved_pdf_fonts_dir" && ( "$with_pdf_fonts" == --with-pdf-fonts || -n "$pdf_fonts_dir" ) ]]; then
+        $dry_run || fail "No valid .ttf PDF font pack found. Run scripts/fetch-pdf-fonts.py or pass --pdf-fonts-dir."
+        resolved_pdf_fonts_dir=$font_candidate
     fi
 fi
 
@@ -259,21 +286,44 @@ if $dry_run; then
     fi
     steps+=("Stage packages/python-sdk/src/aicad into $bundle_path/packages/python-sdk/src/aicad")
     steps+=("Stage schemas/materials.json into $bundle_path/schemas/materials.json")
+    steps+=("Stage locales/ into $bundle_path/locales")
     if [[ -d "$repo_root/skills/aicad-engineering" ]]; then
         steps+=("Stage skills/aicad-engineering/ into $bundle_path/skills/aicad-engineering")
     fi
+    if [[ -f "$repo_root/LICENSE" || -f "$repo_root/CHANGELOG.md" || -f "$repo_root/THIRD_PARTY_NOTICES.md" ]]; then
+        steps+=("Stage LICENSE, CHANGELOG.md, and THIRD_PARTY_NOTICES.md into $bundle_path")
+    fi
+    if [[ -d "$repo_root/examples/aicad-projects/01_mounting_plate.aicad" || -f "$repo_root/examples/mvp-tier1-plates/01_mounting_plate.kcl" ]]; then
+        steps+=("Stage starter examples into $bundle_path/examples")
+    fi
     if [[ "$with_python" != "false" ]] && [[ "$with_python" == "true" || -n "$resolved_python_dir" ]]; then
         steps+=("Stage standalone Python runtime into $bundle_path/python")
+    fi
+    if [[ -n "$resolved_pdf_fonts_dir" ]]; then
+        steps+=("Stage PDF fonts into $bundle_path/fonts")
     fi
     steps+=("Write README-PORTABLE.txt, BUILD-MANIFEST.json and SHA256SUMS.txt")
     if [[ -n "$archive_path" ]]; then
         steps+=("Create tar.gz archive at $archive_path")
     fi
     printf '[DRY-RUN] %s\n' "${steps[@]}"
+    bundled_pdf_fonts=false
+    [[ -n "$resolved_pdf_fonts_dir" ]] && bundled_pdf_fonts=true
+    bundled_locales=false
+    [[ -f "$repo_root/locales/manifest.json" ]] && bundled_locales=true
     node -e '
-        const [version, profile, bundle, archive, ...steps] = process.argv.slice(1);
-        console.log(JSON.stringify({version, profile, dryRun: true, bundle, archive: archive || null, steps}, null, 2));
-    ' -- "$version" "$profile" "$bundle_path" "$archive_path" "${steps[@]}"
+        const [version, profile, bundle, archive, bundledPdfFontsRaw, bundledLocalesRaw, ...steps] = process.argv.slice(1);
+        console.log(JSON.stringify({
+            version,
+            profile,
+            dryRun: true,
+            bundle,
+            archive: archive || null,
+            bundledPdfFonts: bundledPdfFontsRaw === "true",
+            bundledLocales: bundledLocalesRaw === "true",
+            steps,
+        }, null, 2));
+    ' -- "$version" "$profile" "$bundle_path" "$archive_path" "$bundled_pdf_fonts" "$bundled_locales" "${steps[@]}"
     exit 0
 fi
 
@@ -499,6 +549,30 @@ stage_materials_catalog() {
 }
 stage_materials_catalog
 
+stage_locales_catalog() {
+    local src_locales="$repo_root/locales"
+    local src_manifest="$src_locales/manifest.json"
+    [[ -f "$src_manifest" ]] || fail "Locales manifest not found at $src_manifest"
+    mkdir -p -- "$stage_dir/locales"
+    cp -p -- "$src_manifest" "$stage_dir/locales/manifest.json"
+    if [[ -f "$src_locales/terminology.json" ]]; then
+        cp -p -- "$src_locales/terminology.json" "$stage_dir/locales/terminology.json"
+    fi
+    local locale_dir json_file locale_name
+    shopt -s nullglob
+    for locale_dir in "$src_locales"/*/; do
+        locale_name="${locale_dir%/}"
+        locale_name="${locale_name##*/}"
+        for json_file in "$locale_dir"*.json; do
+            [[ -f "$json_file" ]] || continue
+            mkdir -p -- "$stage_dir/locales/$locale_name"
+            cp -p -- "$json_file" "$stage_dir/locales/$locale_name/"
+        done
+    done
+    shopt -u nullglob
+}
+stage_locales_catalog
+
 stage_docs() {
     local src_docs=
     if [[ -d "$repo_root/docs/public" ]]; then
@@ -523,6 +597,41 @@ stage_skills() {
 }
 stage_skills
 
+stage_legal_docs() {
+    if [[ -f "$repo_root/LICENSE" ]]; then
+        cp -p -- "$repo_root/LICENSE" "$stage_dir/LICENSE"
+    fi
+    if [[ -f "$repo_root/CHANGELOG.md" ]]; then
+        cp -p -- "$repo_root/CHANGELOG.md" "$stage_dir/CHANGELOG.md"
+    fi
+    if [[ -f "$repo_root/THIRD_PARTY_NOTICES.md" ]]; then
+        cp -p -- "$repo_root/THIRD_PARTY_NOTICES.md" "$stage_dir/THIRD_PARTY_NOTICES.md"
+    fi
+}
+stage_legal_docs
+
+stage_starter_examples() {
+    local rel src dst
+    for rel in \
+        examples/aicad-projects/01_mounting_plate.aicad \
+        examples/aicad-projects/02_flanged_collar.aicad \
+        examples/aicad-projects/README.md \
+        examples/mvp-tier1-plates/01_mounting_plate.kcl \
+        examples/mvp-tier1-plates/02_circular_flange.kcl; do
+        src="$repo_root/$rel"
+        dst="$stage_dir/$rel"
+        if [[ -d "$src" ]]; then
+            mkdir -p -- "$dst"
+            tar -C "$src" --exclude='__pycache__' --exclude='.DS_Store' --exclude='*.pyc' --exclude='*.pyo' -cf - . \
+                | tar -C "$dst" -xf -
+        elif [[ -f "$src" ]]; then
+            mkdir -p -- "${dst%/*}"
+            cp -p -- "$src" "$dst"
+        fi
+    done
+}
+stage_starter_examples
+
 stage_python_runtime() {
     [[ -n "$resolved_python_dir" ]] || return 0
     mkdir -p -- "$stage_dir/python"
@@ -531,6 +640,20 @@ stage_python_runtime() {
     has_python_exe "$stage_dir/python" || fail "Failed to stage standalone Python runtime into $stage_dir/python"
 }
 stage_python_runtime
+
+if [[ -n "$resolved_pdf_fonts_dir" ]]; then
+    font_python=
+    for candidate in "${CAD_AGENT_PYTHON:-}" python3 python py; do
+        if [[ -n "$candidate" ]] && command -v "$candidate" >/dev/null 2>&1 \
+            && "$candidate" -c 'import sys; raise SystemExit(0 if sys.version_info >= (3, 11) else 1)' >/dev/null 2>&1; then
+            font_python=$candidate
+            break
+        fi
+    done
+    [[ -n "$font_python" ]] || fail "Python 3.11+ is required to stage PDF fonts."
+    "$font_python" -I -X utf8 scripts/fetch-pdf-fonts.py --out-dir "$resolved_pdf_fonts_dir" --stage-to "$stage_dir/fonts" \
+        || fail "Failed to stage the PDF font pack."
+fi
 
 has_pdf_deps() {
     local site_dir=$1
@@ -641,8 +764,17 @@ stage_python_deps() {
     fi
 
     local requirements="$work_dir/pdf-requirements.txt"
-    command -v python >/dev/null 2>&1 || fail "Python 3.11+ is required to read the [pdf] packaging requirements."
-    python -X utf8 scripts/stage-tauri-bundle.py --print-pdf-requirements > "$requirements" \
+    local req_python=
+    local candidate
+    for candidate in "${CAD_AGENT_PYTHON:-}" python3 python py; do
+        if [[ -n "$candidate" ]] && command -v "$candidate" >/dev/null 2>&1 \
+            && "$candidate" -c 'import sys; raise SystemExit(0 if sys.version_info >= (3, 11) else 1)' >/dev/null 2>&1; then
+            req_python=$candidate
+            break
+        fi
+    done
+    [[ -n "$req_python" ]] || fail "Python 3.11+ is required to read the [pdf] packaging requirements."
+    "$req_python" -X utf8 scripts/stage-tauri-bundle.py --print-pdf-requirements > "$requirements" \
         || fail "Failed to read the [pdf] packaging requirements from stage-tauri-bundle.py."
     [[ -s "$requirements" ]] || fail "No [pdf] packaging requirements returned by stage-tauri-bundle.py."
 
@@ -696,6 +828,7 @@ stage_python_deps
     printf 'This bundle includes services/cad-agent for the desktop AI assistant. The workbench locates it next to the executable.\n'
     printf 'Documentation is included under docs/ (see docs/zh/getting-started.md and docs/zh/workbench-guide.md).\n'
     printf 'External AI (MCP) guide and skill templates are under docs/zh/agent-and-mcp-guide.md and skills/aicad-engineering/SKILL.md.\n'
+    printf 'Starter examples are under examples/ (if bundled), alongside LICENSE, THIRD_PARTY_NOTICES.md, and CHANGELOG.md.\n'
     if [[ -n "$resolved_python_dir" ]]; then
         if [[ "$platform" == windows ]]; then
             printf 'A standalone Python 3.12 runtime is bundled under python/ (python/python.exe).\n'
@@ -703,28 +836,68 @@ stage_python_deps
             printf 'A standalone Python 3.12 runtime is bundled under python/ (python/bin/python3).\n'
         fi
     fi
+    printf 'Localization catalogs are bundled under locales/.\n'
+    if [[ -n "$resolved_pdf_fonts_dir" ]]; then
+        printf 'Static PDF fonts and OFL-1.1 license notices are bundled under fonts/.\n'
+    fi
     printf 'Use SHA256SUMS.txt to verify the packaged binaries.\n'
 } > "$stage_dir/README-PORTABLE.txt"
 
 node --input-type=module -e '
     import { createHash } from "node:crypto";
-    import { createReadStream } from "node:fs";
-    import { stat, writeFile } from "node:fs/promises";
+    import { createReadStream, existsSync } from "node:fs";
+    import { readdir, stat, writeFile } from "node:fs/promises";
     import { join } from "node:path";
-    const [directory, version, profile, ...names] = process.argv.slice(1);
+    const [directory, version, profile, bundledPdfFontsRaw, bundledLocalesRaw, ...names] = process.argv.slice(1);
+    const sha256File = async (path) => {
+        const hash = createHash("sha256");
+        for await (const chunk of createReadStream(path)) hash.update(chunk);
+        return hash.digest("hex");
+    };
+    const collectRelFiles = async (rootRel) => {
+        const base = join(directory, rootRel);
+        if (!existsSync(base)) return [];
+        const found = [];
+        const walk = async (dir, prefix) => {
+            const entries = await readdir(dir, { withFileTypes: true });
+            entries.sort((a, b) => a.name.localeCompare(b.name));
+            for (const entry of entries) {
+                const rel = `${prefix}/${entry.name}`;
+                const full = join(dir, entry.name);
+                if (entry.isDirectory()) {
+                    await walk(full, rel);
+                } else if (entry.isFile()) {
+                    found.push(rel);
+                }
+            }
+        };
+        await walk(base, rootRel);
+        return found;
+    };
     const binaries = [];
     for (const name of names) {
         const path = join(directory, name);
         const { size: sizeBytes } = await stat(path);
-        const hash = createHash("sha256");
-        for await (const chunk of createReadStream(path)) hash.update(chunk);
-        binaries.push({name, sizeBytes, sha256: hash.digest("hex")});
+        binaries.push({name, sizeBytes, sha256: await sha256File(path)});
     }
-    const manifest = {version, profile, timestamp: new Date().toISOString(), binaries};
-    const checksums = binaries.map(({sha256, name}) => `${sha256}  ${name}\n`).join("");
+    const extraChecksumLines = [];
+    for (const subdir of ["fonts", "locales"]) {
+        for (const rel of await collectRelFiles(subdir)) {
+            extraChecksumLines.push(`${await sha256File(join(directory, rel))}  ${rel}\n`);
+        }
+    }
+    const manifest = {
+        version,
+        profile,
+        timestamp: new Date().toISOString(),
+        bundledPdfFonts: bundledPdfFontsRaw === "true",
+        bundledLocales: bundledLocalesRaw === "true",
+        binaries,
+    };
+    const checksums = binaries.map(({sha256, name}) => `${sha256}  ${name}\n`).join("") + extraChecksumLines.join("");
     await writeFile(join(directory, "BUILD-MANIFEST.json"), JSON.stringify(manifest, null, 2) + "\n");
     await writeFile(join(directory, "SHA256SUMS.txt"), checksums);
-' -- "$stage_dir" "$version" "$profile" "${binary_names[@]}"
+' -- "$stage_dir" "$version" "$profile" "$([[ -n "$resolved_pdf_fonts_dir" ]] && echo true || echo false)" "true" "${binary_names[@]}"
 
 if [[ -n "$archive_path" ]]; then
     [[ ! -d "$archive_path" && ! -L "$archive_path" ]] || fail "Cannot replace archive at $archive_path"

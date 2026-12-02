@@ -115,12 +115,7 @@ struct SimilarityReportCli<'a> {
 }
 
 fn diagnostic(code: &str, message: impl Into<String>) -> Diagnostic {
-    Diagnostic {
-        code: code.into(),
-        message: sanitize_message(&message.into()),
-        span: Span::default(),
-        severity: Severity::Error,
-    }
+    Diagnostic::new(code, Severity::Error, sanitize_message(&message.into()), Span::default())
 }
 
 fn kernel_diagnostic(error: KernelError) -> Diagnostic {

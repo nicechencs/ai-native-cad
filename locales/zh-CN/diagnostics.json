@@ -2,5 +2,19 @@
   "diag.e102.unit_mismatch": "单位不相容：应为 {expectedUnit}，实际为 {actualUnit}。",
   "diag.e404.node_not_found": "找不到节点 {nodeId}。",
   "diag.e400.invalid_command": "命令 {command} 无效：{reason}。",
-  "diag.e422.validation_failed": "模型验证失败：{reason}。"
+  "diag.e422.validation_failed": "模型验证失败：{reason}。",
+  "diag.e002.syntax_error": "语法错误：{detail}",
+  "diag.e101.undefined_identifier": "未定义的标识符：{name}",
+  "diag.e102.dimensional_mismatch": "量纲不匹配：{detail}",
+  "diag.e103.type_mismatch": "类型不匹配：应为 {expected}，实际为 {actual}。",
+  "diag.e104.argument_error": "实参错误：{detail}",
+  "diag.e105.division_by_zero": "不能除以零。",
+  "diag.e110.tier_violation": "不符合编辑同步层级 {tier} 的要求：{detail}",
+  "diag.e120.constraint_error": "约束错误：{detail}",
+  "diag.e201.boolean_failed": "布尔运算失败：{detail}",
+  "diag.e202.kernel_error": "几何内核错误：{detail}",
+  "diag.e203.import_failed": "几何导入失败：{detail}",
+  "diag.e204.mesh_failed": "网格处理失败：{detail}",
+  "diag.e301.internal_error": "内部错误：{detail}",
+  "diag.fallback.with_code": "[{code}] {message}"
 }

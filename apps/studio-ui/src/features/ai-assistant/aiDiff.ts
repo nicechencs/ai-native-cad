@@ -1,3 +1,5 @@
+import type { SupportedLocale } from "../../../../../packages/workbench-shared/src/i18n/index.ts";
+import { translateStudio } from "../../core/i18n/catalog.ts";
 import type {
   AiGenerateMode,
   AiProgressStep,
@@ -42,36 +44,33 @@ export interface AiStarterPrompt {
   readonly prompt: string;
 }
 
-export const AI_STARTER_PROMPTS: readonly AiStarterPrompt[] = [
-  {
-    id: "nema17",
-    title: "NEMA17 电机安装支架",
-    tag: "CNC 3轴",
-    mode: "generate",
-    prompt: "设计一个 NEMA17 步进电机 L 型安装支架，带 22mm 止口定位孔、4 个 M3 电机固定孔与底板 4 个 M4 腰形安装孔，内侧带 6mm 加强筋。",
-  },
-  {
-    id: "enclosure",
-    title: "薄壁铝合金控制盒",
-    tag: "壳体",
-    mode: "generate",
-    prompt: "设计一个 120x80x35mm 的铝合金薄壁控制盒，壁厚 3mm，四角带 M4 螺纹固定柱，顶部边缘 R3 倒圆角。",
-  },
-  {
-    id: "flange",
-    title: "轻量化法兰轴承座",
-    tag: "轴系",
-    mode: "generate",
-    prompt: "设计一个带 Ø28mm 轴承内孔的圆形法兰座，外径 84mm，厚度 14mm，圆周均布 6 个 M5 沉头孔。",
-  },
-];
+const STARTER_PROMPTS = [
+  { id: "nema17", tagKey: "ai.manufacturing.cnc3" },
+  { id: "enclosure", tagKey: "ai.starter.enclosure.tag" },
+  { id: "flange", tagKey: "ai.starter.flange.tag" },
+] as const;
 
-export const AI_QUICK_EDIT_CHIPS: readonly { readonly label: string; readonly text: string }[] = [
-  { label: "外缘 R2 倒圆角", text: "给零件主要外轮廓边添加 R2mm 倒圆角，避免应力集中" },
-  { label: "4×M5 沉头孔", text: "将安装孔修改为 4 个 M5 沉头孔（沉孔 Ø9.5mm 深 5.5mm）" },
-  { label: "底板增厚 +4mm", text: "将底板厚度增加 4mm，保持上表面安装孔贯穿" },
-  { label: "轻量化减重槽", text: "在非承力区域增加轻量化减重口袋，保持最小壁厚 ≥ 3mm" },
-];
+export function getAiStarterPrompts(locale?: SupportedLocale): readonly AiStarterPrompt[] {
+  return STARTER_PROMPTS.map(({ id, tagKey }) => ({
+    id,
+    title: translateStudio(`ai.starter.${id}.title`, undefined, locale),
+    tag: translateStudio(tagKey, undefined, locale),
+    mode: "generate",
+    prompt: translateStudio(`ai.starter.${id}.prompt`, undefined, locale),
+  }));
+}
+
+export const AI_STARTER_PROMPTS = getAiStarterPrompts("zh-CN");
+
+const QUICK_EDIT_IDS = ["fillet", "holes", "thicken", "pocket"] as const;
+
+export function getAiQuickEditChips(locale?: SupportedLocale) {
+  return QUICK_EDIT_IDS.map((id) => ({
+    id,
+    label: translateStudio(`ai.quickEdit.${id}.label`, undefined, locale),
+    text: translateStudio(`ai.quickEdit.${id}.text`, undefined, locale),
+  }));
+}
 
 const MAX_DIFF_MATRIX_CELLS = 160_000;
 
@@ -183,8 +182,8 @@ export function computeMetricsDelta(
   };
 }
 
-export function formatDurationMs(ms: number | undefined): string {
+export function formatDurationMs(ms: number | undefined, locale?: SupportedLocale): string {
   if (typeof ms !== "number" || !Number.isFinite(ms) || ms < 0) return "";
-  if (ms < 1000) return `${Math.round(ms)}ms`;
-  return `${(ms / 1000).toFixed(1)}s`;
+  if (ms < 1000) return translateStudio("ai.pipeline.durationMs", { value: String(Math.round(ms)) }, locale);
+  return translateStudio("ai.pipeline.durationSeconds", { value: (ms / 1000).toFixed(1) }, locale);
 }

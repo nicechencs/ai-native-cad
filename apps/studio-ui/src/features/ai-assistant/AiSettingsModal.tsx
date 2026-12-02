@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
+import { useI18n } from "../../core/i18n/i18nContext.tsx";
 import { useStudioModalFocus } from "../../ui/chrome/StudioOverlays.tsx";
 import type {
   AiConfigStatus,
@@ -12,7 +13,7 @@ import type {
 } from "../../types/scene.ts";
 import { CadIcon } from "../../ui/icons/CadIcons.tsx";
 import {
-  AI_PROVIDER_PRESETS,
+  getAiProviderPresets,
   createProfileFromPreset,
   getPresetById,
 } from "./aiConfigStore.ts";
@@ -67,6 +68,7 @@ export function AiSettingsModal({
   onResetAll,
   onTestConnection,
 }: AiSettingsModalProps) {
+  const { t, resolvedLocale } = useI18n();
   const [drafts, setDrafts] = useState<ProfileDraft[]>([]);
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [activeIdDraft, setActiveIdDraft] = useState<string | null>(null);
@@ -108,7 +110,8 @@ export function AiSettingsModal({
 
   if (!open) return null;
 
-  const presetInfo = current ? getPresetById(current.preset) : AI_PROVIDER_PRESETS[0];
+  const presets = getAiProviderPresets(resolvedLocale);
+  const presetInfo = current ? getPresetById(current.preset, resolvedLocale) : presets[0];
 
   const updateCurrent = (patch: Partial<ProfileDraft>) => {
     if (!current) return;
@@ -125,6 +128,7 @@ export function AiSettingsModal({
       createProfileFromPreset(
         presetId,
         drafts.map((item) => item.name),
+        resolvedLocale,
       ),
     );
     setDrafts((prev) => [...prev, created]);
@@ -154,7 +158,7 @@ export function AiSettingsModal({
   };
 
   const handleApplyPresetToCurrent = (presetId: AiPresetId) => {
-    const preset = getPresetById(presetId);
+    const preset = getPresetById(presetId, resolvedLocale);
     updateCurrent({
       preset: preset.id,
       provider: preset.provider,
@@ -188,16 +192,16 @@ export function AiSettingsModal({
           kind: "ok",
           text:
             storageKind === "server-file"
-              ? "已安全保存到本机配置文件"
-              : "已保存到浏览器本地存储",
+              ? t("ai.settings.savedFile")
+              : t("ai.settings.savedBrowser"),
         });
       } else {
-        setSaveNotice({ kind: "error", text: "保存失败，请检查工作台服务连接" });
+        setSaveNotice({ kind: "error", text: t("ai.settings.saveUnavailable") });
       }
     } catch (err) {
       setSaveNotice({
         kind: "error",
-        text: err instanceof Error ? err.message : "保存配置失败",
+        text: err instanceof Error ? err.message : t("ai.settings.saveFailed"),
       });
     } finally {
       setSaving(false);
@@ -222,7 +226,7 @@ export function AiSettingsModal({
       setTestResult({
         ok: false,
         provider: current.provider,
-        message: err instanceof Error ? err.message : "连通性测试请求失败",
+        message: err instanceof Error ? err.message : t("ai.settings.testFailed"),
       });
     } finally {
       setTesting(false);
@@ -233,7 +237,7 @@ export function AiSettingsModal({
     setSaving(true);
     try {
       await onResetAll();
-      setSaveNotice({ kind: "ok", text: "已重置为默认配置" });
+      setSaveNotice({ kind: "ok", text: t("ai.settings.resetDone") });
     } finally {
       setSaving(false);
     }
@@ -248,16 +252,16 @@ export function AiSettingsModal({
   const keySourceBadge = !current
     ? null
     : current.provider === "template"
-      ? { tone: "muted", text: "无需密钥" }
+      ? { tone: "muted", text: t("ai.settings.keyNotNeeded") }
       : current.apiKey?.trim()
-        ? { tone: "warn", text: "待保存新密钥" }
+        ? { tone: "warn", text: t("ai.settings.keyUnsaved") }
         : current.hasSavedKey && !current.clearApiKey
-          ? { tone: "ok", text: `已保存 ${current.savedKeyMask || "••••"}` }
+          ? { tone: "ok", text: t("ai.settings.keySavedMask", { mask: current.savedKeyMask || "••••" }) }
           : hasEnvKeyForCurrent
-            ? { tone: "ok", text: "使用服务端环境变量" }
+            ? { tone: "ok", text: t("ai.settings.keyFromEnvironment") }
             : !presetInfo.requiresApiKey
-              ? { tone: "muted", text: "本地端点可选" }
-              : { tone: "warn", text: "未配置密钥" };
+              ? { tone: "muted", text: t("ai.settings.keyOptionalLocal") }
+              : { tone: "warn", text: t("ai.settings.keyMissing") };
 
   return createPortal(
     <div
@@ -266,7 +270,7 @@ export function AiSettingsModal({
       className="modal-backdrop"
       role="dialog"
       aria-modal="true"
-      aria-label="AI 模型与密钥配置"
+      aria-label={t("ai.settings.title")}
       onMouseDown={(event) => {
         if (event.target === event.currentTarget) onClose();
       }}
@@ -275,34 +279,34 @@ export function AiSettingsModal({
         <div className="modal-header ai-settings-header">
           <div className="ai-settings-title-group">
             <CadIcon name="settings" size={16} />
-            <strong>AI 模型与密钥配置</strong>
+            <strong>{t("ai.settings.title")}</strong>
             <span className={`mini-badge${storageKind === "server-file" ? " is-ok" : ""}`}>
               {storageKind === "server-file"
-                ? "本机安全存储 (~/.aicad-studio)"
-                : "浏览器本地记忆"}
+                ? t("ai.settings.secureStorage")
+                : t("ai.settings.browserStorage")}
             </span>
           </div>
-          <button type="button" className="icon-ghost-btn" onClick={onClose} aria-label="关闭设置">
+          <button type="button" className="icon-ghost-btn" onClick={onClose} aria-label={t("ai.settings.closeLabel")}>
             <CadIcon name="close" size={15} />
           </button>
         </div>
 
         <div className="ai-settings-body">
-          <aside className="ai-settings-sidebar" aria-label="模型配置方案列表">
+          <aside className="ai-settings-sidebar" aria-label={t("ai.settings.profileList")}>
             <div className="ai-settings-sidebar-top">
-              <span className="ai-settings-section-label">模型方案 ({drafts.length})</span>
+              <span className="ai-settings-section-label">{t("ai.settings.profileCount", { count: drafts.length })}</span>
               <button
                 type="button"
                 className="studio-btn studio-btn-sm studio-btn-primary"
                 onClick={() => setShowNewPresetMenu((v) => !v)}
               >
-                + 新建
+                {t("ai.settings.addProfile")}
               </button>
             </div>
 
             {showNewPresetMenu && (
-              <div className="ai-preset-picker" role="menu" aria-label="选择厂商预设">
-                {AI_PROVIDER_PRESETS.map((preset) => (
+              <div className="ai-preset-picker" role="menu" aria-label={t("ai.settings.choosePreset")}>
+                {presets.map((preset) => (
                   <button
                     key={preset.id}
                     type="button"
@@ -343,11 +347,11 @@ export function AiSettingsModal({
                         }`}
                       />
                       <div className="ai-profile-item-text">
-                        <strong>{item.name || "未命名配置"}</strong>
+                        <strong>{item.name || t("ai.settings.untitled")}</strong>
                         <span>{item.model || item.provider}</span>
                       </div>
                     </div>
-                    {isActive && <span className="ai-active-pill">使用中</span>}
+                    {isActive && <span className="ai-active-pill">{t("ai.settings.active")}</span>}
                   </div>
                 );
               })}
@@ -359,10 +363,10 @@ export function AiSettingsModal({
                 className="studio-btn studio-btn-sm"
                 onClick={() => void handleReset()}
                 disabled={saving}
-                title="清空所有已保存的模型配置与密钥"
+                title={t("ai.settings.resetHint")}
               >
                 <CadIcon name="refresh" size={12} />
-                <span>重置默认</span>
+                <span>{t("ai.settings.reset")}</span>
               </button>
             </div>
           </aside>
@@ -377,8 +381,8 @@ export function AiSettingsModal({
                       className="studio-input ai-profile-name-input"
                       value={current.name}
                       onChange={(e) => updateCurrent({ name: e.target.value })}
-                      placeholder="配置名称，如：Gemini 主力"
-                      aria-label="配置名称"
+                      placeholder={t("ai.settings.namePlaceholder")}
+                      aria-label={t("ai.settings.name")}
                     />
                   </div>
                   <div className="ai-settings-editor-actions">
@@ -391,18 +395,18 @@ export function AiSettingsModal({
                           setDirty(true);
                         }}
                       >
-                        设为当前使用
+                        {t("ai.settings.makeActive")}
                       </button>
                     ) : (
-                      <span className="mini-badge is-ok">当前默认使用</span>
+                      <span className="mini-badge is-ok">{t("ai.settings.currentDefault")}</span>
                     )}
                     {drafts.length > 1 && (
                       <button
                         type="button"
                         className="icon-ghost-btn"
                         onClick={() => handleDeleteProfile(current.id)}
-                        title="删除此配置"
-                        aria-label="删除此配置"
+                        title={t("ai.settings.delete")}
+                        aria-label={t("ai.settings.delete")}
                       >
                         <CadIcon name="trash" size={14} />
                       </button>
@@ -412,14 +416,14 @@ export function AiSettingsModal({
 
                 <div className="ai-settings-grid">
                   <label className="field-label">
-                    <span>快速厂商预设</span>
+                    <span>{t("ai.settings.preset")}</span>
                     <select
                       className="studio-select"
                       value={current.preset}
                       onChange={(e) => handleApplyPresetToCurrent(e.target.value as AiPresetId)}
-                      aria-label="厂商预设"
+                      aria-label={t("ai.settings.presetLabel")}
                     >
-                      {AI_PROVIDER_PRESETS.map((preset) => (
+                      {presets.map((preset) => (
                         <option key={preset.id} value={preset.id}>
                           {preset.label}
                         </option>
@@ -428,17 +432,17 @@ export function AiSettingsModal({
                   </label>
 
                   <label className="field-label">
-                    <span>协议类型 (Provider)</span>
+                    <span>{t("ai.settings.provider")}</span>
                     <select
                       className="studio-select"
                       value={current.provider}
                       onChange={(e) => updateCurrent({ provider: e.target.value as AiProvider })}
-                      aria-label="AI Provider"
+                      aria-label={t("ai.settings.providerLabel")}
                     >
-                      <option value="openai">OpenAI 兼容 (openai)</option>
-                      <option value="gemini">Google Gemini (gemini)</option>
-                      <option value="auto">自动识别 (auto)</option>
-                      <option value="template">离线模板 (template)</option>
+                      <option value="openai">{t("ai.settings.providerOpenAi")}</option>
+                      <option value="gemini">{t("ai.settings.providerGemini")}</option>
+                      <option value="auto">{t("ai.settings.providerAuto")}</option>
+                      <option value="template">{t("ai.settings.providerTemplate")}</option>
                     </select>
                   </label>
                 </div>
@@ -446,7 +450,7 @@ export function AiSettingsModal({
                 {current.provider !== "template" && (
                   <>
                     <div className="field-label">
-                      <span>模型名称 (Model)</span>
+                      <span>{t("ai.settings.model")}</span>
                       <input
                         type="text"
                         className="studio-input"
@@ -457,7 +461,7 @@ export function AiSettingsModal({
                             ? envStatus?.gemini_model || "gemini-2.5-flash"
                             : envStatus?.openai_model || "gpt-4o-mini"
                         }
-                        aria-label="AI Model"
+                        aria-label={t("ai.settings.modelLabel")}
                       />
                       {presetInfo.suggestedModels.length > 0 && (
                         <div className="ai-chip-row">
@@ -477,21 +481,21 @@ export function AiSettingsModal({
 
                     {current.provider !== "gemini" && (
                       <label className="field-label">
-                        <span>API Base URL</span>
+                        <span>{t("ai.settings.baseUrl")}</span>
                         <input
                           type="url"
                           className="studio-input"
                           value={current.baseUrl}
                           onChange={(e) => updateCurrent({ baseUrl: e.target.value })}
                           placeholder={presetInfo.defaultBaseUrl || "https://api.openai.com/v1"}
-                          aria-label="AI Base URL"
+                          aria-label={t("ai.settings.baseUrlLabel")}
                         />
                       </label>
                     )}
 
                     <div className="field-label">
                       <div className="ai-field-header">
-                        <span>API Key</span>
+                        <span>{t("ai.settings.apiKey")}</span>
                         {keySourceBadge && (
                           <span className={`mini-badge${keySourceBadge.tone === "ok" ? " is-ok" : ""}`}>
                             {keySourceBadge.text}
@@ -509,17 +513,17 @@ export function AiSettingsModal({
                           }
                           placeholder={
                             current.hasSavedKey && !current.clearApiKey
-                              ? `已安全保存 (${current.savedKeyMask})，输入新密钥可覆盖`
+                              ? t("ai.settings.keyReplacePlaceholder", { mask: current.savedKeyMask })
                               : presetInfo.keyPlaceholder
                           }
-                          aria-label="AI API Key"
+                          aria-label={t("ai.settings.apiKeyLabel")}
                         />
                         <button
                           type="button"
                           className="studio-btn studio-btn-sm"
                           onClick={() => setShowKey((v) => !v)}
-                          title={showKey ? "隐藏密钥" : "显示密钥"}
-                          aria-label={showKey ? "隐藏密钥" : "显示密钥"}
+                          title={showKey ? t("ai.settings.hideKey") : t("ai.settings.showKey")}
+                          aria-label={showKey ? t("ai.settings.hideKey") : t("ai.settings.showKey")}
                         >
                           <CadIcon name={showKey ? "eyeOff" : "eye"} size={14} />
                         </button>
@@ -528,9 +532,9 @@ export function AiSettingsModal({
                             type="button"
                             className="studio-btn studio-btn-sm"
                             onClick={() => updateCurrent({ apiKey: "", clearApiKey: true })}
-                            title="清除已保存的 API Key"
+                            title={t("ai.settings.clearKeyHint")}
                           >
-                            清除
+                            {t("ai.settings.clearKey")}
                           </button>
                         )}
                       </div>
@@ -542,30 +546,30 @@ export function AiSettingsModal({
 
                 <div className="ai-settings-grid">
                   <label className="field-label">
-                    <span>Few-shot 黄金样本数</span>
+                    <span>{t("ai.settings.fewShot")}</span>
                     <select
                       className="studio-select"
                       value={current.fewShotK}
                       onChange={(e) => updateCurrent({ fewShotK: Number(e.target.value) })}
-                      aria-label="Few-shot 参考样本数"
+                      aria-label={t("ai.settings.fewShotLabel")}
                     >
-                      <option value={0}>0（不使用）</option>
+                      <option value={0}>{t("ai.settings.fewShotNone")}</option>
                       <option value={1}>1</option>
-                      <option value={2}>2（推荐）</option>
+                      <option value={2}>{t("ai.settings.fewShotRecommended")}</option>
                       <option value={3}>3</option>
                     </select>
                   </label>
 
                   <div className="field-label ai-checkbox-field">
-                    <span>视觉几何门禁 (VLM)</span>
+                    <span>{t("ai.settings.visualGate")}</span>
                     <label className="studio-checkbox">
                       <input
                         type="checkbox"
                         checked={current.enableVlm}
                         onChange={(e) => updateCurrent({ enableVlm: e.target.checked })}
-                        aria-label="启用 VLM 四视图审查"
+                        aria-label={t("ai.settings.enableVlmLabel")}
                       />
-                      <span>启用四视图 VLM 视觉审查</span>
+                      <span>{t("ai.settings.enableVlm")}</span>
                     </label>
                   </div>
                 </div>
@@ -581,7 +585,7 @@ export function AiSettingsModal({
                 )}
               </>
             ) : (
-              <div className="ai-settings-empty">请点击左侧「+ 新建」添加一个模型配置。</div>
+              <div className="ai-settings-empty">{t("ai.settings.empty")}</div>
             )}
           </div>
         </div>
@@ -596,7 +600,7 @@ export function AiSettingsModal({
                 onClick={() => void handleTest()}
               >
                 {testing ? <CadIcon name="spinner" size={14} /> : <CadIcon name="shieldCheck" size={14} />}
-                <span>{testing ? "正在测试…" : "测试连接"}</span>
+                <span>{testing ? t("ai.settings.testing") : t("ai.settings.test")}</span>
               </button>
             )}
             {saveNotice && (
@@ -608,7 +612,7 @@ export function AiSettingsModal({
           </div>
           <div className="ai-settings-footer-right">
             <button type="button" className="studio-btn" onClick={onClose}>
-              关闭
+              {t("ai.settings.close")}
             </button>
             <button
               type="button"
@@ -619,17 +623,17 @@ export function AiSettingsModal({
               {saving ? (
                 <>
                   <CadIcon name="spinner" size={14} />
-                  <span>保存中…</span>
+                  <span>{t("ai.settings.saving")}</span>
                 </>
               ) : (
                 <>
                   <CadIcon name="check" size={14} />
                   <span>
                     {drafts.length === 0
-                      ? "无方案可保存"
+                      ? t("ai.settings.nothingToSave")
                       : dirty || profiles.length === 0
-                        ? "保存配置"
-                        : "已保存"}
+                        ? t("ai.settings.save")
+                        : t("ai.settings.saved")}
                   </span>
                 </>
               )}

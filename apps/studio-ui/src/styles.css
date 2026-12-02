@@ -159,11 +159,13 @@ button:disabled {
 .studio-shell {
   display: flex;
   flex-direction: column;
-  width: 100vw;
+  inline-size: 100%;
+  min-width: 0;
   height: 100vh;
   background: var(--bg-app);
   color: var(--text-primary);
-  overflow: hidden;
+  overflow-x: hidden;
+  overflow-y: hidden;
 }
 
 /* ============================================================================
@@ -623,6 +625,7 @@ button:disabled {
   display: flex;
   overflow: hidden;
   position: relative;
+  min-width: 0;
 }
 
 /* Flex order supports default (right), merged-left (left), and swapped (swap) dock placement */
@@ -676,7 +679,8 @@ button:disabled {
 
 .activity-btn {
   position: relative;
-  width: 40px;
+  min-width: 40px;
+  width: 100%;
   padding: 6px 2px;
   border-radius: var(--radius-sm);
   border: 1px solid transparent;
@@ -724,25 +728,35 @@ button:disabled {
 
 .activity-label {
   font-size: 9.5px;
-  line-height: 1.1;
-  white-space: nowrap;
+  line-height: 1.15;
+  white-space: normal;
+  text-align: center;
+  max-inline-size: 100%;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  overflow-wrap: anywhere;
 }
 
 .activity-badge {
   position: absolute;
   top: 2px;
-  right: 2px;
+  inset-inline-end: 2px;
   min-width: 14px;
   height: 14px;
-  padding: 0 3px;
+  padding-inline: 3px;
   border-radius: var(--radius-pill);
   background: var(--accent-primary);
   color: #ffffff;
   font-size: 9.5px;
   font-weight: 700;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
+  max-inline-size: calc(100% - 2px);
+  text-align: center;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .activity-badge.is-error {
@@ -759,6 +773,7 @@ button:disabled {
   background: var(--bg-surface);
   min-height: 0;
   z-index: 15;
+  min-width: 0;
 }
 
 .studio-dock-left {
@@ -781,10 +796,11 @@ button:disabled {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  padding: 0 6px 0 8px;
+  padding-inline: 8px 6px;
   background: var(--bg-surface-2);
   border-bottom: 1px solid var(--border-subtle);
   gap: 4px;
+  min-width: 0;
 }
 
 .dock-tabs {
@@ -802,7 +818,7 @@ button:disabled {
   font-size: 12.5px;
   font-weight: 600;
   color: var(--text-primary);
-  padding: 0 4px;
+  padding-inline: 4px;
   min-width: 0;
 }
 
@@ -810,6 +826,7 @@ button:disabled {
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
+  min-width: 0;
 }
 
 .dock-tab {
@@ -817,7 +834,7 @@ button:disabled {
   align-items: center;
   gap: 5px;
   height: 26px;
-  padding: 0 8px;
+  padding-inline: 8px;
   border-radius: var(--radius-xs);
   border: 1px solid transparent;
   background: transparent;
@@ -825,6 +842,8 @@ button:disabled {
   font-size: 12px;
   font-weight: 500;
   white-space: nowrap;
+  flex: 1 1 auto;
+  min-width: 0;
 }
 
 .dock-tab:hover {
@@ -862,6 +881,8 @@ button:disabled {
   overflow-y: auto;
   scrollbar-gutter: stable;
   padding: 10px;
+  min-width: 0;
+  overflow-x: hidden;
 }
 
 .dock-resizer {
@@ -1067,7 +1088,7 @@ button:disabled {
   align-items: center;
   gap: 5px;
   height: 24px;
-  padding: 0 9px;
+  padding-inline: 8px;
   border: none;
   border-radius: 5px;
   background: transparent;
@@ -1076,7 +1097,7 @@ button:disabled {
   font-weight: 500;
   white-space: nowrap;
   word-break: keep-all;
-  flex-shrink: 0;
+  min-width: 0;
   transition: background 0.12s ease, color 0.12s ease;
 }
 
@@ -1109,7 +1130,7 @@ button:disabled {
   align-items: center;
   gap: 4px;
   height: 26px;
-  padding: 0 8px;
+  padding-inline: 8px;
   border: none;
   border-radius: var(--radius-xs);
   background: transparent;
@@ -1118,7 +1139,7 @@ button:disabled {
   font-weight: 500;
   white-space: nowrap;
   word-break: keep-all;
-  flex-shrink: 0;
+  min-width: 0;
   transition: background 0.12s ease, color 0.12s ease;
 }
 
@@ -1130,8 +1151,10 @@ button:disabled {
 .viewport-hud-guide {
   position: absolute;
   top: 14px;
-  left: 50%;
-  transform: translateX(-50%);
+  inset-inline: 12px;
+  margin-inline: auto;
+  inline-size: fit-content;
+  max-inline-size: calc(100% - 24px);
   display: inline-flex;
   align-items: center;
   gap: 8px;
@@ -1143,6 +1166,9 @@ button:disabled {
   font-size: 12px;
   box-shadow: var(--shadow-md);
   z-index: 12;
+  min-width: 0;
+  overflow-wrap: break-word;
+  hyphens: auto;
 }
 
 .hud-chip-close {
@@ -2356,10 +2382,11 @@ button.btn-primary:disabled {
   align-items: center;
   justify-content: space-between;
   gap: 10px;
-  padding: 0 10px;
+  padding-inline: 10px;
   background: var(--bg-chrome);
   border-top: 1px solid var(--border-subtle);
   z-index: var(--z-statusbar);
+  min-width: 0;
 }
 
 .statusbar-left {
@@ -2379,7 +2406,7 @@ button.btn-primary:disabled {
   border-radius: var(--radius-sm);
   border: 1px solid var(--border-subtle);
   background: var(--bg-input);
-  flex-shrink: 0;
+  min-width: 0;
 }
 
 .statusbar-sheet-tab {
@@ -2387,7 +2414,7 @@ button.btn-primary:disabled {
   align-items: center;
   gap: 4px;
   height: 16px;
-  padding: 0 7px;
+  padding-inline: 7px;
   border: 1px solid transparent;
   border-radius: 3px;
   background: transparent;
@@ -2396,6 +2423,7 @@ button.btn-primary:disabled {
   font-weight: 500;
   white-space: nowrap;
   cursor: pointer;
+  min-width: 0;
 }
 
 .statusbar-sheet-tab:hover {
@@ -2444,6 +2472,8 @@ button.btn-primary:disabled {
   font-family: var(--font-mono);
   font-size: 12px;
   color: var(--text-primary);
+  min-width: 0;
+  text-overflow: ellipsis;
 }
 
 .cmdline-hints-popover {
@@ -2503,19 +2533,22 @@ button.btn-primary:disabled {
   gap: 8px;
   font-size: 11.5px;
   white-space: nowrap;
+  min-width: 0;
 }
 
 .status-pill {
   display: inline-flex;
   align-items: center;
   gap: 5px;
-  padding: 2px 8px;
+  padding-block: 2px;
+  padding-inline: 8px;
   border: none;
   border-radius: var(--radius-pill);
   font: inherit;
   font-weight: 600;
   background: transparent;
   color: inherit;
+  min-width: 0;
 }
 
 button.status-pill {
@@ -2565,13 +2598,15 @@ button.status-pill:focus-visible {
   display: inline-flex;
   align-items: center;
   gap: 5px;
-  padding: 2px 8px;
+  padding-block: 2px;
+  padding-inline: 8px;
   border-radius: var(--radius-pill);
   border: 1px solid rgba(6, 182, 212, 0.4);
   background: rgba(6, 182, 212, 0.14);
   color: var(--accent-cyan);
   font-size: 11.5px;
   font-weight: 600;
+  min-width: 0;
 }
 
 .status-metric,
@@ -2580,13 +2615,15 @@ button.status-pill:focus-visible {
   color: var(--text-secondary);
   font-family: var(--font-mono);
   font-size: 11.5px;
-  padding-left: 8px;
-  border-left: 1px solid var(--border-subtle);
+  padding-inline-start: 8px;
+  border-inline-start: 1px solid var(--border-subtle);
   line-height: 1.25;
+  min-width: 0;
 }
 
 .statusbar-right .status-nav-select-wrap {
-  margin-left: 2px;
+  margin-inline-start: 2px;
+  min-width: 0;
 }
 
 @media (max-width: 1020px) {
@@ -2614,6 +2651,7 @@ button.status-pill:focus-visible {
   background: transparent;
   color: var(--text-secondary);
   transition: background var(--transition-fast), color var(--transition-fast);
+  flex-shrink: 0;
 }
 
 .status-bell-btn:hover {
@@ -3099,6 +3137,7 @@ button.status-pill:focus-visible {
   user-select: none;
   z-index: var(--z-floating-dock);
   flex-shrink: 0;
+  min-width: 0;
 }
 
 .ribbon-top-bar {
@@ -3192,9 +3231,10 @@ button.status-pill:focus-visible {
   align-items: flex-end;
   justify-content: space-between;
   gap: 8px;
-  padding: 0 10px;
+  padding-inline: 10px;
   background: var(--bg-chrome);
   border-bottom: 1px solid var(--border-subtle);
+  min-width: 0;
 }
 
 .ribbon-tab-nav {
@@ -3241,7 +3281,7 @@ button.status-pill:focus-visible {
   position: relative;
   height: 27px;
   margin-bottom: -1px;
-  padding: 0 12px;
+  padding-inline: 12px;
   border: 1px solid transparent;
   border-bottom: 1px solid transparent;
   border-radius: var(--radius-sm) var(--radius-sm) 0 0;
@@ -3252,6 +3292,9 @@ button.status-pill:focus-visible {
   white-space: nowrap;
   flex-shrink: 0;
   transition: background var(--transition-fast), color var(--transition-fast), border-color var(--transition-fast);
+  max-inline-size: 16ch;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .ribbon-tab:hover {
@@ -3301,10 +3344,12 @@ button.status-pill:focus-visible {
 
 .ribbon-command-bar {
   background: var(--bg-surface-2);
-  padding: 5px 10px 5px;
+  padding-block: 5px;
+  padding-inline: 10px;
   overflow-x: auto;
   border-top: none;
   box-shadow: none;
+  min-width: 0;
 }
 
 .ribbon-panel {
@@ -3312,6 +3357,7 @@ button.status-pill:focus-visible {
   align-items: stretch;
   gap: 6px;
   min-height: 70px;
+  min-width: 0;
 }
 
 .ribbon-panel[hidden] {
@@ -3323,11 +3369,14 @@ button.status-pill:focus-visible {
   flex-direction: column;
   justify-content: space-between;
   position: relative;
-  padding: 3px 8px 3px;
+  padding-block: 3px;
+  padding-inline: 8px;
   border-radius: var(--radius-sm);
   background: color-mix(in srgb, var(--bg-surface) 58%, transparent);
   border: 1px solid color-mix(in srgb, var(--border-subtle) 80%, transparent);
   flex-shrink: 0;
+  min-width: 0;
+  max-inline-size: 100%;
 }
 
 .ribbon-group-body {
@@ -3335,12 +3384,13 @@ button.status-pill:focus-visible {
   align-items: center;
   gap: 2px;
   flex: 1;
-  padding-bottom: 2px;
+  padding-block-end: 2px;
+  min-width: 0;
 }
 
 .ribbon-group-title {
-  margin-top: 2px;
-  padding-top: 2px;
+  margin-block-start: 2px;
+  padding-block-start: 2px;
   border-top: 1px solid color-mix(in srgb, var(--border-subtle) 65%, transparent);
   font-size: 10px;
   line-height: 1.2;
@@ -3348,6 +3398,9 @@ button.status-pill:focus-visible {
   text-align: center;
   white-space: nowrap;
   letter-spacing: 0.02em;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 /* Dense ribbon tab (e.g. 视图 tab with 35 buttons) compacts cleanly below 1380px so 1280px has zero horizontal overflow */
@@ -3407,7 +3460,8 @@ button.status-pill:focus-visible {
   .ribbon-command-bar[data-dense-tab="true"] .ribbon-btn-large,
   .ribbon-panel.is-dense-tab .ribbon-btn-large {
     min-width: 46px;
-    height: 46px;
+    min-height: 46px;
+    height: auto;
     padding: 3px 5px;
     gap: 2px;
     font-size: calc(10.5px * var(--ui-font-scale, 1));
@@ -3418,6 +3472,7 @@ button.status-pill:focus-visible {
   display: flex;
   flex-direction: column;
   gap: 2px;
+  min-width: 0;
 }
 
 .ribbon-btn {
@@ -3430,6 +3485,7 @@ button.status-pill:focus-visible {
   color: var(--text-secondary);
   white-space: nowrap;
   transition: background var(--transition-fast), color var(--transition-fast), border-color var(--transition-fast), transform var(--transition-fast);
+  min-width: 0;
 }
 
 .ribbon-btn:hover:not(:disabled) {
@@ -3456,11 +3512,23 @@ button.status-pill:focus-visible {
 .ribbon-btn-large {
   flex-direction: column;
   gap: 3px;
-  min-width: 52px;
-  height: 46px;
-  padding: 4px 8px;
+  min-width: 56px;
+  min-height: 46px;
+  height: auto;
+  padding-block: 4px;
+  padding-inline: 8px;
   font-size: var(--text-sm);
   font-weight: 500;
+  max-inline-size: 16ch;
+  white-space: normal;
+  text-align: center;
+}
+
+.ribbon-btn-large .ribbon-btn-label {
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow-wrap: anywhere;
 }
 
 .ribbon-btn-compact {
@@ -3468,9 +3536,10 @@ button.status-pill:focus-visible {
   justify-content: flex-start;
   gap: 4px;
   height: 23px;
-  padding: 0 6px;
+  padding-inline: 6px;
   font-size: var(--text-sm);
   font-weight: 500;
+  max-inline-size: 18ch;
 }
 
 .ribbon-btn-primary {
@@ -3499,6 +3568,10 @@ button.status-pill:focus-visible {
 
 .ribbon-btn-label {
   line-height: 1.15;
+  min-width: 0;
+  max-inline-size: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .ribbon-param-box {
@@ -3526,6 +3599,7 @@ button.status-pill:focus-visible {
   background: var(--bg-input);
   border: 1px solid var(--border-subtle);
   margin-bottom: 8px;
+  min-width: 0;
 }
 
 .panel-subtab {
@@ -3536,7 +3610,7 @@ button.status-pill:focus-visible {
   justify-content: center;
   gap: 5px;
   height: 26px;
-  padding: 0 8px;
+  padding-inline: 8px;
   border: 1px solid transparent;
   border-radius: var(--radius-xs);
   background: transparent;
@@ -3545,6 +3619,12 @@ button.status-pill:focus-visible {
   font-weight: 500;
   white-space: nowrap;
   transition: background 0.12s ease, color 0.12s ease, border-color 0.12s ease;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.panel-subtab:not(:has(> span)) {
+  display: block;
 }
 
 .panel-subtab:hover {
@@ -3635,9 +3715,8 @@ button.status-pill:focus-visible {
 
 .viewport-top-hud-row {
   position: absolute;
-  top: 10px;
-  left: 12px;
-  right: 12px;
+  inset-block-start: 10px;
+  inset-inline: 12px;
   display: flex;
   align-items: flex-start;
   gap: 10px;
@@ -3671,6 +3750,7 @@ button.status-pill:focus-visible {
   background: var(--bg-hud);
   border: 1px solid var(--border-default);
   box-shadow: var(--inner-highlight), var(--shadow-md);
+  min-width: 0;
 }
 
 @container viewport (max-width: 720px) {
@@ -3712,7 +3792,7 @@ button.status-pill:focus-visible {
   border-radius: var(--radius-sm);
   background: var(--bg-input);
   border: 1px solid var(--border-subtle);
-  flex-shrink: 0;
+  min-width: 0;
 }
 
 .viewport-hud-headsup {
@@ -3720,7 +3800,7 @@ button.status-pill:focus-visible {
   align-items: center;
   flex-wrap: nowrap;
   gap: 2px;
-  flex-shrink: 0;
+  min-width: 0;
 }
 
 .hud-bar-divider {
@@ -3744,7 +3824,7 @@ button.status-pill:focus-visible {
 .hud-dropdown-anchor {
   position: relative;
   display: inline-flex;
-  flex-shrink: 0;
+  min-width: 0;
 }
 
 .hud-popover-menu {
@@ -3993,8 +4073,10 @@ button.status-pill:focus-visible {
 .viewport-hud-isolate-banner {
   position: absolute;
   top: 92px;
-  left: 50%;
-  transform: translateX(-50%);
+  inset-inline: 12px;
+  margin-inline: auto;
+  inline-size: fit-content;
+  max-inline-size: calc(100% - 24px);
   display: inline-flex;
   align-items: center;
   gap: 8px;
@@ -4007,6 +4089,9 @@ button.status-pill:focus-visible {
   font-weight: 500;
   box-shadow: var(--shadow-md);
   z-index: 13;
+  min-width: 0;
+  overflow-wrap: break-word;
+  hyphens: auto;
 }
 
 /* Interactive Frameless 3D ViewCube */
@@ -5613,7 +5698,7 @@ button.status-pill:focus-visible {
   gap: 5px;
   height: 27px;
   margin-bottom: -1px;
-  padding: 0 12px;
+  padding-inline: 12px;
   border-radius: var(--radius-sm) var(--radius-sm) 0 0;
   border: 1px solid transparent;
   background: var(--accent-primary);
@@ -5623,6 +5708,8 @@ button.status-pill:focus-visible {
   white-space: nowrap;
   flex-shrink: 0;
   transition: background var(--transition-fast);
+  min-width: 0;
+  max-inline-size: 16ch;
 }
 
 .ribbon-file-btn:hover,
@@ -5763,7 +5850,8 @@ button.status-pill:focus-visible {
   display: flex;
   align-items: center;
   gap: 6px;
-  flex-shrink: 0;
+  min-width: 0;
+  flex-shrink: 1;
 }
 
 .tbb-filter-group {
@@ -6465,10 +6553,11 @@ button.status-pill:focus-visible {
 
 .settings-modal-body {
   display: grid;
-  grid-template-columns: 180px 1fr;
+  grid-template-columns: minmax(0, 180px) minmax(0, 1fr);
   flex: 1;
   min-height: 360px;
   overflow: hidden;
+  min-width: 0;
 }
 
 .settings-sidebar {
@@ -6476,9 +6565,10 @@ button.status-pill:focus-visible {
   flex-direction: column;
   gap: 4px;
   padding: 10px;
-  border-right: 1px solid var(--border-subtle);
+  border-inline-end: 1px solid var(--border-subtle);
   background: var(--bg-surface-2);
   overflow-y: auto;
+  min-width: 0;
 }
 
 .settings-nav-item {
@@ -6486,16 +6576,19 @@ button.status-pill:focus-visible {
   align-items: center;
   gap: 8px;
   width: 100%;
-  padding: 8px 10px;
+  padding-block: 8px;
+  padding-inline: 10px;
   border: 1px solid transparent;
   border-radius: var(--radius-sm);
   background: transparent;
   color: var(--text-secondary);
   font-size: 12.5px;
   font-weight: 500;
-  text-align: left;
+  text-align: start;
   cursor: pointer;
   transition: background var(--transition-fast), border-color var(--transition-fast), color var(--transition-fast);
+  min-width: 0;
+  flex-shrink: 0;
 }
 
 .settings-nav-item:hover {
@@ -6513,12 +6606,16 @@ button.status-pill:focus-visible {
 .settings-nav-item span:first-of-type {
   flex: 1;
   min-width: 0;
+  overflow-wrap: break-word;
+  hyphens: auto;
 }
 
 .settings-content {
-  padding: 16px 18px;
+  padding-block: 16px;
+  padding-inline: 18px;
   overflow-y: auto;
   min-height: 0;
+  min-width: 0;
 }
 
 .settings-section {
@@ -6718,6 +6815,7 @@ button.status-pill:focus-visible {
   display: inline-flex;
   align-items: center;
   gap: 2px;
+  flex-shrink: 0;
 }
 
 .studio-dock.is-floating {
@@ -7562,10 +7660,12 @@ button.status-pill:focus-visible {
 
 .nx-radial-slot {
   position: absolute;
-  margin-left: -40px;
-  margin-top: -15px;
-  width: 80px;
+  translate: -50% -50%;
+  width: auto;
+  min-width: 80px;
+  max-width: 148px;
   height: 30px;
+  padding: 0 8px;
   border-radius: var(--radius-pill);
   background: var(--bg-hud);
   border: 1px solid var(--border-default);
@@ -7576,7 +7676,21 @@ button.status-pill:focus-visible {
   gap: 4px;
   font-size: 11px;
   color: var(--text-secondary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
   transition: transform 0.08s ease, background 0.08s ease;
+}
+
+.nx-radial-slot > .cad-icon {
+  flex-shrink: 0;
+}
+
+.nx-radial-slot > span {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .nx-radial-slot.is-ai {
@@ -7845,8 +7959,14 @@ button.status-pill:focus-visible {
 }
 
 @media (max-width: 1200px) {
+  .ribbon-panel,
+  .ribbon-group-body {
+    flex-wrap: wrap;
+  }
+
   .ribbon-group {
-    padding: 3px 6px 3px;
+    padding-block: 3px;
+    padding-inline: 6px;
   }
   .studio-top-border-bar {
     gap: 6px;
@@ -8710,4 +8830,90 @@ button.status-pill:focus-visible {
     transition-duration: 0.01ms !important;
     scroll-behavior: auto !important;
   }
+}
+
+/* Keep icons and actions visible when translated labels have to shrink. */
+.ribbon-btn > .cad-icon,
+.ribbon-file-btn > .cad-icon,
+.dock-title-bar > .cad-icon,
+.dock-tab > .cad-icon,
+.dock-tab-badge,
+.panel-subtab-badge,
+.settings-nav-item > .cad-icon,
+.hud-seg-btn > .cad-icon,
+.hud-view-btn > .cad-icon,
+.hud-chip-close,
+.statusbar-sheet-tab > .cad-icon,
+.status-pill > .cad-icon,
+.status-mode-pill > .cad-icon {
+  flex-shrink: 0;
+}
+
+.ribbon-file-btn > span,
+.dock-tab > span:not(.dock-tab-badge),
+.panel-subtab > span:not(.panel-subtab-badge),
+.hud-seg-btn > span,
+.hud-view-btn > span,
+.statusbar-sheet-tab > span,
+.status-pill > span,
+.status-mode-pill > span,
+.status-metric,
+.status-unit,
+.status-nav-select {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+span.status-pill {
+  display: inline-flex;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.settings-nav-item .mini-badge {
+  min-width: 0;
+  max-inline-size: 40%;
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
+}
+
+.engineering-number-wrap {
+  display: inline-flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.engineering-number-row {
+  display: inline-flex;
+  align-items: center;
+  min-width: 0;
+}
+
+.engineering-number-wrap input[aria-invalid="true"] {
+  border-color: var(--status-error);
+  outline: 1px solid var(--status-error);
+}
+
+.engineering-number-error {
+  font-size: 10.5px;
+  line-height: 1.25;
+  color: var(--status-error);
 }

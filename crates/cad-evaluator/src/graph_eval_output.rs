@@ -395,15 +395,15 @@ fn evaluation_output_from_instanced_patterns(
                 .map(|issue| format!("{}: {issue}", pat_id.0)),
         );
         if !pat.prototype_check.watertight && !is_imported_preview(&pat.prototype) {
-            diagnostics.push(Diagnostic {
-                code: "E301_NON_WATERTIGHT".to_owned(),
-                severity: Severity::Error,
-                message: format!(
+            diagnostics.push(Diagnostic::new(
+                "E301_NON_WATERTIGHT",
+                Severity::Error,
+                format!(
                     "instanced pattern `{}` failed watertight check: {:?}",
                     pat_id.0, pat.prototype_check.issues
                 ),
-                span: Span::default(),
-            });
+                Span::default(),
+            ));
         }
         let mut proto = (*pat.prototype).clone();
         proto.part_name = pat.part_name.clone();
@@ -508,15 +508,15 @@ fn evaluation_output_from_finished_solids(
             .extend(chk.issues.iter().map(|issue| format!("{cid}: {issue}")));
         if !chk.watertight && !is_imported_preview(source) {
             has_non_preview_failure = true;
-            diagnostics.push(Diagnostic {
-                code: "E301_NON_WATERTIGHT".to_owned(),
-                severity: Severity::Error,
-                message: format!(
+            diagnostics.push(Diagnostic::new(
+                "E301_NON_WATERTIGHT",
+                Severity::Error,
+                format!(
                     "solid `{cid}` failed watertight check: {:?}",
                     chk.issues
                 ),
-                span: Span::default(),
-            });
+                Span::default(),
+            ));
         }
         group_solid.components.push(ComponentMeta {
             component_id: cid.clone(),
@@ -619,15 +619,15 @@ fn evaluation_output_from_finished_solids(
         && has_non_preview_failure
         && !diagnostics.iter().any(|d| d.code == "E301_NON_WATERTIGHT")
     {
-        diagnostics.push(Diagnostic {
-            code: "E301_NON_WATERTIGHT".to_owned(),
-            severity: Severity::Error,
-            message: format!(
+        diagnostics.push(Diagnostic::new(
+            "E301_NON_WATERTIGHT",
+            Severity::Error,
+            format!(
                 "solid `{}` failed watertight check: {:?}",
                 graph.graph_id, grouped.issues
             ),
-            span: Span::default(),
-        });
+            Span::default(),
+        ));
     }
     let status_ok = !diagnostics.iter().any(|d| d.severity == Severity::Error);
     let scene_mesh = build_graph_scene_mesh(graph, &group_solid, report, Some(&grouped.bbox_mm));
@@ -835,23 +835,33 @@ pub fn graph_report_to_evaluation_output(
                 .as_ref()
                 .map(|d| d.code.clone())
                 .unwrap_or_else(|| "E207_INVALID_FEATURE".to_owned());
-            let detail = nr.error.clone().unwrap_or_else(|| reason.clone());
-            diagnostics.push(Diagnostic {
-                code,
-                severity: Severity::Error,
-                message: format!("node `{}`: {detail}", node_id.0),
-                span: Span::default(),
+            let detail = nr.error.as_deref().unwrap_or(reason);
+            let message = format!("node `{}`: {detail}", node_id.0);
+            let kind = graph.nodes.get(&node_id.0).map(|node| &node.kind);
+            let key = match (code.as_str(), kind) {
+                ("E507_UNSUPPORTED_MIXED_BOOLEAN", _)
+                | (_, Some(NodeKind::BooleanUnion | NodeKind::BooleanSubtract | NodeKind::BooleanIntersect)) => {
+                    Some("diag.e201.boolean_failed")
+                }
+                (_, Some(NodeKind::ImportAsset)) => Some("diag.e203.import_failed"),
+                ("R012_KERNEL_NATIVE", _) => Some("diag.e202.kernel_error"),
+                _ => None,
+            };
+            let diagnostic = Diagnostic::new(code, Severity::Error, message, Span::default());
+            diagnostics.push(match key {
+                Some(key) => diagnostic.with_message_detail(key),
+                None => diagnostic,
             });
         }
     }
     for warnings in report.warnings.values() {
         for warn in warnings {
-            diagnostics.push(Diagnostic {
-                code: warn.code.clone(),
-                severity: Severity::Warning,
-                message: warn.message.clone(),
-                span: Span::default(),
-            });
+            diagnostics.push(Diagnostic::new(
+                warn.code.clone(),
+                Severity::Warning,
+                warn.message.clone(),
+                Span::default(),
+            ));
         }
     }
 
@@ -942,15 +952,15 @@ pub fn graph_report_to_evaluation_output(
             if !chk.watertight && !preview {
                 asm_solid.exact_brep = false;
                 has_other_failure = true;
-                diagnostics.push(Diagnostic {
-                    code: "E301_NON_WATERTIGHT".to_owned(),
-                    severity: Severity::Error,
-                    message: format!(
+                diagnostics.push(Diagnostic::new(
+                    "E301_NON_WATERTIGHT",
+                    Severity::Error,
+                    format!(
                         "component `{cid}` failed watertight check: {:?}",
                         chk.issues
                     ),
-                    span: Span::default(),
-                });
+                    Span::default(),
+                ));
             }
             asm_solid.components.push(ComponentMeta {
                 component_id: cid,
@@ -982,15 +992,15 @@ pub fn graph_report_to_evaluation_output(
             (chk, false)
         };
         if !check_report.watertight && !preview_only {
-            diagnostics.push(Diagnostic {
-                code: "E301_NON_WATERTIGHT".to_owned(),
-                severity: Severity::Error,
-                message: format!(
+            diagnostics.push(Diagnostic::new(
+                "E301_NON_WATERTIGHT",
+                Severity::Error,
+                format!(
                     "solid `{}` failed watertight check: {:?}",
                     graph.graph_id, check_report.issues
                 ),
-                span: Span::default(),
-            });
+                Span::default(),
+            ));
         }
         let status_ok = !diagnostics.iter().any(|d| d.severity == Severity::Error);
         let scene_mesh = build_graph_scene_mesh(graph, &asm_solid, &report, Some(&check_report.bbox_mm));
@@ -1059,15 +1069,15 @@ pub fn graph_report_to_evaluation_output(
         (mesh_out.solid, mesh_out.check_report, true)
     } else {
         if !diagnostics.iter().any(|d| d.severity == Severity::Error) {
-            diagnostics.push(Diagnostic {
-                code: "E207_INVALID_FEATURE".to_owned(),
-                severity: Severity::Error,
-                message: format!(
+            diagnostics.push(Diagnostic::new(
+                "E207_INVALID_FEATURE",
+                Severity::Error,
+                format!(
                     "graph `{}` evaluation produced no output solid",
                     graph.graph_id
                 ),
-                span: Span::default(),
-            });
+                Span::default(),
+            ));
         }
         let empty = SolidShape::empty(&graph.graph_id);
         let chk = kernel.check_solid(&empty);
@@ -1102,15 +1112,15 @@ pub fn graph_report_to_evaluation_output(
         && !preview_only
         && !diagnostics.iter().any(|d| d.code == "E301_NON_WATERTIGHT")
     {
-        diagnostics.push(Diagnostic {
-            code: "E301_NON_WATERTIGHT".to_owned(),
-            severity: Severity::Error,
-            message: format!(
+        diagnostics.push(Diagnostic::new(
+            "E301_NON_WATERTIGHT",
+            Severity::Error,
+            format!(
                 "solid `{}` failed watertight check: {:?}",
                 graph.graph_id, check_report.issues
             ),
-            span: Span::default(),
-        });
+            Span::default(),
+        ));
     }
     let status_ok = !diagnostics.iter().any(|d| d.severity == Severity::Error);
     let mut scene_mesh = build_graph_scene_mesh(graph, &solid, &report, Some(&check_report.bbox_mm));

@@ -201,22 +201,22 @@ fn cache_weight(solid: &SolidShape) -> usize {
 }
 
 pub(crate) fn import_diagnostic(code: &str, message: impl Into<String>, span: Span) -> Diagnostic {
-    Diagnostic {
-        code: code.into(),
-        severity: Severity::Error,
-        message: message.into(),
-        span,
-    }
+    Diagnostic::new(code, Severity::Error, message, span)
+        .with_message_detail("diag.e203.import_failed")
 }
 
 pub(crate) fn operation_diagnostic(err: KernelError, span: Span) -> Diagnostic {
+    let key = match &err {
+        KernelError::UnsupportedMixedBoolean => "diag.e201.boolean_failed",
+        _ => "diag.e202.kernel_error",
+    };
     let (code, message) = match err {
         KernelError::BackendUnavailable => ("E504_UNSUPPORTED_IMPORT_FORMAT", "operation requires an OCCT-enabled build".into()),
         KernelError::OpenShell => ("E505_IMPORT_NON_MANIFOLD_OR_OPEN", "open or non-manifold geometry is preview-only and cannot participate in a solid operation".into()),
         KernelError::UnsupportedMixedBoolean => ("E507_UNSUPPORTED_MIXED_BOOLEAN", "unsupported boolean input; use STEP/BREP for exact operations or keep mesh assets as assembly references".into()),
         KernelError::OperationFailed(message) => ("E207_INVALID_FEATURE", message),
     };
-    import_diagnostic(code, message, span)
+    Diagnostic::new(code, Severity::Error, message, span).with_message_detail(key)
 }
 
 /// Resolve and verify asset bytes, then import in millimeters using the same path
@@ -610,15 +610,13 @@ fn mesh_diagnostic(err: MeshError, span: Span) -> Diagnostic {
             | MeshError::NonManifoldVertex { .. }
             | MeshError::DuplicateTriangle { .. }
     );
-    import_diagnostic(
-        if is_topology {
-            "E505_IMPORT_NON_MANIFOLD_OR_OPEN"
-        } else {
-            "E504_UNSUPPORTED_IMPORT_FORMAT"
-        },
-        err.to_string(),
-        span,
-    )
+    let code = if is_topology {
+        "E505_IMPORT_NON_MANIFOLD_OR_OPEN"
+    } else {
+        "E504_UNSUPPORTED_IMPORT_FORMAT"
+    };
+    Diagnostic::new(code, Severity::Error, err.to_string(), span)
+        .with_message_detail("diag.e204.mesh_failed")
 }
 
 fn make_mesh_geometry(

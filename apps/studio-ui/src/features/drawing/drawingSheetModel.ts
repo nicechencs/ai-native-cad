@@ -1,3 +1,5 @@
+import type { DrawingStandardId } from "../../../../../packages/workbench-shared/src/i18n/index.ts";
+import { translateStudio } from "../../core/i18n/catalog.ts";
 /**
  * Camera, filters, and health for one associative drawing sheet.
  *
@@ -246,31 +248,53 @@ export function sanitizeDrawingSvg(rawSvg: string): string {
   return stripDangerousAttributes(stripScriptElements(rawSvg));
 }
 
-const DIM_ORIGIN_LABELS: Readonly<Record<DimOriginKind, string>> = {
-  auto_envelope: "自动外形",
-  auto_parametric: "参数化",
-  auto_brep: "B-Rep",
-  projected_pmi: "3D PMI",
-  manual: "手动",
-  ai_agent: "AI",
-};
+export type DrawingLocale = NonNullable<Parameters<typeof translateStudio>[2]>;
 
-const DIM_LAYOUT_LOCK_LABELS: Readonly<Record<DimLayoutLock, string>> = {
-  unlocked: "自动",
-  text_position_locked: "文字锁定",
-  view_locked: "视图锁定",
-  fully_locked: "已锁定",
-  suppressed: "已隐藏",
-};
-
-export function formatDimOriginLabel(origin: DimOriginKind | undefined): string {
-  if (!origin) return "";
-  return DIM_ORIGIN_LABELS[origin] ?? origin;
+export function translateDrawing(key: string, params: Parameters<typeof translateStudio>[1], locale: DrawingLocale): string {
+  return translateStudio(`drawing.${key}`, params, locale);
 }
 
-export function formatDimLayoutLockLabel(lock: DimLayoutLock | undefined): string {
+export type DrawingStandardChoice = DrawingStandardId;
+
+const DRAWING_STANDARD_OPTIONS = [
+  ["auto", "panel.standardAuto"],
+  ["gbt", "panel.standardGbt"],
+  ["din_iso", "panel.standardDinIso"],
+  ["jis", "panel.standardJis"],
+  ["asme", "panel.standardAsme"],
+] as const satisfies readonly (readonly [DrawingStandardChoice, string])[];
+
+export function getDrawingStandardOptions(locale: DrawingLocale) {
+  return DRAWING_STANDARD_OPTIONS.map(([id, key]) => ({ id, label: translateDrawing(key, undefined, locale) }));
+}
+
+const DIM_ORIGIN_KEYS: Readonly<Record<DimOriginKind, string>> = {
+  auto_envelope: "drawing.sheet.origin.auto_envelope",
+  auto_parametric: "drawing.sheet.origin.auto_parametric",
+  auto_brep: "drawing.sheet.origin.auto_brep",
+  projected_pmi: "drawing.sheet.origin.projected_pmi",
+  manual: "drawing.sheet.origin.manual",
+  ai_agent: "drawing.sheet.origin.ai_agent",
+};
+
+const DIM_LAYOUT_LOCK_KEYS: Readonly<Record<DimLayoutLock, string>> = {
+  unlocked: "drawing.sheet.layout.unlocked",
+  text_position_locked: "drawing.sheet.layout.text_position_locked",
+  view_locked: "drawing.sheet.layout.view_locked",
+  fully_locked: "drawing.sheet.layout.fully_locked",
+  suppressed: "drawing.sheet.layout.suppressed",
+};
+
+export function formatDimOriginLabel(origin: DimOriginKind | undefined, locale: DrawingLocale = "zh-CN"): string {
+  if (!origin) return "";
+  const key = DIM_ORIGIN_KEYS[origin];
+  return key ? translateStudio(key, undefined, locale) : origin;
+}
+
+export function formatDimLayoutLockLabel(lock: DimLayoutLock | undefined, locale: DrawingLocale = "zh-CN"): string {
   if (!lock) return "";
-  return DIM_LAYOUT_LOCK_LABELS[lock] ?? lock;
+  const key = DIM_LAYOUT_LOCK_KEYS[lock];
+  return key ? translateStudio(key, undefined, locale) : lock;
 }
 
 export function isDimLocked(lock: DimLayoutLock | undefined): boolean {
@@ -325,7 +349,7 @@ export function applyDimensionLockToDrawingJson(
 }
 
 /** Compact audit summary derived from `AutoDimReportDto`. */
-export function summarizeAutoDimAudit(report: AutoDimReportDto): {
+export function summarizeAutoDimAudit(report: AutoDimReportDto, locale: DrawingLocale = "zh-CN"): {
   readonly healthy: boolean;
   readonly label: string;
   readonly breakdownLabel: string;
@@ -338,16 +362,25 @@ export function summarizeAutoDimAudit(report: AutoDimReportDto): {
     && report.hidden_line_dim_count === 0
     && report.dangling_count === 0
     && balloonCrossings === 0;
-  const label = `自动标注 ${report.total_generated} 项 · 重叠 ${report.overlap_count} / 越界 ${report.out_of_sheet_count} / 虚线 ${report.hidden_line_dim_count}`;
+  const label = translateStudio("drawing.sheet.audit.summary", {
+    total: report.total_generated,
+    overlap: report.overlap_count,
+    outside: report.out_of_sheet_count,
+    hidden: report.hidden_line_dim_count,
+  }, locale);
   const parts: string[] = [];
-  if (report.envelope_count > 0) parts.push(`外形 ${report.envelope_count}`);
-  if (report.parametric_count > 0) parts.push(`参数化 ${report.parametric_count}`);
-  if (report.brep_count > 0) parts.push(`B-Rep ${report.brep_count}`);
-  if (report.pmi_projected_count > 0) parts.push(`3D PMI ${report.pmi_projected_count}`);
-  if ((report.bend_line_dim_count ?? 0) > 0) parts.push(`折弯标注 ${report.bend_line_dim_count}`);
-  if ((report.bend_table_row_count ?? 0) > 0) parts.push(`折弯表 ${report.bend_table_row_count} 行`);
+  if (report.envelope_count > 0) parts.push(translateStudio("drawing.sheet.audit.envelope", { count: report.envelope_count }, locale));
+  if (report.parametric_count > 0) parts.push(translateStudio("drawing.sheet.audit.parametric", { count: report.parametric_count }, locale));
+  if (report.brep_count > 0) parts.push(translateStudio("drawing.sheet.audit.brep", { count: report.brep_count }, locale));
+  if (report.pmi_projected_count > 0) parts.push(translateStudio("drawing.sheet.audit.pmi", { count: report.pmi_projected_count }, locale));
+  if ((report.bend_line_dim_count ?? 0) > 0) parts.push(translateStudio("drawing.sheet.audit.bendDimensions", { count: report.bend_line_dim_count }, locale));
+  if ((report.bend_table_row_count ?? 0) > 0) parts.push(translateStudio("drawing.sheet.audit.bendTable", { count: report.bend_table_row_count }, locale));
   if ((report.bom_item_count ?? 0) > 0) {
-    parts.push(`BOM ${report.bom_item_count} 项 · 球标 ${report.balloon_count ?? 0}（交叉 ${balloonCrossings}）`);
+    parts.push(translateStudio("drawing.sheet.audit.bom", {
+      items: report.bom_item_count,
+      balloons: report.balloon_count ?? 0,
+      crossings: balloonCrossings,
+    }, locale));
   }
   return {
     healthy,
@@ -358,18 +391,18 @@ export function summarizeAutoDimAudit(report: AutoDimReportDto): {
 }
 
 /** Compact summary derived from `RefreshDrawingReportDto`. */
-export function summarizeRefreshReport(report: RefreshDrawingReportDto): {
+export function summarizeRefreshReport(report: RefreshDrawingReportDto, locale: DrawingLocale = "zh-CN"): {
   readonly healthy: boolean;
   readonly label: string;
 } {
   const danglingTotal = report.dangling + (report.ambiguous ?? 0);
-  const parts = [`更新 ${report.updated}`];
-  if (report.preserved_locked > 0) parts.push(`保留锁定 ${report.preserved_locked}`);
-  if (report.suppressed > 0) parts.push(`隐藏 ${report.suppressed}`);
-  if (danglingTotal > 0) parts.push(`悬空 ${danglingTotal}`);
+  const parts = [translateStudio("drawing.sheet.refresh.updated", { count: report.updated }, locale)];
+  if (report.preserved_locked > 0) parts.push(translateStudio("drawing.sheet.refresh.locked", { count: report.preserved_locked }, locale));
+  if (report.suppressed > 0) parts.push(translateStudio("drawing.sheet.refresh.suppressed", { count: report.suppressed }, locale));
+  if (danglingTotal > 0) parts.push(translateStudio("drawing.sheet.refresh.dangling", { count: danglingTotal }, locale));
   return {
     healthy: danglingTotal === 0,
-    label: `关联刷新：${parts.join(" · ")}`,
+    label: translateStudio("drawing.sheet.refresh.summary", { details: parts.join(" · ") }, locale),
   };
 }
 

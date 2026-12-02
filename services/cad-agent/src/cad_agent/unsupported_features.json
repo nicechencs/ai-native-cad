@@ -1,12 +1,32 @@
 [
   {
     "id": "engraving",
-    "label": "刻字／凸字",
-    "pattern": "刻字|刻印|镭雕|雕刻|凹字|凸字|浮雕|文字\\s*(?:凹刻|凸起|雕刻|轮廓)|\\b(?:engrav(?:e[ds]?|ing)|emboss(?:ed|ing)?|deboss(?:ed|ing)?|lettering|raised text|recessed text)\\b"
+    "labels": {"en": "engraving or raised lettering", "zh-CN": "刻字／凸字", "ja": "文字の刻印・浮き出し", "de": "Gravuren oder erhabene Schrift"},
+    "pattern": "刻字|刻印|镭雕|雕刻|凹字|凸字|浮雕|文字\\s*(?:凹刻|凸起|雕刻|轮廓|彫刻|彫り込み|エンボス)|彫刻|浮き出し文字|\\b(?:engrav(?:e[ds]?|ing)|emboss(?:ed|ing)?|deboss(?:ed|ing)?|lettering|raised text|recessed text|Gravur(?:en)?|gravieren|Lasergravur|erhabene Schrift)\\b"
   },
   {
     "id": "modeled_thread",
-    "label": "实体螺纹牙形",
-    "pattern": "(?:真实|精确|实体|建模)\\s*(?:内|外)?螺纹(?!\\s*(?:孔|标注))|螺纹\\s*牙(?:形|型)|\\b(?:real|modeled|modelled|explicit|geometric)\\s+(?:screw\\s+)?threads?\\b|\\bthread\\s+(?:profile|geometry)\\b"
+    "labels": {"en": "modeled thread geometry", "zh-CN": "实体螺纹牙形", "ja": "ねじ山の実形状モデリング", "de": "ausmodellierte Gewindegeometrie"},
+    "pattern": "(?:真实|精确|实体|建模)\\s*(?:内|外)?螺纹(?!\\s*(?:孔|标注))|螺纹\\s*牙(?:形|型)|(?:実形状|実体)(?:の)?(?:ねじ|ネジ)|(?:ねじ|ネジ)山(?:の形状|を(?:モデリング|作成))|\\b(?:real|modeled|modelled|explicit|geometric)\\s+(?:screw\\s+)?threads?\\b|\\bthread\\s+(?:profile|geometry)\\b|\\b(?:Gewindegeometrie|Gewindeprofil|(?:echte|modellierte|ausmodellierte)\\w*\\s+(?:(?:Innen|Außen)-?)?Gewinde)\\b"
+  },
+  {
+    "id": "sheet_metal_forming",
+    "labels": {"en": "sheet metal stamping or forming simulation", "zh-CN": "钣金冲压或成形仿真", "ja": "板金プレス加工・成形シミュレーション", "de": "Blechstanzen oder Umformsimulation"},
+    "pattern": "冲压(?!黄铜)|折弯仿真|回弹仿真|板金プレス|プレス成形|(?:曲げ|板金成形)シミュレーション|\\b(?:sheet[- ]metal\\s+(?:stamping|forming simulation)|(?:bend|springback)\\s+simulation|stamping dies?|Blechstanzen|Blechstanzung|Umformsimulation|Biegesimulation|Tiefziehen)\\b"
+  },
+  {
+    "id": "simulation",
+    "labels": {"en": "engineering simulation or finite element analysis", "zh-CN": "工程仿真或有限元分析", "ja": "工学シミュレーション・有限要素解析", "de": "technische Simulation oder Finite-Elemente-Analyse"},
+    "pattern": "有限元(?:分析|仿真)?|(?:结构|应力|热|流体)仿真|有限要素(?:法|解析)|(?:構造|応力|熱|流体)(?:解析|シミュレーション)|(?:シミュレーション)(?:を(?:実行|行う|して))|\\b(?:FEA|CFD|FEM[- ](?:Analyse|Simulation)|finite[- ]element\\s+(?:analysis|simulation)|(?:structural|stress|thermal|fluid)\\s+simulation|(?:run|perform)\\s+(?:an?\\s+)?simulation|Finite[- ]Elemente[- ]Analyse|(?:Struktur|Spannungs|Strömungs)simulation|Simulation\\s+durchführen)\\b"
+  },
+  {
+    "id": "organic_sculpting",
+    "labels": {"en": "organic sculpting", "zh-CN": "有机形体雕塑", "ja": "有機形状のスカルプト", "de": "Freiform-Sculpting organischer Formen"},
+    "pattern": "有机(?:形体|造型|曲面)雕塑|数字雕塑|スカルプト(?:モデリング)?|有機形状の彫刻|\\b(?:organic\\s+sculpt(?:ing|ure)|digital\\s+sculpting|freeform\\s+sculpting|organisch\\w*\\s+Sculpting|digitale\\s+Bildhauerei|Freiform[- ]Sculpting)\\b"
+  },
+  {
+    "id": "cam_toolpath",
+    "labels": {"en": "CAM toolpath generation", "zh-CN": "CAM 刀具路径生成", "ja": "CAM 工具経路の生成", "de": "Erzeugung von CAM-Werkzeugbahnen"},
+    "pattern": "刀具路径|加工刀路|数控(?:刀路|编程)|CAM\\s*刀路|(?:工具|ツール)(?:経路|パス)|\\b(?:CAM[- ]tool\\s*paths?|toolpath\\s+generation|(?:generate|create)\\s+(?:a\\s+)?tool\\s*paths?|g[- ]code\\s+(?:generation|program)|CAM[- ]Werkzeugbahn(?:en)?|Werkzeugbahn(?:en)?\\s+(?:erzeugen|berechnen)|Fräsbahn(?:en)?)\\b"
   }
 ]

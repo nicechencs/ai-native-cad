@@ -1,3 +1,4 @@
+import { translateStudio } from "../i18n/catalog.ts";
 /**
  * Contextual Feature Dashboard state machine and Semantic CAD API / GraphPatch
  * execution builders (Creo Dashboard + NX Apply/OK).
@@ -32,43 +33,65 @@ import {
 import type { CanonicalGraph, GraphPatch, IrNode, IrValue, UnitNodeKind } from "../../types/graphIr.ts";
 import type { ExtrudeDepthSpec, SketchPattern2D } from "../../types/apiCommands.ts";
 
-export const ENGINEERING_FEATURE_TITLES = {
-  primitive_sphere: "球体", primitive_torus: "圆环体", spur_gear: "直齿轮", helical_gear: "斜齿轮",
-  keyway_bore: "键槽孔", helical_spring: "螺旋弹簧", split_body: "分割实体",
-} as const;
-export type EngineeringFeatureKind = keyof typeof ENGINEERING_FEATURE_TITLES;
-export function isEngineeringFeatureKind(value: unknown): value is EngineeringFeatureKind {
-  return typeof value === "string" && Object.hasOwn(ENGINEERING_FEATURE_TITLES, value);
+type StudioLocale = Parameters<typeof translateStudio>[2];
+
+function translateLabels<Key extends string>(keys: Record<Key, string>, locale: StudioLocale): Record<Key, string> {
+  return Object.fromEntries((Object.keys(keys) as Key[]).map((key) => [
+    key, keys[key] ? translateStudio(keys[key], undefined, locale) : "",
+  ])) as Record<Key, string>;
 }
 
-export const EXTRUDE_DEPTH_LABELS: Readonly<Record<ExtrudeDepthSpec["mode"], string>> = {
-  blind: "指定距离", through_all: "贯穿全部", up_to_next: "到下一面", up_to_face: "到指定面",
+const ENGINEERING_FEATURE_TITLE_KEYS = {
+  primitive_sphere: "modeling.feature.sphere", primitive_torus: "modeling.feature.torus", spur_gear: "modeling.feature.spurGear", helical_gear: "modeling.feature.helicalGear",
+  keyway_bore: "modeling.feature.keywayBore", helical_spring: "modeling.feature.helicalSpring", split_body: "modeling.feature.splitBody",
+} as const;
+
+export function engineeringFeatureTitles(locale?: StudioLocale) {
+  return translateLabels(ENGINEERING_FEATURE_TITLE_KEYS, locale);
+}
+
+export const ENGINEERING_FEATURE_TITLES = engineeringFeatureTitles("zh-CN");
+export type EngineeringFeatureKind = keyof typeof ENGINEERING_FEATURE_TITLE_KEYS;
+export function isEngineeringFeatureKind(value: unknown): value is EngineeringFeatureKind {
+  return typeof value === "string" && Object.hasOwn(ENGINEERING_FEATURE_TITLE_KEYS, value);
+}
+
+const EXTRUDE_DEPTH_LABEL_KEYS: Readonly<Record<ExtrudeDepthSpec["mode"], string>> = {
+  blind: "modeling.extrudeDepth.blind", through_all: "modeling.extrudeDepth.throughAll", up_to_next: "modeling.extrudeDepth.upToNext", up_to_face: "modeling.extrudeDepth.upToFace",
 };
 
-export const PARAMETRIC_CURVE_FIELDS = {
-  t_param: "参数名", t_min: "参数起点", t_max: "参数终点",
-  x_expr: "X 表达式", y_expr: "Y 表达式", z_expr: "Z 表达式",
+export function extrudeDepthLabels(locale?: StudioLocale) {
+  return translateLabels(EXTRUDE_DEPTH_LABEL_KEYS, locale);
+}
+
+const PARAMETRIC_CURVE_FIELD_KEYS = {
+  t_param: "modeling.curve.parameterName", t_min: "modeling.curve.parameterStart", t_max: "modeling.curve.parameterEnd",
+  x_expr: "modeling.curve.xExpression", y_expr: "modeling.curve.yExpression", z_expr: "modeling.curve.zExpression",
 } as const;
+
+export function parametricCurveFields(locale?: StudioLocale) {
+  return translateLabels(PARAMETRIC_CURVE_FIELD_KEYS, locale);
+}
 type Parametric3D = Extract<Curve3DDef, { kind: "parametric" }>;
 
-export function parametricCurveValidationError(curve: Parametric3D): string | null {
-  if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(curve.t_param ?? "t")) return "请输入有效的参数名";
-  if (![curve.t_min, curve.t_max, curve.x_expr, curve.y_expr, curve.z_expr].every((expr) => expr.trim())) return "参数范围和坐标表达式不能为空";
+export function parametricCurveValidationError(curve: Parametric3D, locale?: StudioLocale): string | null {
+  if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(curve.t_param ?? "t")) return translateStudio("modeling.validation.invalidParameterName", undefined, locale);
+  if (![curve.t_min, curve.t_max, curve.x_expr, curve.y_expr, curve.z_expr].every((expr) => expr.trim())) return translateStudio("modeling.validation.missingCurveExpressions", undefined, locale);
   return null;
 }
 
 const GEAR_FIELDS = {
-  module: ["模数", "mm", 2], teeth: ["齿数", "", 24], face_width: ["齿宽", "mm", 10],
-  pressure_angle: ["压力角", "deg", 20], bore_diameter: ["轴孔直径（0 为无）", "mm", 0],
+  module: ["modeling.field.gearModule", "mm", 2], teeth: ["modeling.field.toothCount", "", 24], face_width: ["modeling.field.faceWidth", "mm", 10],
+  pressure_angle: ["modeling.field.pressureAngle", "deg", 20], bore_diameter: ["modeling.field.optionalBoreDiameter", "mm", 0],
 } as const;
 
 export const ENGINEERING_NUMBER_FIELDS = {
-  primitive_sphere: { radius: ["球半径", "mm", 15] },
-  primitive_torus: { major_radius: ["主半径", "mm", 20], minor_radius: ["管半径", "mm", 5] },
+  primitive_sphere: { radius: ["modeling.field.sphereRadius", "mm", 15] },
+  primitive_torus: { major_radius: ["modeling.field.majorRadius", "mm", 20], minor_radius: ["modeling.field.minorRadius", "mm", 5] },
   spur_gear: GEAR_FIELDS,
-  helical_gear: { ...GEAR_FIELDS, helix_angle: ["螺旋角", "deg", 25] },
-  keyway_bore: { shaft_diameter: ["轴径", "mm", 8], custom_width: ["自定义宽", "mm", 4], custom_depth: ["自定义槽深", "mm", 2] },
-  helical_spring: { wire_diameter: ["线径", "mm", 2], mean_diameter: ["中径", "mm", 16], active_coils: ["有效圈数", "", 5], free_length: ["自由长度", "mm", 35] },
+  helical_gear: { ...GEAR_FIELDS, helix_angle: ["modeling.field.helixAngle", "deg", 25] },
+  keyway_bore: { shaft_diameter: ["modeling.field.shaftDiameter", "mm", 8], custom_width: ["modeling.field.customWidth", "mm", 4], custom_depth: ["modeling.field.customKeywayDepth", "mm", 2] },
+  helical_spring: { wire_diameter: ["modeling.field.wireDiameter", "mm", 2], mean_diameter: ["modeling.field.meanDiameter", "mm", 16], active_coils: ["modeling.field.activeCoils", "", 5], free_length: ["modeling.field.freeLength", "mm", 35] },
   split_body: {},
 } as const;
 
@@ -113,292 +136,304 @@ export interface FeatureDashboardMeta {
   readonly cueReady: string;
 }
 
-export function featureDashboardMeta(draft: FeatureDashboardDraft): FeatureDashboardMeta {
-  const base = FEATURE_DASHBOARD_META[draft.kind];
+export function featureDashboardMeta(draft: FeatureDashboardDraft, locale?: StudioLocale): FeatureDashboardMeta {
+  const base = localizeDashboardMeta(draft.kind, locale);
   if (!draft.engineeringKind) return base;
-  const title = ENGINEERING_FEATURE_TITLES[draft.engineeringKind];
-  return { ...base, title, graphOnly: true, supportsApplyContinuous: false, cueEmpty: `配置${title}参数`, cueReady: `核对后创建${title}` };
+  const title = translateStudio(ENGINEERING_FEATURE_TITLE_KEYS[draft.engineeringKind], undefined, locale);
+  return { ...base, title, graphOnly: true, supportsApplyContinuous: false, cueEmpty: translateStudio("modeling.dashboard.cue.configure", { title }, locale), cueReady: translateStudio("modeling.dashboard.cue.review", { title }, locale) };
 }
 
-export const FEATURE_DASHBOARD_META: Readonly<Record<FeatureDashboardKind, FeatureDashboardMeta>> = {
+const DASHBOARD_META_KEYS: Readonly<Record<FeatureDashboardKind, FeatureDashboardMeta>> = {
   hole: {
     kind: "hole",
-    title: "打孔",
-    collectorLabel: "选择要打孔的面",
+    title: "modeling.feature.drill",
+    collectorLabel: "modeling.dashboard.collect.holeFace",
     collectorTarget: "face",
     allowsMultipleRefs: false,
     supportsApplyContinuous: true,
-    cueEmpty: "第 1 步：点击模型上要打孔的平面",
-    cueReady: "第 2 步：设置孔径和深度，点击确定完成",
+    cueEmpty: "modeling.dashboard.cue.pickHoleFace",
+    cueReady: "modeling.dashboard.cue.setHoleDimensions",
   },
   fillet: {
     kind: "fillet",
-    title: "圆角",
-    collectorLabel: "选择要倒圆的边",
+    title: "modeling.feature.fillet",
+    collectorLabel: "modeling.dashboard.collect.filletEdges",
     collectorTarget: "edge",
     allowsMultipleRefs: true,
     supportsApplyContinuous: true,
-    cueEmpty: "第 1 步：点击一条或多条边（按住 Ctrl 多选）",
-    cueReady: "第 2 步：设置圆角半径，点击确定完成",
+    cueEmpty: "modeling.dashboard.cue.pickEdges",
+    cueReady: "modeling.dashboard.cue.setFilletRadius",
   },
   chamfer: {
     kind: "chamfer",
-    title: "倒角",
-    collectorLabel: "选择要倒角的边",
+    title: "modeling.feature.chamfer",
+    collectorLabel: "modeling.dashboard.collect.chamferEdges",
     collectorTarget: "edge",
     allowsMultipleRefs: true,
     supportsApplyContinuous: true,
-    cueEmpty: "第 1 步：点击一条或多条边（按住 Ctrl 多选）",
-    cueReady: "第 2 步：设置倒角距离，点击确定完成",
+    cueEmpty: "modeling.dashboard.cue.pickEdges",
+    cueReady: "modeling.dashboard.cue.setChamferDistance",
   },
   primitive_box: {
     kind: "primitive_box",
-    title: "长方体",
-    collectorLabel: "放置位置",
+    title: "modeling.feature.box",
+    collectorLabel: "modeling.dashboard.collect.placement",
     collectorTarget: "none",
     allowsMultipleRefs: false,
     supportsApplyContinuous: true,
-    cueEmpty: "输入长、宽、高尺寸，点击确定创建",
-    cueReady: "核对尺寸后点击确定创建长方体",
+    cueEmpty: "modeling.dashboard.cue.enterBoxDimensions",
+    cueReady: "modeling.dashboard.cue.confirmBox",
   },
   primitive_cylinder: {
     kind: "primitive_cylinder",
-    title: "圆柱体",
-    collectorLabel: "放置位置",
+    title: "modeling.feature.cylinder",
+    collectorLabel: "modeling.dashboard.collect.placement",
     collectorTarget: "none",
     allowsMultipleRefs: false,
     supportsApplyContinuous: true,
-    cueEmpty: "输入直径与高度，点击确定创建",
-    cueReady: "核对尺寸后点击确定创建圆柱体",
+    cueEmpty: "modeling.dashboard.cue.enterCylinderDimensions",
+    cueReady: "modeling.dashboard.cue.confirmCylinder",
   },
   extrude: {
     kind: "extrude",
-    title: "拉伸",
-    collectorLabel: "选择轮廓面",
+    title: "modeling.feature.extrude",
+    collectorLabel: "modeling.dashboard.collect.extrudeProfile",
     collectorTarget: "none",
     allowsMultipleRefs: false,
     supportsApplyContinuous: true,
-    cueEmpty: "请选择已有的闭合截面草图",
-    cueReady: "第 2 步：设置拉伸高度和合并方式，点击确定",
+    cueEmpty: "modeling.dashboard.cue.selectClosedSketch",
+    cueReady: "modeling.dashboard.cue.setExtrude",
   },
   revolve: {
     kind: "revolve",
-    title: "旋转",
-    collectorLabel: "选择旋转轮廓",
+    title: "modeling.feature.rotation",
+    collectorLabel: "modeling.dashboard.collect.revolveProfile",
     collectorTarget: "none",
     allowsMultipleRefs: false,
     supportsApplyContinuous: false,
-    cueEmpty: "请选择已有的闭合截面草图",
-    cueReady: "第 2 步：设置旋转角度和合并方式，点击确定",
+    cueEmpty: "modeling.dashboard.cue.selectClosedSketch",
+    cueReady: "modeling.dashboard.cue.setRevolve",
   },
   sweep: {
     kind: "sweep",
-    title: "扫掠",
-    collectorLabel: "截面与路径",
+    title: "modeling.feature.sweep",
+    collectorLabel: "modeling.dashboard.collect.sweepProfileAndPath",
     collectorTarget: "none",
     allowsMultipleRefs: false,
     supportsApplyContinuous: false,
     graphOnly: true,
-    cueEmpty: "选择闭合截面草图和路径，或输入路径坐标",
-    cueReady: "核对扫掠截面与路径，点击确定",
+    cueEmpty: "modeling.dashboard.cue.selectSweep",
+    cueReady: "modeling.dashboard.cue.confirmSweep",
   },
   loft: {
     kind: "loft",
-    title: "放样",
-    collectorLabel: "有序截面",
+    title: "modeling.feature.loft",
+    collectorLabel: "modeling.dashboard.collect.orderedSections",
     collectorTarget: "none",
     allowsMultipleRefs: false,
     supportsApplyContinuous: false,
     graphOnly: true,
-    cueEmpty: "按放样顺序选择至少两个不同的闭合截面草图",
-    cueReady: "核对截面顺序，点击确定",
+    cueEmpty: "modeling.dashboard.cue.selectLoftSections",
+    cueReady: "modeling.dashboard.cue.confirmLoft",
   },
   datum_point: {
     kind: "datum_point",
-    title: "基准点",
-    collectorLabel: "父坐标系",
+    title: "modeling.feature.datumPoint",
+    collectorLabel: "modeling.field.parentFrame",
     collectorTarget: "none",
     allowsMultipleRefs: false,
     supportsApplyContinuous: false,
     graphOnly: true,
-    cueEmpty: "输入基准点坐标（默认相对于全局坐标系）",
-    cueReady: "核对基准点坐标，点击确定",
+    cueEmpty: "modeling.dashboard.cue.enterDatumPoint",
+    cueReady: "modeling.dashboard.cue.confirmDatumPoint",
   },
   datum_frame: {
     kind: "datum_frame",
-    title: "基准坐标系",
-    collectorLabel: "父坐标系",
+    title: "modeling.feature.datumFrame",
+    collectorLabel: "modeling.field.parentFrame",
     collectorTarget: "none",
     allowsMultipleRefs: false,
     supportsApplyContinuous: false,
     graphOnly: true,
-    cueEmpty: "输入坐标系原点与旋转角度",
-    cueReady: "核对坐标系原点与绕轴旋转角度，点击确定",
+    cueEmpty: "modeling.dashboard.cue.enterDatumFrame",
+    cueReady: "modeling.dashboard.cue.confirmDatumFrame",
   },
   datum_plane: {
     kind: "datum_plane",
-    title: "基准参考面",
-    collectorLabel: "参考定义",
+    title: "modeling.feature.referencePlane",
+    collectorLabel: "modeling.dashboard.collect.planeDefinition",
     collectorTarget: "none",
     allowsMultipleRefs: false,
     supportsApplyContinuous: false,
     graphOnly: true,
-    cueEmpty: "选择坐标系平面偏移、三点定面或曲线法向面",
-    cueReady: "核对参考面几何定义，点击确定",
+    cueEmpty: "modeling.dashboard.cue.selectPlaneDefinition",
+    cueReady: "modeling.dashboard.cue.confirmPlaneDefinition",
   },
   curve_3d: {
     kind: "curve_3d",
-    title: "3D 曲线",
-    collectorLabel: "控制点序列",
+    title: "modeling.feature.curve3d",
+    collectorLabel: "modeling.dashboard.collect.controlPoints",
     collectorTarget: "none",
     allowsMultipleRefs: false,
     supportsApplyContinuous: false,
     graphOnly: true,
-    cueEmpty: "依次选择至少两个基准点以插值生成 3D 样条曲线",
-    cueReady: "核对控制点序列与闭合选项，点击确定",
+    cueEmpty: "modeling.dashboard.cue.selectCurvePoints",
+    cueReady: "modeling.dashboard.cue.confirmCurve",
   },
   transform_solid: {
     kind: "transform_solid",
-    title: "移动实体",
-    collectorLabel: "目标实体",
+    title: "modeling.feature.moveBody",
+    collectorLabel: "modeling.dashboard.collect.targetBody",
     collectorTarget: "none",
     allowsMultipleRefs: false,
     supportsApplyContinuous: false,
     graphOnly: true,
-    cueEmpty: "选择实体，再设置平移与旋转或指定目标坐标系",
-    cueReady: "核对实体与变换参数，点击确定",
+    cueEmpty: "modeling.dashboard.cue.selectTransform",
+    cueReady: "modeling.dashboard.cue.confirmTransform",
   },
   shell: {
     kind: "shell",
-    title: "抽壳",
-    collectorLabel: "选择开口面",
+    title: "modeling.feature.shell",
+    collectorLabel: "modeling.dashboard.collect.shellOpening",
     collectorTarget: "face",
     allowsMultipleRefs: true,
     supportsApplyContinuous: false,
-    cueEmpty: "第 1 步：点击要掏空开口的表面",
-    cueReady: "第 2 步：设置外壳壁厚，点击确定完成",
+    cueEmpty: "modeling.dashboard.cue.pickShellFace",
+    cueReady: "modeling.dashboard.cue.setShellThickness",
   },
   draft: {
     kind: "draft",
-    title: "拔模",
-    collectorLabel: "选择倾斜侧面",
+    title: "modeling.feature.draft",
+    collectorLabel: "modeling.dashboard.collect.draftFaces",
     collectorTarget: "face",
     allowsMultipleRefs: true,
     supportsApplyContinuous: false,
-    cueEmpty: "第 1 步：点击需要倾斜脱模的侧面",
-    cueReady: "第 2 步：设置拔模角度和基准面，点击确定",
+    cueEmpty: "modeling.dashboard.cue.pickDraftFaces",
+    cueReady: "modeling.dashboard.cue.setDraft",
   },
   pattern: {
     kind: "pattern",
-    title: "阵列",
-    collectorLabel: "选择阵列对象",
+    title: "modeling.feature.pattern",
+    collectorLabel: "modeling.dashboard.collect.patternObjects",
     collectorTarget: "none",
     allowsMultipleRefs: false,
     supportsApplyContinuous: false,
-    cueEmpty: "设置排列方式（环形或直线）、数量和间距",
-    cueReady: "核对阵列数量与方向后点击确定",
+    cueEmpty: "modeling.dashboard.cue.setPattern",
+    cueReady: "modeling.dashboard.cue.confirmPattern",
   },
   mirror: {
     kind: "mirror",
-    title: "镜像",
-    collectorLabel: "选择镜像对象",
+    title: "modeling.feature.mirror",
+    collectorLabel: "modeling.dashboard.collect.mirrorObjects",
     collectorTarget: "none",
     allowsMultipleRefs: false,
     supportsApplyContinuous: false,
-    cueEmpty: "选择对称平面（XY / XZ / YZ）",
-    cueReady: "确认对称平面后点击确定生成镜像",
+    cueEmpty: "modeling.dashboard.cue.selectMirrorPlane",
+    cueReady: "modeling.dashboard.cue.confirmMirror",
   },
   boolean: {
     kind: "boolean",
-    title: "布尔运算",
-    collectorLabel: "选择参与运算的零件",
+    title: "modeling.feature.boolean",
+    collectorLabel: "modeling.dashboard.collect.booleanParts",
     collectorTarget: "none",
     allowsMultipleRefs: true,
     supportsApplyContinuous: false,
-    cueEmpty: "选择合并、切除或求交方式并点选零件",
-    cueReady: "核对运算方式后点击确定",
+    cueEmpty: "modeling.dashboard.cue.selectBoolean",
+    cueReady: "modeling.dashboard.cue.confirmBoolean",
   },
   direct_edit: {
     kind: "direct_edit",
-    title: "调整面",
-    collectorLabel: "选择要调整的面",
+    title: "modeling.feature.adjustFace",
+    collectorLabel: "modeling.dashboard.collect.adjustFace",
     collectorTarget: "face",
     allowsMultipleRefs: false,
     supportsApplyContinuous: true,
-    cueEmpty: "第 1 步：点击模型上要推拉或移动的表面",
-    cueReady: "第 2 步：输入推拉或移动距离，点击确定",
+    cueEmpty: "modeling.dashboard.cue.pickEditableFace",
+    cueReady: "modeling.dashboard.cue.setFaceDistance",
   },
   mate: {
     kind: "mate",
-    title: "装配配合",
-    collectorLabel: "选择配合面或轴",
+    title: "modeling.feature.assemblyMate",
+    collectorLabel: "modeling.dashboard.collect.mateReferences",
     collectorTarget: "any",
     allowsMultipleRefs: true,
     supportsApplyContinuous: true,
-    cueEmpty: "第 1 步：依次点击两个零件的配合表面",
-    cueReady: "第 2 步：选择对齐或贴合方式，点击确定",
+    cueEmpty: "modeling.dashboard.cue.pickMateFaces",
+    cueReady: "modeling.dashboard.cue.setMate",
   },
   tag_topology: {
     kind: "tag_topology",
-    title: "标记关键面",
-    collectorLabel: "选择要标记的面",
+    title: "modeling.feature.tagFace",
+    collectorLabel: "modeling.dashboard.collect.tagFace",
     collectorTarget: "face",
     allowsMultipleRefs: true,
     supportsApplyContinuous: true,
-    cueEmpty: "第 1 步：点击需要命名的表面",
-    cueReady: "第 2 步：输入用途名称（如 bearing_seat），点击确定",
+    cueEmpty: "modeling.dashboard.cue.pickTagFace",
+    cueReady: "modeling.dashboard.cue.enterFaceTag",
   },
   design_assertion: {
     kind: "design_assertion",
-    title: "添加设计规则",
-    collectorLabel: "规则范围",
+    title: "modeling.feature.addDesignRule",
+    collectorLabel: "modeling.dashboard.collect.ruleScope",
     collectorTarget: "none",
     allowsMultipleRefs: false,
     supportsApplyContinuous: true,
-    cueEmpty: "选择最小壁厚或体积范围等自动检查规则",
-    cueReady: "确认规则阈值后点击确定",
+    cueEmpty: "modeling.dashboard.cue.selectAssertion",
+    cueReady: "modeling.dashboard.cue.confirmAssertion",
   },
   sketch: {
     kind: "sketch",
-    title: "2D 草图",
-    collectorLabel: "草图所在平面",
+    title: "modeling.feature.sketch2d",
+    collectorLabel: "modeling.dashboard.collect.sketchPlane",
     collectorTarget: "face",
     allowsMultipleRefs: false,
     supportsApplyContinuous: false,
-    cueEmpty: "选择绘图平面，在上方工具栏添加图形并点击「完成草图」",
-    cueReady: "绘制图形并添加尺寸约束后，点击「完成草图」",
+    cueEmpty: "modeling.dashboard.cue.startSketch",
+    cueReady: "modeling.dashboard.cue.finishSketch",
   },
   sheet_metal_base_flange: {
     kind: "sheet_metal_base_flange",
-    title: "钣金基体法兰 (Base Flange)",
-    collectorLabel: "选择草图轮廓 (Sketch)",
+    title: "modeling.feature.baseFlange",
+    collectorLabel: "modeling.dashboard.collect.flangeProfile",
     collectorTarget: "none",
     allowsMultipleRefs: false,
     supportsApplyContinuous: false,
-    cueEmpty: "请选择已有的闭合截面草图",
-    cueReady: "第 2 步：设置板厚、折弯半径与 K 因子，点击确定 (Set thickness, radius & K-factor)",
+    cueEmpty: "modeling.dashboard.cue.selectClosedSketch",
+    cueReady: "modeling.dashboard.cue.setBaseFlange",
   },
   sheet_metal_edge_flange: {
     kind: "sheet_metal_edge_flange",
-    title: "钣金折弯法兰 (Edge Flange)",
-    collectorLabel: "选择折弯边线 (Bend Edge)",
+    title: "modeling.feature.edgeFlange",
+    collectorLabel: "modeling.dashboard.collect.bendEdge",
     collectorTarget: "edge",
     allowsMultipleRefs: false,
     supportsApplyContinuous: true,
-    cueEmpty: "可在视口选一条参考边；请在更多选项中核对折弯边线的坐标与方向",
-    cueReady: "请在更多选项中核对折弯边线的坐标与方向，然后确认角度和法兰长度",
+    cueEmpty: "modeling.dashboard.cue.pickFlangeEdge",
+    cueReady: "modeling.dashboard.cue.confirmEdgeFlange",
   },
   sheet_metal_curl: {
     kind: "sheet_metal_curl",
-    title: "钣金卷边 (Curl / Crimp)",
-    collectorLabel: "选择卷边边线 (Curl Edge)",
+    title: "modeling.feature.curl",
+    collectorLabel: "modeling.dashboard.collect.curlEdge",
     collectorTarget: "none",
     allowsMultipleRefs: false,
     supportsApplyContinuous: true,
-    cueEmpty: "选择钣金实体，再在更多选项中填写卷边边线的坐标与方向",
-    cueReady: "请在更多选项中核对卷边边线的坐标与方向，然后确认内半径和包角",
+    cueEmpty: "modeling.dashboard.cue.selectCurlBody",
+    cueReady: "modeling.dashboard.cue.confirmCurl",
   },
 };
+
+function localizeDashboardMeta(kind: FeatureDashboardKind, locale?: StudioLocale): FeatureDashboardMeta {
+  const { title, collectorLabel, cueEmpty, cueReady, ...meta } = DASHBOARD_META_KEYS[kind];
+  return { ...meta, ...translateLabels({ title, collectorLabel, cueEmpty, cueReady }, locale) };
+}
+
+export const FEATURE_DASHBOARD_META = Object.defineProperties(
+  {} as Readonly<Record<FeatureDashboardKind, FeatureDashboardMeta>>,
+  Object.fromEntries((Object.keys(DASHBOARD_META_KEYS) as FeatureDashboardKind[]).map((kind) => [
+    kind, { enumerable: true, get: () => localizeDashboardMeta(kind) },
+  ])),
+);
 
 export const ISO_METRIC_DESIGNATIONS = ["M3", "M4", "M5", "M6", "M8", "M10", "M12", "M16"] as const;
 
@@ -579,6 +614,7 @@ export function createFeatureDashboardDraft(
     readonly sizeMm?: number;
     readonly datumPlane?: DatumPlane;
     readonly graph?: CanonicalGraph | null;
+    readonly locale?: StudioLocale;
   },
 ): FeatureDashboardDraft {
   const size = options?.sizeMm && Number.isFinite(options.sizeMm) && options.sizeMm > 0
@@ -592,7 +628,7 @@ export function createFeatureDashboardDraft(
     graphReferences.some((ref) => ref.id === id && ref.type === type));
   return {
     ...(isEngineeringFeatureKind(kind) ? { kind: "primitive_box" as const, engineeringKind: kind } : { kind }),
-    featureName: defaultFeatureName(kind, options?.holeMode),
+    featureName: defaultFeatureName(kind, options?.holeMode, options?.locale),
     references: [...new Set(initialRefs.filter(Boolean))],
     advancedOpen: false,
     holeMode: options?.holeMode ?? "simple",
@@ -759,23 +795,23 @@ export function syncFeatureDashboardGraph(
   };
 }
 
-function defaultFeatureName(kind: FeatureDashboardKind | EngineeringFeatureKind, holeMode?: FeatureDashboardDraft["holeMode"]): string {
-  if (isEngineeringFeatureKind(kind)) return ENGINEERING_FEATURE_TITLES[kind];
+function defaultFeatureName(kind: FeatureDashboardKind | EngineeringFeatureKind, holeMode?: FeatureDashboardDraft["holeMode"], locale?: StudioLocale): string {
+  if (isEngineeringFeatureKind(kind)) return translateStudio(ENGINEERING_FEATURE_TITLE_KEYS[kind], undefined, locale);
   switch (kind) {
     case "hole":
-      return holeMode === "counterbore" ? "沉头孔" : holeMode === "standard" ? "ISO 标准孔" : "通孔";
+      return holeMode === "counterbore" ? translateStudio("modeling.featureName.counterbore", undefined, locale) : holeMode === "standard" ? translateStudio("modeling.featureName.isoHole", undefined, locale) : translateStudio("modeling.feature.throughHole", undefined, locale);
     case "fillet":
-      return "边缘圆角";
+      return translateStudio("modeling.featureName.edgeFillet", undefined, locale);
     case "chamfer":
-      return "边缘倒角";
+      return translateStudio("modeling.featureName.edgeChamfer", undefined, locale);
     case "primitive_box":
-      return "长方体基体";
+      return translateStudio("modeling.featureName.baseBox", undefined, locale);
     case "primitive_cylinder":
-      return "圆柱基体";
+      return translateStudio("modeling.featureName.baseCylinder", undefined, locale);
     case "extrude":
-      return "拉伸特征";
+      return translateStudio("modeling.featureName.extrude", undefined, locale);
     case "revolve":
-      return "旋转特征";
+      return translateStudio("modeling.featureName.revolve", undefined, locale);
     case "sweep":
     case "loft":
     case "datum_point":
@@ -783,33 +819,33 @@ function defaultFeatureName(kind: FeatureDashboardKind | EngineeringFeatureKind,
     case "datum_plane":
     case "curve_3d":
     case "transform_solid":
-      return FEATURE_DASHBOARD_META[kind].title;
+      return translateStudio(DASHBOARD_META_KEYS[kind].title, undefined, locale);
     case "shell":
-      return "薄壁抽壳";
+      return translateStudio("modeling.featureName.shell", undefined, locale);
     case "draft":
-      return "拔模特征";
+      return translateStudio("modeling.featureName.draft", undefined, locale);
     case "pattern":
-      return "特征阵列";
+      return translateStudio("modeling.featureName.pattern", undefined, locale);
     case "mirror":
-      return "对称镜像";
+      return translateStudio("modeling.featureName.mirror", undefined, locale);
     case "boolean":
-      return "布尔运算";
+      return translateStudio("modeling.feature.boolean", undefined, locale);
     case "direct_edit":
-      return "同步面编辑";
+      return translateStudio("modeling.featureName.faceEdit", undefined, locale);
     case "mate":
-      return "装配配合";
+      return translateStudio("modeling.feature.assemblyMate", undefined, locale);
     case "tag_topology":
-      return "语义拓扑标签";
+      return translateStudio("modeling.featureName.topologyTag", undefined, locale);
     case "design_assertion":
-      return "工程断言门禁";
+      return translateStudio("modeling.featureName.designAssertion", undefined, locale);
     case "sketch":
-      return "草图_1";
+      return translateStudio("modeling.featureName.sketch", undefined, locale);
     case "sheet_metal_base_flange":
-      return "钣金基体法兰";
+      return translateStudio("modeling.featureName.baseFlange", undefined, locale);
     case "sheet_metal_edge_flange":
-      return "钣金折弯法兰";
+      return translateStudio("modeling.featureName.edgeFlange", undefined, locale);
     case "sheet_metal_curl":
-      return "钣金卷边";
+      return translateStudio("modeling.featureName.curl", undefined, locale);
   }
 }
 
@@ -888,12 +924,13 @@ type EngineeringNumberField = {
 
 type EngineeringField = readonly [label: string, unit: string, defaultValue: number];
 
-export function engineeringNumberFields(kind: EngineeringFeatureKind): readonly [EngineeringNumberField, EngineeringField][] {
-  return Object.entries(ENGINEERING_NUMBER_FIELDS[kind]) as [EngineeringNumberField, EngineeringField][];
+export function engineeringNumberFields(kind: EngineeringFeatureKind, locale?: StudioLocale): readonly [EngineeringNumberField, EngineeringField][] {
+  return (Object.entries(ENGINEERING_NUMBER_FIELDS[kind]) as [EngineeringNumberField, EngineeringField][])
+    .map(([field, [key, unit, defaultValue]]) => [field, [translateStudio(key, undefined, locale), unit, defaultValue]]);
 }
 
-function engineeringValidationError(draft: FeatureDashboardDraft, kind: EngineeringFeatureKind): string | null {
-  const values = Object.fromEntries(engineeringNumberFields(kind).map(([field, [label, , fallback]]) => [field, {
+function engineeringValidationError(draft: FeatureDashboardDraft, kind: EngineeringFeatureKind, locale?: StudioLocale): string | null {
+  const values = Object.fromEntries(engineeringNumberFields(kind, locale).map(([field, [label, , fallback]]) => [field, {
     label, value: draft.engineeringValues?.[field] ?? fallback,
   }]));
   for (const [field, { label, value }] of Object.entries(values)) {
@@ -901,39 +938,40 @@ function engineeringValidationError(draft: FeatureDashboardDraft, kind: Engineer
     const valid = Number.isFinite(value) && (field === "bore_diameter" ? value >= 0
       : field === "helix_angle" ? Math.abs(value) > 0 && Math.abs(value) < 90
       : field === "teeth" ? Number.isInteger(value) && value >= 3 : value > 0);
-    if (!valid) return `${label}超出有效范围`;
+    if (!valid) return translateStudio("modeling.validation.outOfRange", { label }, locale);
   }
-  if (kind === "primitive_torus" && values.major_radius.value <= values.minor_radius.value) return "主半径必须大于管半径";
-  if (kind === "helical_spring" && values.mean_diameter.value <= values.wire_diameter.value) return "中径必须大于线径";
-  if (kind === "keyway_bore" && draft.holeDepthKind === "blind" && !(Number.isFinite(draft.depthMm) && draft.depthMm > 0)) return "孔深必须为正数";
-  if ((kind === "spur_gear" || kind === "helical_gear") && draft.engineeringKeyway && !values.bore_diameter.value) return "带键槽的齿轮需要轴孔";
-  return draft.positionMm.every(Number.isFinite) ? null : "原点坐标必须为有限数值";
+  if (kind === "primitive_torus" && values.major_radius.value <= values.minor_radius.value) return translateStudio("modeling.validation.torusRadii", undefined, locale);
+  if (kind === "helical_spring" && values.mean_diameter.value <= values.wire_diameter.value) return translateStudio("modeling.validation.springDiameters", undefined, locale);
+  if (kind === "keyway_bore" && draft.holeDepthKind === "blind" && !(Number.isFinite(draft.depthMm) && draft.depthMm > 0)) return translateStudio("modeling.validation.positiveHoleDepth", undefined, locale);
+  if ((kind === "spur_gear" || kind === "helical_gear") && draft.engineeringKeyway && !values.bore_diameter.value) return translateStudio("modeling.validation.gearKeywayNeedsBore", undefined, locale);
+  return draft.positionMm.every(Number.isFinite) ? null : translateStudio("modeling.validation.finiteOrigin", undefined, locale);
 }
 
 export function featureDashboardValidationError(
   draft: FeatureDashboardDraft,
   graph?: CanonicalGraph | null,
+  locale?: StudioLocale,
 ): string | null {
   if (draft.kind === "design_assertion" && (draft.assertionRule === "custom" || draft.assertionRule === "boolean_condition") && !draft.assertionExpr.trim()) {
-    return "请输入自定义断言表达式";
+    return translateStudio("modeling.validation.missingAssertion", undefined, locale);
   }
   const customAssertion = draft.kind === "design_assertion"
     && (draft.assertionRule === "custom" || draft.assertionRule === "boolean_condition");
   const usesPlaneSource = (draft.kind === "sketch" && draft.references.length === 0)
     || draft.kind === "mirror" || draft.kind === "draft" || (draft.engineeringKind === "split_body" && draft.splitToolMode !== "solid");
   if (draft.engineeringKind) {
-    const error = engineeringValidationError(draft, draft.engineeringKind);
+    const error = engineeringValidationError(draft, draft.engineeringKind, locale);
     if (error) return error;
   }
-  if (usesPlaneSource && !Number.isFinite(draft.planeOffsetMm)) return "平面偏移量必须为有限数值";
+  if (usesPlaneSource && !Number.isFinite(draft.planeOffsetMm)) return translateStudio("modeling.validation.finitePlaneOffset", undefined, locale);
   // Standalone plan builders can serialize geometry or a rule before a document exists.
   if (graph === null) {
     if ((draft.kind === "sketch" && (!usesPlaneSource || draft.planeSourceMode === "datum"))
         || (draft.kind === "primitive_box" && !featureDashboardTargetType(draft))
         || draft.kind === "primitive_cylinder" || customAssertion) return null;
-    return "当前文档没有会话特征图";
+    return translateStudio("modeling.validation.noSessionGraph", undefined, locale);
   }
-  if (graph === undefined && !draft.graphAvailable) return "当前文档没有会话特征图";
+  if (graph === undefined && !draft.graphAvailable) return translateStudio("modeling.validation.noSessionGraph", undefined, locale);
   const hasRef = (id: string, type: DashboardReferenceType): boolean => {
     if (!id) return false;
     if (graph === undefined) return draft.graphReferences.some((ref) => ref.id === id && ref.type === type);
@@ -942,214 +980,214 @@ export function featureDashboardValidationError(
   const targetType = featureDashboardTargetType(draft);
   const target = targetSolidId(draft, graph);
   if (targetType && (!customAssertion || target) && !hasRef(target, targetType)) {
-    return targetType === "sheet_metal" ? "请选择有效的钣金实体" : "请选择有效的目标实体";
+    return targetType === "sheet_metal" ? translateStudio("modeling.validation.sheetMetalBody", undefined, locale) : translateStudio("modeling.validation.targetBody", undefined, locale);
   }
   if (usesPlaneSource) {
     if (draft.planeSourceMode === "frame_ref" && !hasRef(draft.planeSourceFrameId, "frame")) {
-      return "请选择有效的参考坐标系";
+      return translateStudio("modeling.validation.referenceFrame", undefined, locale);
     }
     if (draft.planeSourceMode === "plane_ref" && !hasRef(draft.planeSourcePlaneId, "plane")) {
-      return "请选择有效的基准参考面";
+      return translateStudio("modeling.validation.referencePlane", undefined, locale);
     }
   }
   if (draft.engineeringKind === "split_body" && draft.splitToolMode === "solid"
       && (!hasRef(draft.booleanToolNodeId, "solid") || draft.booleanToolNodeId === target)) {
-    return "请选择与目标不同的工具实体";
+    return translateStudio("modeling.validation.differentTool", undefined, locale);
   }
   switch (draft.kind) {
     case "hole":
       return draft.holeOriginMm.every(Number.isFinite) && draft.holeAxis.every(Number.isFinite) && Math.hypot(...draft.holeAxis) > 0
-        ? null : "孔中心坐标必须为有限数值，钻孔方向不能为零";
+        ? null : translateStudio("modeling.validation.holeOriginAndAxis", undefined, locale);
     case "draft":
     case "direct_edit":
     case "tag_topology":
-      return draft.references.length ? null : "请在视口选择目标面";
+      return draft.references.length ? null : translateStudio("modeling.validation.pickTargetFace", undefined, locale);
     case "fillet":
       if (draft.filletEndRadiusMm !== undefined && !(Number.isFinite(draft.filletEndRadiusMm) && draft.filletEndRadiusMm > 0)) {
-        return "末端圆角半径必须为正数";
+        return translateStudio("modeling.validation.positiveEndRadius", undefined, locale);
       }
-      return draft.references.length ? null : "请在视口选择至少一条边";
+      return draft.references.length ? null : translateStudio("modeling.validation.pickEdge", undefined, locale);
     case "chamfer":
-      return draft.references.length ? null : "请在视口选择至少一条边";
+      return draft.references.length ? null : translateStudio("modeling.validation.pickEdge", undefined, locale);
     case "extrude":
-      if (!hasRef(draft.sketchNodeId, "sketch")) return "请选择有效的二维草图";
+      if (!hasRef(draft.sketchNodeId, "sketch")) return translateStudio("modeling.validation.sketch2d", undefined, locale);
       if (!draft.extrudeDepthMode || draft.extrudeDepthMode === "blind") {
-        return Number.isFinite(draft.heightMm) && draft.heightMm > 0 ? null : "拉伸距离必须为正数";
+        return Number.isFinite(draft.heightMm) && draft.heightMm > 0 ? null : translateStudio("modeling.validation.positiveExtrudeDistance", undefined, locale);
       }
-      if (draft.bodyOp === "new_body") return "此深度方式需要目标实体，请选择合并、切除或求交";
-      return draft.extrudeDepthMode === "up_to_face" && !draft.extrudeEndFace?.trim() ? "请输入终止面引用" : null;
+      if (draft.bodyOp === "new_body") return translateStudio("modeling.validation.extrudeNeedsTarget", undefined, locale);
+      return draft.extrudeDepthMode === "up_to_face" && !draft.extrudeEndFace?.trim() ? translateStudio("modeling.validation.missingEndFace", undefined, locale) : null;
     case "sheet_metal_base_flange":
-      return hasRef(draft.sketchNodeId, "sketch") ? null : "请选择有效的二维草图";
+      return hasRef(draft.sketchNodeId, "sketch") ? null : translateStudio("modeling.validation.sketch2d", undefined, locale);
     case "revolve":
-      if (!hasRef(draft.sketchNodeId, "sketch")) return "请选择有效的二维草图";
+      if (!hasRef(draft.sketchNodeId, "sketch")) return translateStudio("modeling.validation.sketch2d", undefined, locale);
       if (draft.revolveAxisFrameId && !hasRef(draft.revolveAxisFrameId, "frame")) {
-        return "请选择有效的旋转轴参考坐标系";
+        return translateStudio("modeling.validation.revolveFrame", undefined, locale);
       }
       if (draft.revolveAxisPointId && !hasRef(draft.revolveAxisPointId, "point3")) {
-        return "请选择有效的旋转轴基准点";
+        return translateStudio("modeling.validation.revolvePoint", undefined, locale);
       }
       return null;
     case "boolean": {
       const tools = booleanToolIds(draft, (id) => hasRef(id, "solid"));
       return tools.length > 0 && tools.every((id) => id !== target && hasRef(id, "solid"))
-        ? null : "请选择与目标实体不同的工具实体";
+        ? null : translateStudio("modeling.validation.differentBooleanTool", undefined, locale);
     }
     case "mate":
       if (!hasRef(draft.mateLeftNodeId, "component") || !hasRef(draft.mateRightNodeId, "component")
-          || draft.mateLeftNodeId === draft.mateRightNodeId) return "请选择两个不同的装配零件";
-      return draft.references.length === 2 ? null : "请依次选择两个零件的配合面或轴";
+          || draft.mateLeftNodeId === draft.mateRightNodeId) return translateStudio("modeling.validation.differentMateParts", undefined, locale);
+      return draft.references.length === 2 ? null : translateStudio("modeling.validation.pickMateReferences", undefined, locale);
     case "sheet_metal_edge_flange":
     case "sheet_metal_curl":
       if (![draft.bendLineStartMm, draft.bendLineEndMm, draft.sheetNormal, draft.outwardDirection]
-          .every((vector) => vector.every(Number.isFinite))) return "边线坐标与方向必须为有限数值";
+          .every((vector) => vector.every(Number.isFinite))) return translateStudio("modeling.validation.finiteBendEdge", undefined, locale);
       if (draft.bendLineStartMm.every((coord, i) => coord === draft.bendLineEndMm[i])
           || Math.hypot(...draft.sheetNormal) === 0 || Math.hypot(...draft.outwardDirection) === 0) {
-        return "边线起点与终点不能重合，方向不能为零";
+        return translateStudio("modeling.validation.nonzeroBendEdge", undefined, locale);
       }
       return null;
     case "design_assertion":
       if (draft.assertionRule === "volume_bounds" && !(
         Number.isFinite(draft.minVolumeMm3) && Number.isFinite(draft.maxVolumeMm3)
         && draft.minVolumeMm3 >= 0 && draft.minVolumeMm3 <= draft.maxVolumeMm3
-      )) return "请输入非负的体积上下限，且下限不能大于上限";
+      )) return translateStudio("modeling.validation.volumeBounds", undefined, locale);
       return null;
     case "sweep":
-      if (!hasRef(draft.sweepProfileId, "sketch")) return "请选择有效的扫掠截面草图";
-      if (!Number.isFinite(draft.sweepTwistDeg)) return "扭转角度必须为有限数值";
-      if (!Number.isFinite(draft.sweepEndScale) || draft.sweepEndScale <= 0) return "末端缩放比例必须大于 0";
+      if (!hasRef(draft.sweepProfileId, "sketch")) return translateStudio("modeling.validation.sweepProfile", undefined, locale);
+      if (!Number.isFinite(draft.sweepTwistDeg)) return translateStudio("modeling.validation.finiteTwist", undefined, locale);
+      if (!Number.isFinite(draft.sweepEndScale) || draft.sweepEndScale <= 0) return translateStudio("modeling.validation.positiveEndScale", undefined, locale);
       if (draft.sweepPathMode === "polyline") {
-        return sweepPolyline(draft.sweepPathText) ? null : "请输入至少两个路径点，格式为 X,Y,Z；相邻点不能重合";
+        return sweepPolyline(draft.sweepPathText) ? null : translateStudio("modeling.validation.sweepPathPoints", undefined, locale);
       }
       if (draft.sweepPathMode === "curve_3d") {
-        return hasRef(draft.sweepPathCurveId, "curve_3d") ? null : "请选择有效的 3D 曲线路径";
+        return hasRef(draft.sweepPathCurveId, "curve_3d") ? null : translateStudio("modeling.validation.sweepPathCurve", undefined, locale);
       }
       return hasRef(draft.sweepPathSketchId, "sketch") && draft.sweepPathSketchId !== draft.sweepProfileId
-        ? null : "请选择与截面不同的路径草图";
+        ? null : translateStudio("modeling.validation.sweepPathSketch", undefined, locale);
     case "loft": {
       if (draft.loftSectionIds.length < 2
           || new Set(draft.loftSectionIds).size !== draft.loftSectionIds.length
           || !draft.loftSectionIds.every((id) => hasRef(id, "sketch"))) {
-        return "请按顺序选择至少两个不同的有效截面草图";
+        return translateStudio("modeling.validation.loftSections", undefined, locale);
       }
       if (new Set(draft.loftGuideIds).size !== draft.loftGuideIds.length
           || !draft.loftGuideIds.every((id) => hasRef(id, "curve_3d") || hasRef(id, "sketch"))) {
-        return "请选择有效且不重复的放样引导线";
+        return translateStudio("modeling.validation.distinctLoftGuides", undefined, locale);
       }
       const sectionSet = new Set(draft.loftSectionIds);
       if (draft.loftGuideIds.some((id) => sectionSet.has(id))) {
-        return "放样引导线不能与截面草图重复";
+        return translateStudio("modeling.validation.loftGuideNotSection", undefined, locale);
       }
       return null;
     }
     case "pattern":
       if (draft.patternFrameId && !hasRef(draft.patternFrameId, "frame")) {
-        return "请选择有效的阵列参考坐标系";
+        return translateStudio("modeling.validation.patternFrame", undefined, locale);
       }
       if (draft.patternType === "polar" && draft.patternAxisPointId && !hasRef(draft.patternAxisPointId, "point3")) {
-        return "请选择有效的阵列轴基准点";
+        return translateStudio("modeling.validation.patternPoint", undefined, locale);
       }
       return null;
     case "datum_point":
-      if (draft.parentFrameId && !hasRef(draft.parentFrameId, "frame")) return "请选择有效的父坐标系";
-      return draft.positionMm.every(Number.isFinite) ? null : "坐标必须为有限数值";
+      if (draft.parentFrameId && !hasRef(draft.parentFrameId, "frame")) return translateStudio("modeling.validation.parentFrame", undefined, locale);
+      return draft.positionMm.every(Number.isFinite) ? null : translateStudio("modeling.validation.finiteCoordinates", undefined, locale);
     case "datum_frame":
-      if (draft.parentFrameId && !hasRef(draft.parentFrameId, "frame")) return "请选择有效的父坐标系";
+      if (draft.parentFrameId && !hasRef(draft.parentFrameId, "frame")) return translateStudio("modeling.validation.parentFrame", undefined, locale);
       if (draft.datumFrameMode === "three_point_refs") {
         return draft.datumFramePointIds.length === 3
           && new Set(draft.datumFramePointIds).size === 3
           && draft.datumFramePointIds.every((id) => hasRef(id, "point3"))
-          ? null : "请选择三个不同的有效基准点";
+          ? null : translateStudio("modeling.validation.threeDatumPoints", undefined, locale);
       }
       if (draft.datumFrameMode === "on_curve") {
-        if (!hasRef(draft.datumFrameCurveId, "curve_3d")) return "请选择有效的 3D 曲线";
+        if (!hasRef(draft.datumFrameCurveId, "curve_3d")) return translateStudio("modeling.validation.curve3d", undefined, locale);
         if (!Number.isFinite(draft.datumFrameCurveParam) || draft.datumFrameCurveParam < 0 || draft.datumFrameCurveParam > 1) {
-          return "曲线参数必须在 0 到 1 之间";
+          return translateStudio("modeling.validation.curveParameterRange", undefined, locale);
         }
         if (draft.datumFrameUpHintEnabled) {
           const [ux, uy, uz] = draft.datumFrameUpHint;
           if (![ux, uy, uz].every(Number.isFinite) || Math.hypot(ux, uy, uz) <= 1e-6) {
-            return "向上参考方向必须为非零有限向量";
+            return translateStudio("modeling.validation.upDirection", undefined, locale);
           }
         }
         return null;
       }
-      if (!draft.positionMm.every(Number.isFinite)) return "坐标必须为有限数值";
-      return draft.rotationDeg.every(Number.isFinite) ? null : "旋转角必须为有限数值";
+      if (!draft.positionMm.every(Number.isFinite)) return translateStudio("modeling.validation.finiteCoordinates", undefined, locale);
+      return draft.rotationDeg.every(Number.isFinite) ? null : translateStudio("modeling.validation.finiteRotation", undefined, locale);
     case "datum_plane":
       if (draft.datumPlaneMode === "from_frame") {
-        if (!hasRef(draft.datumPlaneSourceFrameId, "frame")) return "请选择有效的参考坐标系";
-        return Number.isFinite(draft.datumPlaneOffsetMm) ? null : "平面偏移量必须为有限数值";
+        if (!hasRef(draft.datumPlaneSourceFrameId, "frame")) return translateStudio("modeling.validation.referenceFrame", undefined, locale);
+        return Number.isFinite(draft.datumPlaneOffsetMm) ? null : translateStudio("modeling.validation.finitePlaneOffset", undefined, locale);
       }
       if (draft.datumPlaneMode === "offset_datum") {
-        return Number.isFinite(draft.datumPlaneOffsetMm) ? null : "平面偏移量必须为有限数值";
+        return Number.isFinite(draft.datumPlaneOffsetMm) ? null : translateStudio("modeling.validation.finitePlaneOffset", undefined, locale);
       }
       if (draft.datumPlaneMode === "through_three_points") {
         return draft.datumPlanePointIds.length === 3
           && new Set(draft.datumPlanePointIds).size === 3
           && draft.datumPlanePointIds.every((id) => hasRef(id, "point3"))
-          ? null : "请选择三个不同的有效基准点";
+          ? null : translateStudio("modeling.validation.threeDatumPoints", undefined, locale);
       }
-      if (!hasRef(draft.datumPlaneCurveId, "curve_3d")) return "请选择有效的 3D 曲线";
+      if (!hasRef(draft.datumPlaneCurveId, "curve_3d")) return translateStudio("modeling.validation.curve3d", undefined, locale);
       return Number.isFinite(draft.datumPlaneCurveParam) && draft.datumPlaneCurveParam >= 0 && draft.datumPlaneCurveParam <= 1
-        ? null : "曲线参数必须在 0 到 1 之间";
+        ? null : translateStudio("modeling.validation.curveParameterRange", undefined, locale);
     case "curve_3d": {
-      if (draft.parentFrameId && !hasRef(draft.parentFrameId, "frame")) return "请选择有效的父坐标系";
+      if (draft.parentFrameId && !hasRef(draft.parentFrameId, "frame")) return translateStudio("modeling.validation.parentFrame", undefined, locale);
       if (draft.curveKind === "helix") {
-        if (!Number.isFinite(draft.curveHelixRadiusMm) || draft.curveHelixRadiusMm <= 0) return "螺旋半径必须大于 0";
-        if (!Number.isFinite(draft.curveHelixPitchMm) || draft.curveHelixPitchMm <= 0) return "螺距必须大于 0";
-        if (!Number.isFinite(draft.curveHelixTurns) || draft.curveHelixTurns <= 0) return "圈数必须大于 0";
-        return draft.curveHelixOriginMm.every(Number.isFinite) ? null : "螺旋原点坐标必须为有限数值";
+        if (!Number.isFinite(draft.curveHelixRadiusMm) || draft.curveHelixRadiusMm <= 0) return translateStudio("modeling.validation.positiveHelixRadius", undefined, locale);
+        if (!Number.isFinite(draft.curveHelixPitchMm) || draft.curveHelixPitchMm <= 0) return translateStudio("modeling.validation.positivePitch", undefined, locale);
+        if (!Number.isFinite(draft.curveHelixTurns) || draft.curveHelixTurns <= 0) return translateStudio("modeling.validation.positiveTurns", undefined, locale);
+        return draft.curveHelixOriginMm.every(Number.isFinite) ? null : translateStudio("modeling.validation.finiteHelixOrigin", undefined, locale);
       }
-      if (draft.curveKind === "parametric") return parametricCurveValidationError(draft.parametricCurve ?? DEFAULT_PARAMETRIC_CURVE);
+      if (draft.curveKind === "parametric") return parametricCurveValidationError(draft.parametricCurve ?? DEFAULT_PARAMETRIC_CURVE, locale);
       const minPoints = draft.curveClosed ? 3 : 2;
       if (draft.curvePointIds.length < minPoints || !draft.curvePointIds.every((id) => hasRef(id, "point3"))) {
-        return `请至少选择 ${minPoints} 个有效基准点`;
+        return translateStudio("modeling.validation.minimumDatumPoints", { count: minPoints }, locale);
       }
       if (draft.curveKind === "spline_interpolate") {
         if (draft.curveStartTangentEnabled) {
           const [sx, sy, sz] = draft.curveStartTangent;
           if (![sx, sy, sz].every(Number.isFinite) || Math.hypot(sx, sy, sz) <= 1e-6) {
-            return "起点切向必须为非零有限向量";
+            return translateStudio("modeling.validation.startTangent", undefined, locale);
           }
         }
         if (draft.curveEndTangentEnabled) {
           const [ex, ey, ez] = draft.curveEndTangent;
           if (![ex, ey, ez].every(Number.isFinite) || Math.hypot(ex, ey, ez) <= 1e-6) {
-            return "终点切向必须为非零有限向量";
+            return translateStudio("modeling.validation.endTangent", undefined, locale);
           }
         }
       }
       return null;
     }
     case "transform_solid":
-      if (!hasRef(draft.transformSolidId, "solid")) return "请选择有效的目标实体";
+      if (!hasRef(draft.transformSolidId, "solid")) return translateStudio("modeling.validation.targetBody", undefined, locale);
       if (draft.transformMode === "frame_to_frame") {
-        if (draft.transformFromFrameId && !hasRef(draft.transformFromFrameId, "frame")) return "请选择有效的源坐标系";
+        if (draft.transformFromFrameId && !hasRef(draft.transformFromFrameId, "frame")) return translateStudio("modeling.validation.sourceFrame", undefined, locale);
         return hasRef(draft.transformToFrameId, "frame") && draft.transformToFrameId !== draft.transformFromFrameId
-          ? null : "请选择与源坐标系不同的有效目标坐标系";
+          ? null : translateStudio("modeling.validation.distinctTargetFrame", undefined, locale);
       }
       return draft.positionMm.every(Number.isFinite) && draft.rotationDeg.every(Number.isFinite)
-        ? null : "平移量和旋转角必须为有限数值";
+        ? null : translateStudio("modeling.validation.finiteTransform", undefined, locale);
     default:
       return null;
   }
 }
 
 /** Build live NX-style Cue Line guidance text for the active Feature Dashboard. */
-export function buildFeatureCueText(draft: FeatureDashboardDraft): string {
-  const meta = featureDashboardMeta(draft);
+export function buildFeatureCueText(draft: FeatureDashboardDraft, locale?: StudioLocale): string {
+  const meta = featureDashboardMeta(draft, locale);
   if (draft.kind === "sketch") {
-    const dof = estimateSketchDof(draft.sketchEntities, draft.sketchConstraints);
+    const dof = estimateSketchDof(draft.sketchEntities, draft.sketchConstraints, locale);
     const planeLabel = draft.references[0]
-      ? `面 ${draft.references[0]}`
+      ? translateStudio("modeling.reference.face", { id: draft.references[0] }, locale)
       : draft.planeSourceMode === "frame_ref"
-        ? `坐标系 ${draft.planeSourceFrameId || "未选择"}`
+        ? translateStudio("modeling.reference.frame", { id: draft.planeSourceFrameId || translateStudio("modeling.reference.unselected", undefined, locale) }, locale)
         : draft.planeSourceMode === "plane_ref"
-          ? `参考面 ${draft.planeSourcePlaneId || "未选择"}`
-          : `${draft.datumPlane.toUpperCase()} 基准面`;
-    return `草图 (${planeLabel}) · ${draft.sketchEntities.length} 图元 · ${draft.sketchConstraints.length} 约束 · ${dof.label}`;
+          ? translateStudio("modeling.reference.plane", { id: draft.planeSourcePlaneId || translateStudio("modeling.reference.unselected", undefined, locale) }, locale)
+          : translateStudio("modeling.reference.datumPlane", { plane: draft.datumPlane.toUpperCase() }, locale);
+    return translateStudio("modeling.dashboard.cue.sketch", { plane: planeLabel, entities: draft.sketchEntities.length, constraints: draft.sketchConstraints.length, dof: dof.label }, locale);
   }
-  const validationError = featureDashboardValidationError(draft);
+  const validationError = featureDashboardValidationError(draft, undefined, locale);
   if (validationError) return validationError;
   if (meta.collectorTarget === "none") {
     return meta.cueReady;
@@ -1159,8 +1197,8 @@ export function buildFeatureCueText(draft: FeatureDashboardDraft): string {
   }
   const refSummary = draft.references.length === 1
     ? draft.references[0]
-    : `${draft.references[0]} 等 ${draft.references.length} 项`;
-  return `${meta.title} · 已收集 ${refSummary} · ${meta.cueReady}`;
+    : translateStudio("modeling.dashboard.cue.references", { first: draft.references[0], count: draft.references.length }, locale);
+  return translateStudio("modeling.dashboard.cue.collected", { title: meta.title, references: refSummary, cue: meta.cueReady }, locale);
 }
 
 export interface SketchDofSummary {
@@ -1172,6 +1210,7 @@ export interface SketchDofSummary {
 export function estimateSketchDof(
   entities: readonly SketchEntity2D[],
   constraints: readonly SketchConstraint2D[],
+  locale?: StudioLocale,
 ): SketchDofSummary {
   let rawDof = 0;
   for (const entity of entities) {
@@ -1206,15 +1245,15 @@ export function estimateSketchDof(
   }, 0);
   const dof = rawDof - constrained;
   if (entities.length === 0) {
-    return { degreesOfFreedom: 0, status: "under", label: "空草图（请添加图元）" };
+    return { degreesOfFreedom: 0, status: "under", label: translateStudio("modeling.sketch.dof.empty", undefined, locale) };
   }
   if (dof > 0) {
-    return { degreesOfFreedom: dof, status: "under", label: `欠约束 (DOF=${dof})` };
+    return { degreesOfFreedom: dof, status: "under", label: translateStudio("modeling.sketch.dof.under", { dof }, locale) };
   }
   if (dof === 0) {
-    return { degreesOfFreedom: 0, status: "fully", label: "完全约束 (DOF=0)" };
+    return { degreesOfFreedom: 0, status: "fully", label: translateStudio("modeling.sketch.dof.fully", undefined, locale) };
   }
-  return { degreesOfFreedom: dof, status: "over", label: `过约束 (DOF=${dof})` };
+  return { degreesOfFreedom: dof, status: "over", label: translateStudio("modeling.sketch.dof.over", { dof }, locale) };
 }
 
 export interface FeatureExecutionPlan {
@@ -1265,6 +1304,7 @@ function literalSketchMm(value: number): SketchDimValue | undefined {
 function resolveFeaturePlane(
   draft: FeatureDashboardDraft,
   allowFaceRef: boolean,
+  locale?: StudioLocale,
 ): {
   readonly plane: SketchPlaneSpec;
   readonly inputs: Readonly<Record<string, IrValue>>;
@@ -1274,7 +1314,7 @@ function resolveFeaturePlane(
     return {
       plane: { kind: "face_ref", face: draft.references[0] },
       inputs: {},
-      label: `面 ${draft.references[0]}`,
+      label: translateStudio("modeling.reference.face", { id: draft.references[0] }, locale),
     };
   }
   const offset = literalSketchMm(draft.planeOffsetMm);
@@ -1282,20 +1322,20 @@ function resolveFeaturePlane(
     return {
       plane: { kind: "frame_ref", frame: draft.planeSourceFrameId, ...(offset ? { offset } : {}) },
       inputs: { plane_frame: nodeRefValue(draft.planeSourceFrameId) },
-      label: `坐标系 ${draft.planeSourceFrameId}`,
+      label: translateStudio("modeling.reference.frame", { id: draft.planeSourceFrameId }, locale),
     };
   }
   if (draft.planeSourceMode === "plane_ref") {
     return {
       plane: { kind: "plane_ref", plane: draft.planeSourcePlaneId, ...(offset ? { offset } : {}) },
       inputs: { plane_ref: nodeRefValue(draft.planeSourcePlaneId) },
-      label: `参考面 ${draft.planeSourcePlaneId}`,
+      label: translateStudio("modeling.reference.plane", { id: draft.planeSourcePlaneId }, locale),
     };
   }
   return {
     plane: { kind: "datum", plane: draft.datumPlane, ...(offset ? { offset } : {}) },
     inputs: {},
-    label: `${draft.datumPlane.toUpperCase()} 平面`,
+    label: translateStudio("modeling.reference.axisPlane", { plane: draft.datumPlane.toUpperCase() }, locale),
   };
 }
 
@@ -1307,14 +1347,15 @@ export function buildFeatureExecutionPlan(
   draft: FeatureDashboardDraft,
   _kclSource: string,
   graphIr: CanonicalGraph | null,
+  locale?: StudioLocale,
 ): FeatureExecutionPlan {
-  const validationError = featureDashboardValidationError(draft, graphIr);
+  const validationError = featureDashboardValidationError(draft, graphIr, locale);
   if (validationError) throw new Error(validationError);
   const solidId = targetSolidId(draft, graphIr);
   const primaryRef = draft.references[0];
   const featureKind = draft.engineeringKind ?? draft.kind;
   const nodeId = uniqueNodeId(graphIr, featureKind);
-  const name = draft.featureName.trim() || defaultFeatureName(featureKind, draft.holeMode);
+  const name = draft.featureName.trim() || defaultFeatureName(featureKind, draft.holeMode, locale);
 
   const makeAddPatch = (
     kind: UnitNodeKind,
@@ -1377,7 +1418,7 @@ export function buildFeatureExecutionPlan(
       command: C, args: Omit<Extract<CadApiSemanticCommand, { command: C }>["args"], "name" | "node_id">,
       inputs: Readonly<Record<string, IrValue>> = {},
     ) => structuredPlan("std_lib_call", "solid", { command, args: { ...commandNode, ...args } } as CadApiSemanticCommand,
-      { feature: kind, ...args }, inputs, `创建${ENGINEERING_FEATURE_TITLES[kind]}「${name}」`);
+      { feature: kind, ...args }, inputs, translateStudio("modeling.summary.createNamed", { feature: translateStudio(ENGINEERING_FEATURE_TITLE_KEYS[kind], undefined, locale), name }, locale));
     switch (kind) {
       case "primitive_sphere":
         return plan("create_primitive_sphere", { ...origin, radius: length("radius") });
@@ -1412,7 +1453,7 @@ export function buildFeatureExecutionPlan(
           const tool_solid = draft.booleanToolNodeId;
           return plan("split_body", { solid: solidId, tool_solid, keep_positive }, { ...solidInputs, tool_solid: nodeRefValue(tool_solid) });
         }
-        const { plane, inputs } = resolveFeaturePlane(draft, false);
+        const { plane, inputs } = resolveFeaturePlane(draft, false, locale);
         return plan("split_body", { solid: solidId, plane, keep_positive }, { ...solidInputs, ...inputs });
       }
     }
@@ -1447,7 +1488,7 @@ export function buildFeatureExecutionPlan(
           ? { type: "list", value: path.points_mm.map((point) => ({ type: "vec3", value: point })) }
           : nodeRefValue(path.node_id),
         ...(hasTwist ? { twist_angle: quantityDeg(draft.sweepTwistDeg) } : {}),
-      }, `创建扫掠「${name}」`);
+      }, translateStudio("modeling.summary.createSweep", { name }, locale));
     }
     case "loft": {
       const sections = draft.loftSectionIds;
@@ -1458,14 +1499,14 @@ export function buildFeatureExecutionPlan(
       }, { feature: "loft", sections, guides, closed: false, as_surface: false }, {
         sections: nodeRefs(sections),
         ...(guides.length > 0 ? { guides: nodeRefs(guides) } : {}),
-      }, `创建放样「${name}」`);
+      }, translateStudio("modeling.summary.createLoft", { name }, locale));
     }
     case "datum_point": {
       const point = { position_mm: draft.positionMm, ...parentFrame };
       return structuredPlan("datum_point", "point3", {
         command: "create_datum_point",
         args: { node_id: nodeId, name, ...point },
-      }, { feature: "datum_point", ...point }, parentInputs, `创建基准点「${name}」`);
+      }, { feature: "datum_point", ...point }, parentInputs, translateStudio("modeling.summary.createDatumPoint", { name }, locale));
     }
     case "datum_frame": {
       let definition: DatumFrameDef;
@@ -1498,7 +1539,7 @@ export function buildFeatureExecutionPlan(
       return structuredPlan("datum_frame", "frame", {
         command: "create_datum_frame",
         args: { node_id: nodeId, name, ...frame },
-      }, { feature: "datum_frame", ...frame }, inputs, `创建基准坐标系「${name}」`);
+      }, { feature: "datum_frame", ...frame }, inputs, translateStudio("modeling.summary.createDatumFrame", { name }, locale));
     }
     case "datum_plane": {
       let definition: DatumPlaneDef;
@@ -1539,7 +1580,7 @@ export function buildFeatureExecutionPlan(
       return structuredPlan("datum_plane", "plane", {
         command: "create_datum_plane",
         args: { node_id: nodeId, name, definition },
-      }, { feature: "datum_plane", definition }, inputs, `创建基准参考面「${name}」`);
+      }, { feature: "datum_plane", definition }, inputs, translateStudio("modeling.summary.createReferencePlane", { name }, locale));
     }
     case "curve_3d": {
       let definition: Curve3DDef;
@@ -1583,7 +1624,7 @@ export function buildFeatureExecutionPlan(
       return structuredPlan("curve_3d", "curve_3d", {
         command: "create_curve_3d",
         args: { node_id: nodeId, name, definition, ...parentFrame },
-      }, { feature: "curve_3d", definition, ...parentFrame }, inputs, `创建 3D 曲线「${name}」`);
+      }, { feature: "curve_3d", definition, ...parentFrame }, inputs, translateStudio("modeling.summary.createCurve3d", { name }, locale));
     }
     case "transform_solid": {
       const transform = draft.transformMode === "frame_to_frame"
@@ -1603,7 +1644,7 @@ export function buildFeatureExecutionPlan(
           ...(transform.from_frame ? { from_frame: nodeRefValue(transform.from_frame) } : {}),
           to_frame: nodeRefValue(transform.to_frame),
         } : {}),
-      }, `移动实体「${name}」`);
+      }, translateStudio("modeling.summary.moveBody", { name }, locale));
     }
     case "hole": {
       const depth = draft.holeDepthKind === "through_all"
@@ -1640,7 +1681,7 @@ export function buildFeatureExecutionPlan(
             sink_diameter: quantityMm(draft.cboreDiameterMm), sink_angle: quantityDeg(90),
           } : {}),
         } : {}),
-      }, `创建${hole === "standard" ? `标准孔 ${draft.holeDesignation}` : "孔"}「${name}」`);
+      }, translateStudio("modeling.summary.createNamed", { feature: hole === "standard" ? translateStudio("modeling.summary.standardHole", { designation: draft.holeDesignation }, locale) : translateStudio("modeling.feature.hole", undefined, locale), name }, locale));
     }
     case "fillet": {
       const endRadius = draft.filletEndRadiusMm;
@@ -1653,7 +1694,7 @@ export function buildFeatureExecutionPlan(
       }, { feature: "fillet", ...args }, {
         ...solidInputs, edges: topologyRefs(args.edges), radius: quantityMm(draft.radiusMm),
         ...(endRadius === undefined ? {} : { end_radius: quantityMm(endRadius) }),
-      }, `创建圆角「${name}」`);
+      }, translateStudio("modeling.summary.createFillet", { name }, locale));
     }
     case "chamfer": {
       const args = {
@@ -1665,7 +1706,7 @@ export function buildFeatureExecutionPlan(
       }, { feature: "chamfer", ...args }, {
         ...solidInputs, edges: topologyRefs(args.edges), distance: quantityMm(draft.chamferDistanceMm),
         ...(args.distance2 ? { distance2: quantityMm(draft.chamferDistance2Mm) } : {}),
-      }, `创建倒角「${name}」`);
+      }, translateStudio("modeling.summary.createChamfer", { name }, locale));
     }
     case "shell": {
       const args = { solid: solidId, open_faces: draft.references, thickness: dimMm(draft.thicknessMm), inward: draft.inward };
@@ -1673,14 +1714,14 @@ export function buildFeatureExecutionPlan(
         command: "shell_solid", args: { ...commandNode, ...args },
       }, { feature: "shell", ...args }, {
         ...solidInputs, open_faces: topologyRefs(args.open_faces), thickness: quantityMm(draft.thicknessMm),
-      }, `创建抽壳「${name}」`);
+      }, translateStudio("modeling.summary.createShell", { name }, locale));
     }
     case "mirror": {
-      const { plane, inputs: planeInputs } = resolveFeaturePlane(draft, false);
+      const { plane, inputs: planeInputs } = resolveFeaturePlane(draft, false, locale);
       const args = { solid: solidId, plane, keep_original: draft.keepOriginal };
       return structuredPlan("mirror", "solid", {
         command: "mirror_feature", args: { ...commandNode, ...args },
-      }, { feature: "mirror", ...args }, { ...solidInputs, ...planeInputs }, `创建镜像「${name}」`);
+      }, { feature: "mirror", ...args }, { ...solidInputs, ...planeInputs }, translateStudio("modeling.summary.createMirror", { name }, locale));
     }
     case "primitive_box": {
       const args = { width: dimMm(draft.widthMm), depth: dimMm(draft.lengthMm), height: dimMm(draft.heightMm) };
@@ -1688,7 +1729,7 @@ export function buildFeatureExecutionPlan(
         command: "create_primitive_box", args: { ...commandNode, ...args },
       }, { feature: "primitive_box", ...args }, {
         width: quantityMm(draft.widthMm), depth: quantityMm(draft.lengthMm), height: quantityMm(draft.heightMm),
-      }, `创建长方体 ${draft.widthMm}×${draft.lengthMm}×${draft.heightMm}mm`);
+      }, translateStudio("modeling.summary.createBox", { width: draft.widthMm, length: draft.lengthMm, height: draft.heightMm }, locale));
     }
     case "primitive_cylinder": {
       // The graph port accepts diameter; this Rust FeatureSpec and command require radius.
@@ -1697,7 +1738,7 @@ export function buildFeatureExecutionPlan(
         command: "create_primitive_cylinder", args: { ...commandNode, ...args },
       }, { feature: "primitive_cylinder", ...args }, {
         diameter: quantityMm(draft.diameterMm), height: quantityMm(draft.heightMm),
-      }, `创建圆柱体 Ø${draft.diameterMm}×${draft.heightMm}mm`);
+      }, translateStudio("modeling.summary.createCylinder", { diameter: draft.diameterMm, height: draft.heightMm }, locale));
     }
     case "extrude":
     case "revolve": {
@@ -1721,7 +1762,7 @@ export function buildFeatureExecutionPlan(
           command: "extrude_sketch", args: { ...commandNode, ...form },
         }, { feature: "extrude", ...form }, {
           ...inputs, distance: quantityMm(draft.heightMm),
-        }, `拉伸成形 ${mode && mode !== "blind" ? EXTRUDE_DEPTH_LABELS[mode] : `${draft.heightMm}mm`} (${draft.bodyOp})`);
+        }, translateStudio("modeling.summary.extrude", { depth: mode && mode !== "blind" ? translateStudio(EXTRUDE_DEPTH_LABEL_KEYS[mode], undefined, locale) : `${draft.heightMm}mm`, operation: draft.bodyOp }, locale));
       }
       const axisDirection: Vec3 = draft.revolveAxis === "x" ? [1, 0, 0] : draft.revolveAxis === "y" ? [0, 1, 0] : [0, 0, 1];
       const axisRefs = {
@@ -1737,10 +1778,10 @@ export function buildFeatureExecutionPlan(
         axis: vec3Value(axisDirection),
         ...(draft.revolveAxisFrameId ? { axis_frame: nodeRefValue(draft.revolveAxisFrameId) } : {}),
         ...(draft.revolveAxisPointId ? { axis_point: nodeRefValue(draft.revolveAxisPointId) } : {}),
-      }, `旋转成形 ${draft.angleDeg}° (${draft.bodyOp})`);
+      }, translateStudio("modeling.summary.revolve", { angle: draft.angleDeg, operation: draft.bodyOp }, locale));
     }
     case "draft": {
-      const { plane, inputs: planeInputs } = resolveFeaturePlane(draft, false);
+      const { plane, inputs: planeInputs } = resolveFeaturePlane(draft, false, locale);
       const pullDirection: Vec3 = plane.kind !== "datum" || plane.plane === "xy"
         ? [0, 0, 1] : plane.plane === "xz" ? [0, 1, 0] : [1, 0, 0];
       const args = {
@@ -1753,7 +1794,7 @@ export function buildFeatureExecutionPlan(
       }, { feature: "draft", ...args }, {
         ...solidInputs, ...planeInputs, faces: topologyRefs(args.faces),
         pull_direction: vec3Value(pullDirection), angle: quantityDeg(draft.angleDeg),
-      }, `创建拔模「${name}」`);
+      }, translateStudio("modeling.summary.createDraft", { name }, locale));
     }
     case "pattern": {
       const count = { source: "literal" as const, value: draft.patternCount };
@@ -1774,7 +1815,7 @@ export function buildFeatureExecutionPlan(
           : { direction: vec3Value(direction), spacing: quantityMm(draft.patternSpacingMm) }),
         ...(draft.patternFrameId ? { frame: nodeRefValue(draft.patternFrameId) } : {}),
         ...(pattern === "polar" && draft.patternAxisPointId ? { axis_point: nodeRefValue(draft.patternAxisPointId) } : {}),
-      }, `创建${pattern === "polar" ? "环形" : "线性"}阵列「${name}」`);
+      }, translateStudio("modeling.summary.createPattern", { type: pattern === "polar" ? translateStudio("modeling.summary.circular", undefined, locale) : translateStudio("modeling.summary.linear", undefined, locale), name }, locale));
     }
     case "boolean": {
       const tools = booleanToolIds(draft, (id) => matchesGraphReference(graphIr?.nodes[id], "solid"));
@@ -1783,7 +1824,7 @@ export function buildFeatureExecutionPlan(
         command: "boolean_solids", args: { ...commandNode, ...args },
       }, { feature: "boolean", ...args }, {
         target: nodeRefValue(solidId), tools: nodeRefs(tools),
-      }, `布尔运算 ${draft.booleanOp}`);
+      }, translateStudio("modeling.summary.boolean", { operation: draft.booleanOp }, locale));
     }
     case "direct_edit": {
       const edit: DirectFaceEditOp = draft.directEditOp === "offset"
@@ -1797,7 +1838,7 @@ export function buildFeatureExecutionPlan(
       }, { feature: "direct_face_edit", ...args }, {
         ...solidInputs, face: topologyRef(args.face),
         ...(edit.op === "offset" ? { offset: quantityMm(draft.offsetMm) } : {}),
-      }, `同步编辑面 ${primaryRef}`);
+      }, translateStudio("modeling.summary.editFace", { id: primaryRef }, locale));
     }
     case "mate": {
       const mateKind: MateKindSpec = draft.mateKind === "distance"
@@ -1815,7 +1856,7 @@ export function buildFeatureExecutionPlan(
         left: nodeRefValue(args.left), right: nodeRefValue(args.right),
         ...(mateKind.kind === "distance" ? { distance: quantityMm(draft.mateValue) } : {}),
         ...(mateKind.kind === "angle" ? { angle: quantityDeg(draft.mateValue) } : {}),
-      }, `装配配合 ${draft.mateKind} (${args.left_ref} ↔ ${args.right_ref})`);
+      }, translateStudio("modeling.summary.mate", { kind: draft.mateKind, left: args.left_ref, right: args.right_ref }, locale));
     }
     case "tag_topology": {
       const args = { solid: solidId, tag: draft.semanticTag.trim() || "interface_face", targets: draft.references };
@@ -1824,7 +1865,7 @@ export function buildFeatureExecutionPlan(
       }, { feature: "tag_topology", ...args }, {
         // TagFaces names its geometry dependency `solid`; `target` is not a typed port.
         ...solidInputs, tag: { type: "string", value: args.tag }, faces: topologyRefs(args.targets),
-      }, `语义拓扑打标「${args.tag}」`);
+      }, translateStudio("modeling.summary.tagTopology", { tag: args.tag }, locale));
     }
     case "design_assertion": {
       let kindSpec: DesignAssertionKind;
@@ -1849,11 +1890,11 @@ export function buildFeatureExecutionPlan(
       }, { feature: "design_assertion", ...assertion }, {
         ...(target ? { target: nodeRefValue(target) } : {}),
         ...(kindSpec.rule === "min_wall_thickness" ? { min_wall_thickness: quantityMm(draft.assertionMin) } : {}),
-      }, `添加工程断言门禁 (${rule})`);
+      }, translateStudio("modeling.summary.addAssertion", { rule }, locale));
     }
 
     case "sketch": {
-      const { plane, inputs: planeInputs, label: planeDesc } = resolveFeaturePlane(draft, true);
+      const { plane, inputs: planeInputs, label: planeDesc } = resolveFeaturePlane(draft, true, locale);
       // An empty profile list delegates closed-entity detection and outer/hole classification to Rust.
       const sketch = {
         plane,
@@ -1863,7 +1904,7 @@ export function buildFeatureExecutionPlan(
         ...(draft.sketchPatterns?.length ? { patterns: draft.sketchPatterns } : {}),
       };
       const blobs = [...new Set(sketch.entities.flatMap((entity) => entity.kind === "spline_blob" ? [entity.blob] : []))].sort();
-      const summary = `完成 2D 草图 ${name} (${planeDesc} · ${sketch.entities.length} 图元 / ${sketch.constraints.length} 约束)`;
+      const summary = translateStudio("modeling.summary.completeSketch", { name, plane: planeDesc, entities: sketch.entities.length, constraints: sketch.constraints.length }, locale);
       return structuredPlan("sketch_2d", "sketch", {
         command: "create_sketch",
         args: { node_id: nodeId, name, ...sketch },
@@ -1885,7 +1926,7 @@ export function buildFeatureExecutionPlan(
         sketch: nodeRefValue(args.sketch), thickness: quantityMm(draft.thicknessMm),
         default_bend_radius: quantityMm(draft.bendRadiusMm), k_factor: { type: "scalar", value: args.k_factor },
         relief_kind: { type: "string", value: args.relief.kind },
-      }, `创建钣金基体法兰 T=${draft.thicknessMm}mm · R=${draft.bendRadiusMm}mm · K=${draft.kFactor}`);
+      }, translateStudio("modeling.summary.createBaseFlange", { thickness: draft.thicknessMm, radius: draft.bendRadiusMm, factor: draft.kFactor }, locale));
     }
     case "sheet_metal_edge_flange":
     case "sheet_metal_curl": {
@@ -1912,7 +1953,7 @@ export function buildFeatureExecutionPlan(
           bend_line_start: vec3Value(args.bend_line_start_mm), bend_line_end: vec3Value(args.bend_line_end_mm),
           bend_position: { type: "string", value: args.bend_position },
           angle: quantityDeg(draft.bendAngleDeg), flange_length: quantityMm(draft.flangeLengthMm),
-        }, `添加钣金折弯法兰 ${draft.bendAngleDeg}° · L=${draft.flangeLengthMm}mm (${draft.bendSide})`);
+        }, translateStudio("modeling.summary.addEdgeFlange", { angle: draft.bendAngleDeg, length: draft.flangeLengthMm, side: draft.bendSide }, locale));
       }
       const args = {
         ...sheet, edge_start_mm: draft.bendLineStartMm, edge_end_mm: draft.bendLineEndMm,
@@ -1923,9 +1964,9 @@ export function buildFeatureExecutionPlan(
       }, { feature: "sheet_metal_curl", ...args }, {
         ...inputs, edge_start: vec3Value(args.edge_start_mm), edge_end: vec3Value(args.edge_end_mm),
         sweep_angle: quantityDeg(draft.curlSweepAngleDeg), symmetric_u_crimp: { type: "bool", value: args.symmetric_u_crimp },
-      }, `添加钣金卷边 R=${draft.bendRadiusMm}mm · ${draft.curlSweepAngleDeg}°${draft.symmetricUCrimp ? " (U形压边)" : ""}`);
+      }, translateStudio("modeling.summary.addCurl", { radius: draft.bendRadiusMm, angle: draft.curlSweepAngleDeg, detail: draft.symmetricUCrimp ? translateStudio("modeling.summary.crimpSuffix", undefined, locale) : "" }, locale));
     }
     default:
-      throw new Error(`不支持的特征: ${draft.kind}`);
+      throw new Error(translateStudio("modeling.validation.unsupportedFeature", { kind: draft.kind }, locale));
   }
 }

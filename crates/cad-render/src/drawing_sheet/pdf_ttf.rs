@@ -1,6 +1,28 @@
-//! Minimal pure-Rust TrueType / TTC glyph outline extractor for PDF Type3 font subsetting.
+//! TrueType outline extraction for PDF Type3 subsets and page paths.
 
-use std::{collections::HashMap, fmt::Write, fs, path::Path};
+use std::{
+    cell::OnceCell,
+    collections::{HashMap, HashSet},
+    env,
+    ffi::OsStr,
+    fmt::Write,
+    fs,
+    path::PathBuf,
+    sync::{Arc, OnceLock, RwLock},
+};
+
+static BUNDLED_FONT_DIR: OnceLock<PathBuf> = OnceLock::new();
+static FONT_CACHE: OnceLock<RwLock<HashMap<PathBuf, Arc<Option<EmbeddedTtfFont>>>>> =
+    OnceLock::new();
+
+fn font_cache() -> &'static RwLock<HashMap<PathBuf, Arc<Option<EmbeddedTtfFont>>>> {
+    FONT_CACHE.get_or_init(|| RwLock::new(HashMap::new()))
+}
+
+/// Register the application's bundled PDF font directory. The first registration wins.
+pub fn register_bundled_font_dir(dir: PathBuf) {
+    let _ = BUNDLED_FONT_DIR.set(dir);
+}
 
 const MAX_COMPOSITE_DEPTH: usize = 8;
 
@@ -23,9 +45,14 @@ enum CmapSubtable {
     Format12 { offset: usize, length: usize },
 }
 
-/// Parsed TrueType font (or first face of a TTC collection) holding slices into the font file.
+/// A TrueType file with one or more usable faces.
 pub(super) struct EmbeddedTtfFont {
     data: Vec<u8>,
+    faces: Vec<TrueTypeFace>,
+}
+
+// Table offsets in a TTC are relative to the shared file, just as in a TTF.
+struct TrueTypeFace {
     units_per_em: u16,
     index_to_loc_format: i16,
     num_glyphs: u16,
@@ -37,48 +64,46 @@ pub(super) struct EmbeddedTtfFont {
 }
 
 impl EmbeddedTtfFont {
-    /// Discover and load a system CJK TrueType font unless disabled via `CAD_PDF_CJK_FONT`.
-    pub(super) fn discover() -> Option<Self> {
-        if let Some(env_path) = std::env::var_os("CAD_PDF_CJK_FONT") {
-            let text = env_path.to_string_lossy();
-            let trimmed = text.trim();
-            if trimmed.is_empty()
-                || trimmed.eq_ignore_ascii_case("none")
-                || trimmed.eq_ignore_ascii_case("disabled")
-            {
-                return None;
-            }
-            return Self::from_path(Path::new(&env_path));
-        }
-        for path in candidate_font_paths() {
-            if let Some(font) = Self::from_path(Path::new(path)) {
-                return Some(font);
-            }
-        }
-        None
-    }
-
-    fn from_path(path: &Path) -> Option<Self> {
-        let data = fs::read(path).ok()?;
-        Self::from_bytes(data)
-    }
-
     pub(super) fn from_bytes(data: Vec<u8>) -> Option<Self> {
-        let face_offset = if data.get(0..4) == Some(b"ttcf") {
-            let num_fonts = read_u32(&data, 8)?;
-            if num_fonts == 0 {
-                return None;
-            }
-            read_u32(&data, 12)? as usize
-        } else {
-            0
-        };
+        let faces: Vec<_> = face_offsets(&data)
+            .filter_map(|offset| TrueTypeFace::parse(&data, offset))
+            .collect();
+        (!faces.is_empty()).then_some(Self { data, faces })
+    }
 
-        let sfnt_version = read_u32(&data, face_offset)?;
+    /// Look up and convert a character's glyph outline into a PDF Type3 CharProc stream.
+    pub(super) fn glyph_for_char(&self, ch: char) -> Option<GlyphOutline> {
+        let (advance_width, bbox, path) = self.glyph_path(ch)?;
+        let [min_x, min_y, max_x, max_y] = bbox;
+        let proc_stream = format!("{advance_width} 0 {min_x} {min_y} {max_x} {max_y} d1\n{path}");
+        Some(GlyphOutline {
+            advance_width,
+            bbox,
+            proc_stream,
+        })
+    }
+
+    /// Return the advance and bare PDF path operators in 1000-unit EM space.
+    pub(super) fn outline_path_ops(&self, ch: char) -> Option<(u16, String)> {
+        let (advance_width, _, path) = self.glyph_path(ch)?;
+        Some((advance_width, path))
+    }
+
+    fn glyph_path(&self, ch: char) -> Option<(u16, [i32; 4], String)> {
+        self.faces
+            .iter()
+            .filter_map(|face| face.glyph_path(&self.data, ch))
+            .find(|(_, _, path)| !path.is_empty() || ch.is_whitespace())
+    }
+}
+
+impl TrueTypeFace {
+    fn parse(data: &[u8], face_offset: usize) -> Option<Self> {
+        let sfnt_version = read_u32(data, face_offset)?;
         if sfnt_version != 0x0001_0000 && sfnt_version != 0x7472_7565 {
             return None;
         }
-        let num_tables = read_u16(&data, face_offset.checked_add(4)?)? as usize;
+        let num_tables = read_u16(data, face_offset.checked_add(4)?)? as usize;
         let records_start = face_offset.checked_add(12)?;
         let records_end = records_start.checked_add(num_tables.checked_mul(16)?)?;
         if records_end > data.len() {
@@ -89,15 +114,15 @@ impl EmbeddedTtfFont {
         for i in 0..num_tables {
             let rec = records_start + i * 16;
             let tag: [u8; 4] = data[rec..rec + 4].try_into().ok()?;
-            let offset = read_u32(&data, rec + 8)? as usize;
-            let length = read_u32(&data, rec + 12)? as usize;
+            let offset = read_u32(data, rec + 8)? as usize;
+            let length = read_u32(data, rec + 12)? as usize;
             let end = offset.checked_add(length)?;
             if end <= data.len() {
                 tables.insert(tag, (offset, end));
             }
         }
 
-        let head = slice_of(&data, *tables.get(b"head")?)?;
+        let head = slice_of(data, *tables.get(b"head")?)?;
         if head.len() < 54 {
             return None;
         }
@@ -110,7 +135,7 @@ impl EmbeddedTtfFont {
             return None;
         }
 
-        let maxp = slice_of(&data, *tables.get(b"maxp")?)?;
+        let maxp = slice_of(data, *tables.get(b"maxp")?)?;
         if maxp.len() < 6 {
             return None;
         }
@@ -119,7 +144,7 @@ impl EmbeddedTtfFont {
             return None;
         }
 
-        let hhea = slice_of(&data, *tables.get(b"hhea")?)?;
+        let hhea = slice_of(data, *tables.get(b"hhea")?)?;
         if hhea.len() < 36 {
             return None;
         }
@@ -134,10 +159,9 @@ impl EmbeddedTtfFont {
         let hmtx_range = *tables.get(b"hmtx")?;
         let glyf_range = *tables.get(b"glyf")?;
         let cmap_range = *tables.get(b"cmap")?;
-        let cmap_subtable = select_cmap_subtable(&data, cmap_range)?;
+        let cmap_subtable = select_cmap_subtable(data, cmap_range)?;
 
         Some(Self {
-            data,
             units_per_em,
             index_to_loc_format,
             num_glyphs,
@@ -149,90 +173,46 @@ impl EmbeddedTtfFont {
         })
     }
 
-    /// Look up and convert a character's glyph outline into a PDF Type3 CharProc stream.
-    pub(super) fn glyph_for_char(&self, ch: char) -> Option<GlyphOutline> {
-        let gid = self.cmap_glyph_id(u32::from(ch))?;
-        let raw_advance = self.advance_width(gid);
+    fn glyph_path(&self, data: &[u8], ch: char) -> Option<(u16, [i32; 4], String)> {
+        let gid = self.cmap_glyph_id(data, u32::from(ch))?;
         let scale = 1000.0 / f64::from(self.units_per_em);
-        let advance_width = (f64::from(raw_advance) * scale).round().clamp(0.0, 65535.0) as u16;
-
-        let contours = self.decode_glyph_contours(gid, 0)?;
-        if contours.is_empty() {
-            let mut proc_stream = String::new();
-            let _ = writeln!(proc_stream, "{advance_width} 0 0 0 0 0 d1");
-            return Some(GlyphOutline {
-                advance_width,
-                bbox: [0, 0, 0, 0],
-                proc_stream,
-            });
+        let advance_width = (f64::from(self.advance_width(data, gid)) * scale).round() as u16;
+        let mut path = String::new();
+        let (mut min_x, mut min_y) = (f64::INFINITY, f64::INFINITY);
+        let (mut max_x, mut max_y) = (f64::NEG_INFINITY, f64::NEG_INFINITY);
+        for mut contour in self.decode_glyph_contours(data, gid, 0)? {
+            if contour.len() < 2 {
+                continue;
+            }
+            for pt in &mut contour {
+                pt.x *= scale;
+                pt.y *= scale;
+                min_x = min_x.min(pt.x);
+                min_y = min_y.min(pt.y);
+                max_x = max_x.max(pt.x);
+                max_y = max_y.max(pt.y);
+            }
+            emit_quadratic_contour(&mut path, &contour);
         }
-
-        let mut min_x = f64::INFINITY;
-        let mut min_y = f64::INFINITY;
-        let mut max_x = f64::NEG_INFINITY;
-        let mut max_y = f64::NEG_INFINITY;
-        let scaled_contours: Vec<Vec<ContourPoint>> = contours
-            .into_iter()
-            .filter(|c| c.len() >= 2)
-            .map(|contour| {
-                contour
-                    .into_iter()
-                    .map(|pt| {
-                        let x = pt.x * scale;
-                        let y = pt.y * scale;
-                        min_x = min_x.min(x);
-                        min_y = min_y.min(y);
-                        max_x = max_x.max(x);
-                        max_y = max_y.max(y);
-                        ContourPoint {
-                            x,
-                            y,
-                            on_curve: pt.on_curve,
-                        }
-                    })
-                    .collect()
-            })
-            .collect();
-
-        if scaled_contours.is_empty() || !min_x.is_finite() {
-            let mut proc_stream = String::new();
-            let _ = writeln!(proc_stream, "{advance_width} 0 0 0 0 0 d1");
-            return Some(GlyphOutline {
-                advance_width,
-                bbox: [0, 0, 0, 0],
-                proc_stream,
-            });
+        if path.is_empty() {
+            // A mapped glyph such as a space can have an advance without ink.
+            return Some((advance_width, [0; 4], path));
         }
-
+        path.push_str("f\n");
         let bbox = [
             min_x.floor() as i32,
             min_y.floor() as i32,
             max_x.ceil() as i32,
             max_y.ceil() as i32,
         ];
-        let mut proc_stream = String::with_capacity(512);
-        let _ = writeln!(
-            proc_stream,
-            "{advance_width} 0 {} {} {} {} d1",
-            bbox[0], bbox[1], bbox[2], bbox[3]
-        );
-        for contour in &scaled_contours {
-            emit_quadratic_contour(&mut proc_stream, contour);
-        }
-        proc_stream.push_str("f\n");
-
-        Some(GlyphOutline {
-            advance_width,
-            bbox,
-            proc_stream,
-        })
+        Some((advance_width, bbox, path))
     }
 
-    fn cmap_glyph_id(&self, cp: u32) -> Option<u16> {
+    fn cmap_glyph_id(&self, data: &[u8], cp: u32) -> Option<u16> {
         match self.cmap_subtable {
             CmapSubtable::Format4 { offset, length } => {
                 let code = u16::try_from(cp).ok()?;
-                let sub = self.data.get(offset..offset + length)?;
+                let sub = data.get(offset..offset + length)?;
                 let seg_count = (read_u16(sub, 6)? as usize) / 2;
                 let end_off = 14;
                 let start_off = 16 + seg_count * 2;
@@ -241,9 +221,8 @@ impl EmbeddedTtfFont {
                 if range_off + seg_count * 2 > sub.len() {
                     return None;
                 }
-                let idx = (0..seg_count).find(|&i| {
-                    read_u16(sub, end_off + i * 2).is_some_and(|end| end >= code)
-                })?;
+                let idx = (0..seg_count)
+                    .find(|&i| read_u16(sub, end_off + i * 2).is_some_and(|end| end >= code))?;
                 let start_code = read_u16(sub, start_off + idx * 2)?;
                 if code < start_code {
                     return None;
@@ -268,7 +247,7 @@ impl EmbeddedTtfFont {
                 }
             }
             CmapSubtable::Format12 { offset, length } => {
-                let sub = self.data.get(offset..offset + length)?;
+                let sub = data.get(offset..offset + length)?;
                 let num_groups = read_u32(sub, 12)? as usize;
                 if 16 + num_groups.checked_mul(12)? > sub.len() {
                     return None;
@@ -297,8 +276,8 @@ impl EmbeddedTtfFont {
         }
     }
 
-    fn advance_width(&self, gid: u16) -> u16 {
-        let hmtx = &self.data[self.hmtx_range.0..self.hmtx_range.1];
+    fn advance_width(&self, data: &[u8], gid: u16) -> u16 {
+        let hmtx = &data[self.hmtx_range.0..self.hmtx_range.1];
         if self.num_hmetrics == 0 {
             return self.units_per_em;
         }
@@ -306,11 +285,11 @@ impl EmbeddedTtfFont {
         read_u16(hmtx, metric_idx * 4).unwrap_or(self.units_per_em)
     }
 
-    fn glyph_slice(&self, gid: u16) -> Option<&[u8]> {
+    fn glyph_slice<'a>(&self, data: &'a [u8], gid: u16) -> Option<&'a [u8]> {
         if gid >= self.num_glyphs {
             return None;
         }
-        let loca = &self.data[self.loca_range.0..self.loca_range.1];
+        let loca = &data[self.loca_range.0..self.loca_range.1];
         let idx = usize::from(gid);
         let (start, end) = if self.index_to_loc_format == 0 {
             let s = usize::from(read_u16(loca, idx * 2)?) * 2;
@@ -324,15 +303,20 @@ impl EmbeddedTtfFont {
         if start > end {
             return None;
         }
-        let glyf = &self.data[self.glyf_range.0..self.glyf_range.1];
+        let glyf = &data[self.glyf_range.0..self.glyf_range.1];
         glyf.get(start..end)
     }
 
-    fn decode_glyph_contours(&self, gid: u16, depth: usize) -> Option<Vec<Vec<ContourPoint>>> {
+    fn decode_glyph_contours(
+        &self,
+        data: &[u8],
+        gid: u16,
+        depth: usize,
+    ) -> Option<Vec<Vec<ContourPoint>>> {
         if depth > MAX_COMPOSITE_DEPTH {
             return None;
         }
-        let g = self.glyph_slice(gid)?;
+        let g = self.glyph_slice(data, gid)?;
         if g.is_empty() {
             return Some(Vec::new());
         }
@@ -346,11 +330,16 @@ impl EmbeddedTtfFont {
         if num_contours > 0 {
             decode_simple_glyph(g, num_contours as usize)
         } else {
-            self.decode_composite_glyph(g, depth)
+            self.decode_composite_glyph(data, g, depth)
         }
     }
 
-    fn decode_composite_glyph(&self, g: &[u8], depth: usize) -> Option<Vec<Vec<ContourPoint>>> {
+    fn decode_composite_glyph(
+        &self,
+        data: &[u8],
+        g: &[u8],
+        depth: usize,
+    ) -> Option<Vec<Vec<ContourPoint>>> {
         const ARG_1_AND_2_ARE_WORDS: u16 = 0x0001;
         const ARGS_ARE_XY_VALUES: u16 = 0x0002;
         const WE_HAVE_A_SCALE: u16 = 0x0008;
@@ -360,23 +349,40 @@ impl EmbeddedTtfFont {
         const SCALED_COMPONENT_OFFSET: u16 = 0x0800;
         const UNSCALED_COMPONENT_OFFSET: u16 = 0x0400;
 
+        enum CompositeArgs {
+            Xy(f64, f64),
+            Points(usize, usize),
+        }
+
         let mut cursor = 10usize;
-        let mut out_contours = Vec::new();
+        let mut out_contours: Vec<Vec<ContourPoint>> = Vec::new();
         loop {
             let flags = read_u16(g, cursor)?;
             let comp_gid = read_u16(g, cursor + 2)?;
             cursor += 4;
 
-            let (arg1, arg2) = if flags & ARG_1_AND_2_ARE_WORDS != 0 {
-                let a = f64::from(read_i16(g, cursor)?);
-                let b = f64::from(read_i16(g, cursor + 2)?);
+            let args = if flags & ARGS_ARE_XY_VALUES != 0 {
+                if flags & ARG_1_AND_2_ARE_WORDS != 0 {
+                    let a = f64::from(read_i16(g, cursor)?);
+                    let b = f64::from(read_i16(g, cursor + 2)?);
+                    cursor += 4;
+                    CompositeArgs::Xy(a, b)
+                } else {
+                    let a = f64::from(*g.get(cursor)? as i8);
+                    let b = f64::from(*g.get(cursor + 1)? as i8);
+                    cursor += 2;
+                    CompositeArgs::Xy(a, b)
+                }
+            } else if flags & ARG_1_AND_2_ARE_WORDS != 0 {
+                let a = usize::from(read_u16(g, cursor)?);
+                let b = usize::from(read_u16(g, cursor + 2)?);
                 cursor += 4;
-                (a, b)
+                CompositeArgs::Points(a, b)
             } else {
-                let a = f64::from(*g.get(cursor)? as i8);
-                let b = f64::from(*g.get(cursor + 1)? as i8);
+                let a = usize::from(*g.get(cursor)?);
+                let b = usize::from(*g.get(cursor + 1)?);
                 cursor += 2;
-                (a, b)
+                CompositeArgs::Points(a, b)
             };
 
             let (a, b, c, d) = if flags & WE_HAVE_A_SCALE != 0 {
@@ -399,21 +405,30 @@ impl EmbeddedTtfFont {
                 (1.0, 0.0, 0.0, 1.0)
             };
 
-            let (tx, ty) = if flags & ARGS_ARE_XY_VALUES != 0 {
-                if (flags & SCALED_COMPONENT_OFFSET != 0)
-                    && (flags & UNSCALED_COMPONENT_OFFSET == 0)
-                {
-                    (a * arg1 + c * arg2, b * arg1 + d * arg2)
-                } else {
-                    (arg1, arg2)
+            let child = self.decode_glyph_contours(data, comp_gid, depth + 1)?;
+            let (tx, ty) = match args {
+                CompositeArgs::Xy(arg1, arg2) => {
+                    if (flags & SCALED_COMPONENT_OFFSET != 0)
+                        && (flags & UNSCALED_COMPONENT_OFFSET == 0)
+                    {
+                        (a * arg1 + c * arg2, b * arg1 + d * arg2)
+                    } else {
+                        (arg1, arg2)
+                    }
                 }
-            } else {
-                (0.0, 0.0)
+                CompositeArgs::Points(parent_idx, child_idx) => {
+                    let parent_pt = out_contours.iter().flatten().nth(parent_idx)?;
+                    let child_pt = child.iter().flatten().nth(child_idx)?;
+                    (
+                        parent_pt.x - (a * child_pt.x + c * child_pt.y),
+                        parent_pt.y - (b * child_pt.x + d * child_pt.y),
+                    )
+                }
             };
 
-            let child = self.decode_glyph_contours(comp_gid, depth + 1)?;
+            let mirrored = a * d - b * c < 0.0;
             for contour in child {
-                let transformed = contour
+                let mut transformed: Vec<ContourPoint> = contour
                     .into_iter()
                     .map(|pt| ContourPoint {
                         x: a * pt.x + c * pt.y + tx,
@@ -421,6 +436,9 @@ impl EmbeddedTtfFont {
                         on_curve: pt.on_curve,
                     })
                     .collect();
+                if mirrored {
+                    transformed.reverse();
+                }
                 out_contours.push(transformed);
             }
 
@@ -432,33 +450,266 @@ impl EmbeddedTtfFont {
     }
 }
 
-fn candidate_font_paths() -> &'static [&'static str] {
+fn face_offsets(data: &[u8]) -> impl Iterator<Item = usize> + '_ {
+    let is_collection = data.starts_with(b"ttcf");
+    let offsets = data.get(12..).unwrap_or_default().chunks_exact(4);
+    let count = if is_collection {
+        (read_u32(data, 8).unwrap_or(0) as usize).min(offsets.len())
+    } else {
+        0
+    };
+    (!is_collection).then_some(0).into_iter().chain(
+        offsets
+            .take(count)
+            .map(|offset| u32::from_be_bytes(offset.try_into().unwrap()) as usize),
+    )
+}
+
+struct FontCandidate {
+    path: PathBuf,
+    font: OnceCell<Arc<Option<EmbeddedTtfFont>>>,
+}
+
+impl FontCandidate {
+    fn load(&self) -> Option<&EmbeddedTtfFont> {
+        // Open each candidate only if earlier fonts could not supply a glyph,
+        // reusing parsed multi-MB fonts across renders via the process cache.
+        self.font
+            .get_or_init(|| {
+                let cache = font_cache();
+                if let Some(cached) = cache
+                    .read()
+                    .ok()
+                    .and_then(|map| map.get(&self.path).cloned())
+                {
+                    return cached;
+                }
+                let loaded = Arc::new(
+                    fs::read(&self.path)
+                        .ok()
+                        .and_then(EmbeddedTtfFont::from_bytes),
+                );
+                if let Ok(mut map) = cache.write() {
+                    return map
+                        .entry(self.path.clone())
+                        .or_insert_with(|| Arc::clone(&loaded))
+                        .clone();
+                }
+                loaded
+            })
+            .as_ref()
+            .as_ref()
+    }
+}
+
+pub(super) struct FontFallbackChain {
+    candidates: Vec<FontCandidate>,
+}
+
+impl FontFallbackChain {
+    fn from_paths(paths: Vec<PathBuf>) -> Self {
+        let mut seen = HashSet::new();
+        let candidates = paths
+            .into_iter()
+            .filter(|path| seen.insert(path.clone()))
+            .map(|path| FontCandidate {
+                path,
+                font: OnceCell::new(),
+            })
+            .collect();
+        Self { candidates }
+    }
+
+    pub(super) fn discover_latin_only() -> Self {
+        let mut paths = Vec::new();
+        let mut search_defaults = true;
+        for key in ["CAD_PDF_FONT_PATH", "CAD_PDF_CJK_FONT"] {
+            if let Some(path) = env::var_os(key) {
+                if discovery_disabled(&path) {
+                    search_defaults = false;
+                    break;
+                }
+                paths.push(PathBuf::from(path));
+            }
+        }
+        if search_defaults {
+            for dir in bundled_font_dirs() {
+                paths.push(dir.join("NotoSans-Regular.ttf"));
+            }
+            paths.extend(system_latin_font_paths().iter().map(PathBuf::from));
+        }
+        Self::from_paths(paths)
+    }
+
+    pub(super) fn discover_for_locale(locale: Option<&str>, include_latin: bool) -> Self {
+        let mut paths = Vec::new();
+        let mut search_defaults = true;
+        for key in ["CAD_PDF_FONT_PATH", "CAD_PDF_CJK_FONT"] {
+            if let Some(path) = env::var_os(key) {
+                if discovery_disabled(&path) {
+                    search_defaults = false;
+                    break;
+                }
+                paths.push(PathBuf::from(path));
+            }
+        }
+        if search_defaults {
+            let japanese = is_japanese_locale(locale);
+            let names: &[&str] = if japanese {
+                &[
+                    "BIZUDGothic-Regular.ttf",
+                    "NotoSansJP-Regular.ttf",
+                    "NotoSansSC-Regular.ttf",
+                    "LXGWNeoXiHei.ttf",
+                    "ZCOOLXiaoWei-Regular.ttf",
+                    "NotoSans-Regular.ttf",
+                ]
+            } else if locale.is_none_or(|value| locale_starts_with(value, "zh")) {
+                &[
+                    "NotoSansSC-Regular.ttf",
+                    "LXGWNeoXiHei.ttf",
+                    "ZCOOLXiaoWei-Regular.ttf",
+                    "BIZUDGothic-Regular.ttf",
+                    "NotoSansJP-Regular.ttf",
+                    "NotoSans-Regular.ttf",
+                ]
+            } else {
+                &[
+                    "NotoSans-Regular.ttf",
+                    "NotoSansSC-Regular.ttf",
+                    "LXGWNeoXiHei.ttf",
+                    "ZCOOLXiaoWei-Regular.ttf",
+                    "BIZUDGothic-Regular.ttf",
+                ]
+            };
+            for dir in bundled_font_dirs() {
+                paths.extend(names.iter().map(|name| dir.join(name)));
+            }
+            paths.extend(system_font_paths(japanese, include_latin));
+        }
+        Self::from_paths(paths)
+    }
+
+    pub(super) fn glyph_for_char(&self, ch: char) -> Option<GlyphOutline> {
+        self.fonts().find_map(|font| font.glyph_for_char(ch))
+    }
+
+    pub(super) fn outline_path_ops(&self, ch: char) -> Option<(u16, String)> {
+        self.fonts().find_map(|font| font.outline_path_ops(ch))
+    }
+
+    fn fonts(&self) -> impl Iterator<Item = &EmbeddedTtfFont> {
+        self.candidates.iter().filter_map(FontCandidate::load)
+    }
+}
+
+fn discovery_disabled(path: &OsStr) -> bool {
+    let text = path.to_string_lossy();
+    let value = text.trim();
+    value.is_empty() || value.eq_ignore_ascii_case("none") || value.eq_ignore_ascii_case("disabled")
+}
+
+pub(super) fn locale_starts_with(locale: &str, language: &str) -> bool {
+    locale
+        .get(..language.len())
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(language))
+}
+
+pub(super) fn is_japanese_locale(locale: Option<&str>) -> bool {
+    locale.is_some_and(|value| locale_starts_with(value, "ja"))
+}
+
+pub(super) fn is_kana(ch: char) -> bool {
+    matches!(ch, '\u{3041}'..='\u{309f}' | '\u{30a1}'..='\u{30fa}' | '\u{30fd}'..='\u{30ff}'
+        | '\u{31f0}'..='\u{31ff}' | '\u{ff66}'..='\u{ff9f}')
+}
+
+fn bundled_font_dirs() -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    dirs.extend(
+        env::var_os("CAD_PDF_FONT_DIR")
+            .filter(|dir| !dir.is_empty())
+            .map(PathBuf::from),
+    );
+    dirs.extend(BUNDLED_FONT_DIR.get().cloned());
+    if let Ok(exe) = env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        dirs.push(dir.join("fonts"));
+        dirs.push(dir.join("resources/fonts"));
+        if let Some(parent) = dir.parent() {
+            dirs.push(parent.join("Resources/fonts"));
+        }
+    }
+    dirs
+}
+
+fn system_latin_font_paths() -> &'static [&'static str] {
     #[cfg(target_os = "windows")]
     {
+        &[
+            r"C:\Windows\Fonts\arial.ttf",
+            r"C:\Windows\Fonts\segoeui.ttf",
+        ]
+    }
+    #[cfg(target_os = "macos")]
+    {
+        &["/System/Library/Fonts/Supplemental/Arial.ttf"]
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
+        &[
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+            "/usr/share/fonts/truetype/liberation2/LiberationSans-Regular.ttf",
+            "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
+        ]
+    }
+}
+
+fn system_font_paths(japanese: bool, include_latin: bool) -> impl Iterator<Item = PathBuf> {
+    #[cfg(target_os = "windows")]
+    let (ja, zh): (&[&str], &[&str]) = (
+        &[
+            r"C:\Windows\Fonts\meiryo.ttc",
+            r"C:\Windows\Fonts\YuGothM.ttc",
+            r"C:\Windows\Fonts\YuGothR.ttc",
+            r"C:\Windows\Fonts\msgothic.ttc",
+        ],
         &[
             r"C:\Windows\Fonts\simhei.ttf",
             r"C:\Windows\Fonts\STSONG.TTF",
             r"C:\Windows\Fonts\simfang.ttf",
             r"C:\Windows\Fonts\msyh.ttc",
             r"C:\Windows\Fonts\simsun.ttc",
-        ]
-    }
+        ],
+    );
     #[cfg(target_os = "macos")]
-    {
+    let (ja, zh): (&[&str], &[&str]) = (
+        &[
+            "/System/Library/Fonts/Supplemental/Arial Unicode.ttf",
+            "/Library/Fonts/Arial Unicode.ttf",
+        ],
         &[
             "/System/Library/Fonts/STHeiti Light.ttc",
             "/System/Library/Fonts/PingFang.ttc",
-            "/Library/Fonts/Arial Unicode.ttf",
-        ]
-    }
+            "/System/Library/Fonts/Supplemental/PingFang.ttc",
+        ],
+    );
     #[cfg(not(any(target_os = "windows", target_os = "macos")))]
-    {
+    let (ja, zh): (&[&str], &[&str]) = (
+        &["/usr/share/fonts/truetype/noto/NotoSansCJKjp-Regular.ttf"],
         &[
-            "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+            "/usr/share/fonts/truetype/noto/NotoSansCJKsc-Regular.ttf",
             "/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc",
-            "/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc",
-        ]
-    }
+        ],
+    );
+    let (first, second) = if japanese { (ja, zh) } else { (zh, ja) };
+    let latin: &[&str] = if include_latin {
+        system_latin_font_paths()
+    } else {
+        &[]
+    };
+    first.iter().chain(second).chain(latin).map(PathBuf::from)
 }
 
 fn select_cmap_subtable(data: &[u8], cmap_range: (usize, usize)) -> Option<CmapSubtable> {
@@ -471,13 +722,16 @@ fn select_cmap_subtable(data: &[u8], cmap_range: (usize, usize)) -> Option<CmapS
         return None;
     }
 
-    let priority = [(3u16, 10u16), (3, 1), (0, 4), (0, 3)];
+    let priority = [(3u16, 10u16), (0, 4), (3, 1), (0, 3)];
     let mut best: Option<(usize, CmapSubtable)> = None;
     for i in 0..num_tables {
         let rec = 4 + i * 8;
         let platform = read_u16(cmap, rec)?;
         let encoding = read_u16(cmap, rec + 2)?;
-        let Some(rank) = priority.iter().position(|&pair| pair == (platform, encoding)) else {
+        let Some(rank) = priority
+            .iter()
+            .position(|&pair| pair == (platform, encoding))
+        else {
             continue;
         };
         let rel_off = read_u32(cmap, rec + 4)? as usize;

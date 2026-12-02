@@ -1,3 +1,4 @@
+import { useI18n } from "../../core/i18n/i18nContext.tsx";
 import { useMemo, useRef, type PointerEvent as ReactPointerEvent } from "react";
 import type { ProjectionMode, ViewPreset } from "../../core/viewport/displayState.ts";
 import { CadIcon } from "../../ui/icons/CadIcons.tsx";
@@ -16,8 +17,6 @@ export interface ViewCubeProps {
 
 interface CubeFaceDef {
   readonly preset: ViewPreset;
-  readonly label: string;
-  readonly shortLabel: string;
   readonly normal: readonly [number, number, number];
   readonly corners: readonly [
     readonly [number, number, number],
@@ -30,43 +29,31 @@ interface CubeFaceDef {
 const CUBE_FACES: readonly CubeFaceDef[] = [
   {
     preset: "top",
-    label: "俯视",
-    shortLabel: "顶",
     normal: [0, 0, 1],
     corners: [[-1, -1, 1], [1, -1, 1], [1, 1, 1], [-1, 1, 1]],
   },
   {
     preset: "bottom",
-    label: "仰视",
-    shortLabel: "底",
     normal: [0, 0, -1],
     corners: [[-1, 1, -1], [1, 1, -1], [1, -1, -1], [-1, -1, -1]],
   },
   {
     preset: "front",
-    label: "主视",
-    shortLabel: "前",
     normal: [0, -1, 0],
     corners: [[-1, -1, -1], [1, -1, -1], [1, -1, 1], [-1, -1, 1]],
   },
   {
     preset: "back",
-    label: "后视",
-    shortLabel: "后",
     normal: [0, 1, 0],
     corners: [[1, 1, -1], [-1, 1, -1], [-1, 1, 1], [1, 1, 1]],
   },
   {
     preset: "right",
-    label: "右视",
-    shortLabel: "右",
     normal: [1, 0, 0],
     corners: [[1, -1, -1], [1, 1, -1], [1, 1, 1], [1, -1, 1]],
   },
   {
     preset: "left",
-    label: "左视",
-    shortLabel: "左",
     normal: [-1, 0, 0],
     corners: [[-1, 1, -1], [-1, -1, -1], [-1, -1, 1], [-1, 1, 1]],
   },
@@ -101,6 +88,8 @@ export function ViewCube({
   onRotateStep,
   onOrbitBy,
 }: ViewCubeProps) {
+  const { t } = useI18n();
+  const projectionLabel = t(`drawing.viewport.projection.${projection}`);
   const dragRef = useRef<{
     active: boolean;
     moved: boolean;
@@ -195,6 +184,9 @@ export function ViewCube({
       const centerX = (pts[0][0] + pts[1][0] + pts[2][0] + pts[3][0]) / 4;
       const centerY = (pts[0][1] + pts[1][1] + pts[2][1] + pts[3][1]) / 4;
       const facing = -nz;
+      const xs = pts.map(([x]) => x);
+      const faceSpanX = Math.max(...xs) - Math.min(...xs);
+      const maxTextWidth = Number(Math.max(18, Math.min(31, faceSpanX * 0.78)).toFixed(1));
       return {
         face,
         // Strictly front-facing faces only (nz < -0.04) prevent edge-on side overlap in orthographic views
@@ -203,6 +195,7 @@ export function ViewCube({
         avgDepth,
         centerX,
         centerY,
+        maxTextWidth,
         pointsAttr: pts.map(([x, y]) => `${x.toFixed(1)},${y.toFixed(1)}`).join(" "),
         shade: Math.max(0.18, Math.min(1, facing)),
       };
@@ -253,13 +246,13 @@ export function ViewCube({
   }, [yaw, pitch]);
 
   return (
-    <div className="viewport-viewcube" role="group" aria-label="标准视角魔方">
+    <div className="viewport-viewcube" role="group" aria-label={t("drawing.viewport.cube.region")}>
       <div className="viewcube-stage">
         <button
           type="button"
           className="viewcube-home-btn"
-          title="等轴测复位 (1)"
-          aria-label="等轴测"
+          title={t("drawing.viewport.cube.isoReset")}
+          aria-label={t("drawing.viewport.preset.iso.shortLabel")}
           onClick={() => onApplyPreset("iso")}
         >
           <CadIcon name="viewIso" size={12} />
@@ -267,8 +260,8 @@ export function ViewCube({
         <button
           type="button"
           className="viewcube-fit-btn"
-          title="适应窗口 (Home / 0)"
-          aria-label="适应窗口"
+          title={t("drawing.viewport.cube.fitTooltip")}
+          aria-label={t("drawing.viewport.radial.fit")}
           onClick={onFitView}
         >
           <CadIcon name="fitView" size={12} />
@@ -278,8 +271,8 @@ export function ViewCube({
             <button
               type="button"
               className="viewcube-rot-left-btn"
-              title="视角左转 90°"
-              aria-label="视角左转 90 度"
+              title={t("drawing.viewport.cube.rotateLeft")}
+              aria-label={t("drawing.viewport.cube.rotateLeftAria")}
               onClick={() => onRotateStep(TURN_LEFT_YAW)}
             >
               <CadIcon name="rotateLeft" size={11} />
@@ -287,8 +280,8 @@ export function ViewCube({
             <button
               type="button"
               className="viewcube-rot-right-btn"
-              title="视角右转 90°"
-              aria-label="视角右转 90 度"
+              title={t("drawing.viewport.cube.rotateRight")}
+              aria-label={t("drawing.viewport.cube.rotateRightAria")}
               onClick={() => onRotateStep(TURN_RIGHT_YAW)}
             >
               <CadIcon name="rotateRight" size={11} />
@@ -301,7 +294,7 @@ export function ViewCube({
           width={88}
           height={88}
           viewBox="0 0 88 88"
-          aria-label="交互式视角魔方"
+          aria-label={t("drawing.viewport.cube.interactive")}
           onPointerDown={handleSvgPointerDown}
           onPointerMove={handleSvgPointerMove}
           onPointerUp={handleSvgPointerUp}
@@ -334,46 +327,54 @@ export function ViewCube({
             ))}
           </g>
 
-          {projectedFaces.map(({ face, pointsAttr, centerX, centerY, shade, showLabel }) => (
-            <g
-              key={face.preset}
-              className={`viewcube-face is-${face.preset}`}
-              role="button"
-              tabIndex={0}
-              aria-label={`${face.label}视角`}
-              onClick={() => {
-                if (dragRef.current.moved) {
-                  dragRef.current.moved = false;
-                  return;
-                }
-                onApplyPreset(face.preset);
-              }}
-              onKeyDown={(event) => {
-                if (event.key === "Enter" || event.key === " ") {
-                  event.preventDefault();
+          {projectedFaces.map(({ face, pointsAttr, centerX, centerY, maxTextWidth, shade, showLabel }) => {
+            const faceLabel = t(`drawing.viewport.cube.face.${face.preset}`);
+            const estimatedTextWidth = faceLabel.length * 6.2;
+            const fitToFace = estimatedTextWidth > maxTextWidth;
+            return (
+              <g
+                key={face.preset}
+                className={`viewcube-face is-${face.preset}`}
+                role="button"
+                tabIndex={0}
+                aria-label={t("drawing.viewport.cube.faceAria", { view: t(`drawing.viewport.preset.${face.preset}.shortLabel`) })}
+                onClick={() => {
+                  if (dragRef.current.moved) {
+                    dragRef.current.moved = false;
+                    return;
+                  }
                   onApplyPreset(face.preset);
-                }
-              }}
-            >
-              <title>{`${face.label}视角（拖拽魔方可自由旋转）`}</title>
-              <polygon
-                points={pointsAttr}
-                style={{
-                  fillOpacity: Number((0.68 + shade * 0.28).toFixed(2)),
                 }}
-              />
-              {showLabel && (
-                <text
-                  x={centerX}
-                  y={centerY}
-                  textAnchor="middle"
-                  dominantBaseline="central"
-                >
-                  {face.shortLabel}
-                </text>
-              )}
-            </g>
-          ))}
+                onKeyDown={(event) => {
+                  if (event.key === "Enter" || event.key === " ") {
+                    event.preventDefault();
+                    onApplyPreset(face.preset);
+                  }
+                }}
+              >
+                <title>{t("drawing.viewport.cube.faceTooltip", { view: t(`drawing.viewport.preset.${face.preset}.shortLabel`) })}</title>
+                <polygon
+                  points={pointsAttr}
+                  style={{
+                    fillOpacity: Number((0.68 + shade * 0.28).toFixed(2)),
+                  }}
+                />
+                {showLabel && (
+                  <text
+                    x={centerX}
+                    y={centerY}
+                    textAnchor="middle"
+                    dominantBaseline="central"
+                    fontSize={faceLabel.length >= 6 ? 8.2 : faceLabel.length >= 4 ? 9 : undefined}
+                    textLength={fitToFace ? maxTextWidth : undefined}
+                    lengthAdjust={fitToFace ? "spacingAndGlyphs" : undefined}
+                  >
+                    {faceLabel}
+                  </text>
+                )}
+              </g>
+            );
+          })}
 
           {isoCorner.visible && (
             <circle
@@ -383,7 +384,7 @@ export function ViewCube({
               r={3.2}
               role="button"
               tabIndex={0}
-              aria-label="等轴测视角"
+              aria-label={t("drawing.viewport.cube.isoView")}
               onClick={(event) => {
                 event.stopPropagation();
                 if (dragRef.current.moved) {
@@ -399,7 +400,7 @@ export function ViewCube({
                 }
               }}
             >
-              <title>等轴测视角 (1)</title>
+              <title>{t("drawing.viewport.cube.isoTooltip")}</title>
             </circle>
           )}
         </svg>
@@ -409,19 +410,19 @@ export function ViewCube({
         <button
           type="button"
           className="viewcube-chip-btn"
-          title="等轴测视图 (1)"
+          title={t("drawing.viewport.cube.isoButtonTooltip")}
           onClick={() => onApplyPreset("iso")}
         >
-          等轴
+          {t("drawing.viewport.cube.isoShort")}
         </button>
         <span className="viewcube-micro-sep" aria-hidden="true" />
         <button
           type="button"
           className="viewcube-chip-btn is-proj"
-          title={`切换投影模式 (P) · 当前：${projection === "orthographic" ? "正交" : "透视"}`}
+          title={t("drawing.viewport.cube.projectionTooltip", { projection: projectionLabel })}
           onClick={onToggleProjection}
         >
-          {projection === "orthographic" ? "正交" : "透视"}
+          {projectionLabel}
         </button>
       </div>
     </div>

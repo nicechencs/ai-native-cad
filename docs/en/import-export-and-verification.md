@@ -69,11 +69,21 @@ Silent fallbacks break trust in engineering software. AI-Native CAD enforces exp
 | **3MF** | `MESH` | Triangle mesh in millimetres | Exact B-Rep surfaces, feature history, mates |
 | **DXF** (`--out-dxf` / `--out-dxf-view`) | `APPROXIMATE` (polyline-discretized at `0.05 mm` deflection) | 1:1 mm cut contours (`--out-dxf-view` adds solid/dashed engineering views) | Exact B-Rep / exact curves, arbitrary 3D unfold, or CAM toolpaths (for sheet-metal flat DXF, use `cad-cli project unfold --mode auto\|history\|brep --out-dxf`) |
 | **SVG Drawings** (`build --out-drawing` / `--out-views`) | `EXACT` only when native OCCT HLR runs; else `APPROXIMATE` | Orthographic/isometric projections | Formal ISO/GB drafting certification |
-| **GB/T drawing sheets** (`drawing auto-draft`, `drawing refresh`, `drawing render --out-svg` / `--out-dxf` / `--out-pdf`) | 2D vectors at the defined paper size and view scale; native OCCT HLR emits exact analytic circles and arcs (DXF `AcDbCircle` / `AcDbArc`, SVG `<circle>` / `<path>`) | Drawing views, sheet layout, associative auto-dimensions (with 3D-edit refresh and layout locks), and GB/T symbols | Not DXF cut contours or CAM toolpaths; not a drafting certification |
+| **Engineering drawing sheets** (`drawing auto-draft`, `drawing refresh`, `drawing render --out-svg` / `--out-dxf` / `--out-pdf`) | 2D vectors at the selected paper size and view scale. Native OCCT HLR emits exact analytic circles and arcs (DXF `AcDbCircle` / `AcDbArc`, SVG `<circle>` / `<path>`). | GB/T, DIN/ISO, JIS, and ASME sheet layouts, drawing views, localized table labels, and associative dimensions with refresh and layout locks | For manufacturing cut contours or toolpaths, use the corresponding cut or CAM workflow. |
 | **STEP AP242 with PMI** (`drawing render --out-step-pmi`) | Native OCCT (`occt-ffi`) | Model geometry and supported PMI | Not every annotation or association transfers as semantic PMI to other CAD systems |
 | **SceneMesh JSON / CMS2** | `MESH` | Viewport triangles, deduplicated GPU buffers, topology slots, edit handles | Viewport rendering & picking transport only; not a B-Rep deliverable |
 
-For GB/T sheets, native OCCT provides exact hidden-line and section geometry when available. The analytic backend can produce preview sheets; a vector output format alone does not make a projection exact.
+Native OCCT provides exact hidden-line and section geometry when available. The analytic backend produces preview geometry, including in vector outputs. Formal drafting certification requires a separate review.
+
+### Drawing standards and PDF export
+
+In Studio, choose **Drawing standard** in **2D Drawing** before generating dimensions. GB/T and DIN/ISO default to first-angle projection, and JIS and ASME default to third-angle projection. Configure **PDF font mode** in **Settings → Appearance & Fonts** across both Web and Desktop Studio; in the **Desktop app** (Tauri runtime), the **Export Deliverables** modal also exposes the PDF export button and per-export **PDF font mode** override updating the same preference, while Web Studio exports PDFs directly from the **2D Drawing** panel. If the 2D Drawing panel falls back to converting SVG to PDF, the converted PDF uses viewer font references.
+
+- **Embed glyph subset** (`embed_subset`, default) embeds available glyphs with Unicode mappings so they can travel with the PDF and remain searchable and copyable.
+- **Reference fonts only** (`reference_only`) usually yields a smaller PDF. Appearance and text extraction depend on the receiving viewer and its fonts.
+- **Convert text to paths** (`outline_paths`) preserves the shape of converted glyphs as vectors. Converted text loses copy and search support and can increase file size.
+
+Studio's **Diagnostics** panel displays supported messages in the interface language and retains their diagnostic codes. To check export dialogs for clipped labels, open Web Studio with `/?pseudo=1`. [Languages, Drawing Standards & PDF Fonts](i18n-and-drawing-standards.md)
 
 ### STEP AP242 PMI round trip
 

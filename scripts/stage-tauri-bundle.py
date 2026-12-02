@@ -6,6 +6,7 @@ produces formal cross-platform installers (Windows NSIS, macOS .app/.dmg/.app.ta
 Linux AppImage) that include:
   - `cad-cli` (CLI + daemon)
   - `services/cad-agent/` (AI multi-agent orchestrator)
+  - `fonts/` (static PDF fonts when available)
   - `occt_bridge` + OCCT 7.9+ LGPL-2.1 dynamic libraries (when --with-occt)
   - `plugins.updater` public key & GitHub Releases endpoint configuration
 
@@ -308,6 +309,32 @@ def copy_materials_catalog(repo_root: Path, dest_root: Path) -> Path:
     dest_materials.parent.mkdir(parents=True, exist_ok=True)
     shutil.copy2(src_materials, dest_materials)
     return dest_materials
+
+
+def copy_locales_catalog(repo_root: Path, dest_root: Path) -> int:
+    """Copy locales/manifest.json, terminology.json, and locale JSON catalogs into dest_root/locales."""
+    src_locales = repo_root / "locales"
+    src_manifest = src_locales / "manifest.json"
+    if not src_manifest.is_file():
+        raise FileNotFoundError(f"Locales manifest not found at {src_manifest}")
+    dest_locales = dest_root / "locales"
+    dest_locales.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(src_manifest, dest_locales / "manifest.json")
+    copied = 1
+    src_terminology = src_locales / "terminology.json"
+    if src_terminology.is_file():
+        shutil.copy2(src_terminology, dest_locales / "terminology.json")
+        copied += 1
+    for entry in sorted(src_locales.iterdir(), key=lambda p: p.name):
+        if not entry.is_dir():
+            continue
+        for json_file in sorted(entry.glob("*.json"), key=lambda p: p.name):
+            if json_file.is_file():
+                dst = dest_locales / entry.name / json_file.name
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(json_file, dst)
+                copied += 1
+    return copied
 
 
 def resolve_pdf_requirements(repo_root: Path) -> list[str]:
@@ -613,6 +640,49 @@ def copy_skills(repo_root: Path, dest_root: Path) -> int:
     return _count_files(dest_skills)
 
 
+def copy_legal_docs(repo_root: Path, dest_root: Path) -> int:
+    """Copy LICENSE, CHANGELOG.md, and THIRD_PARTY_NOTICES.md when present."""
+    copied = 0
+    for rel in ("LICENSE", "CHANGELOG.md", "THIRD_PARTY_NOTICES.md"):
+        src = repo_root / rel
+        if not src.is_file():
+            continue
+        dst = dest_root / rel
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(src, dst)
+        copied += 1
+    return copied
+
+
+def copy_starter_examples(repo_root: Path, dest_root: Path) -> int:
+    """Copy lightweight starter .aicad and .kcl examples into dest_root/examples when present."""
+    starter_rel_paths = (
+        Path("examples/aicad-projects/01_mounting_plate.aicad"),
+        Path("examples/aicad-projects/02_flanged_collar.aicad"),
+        Path("examples/aicad-projects/README.md"),
+        Path("examples/mvp-tier1-plates/01_mounting_plate.kcl"),
+        Path("examples/mvp-tier1-plates/02_circular_flange.kcl"),
+    )
+    copied_root = dest_root / "examples"
+    any_copied = False
+    for rel in starter_rel_paths:
+        src = repo_root / rel
+        dst = dest_root / rel
+        if src.is_dir():
+            shutil.copytree(
+                src,
+                dst,
+                ignore=shutil.ignore_patterns("__pycache__", ".DS_Store", "*.pyc", "*.pyo"),
+                dirs_exist_ok=True,
+            )
+            any_copied = True
+        elif src.is_file():
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(src, dst)
+            any_copied = True
+    return _count_files(copied_root) if any_copied else 0
+
+
 def _has_python_executable(candidate: Path, target_os: str) -> bool:
     if target_os == "windows":
         return (candidate / "python.exe").is_file()
@@ -680,6 +750,15 @@ def copy_python_runtime(src_dir: Path, dest_root: Path, target_os: str) -> Path:
     return dest_dir
 
 
+def _load_pdf_fonts_module():
+    script = Path(__file__).with_name("fetch-pdf-fonts.py")
+    spec = importlib.util.spec_from_file_location("_stage_pdf_fonts", script)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
 def stage_tauri_bundle(
     repo_root: Path,
     *,
@@ -692,6 +771,8 @@ def stage_tauri_bundle(
     wheelhouse: Path | None = None,
     skip_python_deps: bool = False,
     require_python_deps: bool = False,
+    with_pdf_fonts: bool | None = None,
+    pdf_fonts_dir: Path | None = None,
     cad_cli_path: Path | None = None,
     bridge_lib_dir: Path | None = None,
     version: str | None = None,
@@ -701,12 +782,27 @@ def stage_tauri_bundle(
     create_updater_artifacts: bool = False,
     skip_before_build: bool = False,
 ) -> tuple[Path, dict]:
+    pdf_fonts = {}
+    if with_pdf_fonts is not False:
+        fonts_path = (
+            _resolve_env_path(str(pdf_fonts_dir), repo_root)
+            if pdf_fonts_dir is not None else repo_root / "runtime" / "pdf-fonts"
+        )
+        required = with_pdf_fonts is True or pdf_fonts_dir is not None
+        if required or fonts_path.is_dir():
+            font_tools = _load_pdf_fonts_module()
+            repo_manifest = repo_root / "assets" / "fonts" / font_tools.MANIFEST
+            manifest_path = repo_manifest if repo_manifest.is_file() else None
+            pdf_fonts = font_tools.read_font_pack(fonts_path, required=required, manifest_path=manifest_path)
+
     tauri_dir = repo_root / "apps" / "desktop" / "src-tauri"
     stage_dir = tauri_dir / ".bundle-stage"
     if stage_dir.exists():
         shutil.rmtree(stage_dir)
     resources_dir = stage_dir / "resources"
     resources_dir.mkdir(parents=True, exist_ok=True)
+    if pdf_fonts:
+        font_tools.write_pack_files(resources_dir / "fonts", pdf_fonts)
 
     resolved_version = normalize_version(version) if version else read_repo_version(repo_root)
     cli_src = resolve_cad_cli(repo_root, profile, target_os, cad_cli_path, with_occt=with_occt)
@@ -714,8 +810,11 @@ def stage_tauri_bundle(
     copy_cad_agent(repo_root, resources_dir)
     copy_python_sdk(repo_root, resources_dir)
     copy_materials_catalog(repo_root, resources_dir)
+    staged_locales_count = copy_locales_catalog(repo_root, resources_dir)
     staged_docs_count = copy_docs(repo_root, resources_dir)
     staged_skills_count = copy_skills(repo_root, resources_dir)
+    staged_legal_docs_count = copy_legal_docs(repo_root, resources_dir)
+    staged_examples_count = copy_starter_examples(repo_root, resources_dir)
     python_src = resolve_python_runtime(repo_root, target_os, python_runtime_dir, with_python)
     bundled_python = False
     if python_src is not None:
@@ -819,11 +918,15 @@ def stage_tauri_bundle(
         "stagedLibraryCount": len(staged_libs),
         "stagedDocsCount": staged_docs_count,
         "stagedSkillsCount": staged_skills_count,
+        "stagedLegalDocsCount": staged_legal_docs_count,
+        "stagedExamplesCount": staged_examples_count,
         "stagedSdk": True,
         "stagedMaterials": True,
+        "stagedLocalesCount": staged_locales_count,
         "stagedPythonDeps": staged_python_deps,
         "pythonDepsMethod": python_deps_method,
         "bundledPython": bundled_python,
+        "bundledPdfFonts": bool(pdf_fonts),
         "configPath": str(config_path),
     }
     (stage_dir / "stage-summary.json").write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
@@ -906,6 +1009,7 @@ def _smoke_environment(work: Path, libraries: Path, source_roots: tuple[Path, ..
     for key in (
         "PYTHONPATH", "PYTHONHOME", "VIRTUAL_ENV", "CONDA_PREFIX", "CARGO", "CARGO_HOME",
         "CARGO_TARGET_DIR", "RUSTUP_HOME", "CAD_CLI_BIN", "AICAD_MATERIALS_PATH", "AICAD_REPO_ROOT",
+        "CAD_PDF_FONT_DIR", "CAD_PDF_FONT_PATH", "CAD_PDF_CJK_FONT",
         "OCCT_BRIDGE_LIB_DIR", "OCCT_ROOT", "OCCT_RUNTIME_BIN_DIR", "LD_LIBRARY_PATH", "LD_PRELOAD",
         "DYLD_LIBRARY_PATH", "DYLD_FALLBACK_LIBRARY_PATH", "DYLD_INSERT_LIBRARIES",
     ):
@@ -941,6 +1045,7 @@ def smoke_bundle(
     *,
     with_occt: bool,
     with_python: bool | None,
+    with_pdf_fonts: bool | None = None,
     library_dir: Path | None = None,
     kcl_examples: Iterable[Path] = (),
     repo_root: Path = REPO_ROOT,
@@ -953,6 +1058,8 @@ def smoke_bundle(
     cli_name = "cad-cli.exe" if windows else "cad-cli"
     if not (bundle / cli_name).is_file():
         raise FileNotFoundError(f"Missing staged {cli_name}")
+    if not (bundle / "locales" / "manifest.json").is_file():
+        raise FileNotFoundError("Missing staged locales/manifest.json")
     python_path = Path("python/python.exe" if windows else "python/bin/python3")
     if not windows and not (bundle / python_path).is_file():
         python_path = Path("python/bin/python")
@@ -982,9 +1089,32 @@ def smoke_bundle(
         python = relocated / python_path if bundled_python else Path(sys.executable)
         env = _smoke_environment(work, libraries, source_roots)
 
-        def run(*argv: str) -> str:
+        if with_pdf_fonts:
+            fonts_dir = relocated / "fonts"
+            font_manifest = fonts_dir / "manifest.json"
+            font_license = fonts_dir / "THIRD_PARTY_FONT_LICENSES.txt"
+            if not font_manifest.is_file() or font_manifest.stat().st_size == 0:
+                raise FileNotFoundError(f"Missing or empty PDF font manifest: {bundle / 'fonts' / 'manifest.json'}")
+            if not font_license.is_file() or font_license.stat().st_size == 0:
+                raise FileNotFoundError(
+                    f"Missing or empty PDF font license notice: {bundle / 'fonts' / 'THIRD_PARTY_FONT_LICENSES.txt'}"
+                )
+            license_text = font_license.read_text(encoding="utf-8")
+            if "SIL OPEN FONT LICENSE" not in license_text.upper():
+                raise ValueError(
+                    f"PDF font license notice must contain SIL OPEN FONT LICENSE: {font_license}"
+                )
+            font_tools = _load_pdf_fonts_module()
+            font_tools.read_font_pack(
+                fonts_dir,
+                required=True,
+                manifest_path=repo_root / "assets" / "fonts" / font_tools.MANIFEST,
+            )
+
+        def run(*argv: str, extra_env: dict[str, str] | None = None) -> str:
+            run_env = env if extra_env is None else {**env, **extra_env}
             result = subprocess.run(
-                argv, cwd=work, env=env, capture_output=True, text=True,
+                argv, cwd=work, env=run_env, capture_output=True, text=True,
                 encoding="utf-8", errors="replace", timeout=60,
             )
             if result.returncode != 0:
@@ -1006,6 +1136,35 @@ def smoke_bundle(
         if (result["status"] != "ok" or metrics["eval_path"] != "graph_evaluator"
                 or not metrics["watertight"] or not math.isclose(metrics["volume_mm3"], 1000.0)):
             raise RuntimeError(f"Staged V2 KCL evaluation failed: {result}")
+        if with_pdf_fonts:
+            run(
+                str(cli),
+                "drawing",
+                "auto-draft",
+                "smoke.kcl",
+                "--standard",
+                "gbt",
+                "--pdf-font-mode",
+                "embed-subset",
+                "--title",
+                "Smoke 测试",
+                "--out",
+                "smoke.drawing.json",
+                "--out-pdf",
+                "smoke.pdf",
+                "--json",
+                extra_env={"CAD_PDF_FONT_DIR": str(relocated / "fonts")},
+            )
+            pdf_path = work / "smoke.pdf"
+            if not pdf_path.is_file() or pdf_path.stat().st_size == 0:
+                raise RuntimeError("Staged cad-cli drawing auto-draft did not produce smoke.pdf")
+            pdf_bytes = pdf_path.read_bytes()
+            if not pdf_bytes.startswith(b"%PDF-"):
+                raise RuntimeError("Staged cad-cli drawing auto-draft output is not a valid PDF")
+            if b"/Subtype /CIDFontType0" in pdf_bytes or (
+                b"/FontFile2" not in pdf_bytes and b"/Subtype /Type3" not in pdf_bytes
+            ):
+                raise RuntimeError("Staged cad-cli drawing auto-draft PDF did not embed bundled font glyphs")
         for example in kcl_examples:
             shutil.copy2(example, work / example.name)
             result = json.loads(run(str(cli), "check", example.name, "--json"))
@@ -1106,6 +1265,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default=False,
         help="Fail if [pdf] Python dependencies cannot be staged",
     )
+    font_flags = parser.add_mutually_exclusive_group()
+    font_flags.add_argument("--with-pdf-fonts", dest="with_pdf_fonts", action="store_true", default=None,
+                            help="Require a local PDF font pack")
+    font_flags.add_argument("--without-pdf-fonts", dest="with_pdf_fonts", action="store_false",
+                            help="Skip PDF font staging")
+    parser.add_argument("--pdf-fonts-dir", type=Path, help="PDF font pack directory (default: runtime/pdf-fonts)")
     parser.add_argument("--cad-cli", type=Path, default=None, help="Explicit path to cad-cli binary")
     parser.add_argument("--bridge-lib-dir", type=Path, default=None, help="Explicit occt_bridge library directory")
     parser.add_argument("--version", default=None, help="Override bundle semver (e.g. 0.2.0 or v0.2.0)")
@@ -1177,6 +1342,7 @@ def main(argv: list[str] | None = None) -> int:
             args.smoke_bundle,
             with_occt=args.with_occt,
             with_python=args.with_python,
+            with_pdf_fonts=args.with_pdf_fonts,
             library_dir=args.smoke_library_dir,
             kcl_examples=args.smoke_kcl,
             repo_root=args.repo_root,
@@ -1208,6 +1374,8 @@ def main(argv: list[str] | None = None) -> int:
         wheelhouse=args.wheelhouse,
         skip_python_deps=args.skip_python_deps,
         require_python_deps=args.require_python_deps,
+        with_pdf_fonts=args.with_pdf_fonts,
+        pdf_fonts_dir=args.pdf_fonts_dir,
         cad_cli_path=args.cad_cli,
         bridge_lib_dir=args.bridge_lib_dir,
         version=args.version,

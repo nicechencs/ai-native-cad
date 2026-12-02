@@ -1,4 +1,7 @@
+import { useMemo } from "react";
+import { useI18n } from "../../core/i18n/i18nContext.tsx";
 import {
+  getRadialMenuSlots,
   RADIAL_MENU_SLOTS,
   type RadialDirection,
   type RadialMenuSlot,
@@ -18,21 +21,26 @@ const RING_RADIUS = 78;
  * Appears around the cursor when holding Right Mouse Button and dragging outward.
  */
 export function RadialMenu({ origin, activeDirection, slots = RADIAL_MENU_SLOTS }: RadialMenuProps) {
+  const { t, resolvedLocale } = useI18n();
+  const localizedSlots = useMemo(() => {
+    const defaults = getRadialMenuSlots(resolvedLocale);
+    return slots.map((slot) => defaults[RADIAL_MENU_SLOTS.indexOf(slot)] ?? slot);
+  }, [resolvedLocale, slots]);
   if (!origin) return null;
 
-  const activeSlot = slots.find((slot) => slot.direction === activeDirection) ?? null;
+  const activeSlot = localizedSlots.find((slot) => slot.direction === activeDirection) ?? null;
 
   return (
     <div
       className="nx-radial-menu"
       role="menu"
-      aria-label="NX 8 向径向手势菜单"
+      aria-label={t("drawing.viewport.radial.region")}
       style={{ left: origin.x, top: origin.y }}
     >
       <div className="nx-radial-center">
-        <span>{activeSlot ? activeSlot.label : "划动选择"}</span>
+        <span>{activeSlot ? activeSlot.label : t("drawing.viewport.radial.gesture")}</span>
       </div>
-      {slots.map((slot) => {
+      {localizedSlots.map((slot) => {
         const rad = (slot.angleDeg * Math.PI) / 180;
         const offsetX = Math.cos(rad) * RING_RADIUS;
         const offsetY = Math.sin(rad) * RING_RADIUS;

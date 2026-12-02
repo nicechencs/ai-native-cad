@@ -5,19 +5,61 @@ use std::{
     fmt::Write,
 };
 
+use serde::{Deserialize, Serialize};
+
 use super::{
     TextAnchor, VectorLayer, VectorPrimitive, VectorSheet,
-    pdf_ttf::{EmbeddedTtfFont, GlyphOutline},
+    pdf_ttf::{FontFallbackChain, GlyphOutline, is_japanese_locale, is_kana, locale_starts_with},
     text_width,
 };
+
+pub use super::pdf_ttf::register_bundled_font_dir;
 
 const POINTS_PER_MM: f64 = 72.0 / 25.4;
 const CIRCLE_CONTROL: f64 = 0.552_284_749_830_793_6;
 
+/// How drawing text is represented in a PDF.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PdfFontMode {
+    #[default]
+    EmbedSubset,
+    ReferenceOnly,
+    OutlinePaths,
+}
+
+impl PdfFontMode {
+    /// Accept case-insensitive names with optional underscores, hyphens, or spaces.
+    pub fn parse_loose(value: &str) -> Option<Self> {
+        let name: String = value
+            .chars()
+            .filter(|ch| !ch.is_whitespace() && !matches!(ch, '_' | '-'))
+            .map(|ch| ch.to_ascii_lowercase())
+            .collect();
+        match name.as_str() {
+            "embedsubset" | "embed" => Some(Self::EmbedSubset),
+            "referenceonly" | "reference" => Some(Self::ReferenceOnly),
+            "outlinepaths" | "outline" => Some(Self::OutlinePaths),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct PdfRenderOptions {
+    pub font_mode: PdfFontMode,
+    pub locale: Option<String>,
+}
+
 /// Write a one-page vector PDF at the sheet's physical size.
 pub fn render_pdf(sheet: &VectorSheet) -> Vec<u8> {
+    render_pdf_with_options(sheet, &PdfRenderOptions::default())
+}
+
+/// Write a one-page vector PDF with the requested font representation and locale.
+pub fn render_pdf_with_options(sheet: &VectorSheet, options: &PdfRenderOptions) -> Vec<u8> {
     let mut content = String::new();
-    let mut fonts = TextFonts::default();
+    let mut fonts = TextFonts::new(sheet, options);
     let _ = writeln!(
         content,
         "q\n{POINTS_PER_MM:.12} 0 0 {POINTS_PER_MM:.12} 0 0 cm\n0 G\n0 g"
@@ -90,9 +132,11 @@ pub fn render_pdf(sheet: &VectorSheet) -> Vec<u8> {
                 angle_deg,
             } => {
                 fill_style(&mut content, layer);
+                stroke_color(&mut content, layer);
                 write_text(
                     &mut content,
                     &mut fonts,
+                    layer,
                     text,
                     *pos_mm,
                     *size_mm,
@@ -116,13 +160,17 @@ fn fill_style(out: &mut String, layer: &VectorLayer) {
     }
 }
 
-fn stroke_style(out: &mut String, layer: &VectorLayer) {
+fn stroke_color(out: &mut String, layer: &VectorLayer) {
     match layer {
         VectorLayer::DimDangling => out.push_str("0.82 0.14 0.18 RG\n"),
         VectorLayer::BendUp => out.push_str("0.10 0.50 0.22 RG\n"),
         VectorLayer::BendDown => out.push_str("0.04 0.41 0.85 RG\n"),
         _ => out.push_str("0 G\n"),
     }
+}
+
+fn stroke_style(out: &mut String, layer: &VectorLayer) {
+    stroke_color(out, layer);
     let _ = write!(out, "{:.6} w\n[", layer.width_mm());
     for dash in layer.dash_mm() {
         let _ = write!(out, " {dash:.6}");
@@ -168,10 +216,7 @@ fn arc_path(out: &mut String, [cx, cy]: [f64; 2], r: f64, start_deg: f64, end_de
         let p2y = cy + r * (s1 - k * c1);
         let ex = cx + r * c1;
         let ey = cy + r * s1;
-        let _ = writeln!(
-            out,
-            "{p1x:.6} {p1y:.6} {p2x:.6} {p2y:.6} {ex:.6} {ey:.6} c"
-        );
+        let _ = writeln!(out, "{p1x:.6} {p1y:.6} {p2x:.6} {p2y:.6} {ex:.6} {ey:.6} c");
     }
 }
 
@@ -240,6 +285,7 @@ fn latin_width(character: char, bold: bool) -> u16 {
         '…' | '‰' | '—' | 'Æ' | 'Œ' => return 1000,
         'æ' => return 889,
         'œ' => return 944,
+        'ß' => return 611,
         '–' => return 556,
         '×' | '÷' | '¬' | '±' => return 584,
         '°' => return 400,
@@ -251,7 +297,7 @@ fn latin_width(character: char, bold: bool) -> u16 {
 }
 
 // Engineering glyphs not reliably provided by the Adobe-GB1 CMap.
-const ENGINEERING_GLYPHS: [(char, &str, u16); 10] = [
+const ENGINEERING_GLYPHS: [(char, &str, u16); 12] = [
     ('⌀', "diameter", 1000),
     ('⌴', "counterbore", 1000),
     ('↧', "depth", 1000),
@@ -262,42 +308,97 @@ const ENGINEERING_GLYPHS: [(char, &str, u16); 10] = [
     ('μ', "mu", 1000),
     ('⌵', "countersink", 1000),
     ('\u{0304}', "combiningmacron", 0),
+    ('↑', "arrowup", 1000),
+    ('↓', "arrowdown", 1000),
 ];
+
+fn is_latin_char(ch: char) -> bool {
+    ch <= '\u{024f}' || ('\u{1e00}'..='\u{1eff}').contains(&ch)
+}
 
 struct EmbeddedCjkGlyph {
     character: char,
     outline: GlyphOutline,
 }
 
-#[derive(Default)]
 struct TextFonts {
-    chinese: BTreeSet<char>,
+    mode: PdfFontMode,
+    japanese_cid: bool,
+    latin_fonts: [bool; 2],
+    cid_chars: BTreeSet<char>,
+    cid_ja_chars: BTreeSet<char>,
     embedded_cjk: Vec<EmbeddedCjkGlyph>,
-    embedded_cjk_map: BTreeMap<char, usize>,
-    ttf_font: Option<Option<EmbeddedTtfFont>>,
+    embedded_cjk_map: BTreeMap<char, Option<usize>>,
+    latin_chain: Option<FontFallbackChain>,
+    font_chain: Option<FontFallbackChain>,
+    outlined: BTreeMap<char, Option<(u16, String)>>,
     engineering: bool,
     supplementary: BTreeMap<char, usize>,
 }
 
 impl TextFonts {
-    fn lookup_embedded_cjk(&mut self, character: char) -> Option<(usize, u16, u16)> {
-        if let Some(&idx) = self.embedded_cjk_map.get(&character) {
-            return Some((
-                idx / TYPE3_CODES,
-                (idx % TYPE3_CODES + 1) as u16,
-                self.embedded_cjk[idx].outline.advance_width,
-            ));
+    fn new(sheet: &VectorSheet, options: &PdfRenderOptions) -> Self {
+        let locale = options.locale.as_deref();
+        let chinese_locale = locale.is_some_and(|value| locale_starts_with(value, "zh"));
+        let has_kana = sheet.items.iter().any(|item| {
+            matches!(item, VectorPrimitive::Text { text, .. } if text.chars().any(is_kana))
+        });
+        let japanese_cid = is_japanese_locale(locale) || (!chinese_locale && has_kana);
+        let latin_chain = (options.font_mode == PdfFontMode::OutlinePaths)
+            .then(FontFallbackChain::discover_latin_only);
+        let font_chain = match options.font_mode {
+            PdfFontMode::EmbedSubset => Some(FontFallbackChain::discover_for_locale(locale, false)),
+            PdfFontMode::ReferenceOnly => None,
+            PdfFontMode::OutlinePaths => Some(FontFallbackChain::discover_for_locale(locale, true)),
+        };
+        Self {
+            mode: options.font_mode,
+            japanese_cid,
+            latin_fonts: [false; 2],
+            cid_chars: BTreeSet::new(),
+            cid_ja_chars: BTreeSet::new(),
+            embedded_cjk: Vec::new(),
+            embedded_cjk_map: BTreeMap::new(),
+            latin_chain,
+            font_chain,
+            outlined: BTreeMap::new(),
+            engineering: false,
+            supplementary: BTreeMap::new(),
         }
-        let font = self
-            .ttf_font
-            .get_or_insert_with(EmbeddedTtfFont::discover)
-            .as_ref()?;
-        let outline = font.glyph_for_char(character)?;
-        let width = outline.advance_width;
-        let idx = self.embedded_cjk.len();
-        self.embedded_cjk_map.insert(character, idx);
-        self.embedded_cjk.push(EmbeddedCjkGlyph { character, outline });
-        Some((idx / TYPE3_CODES, (idx % TYPE3_CODES + 1) as u16, width))
+    }
+
+    fn lookup_embedded_cjk(&mut self, character: char) -> Option<(usize, u16, u16)> {
+        let index = (*self.embedded_cjk_map.entry(character).or_insert_with(|| {
+            let outline = self.font_chain.as_ref()?.glyph_for_char(character)?;
+            let index = self.embedded_cjk.len();
+            self.embedded_cjk
+                .push(EmbeddedCjkGlyph { character, outline });
+            Some(index)
+        }))?;
+        Some((
+            index / TYPE3_CODES,
+            (index % TYPE3_CODES + 1) as u16,
+            self.embedded_cjk[index].outline.advance_width,
+        ))
+    }
+
+    fn outline_width(&mut self, character: char) -> Option<u16> {
+        let prefer_latin = is_latin_char(character);
+        self.outlined
+            .entry(character)
+            .or_insert_with(|| {
+                if prefer_latin
+                    && let Some(ops) = self
+                        .latin_chain
+                        .as_ref()
+                        .and_then(|chain| chain.outline_path_ops(character))
+                {
+                    return Some(ops);
+                }
+                self.font_chain.as_ref()?.outline_path_ops(character)
+            })
+            .as_ref()
+            .map(|(width, _)| *width)
     }
 }
 
@@ -307,8 +408,9 @@ const TYPE3_CODES: usize = 255;
 enum TextFont {
     Regular,
     Bold,
-    Chinese,
-    EmbeddedChinese(usize),
+    Cid,
+    CidJapanese,
+    EmbeddedCjk(usize),
     Engineering,
     Supplementary(usize),
 }
@@ -318,8 +420,9 @@ impl TextFont {
         match self {
             Self::Regular => "FR".into(),
             Self::Bold => "FB".into(),
-            Self::Chinese => "FC".into(),
-            Self::EmbeddedChinese(subset) => format!("FC{subset}"),
+            Self::Cid => "FC".into(),
+            Self::CidJapanese => "FCJ".into(),
+            Self::EmbeddedCjk(subset) => format!("FC{subset}"),
             Self::Engineering => "FD".into(),
             Self::Supplementary(subset) => format!("FS{subset}"),
         }
@@ -327,15 +430,49 @@ impl TextFont {
 }
 
 struct TextRun {
-    font: TextFont,
-    hex: String,
+    kind: TextRunKind,
     width: f64,
+}
+
+enum TextRunKind {
+    Encoded { font: TextFont, hex: String },
+    TrueType(char),
+    MissingOutline { width: u16, draw_box: bool },
+    Engineering(char),
+    MissingSupplementary(char),
+}
+
+fn push_encoded(runs: &mut Vec<TextRun>, font: TextFont, code: u16, width: u16) {
+    let hex_width = if matches!(font, TextFont::Cid | TextFont::CidJapanese) {
+        4
+    } else {
+        2
+    };
+    if let Some(run) = runs.last_mut()
+        && let TextRunKind::Encoded {
+            font: previous,
+            hex,
+        } = &mut run.kind
+        && *previous == font
+    {
+        let _ = write!(hex, "{code:0hex_width$X}");
+        run.width += f64::from(width);
+    } else {
+        runs.push(TextRun {
+            kind: TextRunKind::Encoded {
+                font,
+                hex: format!("{code:0hex_width$X}"),
+            },
+            width: f64::from(width),
+        });
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
 fn write_text(
     out: &mut String,
     fonts: &mut TextFonts,
+    layer: &VectorLayer,
     text: &str,
     [x, y]: [f64; 2],
     size: f64,
@@ -347,57 +484,110 @@ fn write_text(
         return;
     }
     let text = text.replace(char::is_control, " ");
-    let mut runs: Vec<TextRun> = Vec::new();
+    let mut runs = Vec::new();
     let latin_font = if bold {
         TextFont::Bold
     } else {
         TextFont::Regular
     };
     for character in text.chars() {
-        let (font, code, width) = if let Some(code) = win_ansi(character) {
-            (latin_font, u16::from(code), latin_width(character, bold))
-        } else if let Some(i) = ENGINEERING_GLYPHS
+        if let Some(index) = ENGINEERING_GLYPHS
             .iter()
             .position(|&(glyph, _, _)| glyph == character)
         {
-            fonts.engineering = true;
-            (TextFont::Engineering, i as u16 + 1, ENGINEERING_GLYPHS[i].2)
-        } else if let Ok(code) = u16::try_from(u32::from(character)) {
-            if let Some((subset, sub_code, glyph_width)) = fonts.lookup_embedded_cjk(character) {
-                (TextFont::EmbeddedChinese(subset), sub_code, glyph_width)
+            let width = ENGINEERING_GLYPHS[index].2;
+            if fonts.mode == PdfFontMode::EmbedSubset {
+                fonts.engineering = true;
+                push_encoded(&mut runs, TextFont::Engineering, index as u16 + 1, width);
             } else {
-                fonts.chinese.insert(character);
-                (TextFont::Chinese, code, 1000)
+                runs.push(TextRun {
+                    kind: TextRunKind::Engineering(character),
+                    width: f64::from(width),
+                });
             }
-        } else {
-            // UniGB-UCS2-H cannot encode supplementary characters. Give each one
-            // a visible fallback box and an independent ToUnicode entry.
+        } else if fonts.mode == PdfFontMode::OutlinePaths {
+            if let Some(width) = fonts.outline_width(character) {
+                runs.push(TextRun {
+                    kind: TextRunKind::TrueType(character),
+                    width: f64::from(width),
+                });
+            } else if character.is_whitespace() {
+                runs.push(TextRun {
+                    kind: TextRunKind::MissingOutline {
+                        width: latin_width(' ', bold),
+                        draw_box: false,
+                    },
+                    width: f64::from(latin_width(' ', bold)),
+                });
+            } else {
+                cad_observe::tracing::warn!(
+                    component = "cad-render.pdf_sheet",
+                    operation = "outline_paths",
+                    error_type = "MissingGlyphOutline",
+                    codepoint = format_args!("U+{:04X}", u32::from(character)),
+                    font_mode = "outline_paths",
+                    "glyph outline unavailable in OutlinePaths mode; emitting vector fallback box"
+                );
+                let width = if is_latin_char(character) {
+                    latin_width(character, bold)
+                } else {
+                    1000
+                };
+                runs.push(TextRun {
+                    kind: TextRunKind::MissingOutline {
+                        width,
+                        draw_box: true,
+                    },
+                    width: f64::from(width),
+                });
+            }
+        } else if let Some(code) = win_ansi(character) {
+            fonts.latin_fonts[usize::from(bold)] = true;
+            push_encoded(
+                &mut runs,
+                latin_font,
+                u16::from(code),
+                latin_width(character, bold),
+            );
+        } else if fonts.mode == PdfFontMode::EmbedSubset
+            && let Some((subset, code, width)) = fonts.lookup_embedded_cjk(character)
+        {
+            push_encoded(&mut runs, TextFont::EmbeddedCjk(subset), code, width);
+        } else if let Ok(code) = u16::try_from(u32::from(character)) {
+            if !fonts.japanese_cid && is_kana(character) {
+                fonts.cid_ja_chars.insert(character);
+                push_encoded(&mut runs, TextFont::CidJapanese, code, 1000);
+            } else {
+                fonts.cid_chars.insert(character);
+                push_encoded(&mut runs, TextFont::Cid, code, 1000);
+            }
+        } else if fonts.mode == PdfFontMode::EmbedSubset {
+            // The predefined UCS-2 CMaps cannot encode supplementary characters.
             let next_code = fonts.supplementary.len();
             let code = *fonts.supplementary.entry(character).or_insert(next_code);
-            (
+            push_encoded(
+                &mut runs,
                 TextFont::Supplementary(code / TYPE3_CODES),
                 (code % TYPE3_CODES + 1) as u16,
                 1000,
-            )
-        };
-        if runs.last().is_none_or(|run| run.font != font) {
+            );
+        } else {
+            fonts.latin_fonts[usize::from(bold)] = true;
             runs.push(TextRun {
-                font,
-                hex: String::new(),
-                width: 0.0,
+                kind: TextRunKind::MissingSupplementary(character),
+                width: f64::from(latin_width('?', bold)),
             });
         }
-        let run = runs.last_mut().unwrap();
-        let hex_width = if font == TextFont::Chinese { 4 } else { 2 };
-        let _ = write!(run.hex, "{code:0hex_width$X}");
-        run.width += f64::from(width);
     }
+    // Preserve the width used by the shared sheet layout for anchoring and fitting.
     let width = text_width(&text, size);
-    let natural_width = runs.iter().map(|run| run.width).sum::<f64>() * size / 1000.0;
-    if width <= 0.0 || natural_width <= 0.0 {
-        return;
-    }
-    let scale = width / natural_width;
+    let em = size / 1000.0;
+    let natural_width = runs.iter().map(|run| run.width).sum::<f64>() * em;
+    let scale = if natural_width > 0.0 {
+        width / natural_width
+    } else {
+        1.0
+    };
     let mut offset = match anchor {
         TextAnchor::Start => 0.0,
         TextAnchor::Middle => -width / 2.0,
@@ -405,18 +595,118 @@ fn write_text(
     };
     let (sin, cos) = angle.to_radians().sin_cos();
     let (a, b, c, d) = (cos * scale, sin * scale, -sin, cos);
-    out.push_str("BT\n");
     for run in runs {
-        let font = run.font.resource();
         let (e, f) = (x + offset * cos, y + offset * sin);
-        let _ = writeln!(
-            out,
-            "/{font} {size:.6} Tf\n{a:.6} {b:.6} {c:.6} {d:.6} {e:.6} {f:.6} Tm\n<{}> Tj",
-            run.hex
-        );
-        offset += run.width * size * scale / 1000.0;
+        let matrix = [a, b, c, d, e, f];
+        match run.kind {
+            TextRunKind::Encoded { font, hex } => write_text_run(out, font, size, matrix, &hex),
+            TextRunKind::MissingSupplementary(character) => {
+                begin_actual_text(out, character);
+                write_text_run(out, latin_font, size, matrix, "3F");
+                out.push_str("EMC\n");
+            }
+            TextRunKind::TrueType(character) => {
+                if let Some((_, path)) = &fonts.outlined[&character]
+                    && !path.is_empty()
+                {
+                    begin_glyph_path(out, em, matrix);
+                    out.push_str(path);
+                    out.push_str("Q\n");
+                }
+            }
+            TextRunKind::MissingOutline {
+                width: glyph_w,
+                draw_box,
+            } => {
+                if draw_box {
+                    let box_right = (f64::from(glyph_w) - 100.0).max(300.0);
+                    begin_glyph_path(out, em, matrix);
+                    stroke_color(out, layer);
+                    let _ = write!(
+                        out,
+                        "[] 0 d\n65 w\n1 j\n100 0 m\n{box_right:.0} 0 l\n{box_right:.0} 700 l\n100 700 l\nh\nS\nQ\n"
+                    );
+                }
+            }
+            TextRunKind::Engineering(character) => {
+                let reference = fonts.mode == PdfFontMode::ReferenceOnly;
+                if reference {
+                    begin_actual_text(out, character);
+                }
+                begin_glyph_path(out, em, matrix);
+                stroke_color(out, layer);
+                write_engineering_path(out, character);
+                out.push_str("Q\n");
+                if reference {
+                    out.push_str("EMC\n");
+                }
+            }
+        }
+        offset += run.width * em * scale;
     }
-    out.push_str("ET\n");
+}
+
+fn write_text_run(
+    out: &mut String,
+    font: TextFont,
+    size: f64,
+    [a, b, c, d, e, f]: [f64; 6],
+    hex: &str,
+) {
+    let font = font.resource();
+    let _ = writeln!(
+        out,
+        "BT\n/{font} {size:.6} Tf\n{a:.6} {b:.6} {c:.6} {d:.6} {e:.6} {f:.6} Tm\n<{hex}> Tj\nET"
+    );
+}
+
+fn begin_glyph_path(out: &mut String, em: f64, [a, b, c, d, e, f]: [f64; 6]) {
+    let _ = writeln!(
+        out,
+        "q\n{:.9} {:.9} {:.9} {:.9} {e:.6} {f:.6} cm",
+        a * em,
+        b * em,
+        c * em,
+        d * em
+    );
+}
+
+fn begin_actual_text(out: &mut String, character: char) {
+    out.push_str("/Span << /ActualText <FEFF");
+    for unit in character.encode_utf16(&mut [0; 2]) {
+        let _ = write!(out, "{unit:04X}");
+    }
+    out.push_str("> >> BDC\n");
+}
+
+fn write_engineering_path(out: &mut String, character: char) {
+    out.push_str("[] 0 d\n65 w\n1 J\n1 j\n");
+    let strokes = match character {
+        '⌀' => {
+            circle_path(out, [500.0, 400.0], 285.0);
+            "250 80 m\n750 720 l\n"
+        }
+        '⌴' => "160 650 m\n160 130 l\n840 130 l\n840 650 l\n",
+        '↧' => "250 730 m\n750 730 l\n500 730 m\n500 90 l\n290 310 m\n500 90 l\n710 310 l\n",
+        '−' => "220 400 m\n780 400 l\n",
+        '√' => "145 350 m\n245 390 l\n385 100 l\n570 780 l\n850 780 l\n",
+        'α' => {
+            "665 520 m\n620 385 585 105 385 105 c\n150 105 155 560 405 560 c\n570 560 610 360 665 210 c\n710 95 760 80 850 130 c\n"
+        }
+        'β' => {
+            "280 5 m\n280 545 l\n280 700 365 790 510 790 c\n755 790 755 510 530 470 c\n790 460 835 100 557 100 c\n414 100 315 171 280 255 c\n"
+        }
+        'μ' => {
+            "255 5 m\n255 560 l\n255 240 260 100 455 100 c\n650 100 700 280 700 560 c\n700 200 l\n700 128 747 100 820 100 c\n"
+        }
+        '⌵' => "160 650 m\n500 130 l\n840 650 l\n",
+        '\u{0304}' => "-480 790 m\n-60 790 l\n",
+        '↑' => "500 90 m\n500 750 l\n290 530 m\n500 750 l\n710 530 l\n",
+        '↓' => "500 750 m\n500 90 l\n290 310 m\n500 90 l\n710 310 l\n",
+        _ => unreachable!("engineering glyph has no outline"),
+    };
+    out.push_str(strokes);
+    out.push_str("S\n");
 }
 
 fn stream(content: &str) -> String {
@@ -493,69 +783,60 @@ fn write_type3_with_metrics(
 fn write_pdf(sheet: &VectorSheet, content: &str, fonts: &TextFonts) -> Vec<u8> {
     let width = sheet.page_w_mm * POINTS_PER_MM;
     let height = sheet.page_h_mm * POINTS_PER_MM;
-    let mut font_resources = String::from("/FR 5 0 R /FB 6 0 R");
+    let mut font_resources = String::new();
     let mut objects = vec![
         "<< /Type /Catalog /Pages 2 0 R >>".into(),
         "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".into(),
         String::new(),
         stream(content),
-        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>".into(),
-        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold /Encoding /WinAnsiEncoding >>"
-            .into(),
     ];
-    if !fonts.chinese.is_empty() {
-        let fd_id = objects.len() + 1;
-        let cid_id = fd_id + 1;
-        let cmap_id = fd_id + 2;
-        let type0_id = fd_id + 3;
-        let _ = write!(font_resources, " /FC {type0_id} 0 R");
-        let mappings: Vec<_> = fonts.chinese.iter().map(|&c| (c as u16, c)).collect();
-        objects.extend([
-            "<< /Type /FontDescriptor /FontName /STSong-Light /Flags 6 /FontBBox [-25 -254 1000 880] /ItalicAngle 0 /Ascent 880 /Descent -120 /CapHeight 880 /StemV 80 >>".into(),
-            format!(
-                "<< /Type /Font /Subtype /CIDFontType0 /BaseFont /STSong-Light /DW 1000 /CIDSystemInfo << /Registry (Adobe) /Ordering (GB1) /Supplement 4 >> /FontDescriptor {fd_id} 0 R >>"
-            ),
-            stream(&unicode_map("DrawingSheetUnicode", 4, &mappings)),
-            format!(
-                "<< /Type /Font /Subtype /Type0 /BaseFont /STSong-Light /Encoding /UniGB-UCS2-H /DescendantFonts [{cid_id} 0 R] /ToUnicode {cmap_id} 0 R >>"
-            ),
-        ]);
+    for (used, font, base_font) in [
+        (fonts.latin_fonts[0], TextFont::Regular, "Helvetica"),
+        (fonts.latin_fonts[1], TextFont::Bold, "Helvetica-Bold"),
+    ] {
+        if used {
+            objects.push(format!(
+                "<< /Type /Font /Subtype /Type1 /BaseFont /{base_font} /Encoding /WinAnsiEncoding >>"
+            ));
+            let _ = write!(
+                font_resources,
+                " /{} {} 0 R",
+                font.resource(),
+                objects.len()
+            );
+        }
+    }
+    if !fonts.cid_chars.is_empty() {
+        write_cid_font(
+            &mut objects,
+            &mut font_resources,
+            "FC",
+            "DrawingSheetUnicode",
+            fonts.japanese_cid,
+            &fonts.cid_chars,
+            fonts.mode,
+        );
+    }
+    if !fonts.cid_ja_chars.is_empty() {
+        write_cid_font(
+            &mut objects,
+            &mut font_resources,
+            "FCJ",
+            "DrawingSheetUnicodeJa",
+            true,
+            &fonts.cid_ja_chars,
+            fonts.mode,
+        );
     }
     if fonts.engineering {
         let mut entries = Vec::with_capacity(ENGINEERING_GLYPHS.len());
         for (character, name, width) in ENGINEERING_GLYPHS {
-            let header = if character == '\u{0304}' {
-                "0 0 -520 740 -20 840 d1\n[] 0 d\n65 w\n1 J\n1 j\n"
+            let mut outline = if character == '\u{0304}' {
+                String::from("0 0 -520 740 -20 840 d1\n")
             } else {
-                "1000 0 100 -30 900 830 d1\n[] 0 d\n65 w\n1 J\n1 j\n"
+                String::from("1000 0 100 -30 900 830 d1\n")
             };
-            let mut outline = String::from(header);
-            let strokes = match character {
-                '⌀' => {
-                    circle_path(&mut outline, [500.0, 400.0], 285.0);
-                    "250 80 m\n750 720 l\n"
-                }
-                '⌴' => "160 650 m\n160 130 l\n840 130 l\n840 650 l\n",
-                '↧' => {
-                    "250 730 m\n750 730 l\n500 730 m\n500 90 l\n290 310 m\n500 90 l\n710 310 l\n"
-                }
-                '−' => "220 400 m\n780 400 l\n",
-                '√' => "145 350 m\n245 390 l\n385 100 l\n570 780 l\n850 780 l\n",
-                'α' => {
-                    "665 520 m\n620 385 585 105 385 105 c\n150 105 155 560 405 560 c\n570 560 610 360 665 210 c\n710 95 760 80 850 130 c\n"
-                }
-                'β' => {
-                    "280 5 m\n280 545 l\n280 700 365 790 510 790 c\n755 790 755 510 530 470 c\n790 460 835 100 557 100 c\n414 100 315 171 280 255 c\n"
-                }
-                'μ' => {
-                    "255 5 m\n255 560 l\n255 240 260 100 455 100 c\n650 100 700 280 700 560 c\n700 200 l\n700 128 747 100 820 100 c\n"
-                }
-                '⌵' => "160 650 m\n500 130 l\n840 650 l\n",
-                '\u{0304}' => "-480 790 m\n-60 790 l\n",
-                _ => unreachable!("engineering glyph has no outline"),
-            };
-            outline.push_str(strokes);
-            outline.push_str("S\n");
+            write_engineering_path(&mut outline, character);
             objects.push(stream(&outline));
             entries.push((character, name.to_owned(), objects.len(), width));
         }
@@ -595,7 +876,7 @@ fn write_pdf(sheet: &VectorSheet, content: &str, fonts: &TextFonts) -> Vec<u8> {
                 font_bbox,
                 &entries,
             );
-            let resource = TextFont::EmbeddedChinese(subset).resource();
+            let resource = TextFont::EmbeddedCjk(subset).resource();
             let _ = write!(font_resources, " /{resource} {id} 0 R");
         }
     }
@@ -643,6 +924,60 @@ fn write_pdf(sheet: &VectorSheet, content: &str, fonts: &TextFonts) -> Vec<u8> {
     pdf.into_bytes()
 }
 
+fn write_cid_font(
+    objects: &mut Vec<String>,
+    font_resources: &mut String,
+    resource_name: &str,
+    cmap_name: &str,
+    japanese: bool,
+    chars: &BTreeSet<char>,
+    mode: PdfFontMode,
+) {
+    let (base_font, encoding, ordering, supplement, metrics) = if japanese {
+        (
+            "HeiseiKakuGo-W5",
+            "UniJIS-UCS2-H",
+            "Japan1",
+            4,
+            "/Flags 4 /FontBBox [-92 -250 1010 922] /Ascent 752 /Descent -221 /CapHeight 737 /StemV 114",
+        )
+    } else {
+        (
+            "STSong-Light",
+            "UniGB-UCS2-H",
+            "GB1",
+            4,
+            "/Flags 6 /FontBBox [-25 -254 1000 880] /Ascent 880 /Descent -120 /CapHeight 880 /StemV 80",
+        )
+    };
+    if mode == PdfFontMode::EmbedSubset {
+        cad_observe::tracing::warn!(
+            component = "cad-render.pdf_sheet",
+            operation = "embed_subset",
+            error_type = "CidFontFallback",
+            char_count = chars.len(),
+            base_font,
+            "CJK font outline unavailable in EmbedSubset mode; falling back to CIDFont"
+        );
+    }
+    let fd_id = objects.len() + 1;
+    let cid_id = fd_id + 1;
+    let cmap_id = fd_id + 2;
+    let type0_id = fd_id + 3;
+    let _ = write!(font_resources, " /{resource_name} {type0_id} 0 R");
+    let mappings: Vec<_> = chars.iter().map(|&c| (c as u16, c)).collect();
+    objects.extend([
+        format!("<< /Type /FontDescriptor /FontName /{base_font} /ItalicAngle 0 {metrics} >>"),
+        format!(
+            "<< /Type /Font /Subtype /CIDFontType0 /BaseFont /{base_font} /DW 1000 /CIDSystemInfo << /Registry (Adobe) /Ordering ({ordering}) /Supplement {supplement} >> /FontDescriptor {fd_id} 0 R >>"
+        ),
+        stream(&unicode_map(cmap_name, 4, &mappings)),
+        format!(
+            "<< /Type /Font /Subtype /Type0 /BaseFont /{base_font} /Encoding /{encoding} /DescendantFonts [{cid_id} 0 R] /ToUnicode {cmap_id} 0 R >>"
+        ),
+    ]);
+}
+
 /// Convert this module's companion SVG sheet format to a vector PDF.
 ///
 /// Supports a millimetre-sized `svg` with a matching zero-origin viewBox,
@@ -651,6 +986,14 @@ fn write_pdf(sheet: &VectorSheet, content: &str, fonts: &TextFonts) -> Vec<u8> {
 /// Geometry uses paper units and style comes from the sheet layers. CSS,
 /// arbitrary transforms, nested viewports, and general SVG artwork are outside this format.
 pub fn render_svg_to_pdf(svg: &str) -> Result<Vec<u8>, String> {
+    render_svg_to_pdf_with_options(svg, &PdfRenderOptions::default())
+}
+
+/// Convert a companion sheet SVG to a vector PDF with the requested font options.
+pub fn render_svg_to_pdf_with_options(
+    svg: &str,
+    options: &PdfRenderOptions,
+) -> Result<Vec<u8>, String> {
     let mut source = svg.trim_start_matches('\u{feff}');
     let root = next_tag(&mut source)?;
     if root.name != "svg" {
@@ -710,7 +1053,7 @@ pub fn render_svg_to_pdf(svg: &str) -> Result<Vec<u8>, String> {
     if !skip_preamble(source)?.is_empty() {
         return Err("Unexpected content after drawing SVG root".into());
     }
-    Ok(render_pdf(&sheet))
+    Ok(render_pdf_with_options(&sheet, options))
 }
 
 fn svg_primitive(

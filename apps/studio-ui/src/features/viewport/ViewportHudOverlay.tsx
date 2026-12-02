@@ -1,13 +1,14 @@
-import { useEffect, useRef, useState, useSyncExternalStore } from "react";
+import { useI18n } from "../../core/i18n/i18nContext.tsx";
+import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { getCameraOrientation, subscribeCameraOrientation } from "./cameraOrientationStore.ts";
 import {
-  BUILTIN_DISPLAY_PRESETS,
+  getBuiltInDisplayPresets,
   countHiddenEntities,
   countTranslucentEntities,
-  DISPLAY_CATEGORY_META,
+  getDisplayCategoryMeta,
   hasActiveDisplayOverrides,
-  VIEW_PRESET_OPTIONS,
-  VISUAL_STYLE_OPTIONS,
+  getViewPresetOptions,
+  getVisualStyleOptions,
   type DisplayCategoryKey,
   type DisplayStatePreset,
   type SavedDisplayState,
@@ -106,6 +107,7 @@ export function ViewportHudOverlay({
   explodeFactor,
   onChangeExplodeFactor,
 }: ViewportHudOverlayProps) {
+  const { t, resolvedLocale } = useI18n();
   const cameraOrientation = useSyncExternalStore(subscribeCameraOrientation, getCameraOrientation, getCameraOrientation);
   const [openMenu, setOpenMenu] = useState<"style" | "visibility" | "camera" | null>(null);
   const [newStateName, setNewStateName] = useState("");
@@ -129,8 +131,9 @@ export function ViewportHudOverlay({
     };
   }, [openMenu]);
 
-  const currentStyleMeta =
-    VISUAL_STYLE_OPTIONS.find((item) => item.id === displayState.visualStyle) ?? VISUAL_STYLE_OPTIONS[0];
+  const visualStyles = useMemo(() => getVisualStyleOptions(resolvedLocale), [resolvedLocale]);
+  const currentStyleMeta = visualStyles.find((item) => item.id === displayState.visualStyle) ?? visualStyles[0];
+  const projectionLabel = t(`drawing.viewport.projection.${displayState.projection}`);
   const hiddenCount = countHiddenEntities(displayState);
   const translucentCount = countTranslucentEntities(displayState);
   const hasOverrides = hasActiveDisplayOverrides(displayState);
@@ -147,7 +150,7 @@ export function ViewportHudOverlay({
           <div
             className="viewport-hud-headsup"
             role="toolbar"
-            aria-label="3D 显示控制栏"
+            aria-label={t("drawing.viewport.hud.region")}
           >
                 {/* Visual Style & Named Display States (View Manager) */}
                 <div className="hud-dropdown-anchor">
@@ -156,7 +159,7 @@ export function ViewportHudOverlay({
                     className={`hud-view-btn${openMenu === "style" ? " is-active" : ""}`}
                     aria-expanded={openMenu === "style"}
                     aria-haspopup="menu"
-                    title={`显示样式：${currentStyleMeta.label}`}
+                    title={t("drawing.viewport.hud.styleTooltip", { style: currentStyleMeta.label })}
                     onClick={() => setOpenMenu((cur) => (cur === "style" ? null : "style"))}
                   >
                     <CadIcon name={visualStyleIcon(displayState.visualStyle)} size={13} />
@@ -165,9 +168,9 @@ export function ViewportHudOverlay({
                   </button>
 
                   {openMenu === "style" && (
-                    <div className="hud-popover-menu" role="menu" aria-label="显示样式与预设">
-                      <div className="hud-popover-section-title">画面风格</div>
-                      {VISUAL_STYLE_OPTIONS.map((opt) => (
+                    <div className="hud-popover-menu" role="menu" aria-label={t("drawing.viewport.hud.styleMenu")}>
+                      <div className="hud-popover-section-title">{t("drawing.viewport.hud.styles")}</div>
+                      {visualStyles.map((opt) => (
                         <button
                           key={opt.id}
                           type="button"
@@ -188,9 +191,9 @@ export function ViewportHudOverlay({
                         </button>
                       ))}
                       <div className="hud-popover-divider" role="separator" />
-                      <div className="hud-popover-section-title">常用视图方案</div>
+                      <div className="hud-popover-section-title">{t("drawing.viewport.hud.presets")}</div>
                       <div className="hud-preset-grid">
-                        {BUILTIN_DISPLAY_PRESETS.map((preset) => (
+                        {getBuiltInDisplayPresets(resolvedLocale).map((preset) => (
                           <button
                             key={preset.id}
                             type="button"
@@ -207,7 +210,7 @@ export function ViewportHudOverlay({
                       {onSaveDisplayState && (
                         <>
                           <div className="hud-popover-divider" role="separator" />
-                          <div className="hud-popover-section-title">已保存的显示状态</div>
+                          <div className="hud-popover-section-title">{t("drawing.viewport.hud.savedStates")}</div>
                           {savedDisplayStates.length > 0 && (
                             <div className="hud-saved-states-list">
                               {savedDisplayStates.map((saved) => (
@@ -226,7 +229,7 @@ export function ViewportHudOverlay({
                                     <button
                                       type="button"
                                       className="icon-ghost-btn"
-                                      aria-label={`删除显示状态 ${saved.name}`}
+                                      aria-label={t("drawing.viewport.hud.deleteState", { name: saved.name })}
                                       onClick={() => onDeleteDisplayState(saved.id)}
                                     >
                                       <CadIcon name="close" size={11} />
@@ -240,7 +243,7 @@ export function ViewportHudOverlay({
                             className="hud-save-state-form"
                             onSubmit={(event) => {
                               event.preventDefault();
-                              const label = newStateName.trim() || `状态 ${savedDisplayStates.length + 1}`;
+                              const label = newStateName.trim() || t("drawing.viewport.hud.defaultState", { number: savedDisplayStates.length + 1 });
                               onSaveDisplayState(label);
                               setNewStateName("");
                             }}
@@ -248,13 +251,13 @@ export function ViewportHudOverlay({
                             <input
                               type="text"
                               className="hud-save-state-input"
-                              placeholder="保存当前显示状态…"
-                              aria-label="命名显示状态名称"
+                              placeholder={t("drawing.viewport.hud.statePlaceholder")}
+                              aria-label={t("drawing.viewport.hud.stateName")}
                               value={newStateName}
                               onChange={(event) => setNewStateName(event.target.value)}
                             />
                             <button type="submit" className="hud-preset-chip">
-                              保存
+                              {t("drawing.viewport.hud.save")}
                             </button>
                           </form>
                         </>
@@ -268,7 +271,7 @@ export function ViewportHudOverlay({
                   type="button"
                   className={`hud-view-btn${displayState.projection === "perspective" ? " is-active" : ""}`}
                   aria-pressed={displayState.projection === "perspective"}
-                  title={`切换正交 / 透视投影 (P) · 当前：${displayState.projection === "orthographic" ? "正交" : "透视"}`}
+                  title={t("drawing.viewport.hud.projectionTooltip", { projection: projectionLabel })}
                   onClick={() => {
                     setOpenMenu(null);
                     onToggleProjection();
@@ -278,7 +281,7 @@ export function ViewportHudOverlay({
                     name={displayState.projection === "orthographic" ? "orthographic" : "perspective"}
                     size={13}
                   />
-                  <span>{displayState.projection === "orthographic" ? "正交" : "透视"}</span>
+                  <span>{projectionLabel}</span>
                 </button>
 
                 {/* Visibility Categories & Semantic Filter */}
@@ -288,23 +291,23 @@ export function ViewportHudOverlay({
                     className={`hud-view-btn${openMenu === "visibility" ? " is-active" : ""}`}
                     aria-expanded={openMenu === "visibility"}
                     aria-haspopup="menu"
-                    title="控制画面中显示或隐藏哪些元素"
+                    title={t("drawing.viewport.hud.visibilityTooltip")}
                     onClick={() => setOpenMenu((cur) => (cur === "visibility" ? null : "visibility"))}
                   >
                     <CadIcon name="layers" size={13} />
-                    <span>显示分层</span>
+                    <span>{t("drawing.viewport.hud.layers")}</span>
                     <CadIcon name="chevronDown" size={11} />
                   </button>
 
                   {openMenu === "visibility" && (
-                    <div className="hud-popover-menu hud-visibility-menu" role="menu" aria-label="对象类别可见性">
+                    <div className="hud-popover-menu hud-visibility-menu" role="menu" aria-label={t("drawing.viewport.hud.visibilityMenu")}>
                       <div className="hud-popover-header">
-                        <span className="hud-popover-section-title">显示元素</span>
+                        <span className="hud-popover-section-title">{t("drawing.viewport.hud.elements")}</span>
                         <button type="button" className="hud-link-btn" onClick={onResetCategories}>
-                          恢复默认
+                          {t("drawing.viewport.hud.reset")}
                         </button>
                       </div>
-                      {DISPLAY_CATEGORY_META.map((cat) => {
+                      {getDisplayCategoryMeta(resolvedLocale).map((cat) => {
                         const checked = displayState.categories[cat.key];
                         return (
                           <label key={cat.key} className="hud-check-row" title={cat.description}>
@@ -322,14 +325,14 @@ export function ViewportHudOverlay({
                         <>
                           <div className="hud-popover-divider" role="separator" />
                           <div className="hud-popover-header">
-                            <span className="hud-popover-section-title">按标记筛选</span>
+                            <span className="hud-popover-section-title">{t("drawing.viewport.hud.filterTags")}</span>
                             {displayState.activeSemanticFilter && (
                               <button
                                 type="button"
                                 className="hud-link-btn"
                                 onClick={() => onSelectSemanticFilter(null)}
                               >
-                                清除筛选
+                                {t("drawing.viewport.hud.clearFilter")}
                               </button>
                             )}
                           </div>
@@ -356,10 +359,11 @@ export function ViewportHudOverlay({
                           <div className="hud-popover-divider" role="separator" />
                           <div className="hud-popover-footer">
                             <span className="hud-override-summary">
-                              {hiddenCount > 0 ? `隐藏 ${hiddenCount}` : ""}
-                              {hiddenCount > 0 && translucentCount > 0 ? " · " : ""}
-                              {translucentCount > 0 ? `半透明 ${translucentCount}` : ""}
-                              {displayState.isolatedIds ? " · 仅看选中" : ""}
+                              {[
+                                hiddenCount > 0 ? t("drawing.viewport.hud.hiddenCount", { hiddenCount }) : "",
+                                translucentCount > 0 ? t("drawing.viewport.hud.translucentCount", { translucentCount }) : "",
+                                displayState.isolatedIds ? t("drawing.viewport.hud.isolateSelection") : "",
+                              ].filter(Boolean).join(" · ")}
                             </span>
                             <button
                               type="button"
@@ -369,7 +373,7 @@ export function ViewportHudOverlay({
                                 setOpenMenu(null);
                               }}
                             >
-                              恢复全部显示
+                              {t("drawing.viewport.hud.restoreAll")}
                             </button>
                           </div>
                         </>
@@ -387,19 +391,19 @@ export function ViewportHudOverlay({
                     className={`hud-view-btn${openMenu === "camera" ? " is-active" : ""}`}
                     aria-expanded={openMenu === "camera"}
                     aria-haspopup="menu"
-                    title="标准视角与相机控制 (Space)"
+                    title={t("drawing.viewport.hud.cameraTooltip")}
                     onClick={() => setOpenMenu((cur) => (cur === "camera" ? null : "camera"))}
                   >
                     <CadIcon name="camera" size={13} />
-                    <span>视角</span>
+                    <span>{t("drawing.viewport.hud.camera")}</span>
                     <CadIcon name="chevronDown" size={11} />
                   </button>
 
                   {openMenu === "camera" && (
-                    <div className="hud-popover-menu hud-camera-menu is-align-right" role="menu" aria-label="标准视角与相机控制">
-                      <div className="hud-popover-section-title">标准视角</div>
+                    <div className="hud-popover-menu hud-camera-menu is-align-right" role="menu" aria-label={t("drawing.viewport.hud.cameraMenu")}>
+                      <div className="hud-popover-section-title">{t("drawing.viewport.hud.standardViews")}</div>
                       <div className="hud-preset-grid">
-                        {VIEW_PRESET_OPTIONS.map((preset) => (
+                        {getViewPresetOptions(resolvedLocale).map((preset) => (
                           <button
                             key={preset.id}
                             type="button"
@@ -415,27 +419,27 @@ export function ViewportHudOverlay({
                         ))}
                       </div>
                       <div className="hud-popover-divider" role="separator" />
-                      <div className="hud-popover-section-title">视角变换与缩放</div>
+                      <div className="hud-popover-section-title">{t("drawing.viewport.hud.transform")}</div>
                       <div className="hud-camera-actions-row">
                         {onRotateStep && (
                           <>
                             <button
                               type="button"
                               className="hud-preset-chip"
-                              title="左转 90°"
+                              title={t("drawing.viewport.hud.rotateLeftTooltip")}
                               onClick={() => onRotateStep(TURN_LEFT_YAW)}
                             >
                               <CadIcon name="rotateLeft" size={12} />
-                              <span>左转90°</span>
+                              <span>{t("drawing.viewport.hud.rotateLeft")}</span>
                             </button>
                             <button
                               type="button"
                               className="hud-preset-chip"
-                              title="右转 90°"
+                              title={t("drawing.viewport.hud.rotateRightTooltip")}
                               onClick={() => onRotateStep(TURN_RIGHT_YAW)}
                             >
                               <CadIcon name="rotateRight" size={12} />
-                              <span>右转90°</span>
+                              <span>{t("drawing.viewport.hud.rotateRight")}</span>
                             </button>
                           </>
                         )}
@@ -444,20 +448,20 @@ export function ViewportHudOverlay({
                             <button
                               type="button"
                               className="hud-preset-chip"
-                              title="放大视角"
+                              title={t("drawing.viewport.hud.zoomInTooltip")}
                               onClick={() => onZoomBy(1.25)}
                             >
                               <CadIcon name="zoomIn" size={12} />
-                              <span>放大</span>
+                              <span>{t("drawing.viewport.zoomIn")}</span>
                             </button>
                             <button
                               type="button"
                               className="hud-preset-chip"
-                              title="缩小视角"
+                              title={t("drawing.viewport.hud.zoomOutTooltip")}
                               onClick={() => onZoomBy(0.8)}
                             >
                               <CadIcon name="zoomOut" size={12} />
-                              <span>缩小</span>
+                              <span>{t("drawing.viewport.zoomOut")}</span>
                             </button>
                           </>
                         )}
@@ -474,8 +478,8 @@ export function ViewportHudOverlay({
                       >
                         <CadIcon name="fitView" size={14} />
                         <div className="hud-popover-item-text">
-                          <strong>适应窗口 (Home / 双击中键)</strong>
-                          <span>居中并缩放模型至完整视口</span>
+                          <strong>{t("drawing.viewport.hud.fitTooltip")}</strong>
+                          <span>{t("drawing.viewport.hud.fitHint")}</span>
                         </div>
                       </button>
                       {onNormalToSelection && (
@@ -491,8 +495,8 @@ export function ViewportHudOverlay({
                         >
                           <CadIcon name="normalTo" size={14} />
                           <div className="hud-popover-item-text">
-                            <strong>正视于选中面 (F8 / N)</strong>
-                            <span>{selectedTarget?.kind === "face" ? "将相机正对当前选中平面" : "请先选中一个平面"}</span>
+                            <strong>{t("drawing.viewport.hud.normalTo")}</strong>
+                            <span>{selectedTarget?.kind === "face" ? t("drawing.viewport.hud.normalToHint") : t("drawing.viewport.hud.selectPlane")}</span>
                           </div>
                         </button>
                       )}
@@ -503,29 +507,29 @@ export function ViewportHudOverlay({
                 <button
                   type="button"
                   className="hud-view-btn"
-                  title="适应窗口 (Home / 双击中键)"
+                  title={t("drawing.viewport.hud.fitTooltip")}
                   onClick={() => {
                     setOpenMenu(null);
                     onFitView();
                   }}
                 >
                   <CadIcon name="fitView" size={13} />
-                  <span>适配</span>
+                  <span>{t("drawing.viewport.hud.fit")}</span>
                 </button>
 
                 <button
                   type="button"
                   className={`hud-view-btn${sectionCut.enabled ? " is-active" : ""}`}
                   aria-pressed={sectionCut.enabled}
-                  aria-label={sectionCut.enabled ? "退出实时剖切" : "开启实时剖切"}
-                  title="开启 / 关闭实时剖切 (X)"
+                  aria-label={sectionCut.enabled ? t("drawing.viewport.hud.sectionOff") : t("drawing.viewport.hud.sectionOn")}
+                  title={t("drawing.viewport.hud.sectionTooltip")}
                   onClick={() => {
                     setOpenMenu(null);
                     onChangeSectionCut({ ...sectionCut, enabled: !sectionCut.enabled });
                   }}
                 >
                   <CadIcon name="sectionCut" size={13} />
-                  <span>剖切</span>
+                  <span>{t("drawing.viewport.hud.section")}</span>
                 </button>
 
                 {isAssembly && (
@@ -533,14 +537,14 @@ export function ViewportHudOverlay({
                     type="button"
                     className={`hud-view-btn${explodeFactor > 0 ? " is-active" : ""}`}
                     aria-pressed={explodeFactor > 0}
-                    title="切换装配爆炸图 (Shift+E)"
+                    title={t("drawing.viewport.hud.explodeTooltip")}
                     onClick={() => {
                       setOpenMenu(null);
                       onChangeExplodeFactor(explodeFactor > 0 ? 0 : 0.6);
                     }}
                   >
                     <CadIcon name="explode" size={13} />
-                    <span>爆炸</span>
+                    <span>{t("drawing.viewport.hud.explode")}</span>
                   </button>
                 )}
 
@@ -550,7 +554,7 @@ export function ViewportHudOverlay({
                     <button
                       type="button"
                       className="hud-view-btn is-warning"
-                      title="显示全部已隐藏对象 (Ctrl+Shift+B)"
+                      title={t("drawing.viewport.hud.showHiddenTooltip")}
                       onClick={() => {
                         setOpenMenu(null);
                         onShowAllEntities();
@@ -558,7 +562,7 @@ export function ViewportHudOverlay({
                     >
                       <CadIcon name="eye" size={13} />
                       <span>
-                        {hiddenCount > 0 ? `显示全部 (${hiddenCount})` : `半透明 (${translucentCount})`}
+                        {hiddenCount > 0 ? t("drawing.viewport.hud.showAllCount", { count: hiddenCount }) : t("drawing.viewport.hud.translucentButton", { count: translucentCount })}
                       </span>
                     </button>
                   </>
@@ -584,14 +588,14 @@ export function ViewportHudOverlay({
       {viewportTab === "3d" && displayState.isolatedIds && (
         <div className="viewport-hud-isolate-banner" role="status">
           <CadIcon name="isolate" size={14} />
-          <span>孤立模式 · 仅显示 {displayState.isolatedIds.length} 个对象</span>
+          <span>{t("drawing.viewport.hud.isolateStatus", { count: displayState.isolatedIds.length })}</span>
           <button
             type="button"
             className="hud-chip-close"
             onClick={onExitIsolate}
-            title="退出孤立并恢复原显隐状态 (Esc)"
+            title={t("drawing.viewport.hud.isolateExitTooltip")}
           >
-            退出孤立 Esc
+            {t("drawing.viewport.hud.isolateExit")}
           </button>
         </div>
       )}
@@ -600,12 +604,12 @@ export function ViewportHudOverlay({
       {viewportTab === "3d" && (sectionCut.enabled || (isAssembly && explodeFactor > 0)) && (
         <div className="viewport-hud-sliders">
           {sectionCut.enabled && (
-            <div className="hud-slider-card" role="group" aria-label="实时剖切控制">
+            <div className="hud-slider-card" role="group" aria-label={t("drawing.viewport.hud.sectionControls")}>
               <CadIcon name="sectionCut" size={14} />
-              <span className="hud-slider-title">剖切</span>
+              <span className="hud-slider-title">{t("drawing.viewport.hud.section")}</span>
               <select
                 className="hud-mini-select"
-                aria-label="剖切轴向"
+                aria-label={t("drawing.viewport.hud.sectionAxis")}
                 value={sectionCut.axis}
                 onChange={(event) => {
                   const val = event.target.value;
@@ -615,16 +619,16 @@ export function ViewportHudOverlay({
                   });
                 }}
               >
-                <option value="Z">Z 轴</option>
-                <option value="Y">Y 轴</option>
-                <option value="X">X 轴</option>
+                <option value="Z">{t("drawing.viewport.hud.axis", { axis: "Z" })}</option>
+                <option value="Y">{t("drawing.viewport.hud.axis", { axis: "Y" })}</option>
+                <option value="X">{t("drawing.viewport.hud.axis", { axis: "X" })}</option>
               </select>
               <button
                 type="button"
                 className={`icon-ghost-btn${sectionCut.flip ? " is-active" : ""}`}
                 aria-pressed={Boolean(sectionCut.flip)}
-                title="翻转剖切保留侧"
-                aria-label="翻转剖切方向"
+                title={t("drawing.viewport.hud.sectionFlipTooltip")}
+                aria-label={t("drawing.viewport.hud.sectionFlip")}
                 onClick={() => onChangeSectionCut({ ...sectionCut, flip: !sectionCut.flip })}
               >
                 <CadIcon name="flip" size={13} />
@@ -635,7 +639,7 @@ export function ViewportHudOverlay({
                 max={0.95}
                 step={0.02}
                 value={sectionCut.ratio}
-                aria-label="剖切深度"
+                aria-label={t("drawing.viewport.hud.sectionDepth")}
                 onChange={(event) =>
                   onChangeSectionCut({ ...sectionCut, ratio: Number(event.target.value) })
                 }
@@ -644,8 +648,8 @@ export function ViewportHudOverlay({
               <button
                 type="button"
                 className="icon-ghost-btn"
-                title="关闭剖切面板"
-                aria-label="关闭剖切面板"
+                title={t("drawing.viewport.hud.sectionClose")}
+                aria-label={t("drawing.viewport.hud.sectionClose")}
                 onClick={() => onChangeSectionCut({ ...sectionCut, enabled: false })}
               >
                 <CadIcon name="close" size={12} />
@@ -654,23 +658,23 @@ export function ViewportHudOverlay({
           )}
 
           {isAssembly && explodeFactor > 0 && (
-            <div className="hud-slider-card" role="group" aria-label="装配爆炸图控制">
+            <div className="hud-slider-card" role="group" aria-label={t("drawing.viewport.hud.explodeControls")}>
               <CadIcon name="explode" size={14} />
-              <span className="hud-slider-title">爆炸</span>
+              <span className="hud-slider-title">{t("drawing.viewport.hud.explode")}</span>
               <input
                 type="range"
                 min={0}
                 max={1}
                 step={0.05}
                 value={explodeFactor}
-                aria-label="装配体爆炸视图系数"
+                aria-label={t("drawing.viewport.hud.explodeFactor")}
                 onChange={(event) => onChangeExplodeFactor(Number(event.target.value))}
               />
               <span className="hud-slider-val tabular-nums">{Math.round(explodeFactor * 100)}%</span>
               <button
                 type="button"
                 className="icon-ghost-btn"
-                aria-label="重置爆炸视图"
+                aria-label={t("drawing.viewport.hud.explodeReset")}
                 onClick={() => onChangeExplodeFactor(0)}
               >
                 <CadIcon name="close" size={12} />

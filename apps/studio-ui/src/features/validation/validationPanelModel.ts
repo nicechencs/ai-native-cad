@@ -2,6 +2,7 @@
  * View model for the five-layer validation panel.
  * PASS is green, FAIL is red, and UNKNOWN is understated neutral gray. A missing check stays UNKNOWN.
  */
+import { translateStudio } from "../../core/i18n/catalog.ts";
 import {
   VERIFICATION_LAYERS,
   type TriVerdict,
@@ -9,6 +10,8 @@ import {
   type VerificationLayer,
   type VerificationReport,
 } from "../../types/verification.ts";
+
+type ValidationLocale = NonNullable<Parameters<typeof translateStudio>[2]>;
 
 export type VerdictTone = "pass" | "fail" | "unknown";
 
@@ -65,16 +68,22 @@ export function verdictClassName(verdict: TriVerdict): string {
   }
 }
 
-export function kernelLabelOf(report: Pick<VerificationReport, "kernel_identity">): string {
+export function kernelLabelOf(
+  report: Pick<VerificationReport, "kernel_identity">,
+  locale: ValidationLocale = "zh-CN",
+): string {
   const provider = report.kernel_identity.provider.trim();
   const version = report.kernel_identity.version.trim();
-  if (!provider || provider === "none") return "内核未连接";
+  if (!provider || provider === "none") return translateStudio("drawing.validation.kernelDisconnected", undefined, locale);
   const name = provider.toLowerCase() === "occt" ? "OCCT" : provider;
   if (!version || version === "0") return name;
   return `${name} ${version}`;
 }
 
-export function buildValidationPanelModel(report: VerificationReport): ValidationPanelModel {
+export function buildValidationPanelModel(
+  report: VerificationReport,
+  locale: ValidationLocale = "zh-CN",
+): ValidationPanelModel {
   const badges = VERIFICATION_LAYERS.map((layer) => {
     const verdict = report.layers[layer];
     return {
@@ -86,7 +95,7 @@ export function buildValidationPanelModel(report: VerificationReport): Validatio
   });
   return {
     badges,
-    kernelLabel: kernelLabelOf(report),
+    kernelLabel: kernelLabelOf(report, locale),
     overall: report.overall_status,
     overallTone: verdictTone(report.overall_status),
     jumps: report.checks.filter((check) => check.status === "FAIL").map(jumpTargetOf),

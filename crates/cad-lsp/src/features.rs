@@ -1,4 +1,7 @@
-use crate::builtins::{builtin_completions, builtin_signature, dimension_description};
+use crate::builtins::{
+    builtin_completions, builtin_signature, builtin_summary, dimension_description,
+    import_parameter_documentation, localized_text,
+};
 use crate::{
     CompletionItem, DocumentSymbol, LspDiagnostic, LspHover, LspPosition, LspRange, LspServerState,
     MarkupContent, QueryHover, QueryResult, SymbolKind,
@@ -41,27 +44,30 @@ impl DocState {
         let parsed = parse(source);
         let mut diags = Vec::new();
 
-        for e in &parsed.lex_errors {
+        for (span, message) in parsed
+            .lex_errors
+            .into_iter()
+            .map(|error| (error.span, error.message))
+            .chain(
+                parsed
+                    .syntax_errors
+                    .into_iter()
+                    .map(|error| (error.span, error.message)),
+            )
+        {
             diags.push(LspDiagnostic {
-                range: e.span.into(),
+                range: span.into(),
                 severity: 1,
-                code: "E002_SYNTAX_ERROR".to_string(),
-                source: "cad-syntax".to_string(),
-                message: e.message.clone(),
-            });
-        }
-        for e in &parsed.syntax_errors {
-            diags.push(LspDiagnostic {
-                range: e.span.into(),
-                severity: 1,
-                code: "E002_SYNTAX_ERROR".to_string(),
-                source: "cad-syntax".to_string(),
-                message: e.message.clone(),
+                code: "E002_SYNTAX_ERROR".into(),
+                source: "cad-syntax".into(),
+                message_args: BTreeMap::from([("detail".into(), message.clone())]),
+                message_key: Some("diag.e002.syntax_error".into()),
+                message,
             });
         }
 
         let hir = check_and_lower(&parsed.file);
-        for d in &hir.diagnostics {
+        for d in hir.diagnostics {
             let sev = match d.severity {
                 Severity::Error => 1,
                 Severity::Warning => 2,
@@ -70,9 +76,11 @@ impl DocState {
             diags.push(LspDiagnostic {
                 range: d.span.into(),
                 severity: sev,
-                code: d.code.clone(),
-                source: "cad-hir".to_string(),
-                message: d.message.clone(),
+                code: d.code,
+                source: "cad-hir".into(),
+                message: d.message,
+                message_key: d.message_key,
+                message_args: d.message_args,
             });
         }
 
@@ -233,7 +241,7 @@ impl LspServerState {
             .iter()
             .filter(|c| matches_prefix(c))
             .cloned()
-            .chain(builtin_completions(dimensions).filter(matches_prefix))
+            .chain(builtin_completions(dimensions, &self.locale).filter(matches_prefix))
             .collect();
         let hover = pos.and_then(|pos| {
             if let Some(hit) = doc
@@ -247,7 +255,9 @@ impl LspServerState {
                     dimension_type: parameter.ty.to_string(),
                     summary: format!(
                         "**`{}: {}`**\n\n{}",
-                        parameter.name, parameter.ty, parameter.documentation
+                        parameter.name,
+                        parameter.ty,
+                        import_parameter_documentation(parameter, &self.locale)
                     ),
                     span: hit.span,
                 });
@@ -258,13 +268,13 @@ impl LspServerState {
                     return Some(QueryHover {
                         symbol: token.into(),
                         dimension_type: signature.into(),
-                        summary: format!("{token}{signature}"),
+                        summary: builtin_summary(token, signature, &self.locale),
                         span,
                     });
                 }
                 if let Some(sym) = visible.get(token) {
                     if let Some(hit) = hit.filter(|h| h.symbol == token) {
-                        return Some(query_hover(hit));
+                        return Some(query_hover(hit, &self.locale));
                     }
                     let ty = sym.detail.clone().unwrap_or_else(|| "Unknown".into());
                     return Some(QueryHover {
@@ -274,16 +284,17 @@ impl LspServerState {
                         span,
                     });
                 }
-                if dimensions && let Some(description) = dimension_description(token) {
+                if dimensions && let Some(description) = dimension_description(token, &self.locale)
+                {
                     return Some(QueryHover {
                         symbol: token.into(),
                         dimension_type: token.into(),
-                        summary: format!("{token}{description}"),
+                        summary: format!("{token}: {description}"),
                         span,
                     });
                 }
             }
-            hit.map(query_hover)
+            hit.map(|hit| query_hover(hit, &self.locale))
         });
         Some(QueryResult {
             completions,
@@ -304,29 +315,65 @@ impl DocState {
     }
 }
 
-fn query_hover(hit: &HoverInfo) -> QueryHover {
+fn query_hover(hit: &HoverInfo, locale: &str) -> QueryHover {
     QueryHover {
         symbol: hit.symbol.clone(),
         dimension_type: hit.dim_type.to_string(),
-        summary: hover_text(hit),
+        summary: hover_text(hit, locale),
         span: hit.span,
     }
 }
 
-fn hover_text(hit: &HoverInfo) -> String {
-    let tier_note = match hit.sync_tier {
-        Some(cad_hir::SyncTier::Tier1) => "Tier 1 (Direct Editable)",
-        Some(cad_hir::SyncTier::Tier2) => "Tier 2 (Single-Variable Offset)",
-        Some(cad_hir::SyncTier::Tier3) => "Tier 3 (Coupled Expression)",
-        None => "Reference",
-    };
+fn hover_text(hit: &HoverInfo, locale: &str) -> String {
+    let tier_note = localized_text(
+        locale,
+        match hit.sync_tier {
+            Some(cad_hir::SyncTier::Tier1) => [
+                "Tier 1 (Direct Editable)",
+                "层级 1（可直接编辑）",
+                "レベル 1（直接編集可能）",
+                "Stufe 1 (direkt bearbeitbar)",
+            ],
+            Some(cad_hir::SyncTier::Tier2) => [
+                "Tier 2 (Single-Variable Offset)",
+                "层级 2（单变量偏移）",
+                "レベル 2（単一変数のオフセット）",
+                "Stufe 2 (Offset mit einer Variablen)",
+            ],
+            Some(cad_hir::SyncTier::Tier3) => [
+                "Tier 3 (Coupled Expression)",
+                "层级 3（耦合表达式）",
+                "レベル 3（連動する式）",
+                "Stufe 3 (gekoppelter Ausdruck)",
+            ],
+            None => ["Reference", "参考", "参照", "Referenz"],
+        },
+    );
     let unit_note = if hit.canonical_unit.is_empty() {
         String::new()
     } else {
-        format!(" | Canonical Unit: `{}`", hit.canonical_unit)
+        let label = localized_text(
+            locale,
+            [
+                "Canonical Unit",
+                "规范单位",
+                "正規単位",
+                "Kanonische Einheit",
+            ],
+        );
+        format!(" | {label}: `{}`", hit.canonical_unit)
     };
+    let policy = localized_text(
+        locale,
+        [
+            "Sync Policy",
+            "同步策略",
+            "同期ポリシー",
+            "Synchronisierungsregeln",
+        ],
+    );
     format!(
-        "**`{}`**: `{}`{unit_note}\n\nSync Policy: _{tier_note}_",
+        "**`{}`**: `{}`{unit_note}\n\n{policy}: _{tier_note}_",
         hit.symbol, hit.dim_type
     )
 }

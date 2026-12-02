@@ -322,7 +322,8 @@ def _lookup_material_density_g_cm3(material: Any) -> float | None:
             cand_lower = cand.strip().lower()
             if not cand_lower:
                 continue
-            if cand_lower == target_lower or re.sub(r"[^a-z0-9]+", "", cand_lower) == target_compact:
+            cand_compact = re.sub(r"[^a-z0-9]+", "", cand_lower)
+            if cand_lower == target_lower or (target_compact and cand_compact == target_compact):
                 density = row.get("density_g_cm3")
                 if _is_number(density) and float(density) > 0.0:
                     return float(density)

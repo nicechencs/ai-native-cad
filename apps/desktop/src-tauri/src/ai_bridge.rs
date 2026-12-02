@@ -214,6 +214,14 @@ pub struct AgentGenerateRequest {
 }
 
 #[derive(Debug, Deserialize)]
+pub struct AgentRunRequest {
+    #[serde(flatten)]
+    pub generate: AgentGenerateRequest,
+    #[serde(default)]
+    pub locale: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
 pub struct CancelAgentRequest {
     #[serde(default, alias = "traceId")]
     pub trace_id: String,
@@ -753,10 +761,21 @@ pub fn prepare_agent_invocation(
     cli_help: &str,
     base_env: &BTreeMap<String, String>,
 ) -> Result<PreparedAgent, String> {
+    prepare_agent_invocation_for_locale(request, None, paths, cli_help, base_env)
+}
+
+fn prepare_agent_invocation_for_locale(
+    request: &AgentGenerateRequest,
+    locale: Option<&str>,
+    paths: &AgentPaths,
+    cli_help: &str,
+    base_env: &BTreeMap<String, String>,
+) -> Result<PreparedAgent, String> {
     let exe_dir = current_exe_dir();
     let resource_dir = bundled_resource_dir();
-    prepare_agent_invocation_with_bundle_dirs(
+    prepare_agent_invocation_inner(
         request,
+        locale,
         paths,
         cli_help,
         base_env,
@@ -773,6 +792,36 @@ pub fn prepare_agent_invocation_with_bundle_dirs(
     exe_dir: Option<&Path>,
     resource_dir: Option<&Path>,
 ) -> Result<PreparedAgent, String> {
+    prepare_agent_invocation_inner(
+        request,
+        None,
+        paths,
+        cli_help,
+        base_env,
+        exe_dir,
+        resource_dir,
+    )
+}
+
+fn prepare_agent_invocation_inner(
+    request: &AgentGenerateRequest,
+    locale: Option<&str>,
+    paths: &AgentPaths,
+    cli_help: &str,
+    base_env: &BTreeMap<String, String>,
+    exe_dir: Option<&Path>,
+    resource_dir: Option<&Path>,
+) -> Result<PreparedAgent, String> {
+    let locale = locale.filter(|value| !value.trim().is_empty());
+    if locale.is_some_and(|value| {
+        !(2..=35).contains(&value.len())
+            || !value.bytes().next().is_some_and(|b| b.is_ascii_alphabetic())
+            || !value
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+    }) {
+        return Err("Invalid 'locale'".to_string());
+    }
     let trace_id = request.trace_id.trim();
     if !is_valid_id(trace_id) {
         return Err(
@@ -870,7 +919,7 @@ pub fn prepare_agent_invocation_with_bundle_dirs(
         }
     }
 
-    let args = build_agent_cli_args(&AgentCliArgsInput {
+    let mut args = build_agent_cli_args(&AgentCliArgsInput {
         prompt,
         material: &material,
         manufacturing_method: &method,
@@ -891,6 +940,14 @@ pub fn prepare_agent_invocation_with_bundle_dirs(
         node_ids: &node_ids,
         image_paths: &image_paths,
     })?;
+    if let Some(locale) = locale {
+        if locale.starts_with('-') {
+            // Keep a leading dash in the locale value when argparse reads argv.
+            args.push(format!("--locale={locale}"));
+        } else {
+            args.extend(["--locale".to_string(), locale.to_string()]);
+        }
+    }
     if let Some(key) = api_key.as_deref()
         && key.len() >= 12
         && (args.iter().any(|arg| arg.contains(key)) || paths.python.contains(key))
@@ -911,8 +968,20 @@ pub fn prepare_agent_invocation_with_bundle_dirs(
             path_string(&materials_path),
         );
     }
+    if let Some(font_dir) =
+        resolve_bundled_font_dir_with(&env, &paths.repo_root, exe_dir, resource_dir)
+    {
+        #[cfg(windows)]
+        env.retain(|key, _| !key.eq_ignore_ascii_case("CAD_PDF_FONT_DIR"));
+        env.insert("CAD_PDF_FONT_DIR".to_string(), path_string(&font_dir));
+    }
     env.insert("PYTHONUTF8".to_string(), "1".to_string());
     env.insert("PYTHONNOUSERSITE".to_string(), "1".to_string());
+    if let Some(locale) = locale {
+        #[cfg(windows)]
+        env.retain(|key, _| !key.eq_ignore_ascii_case("AICAD_LOCALE"));
+        env.insert("AICAD_LOCALE".to_string(), locale.to_string());
+    }
     env.remove("AICAD_SESSION_ID");
     if let Some(session_id) = session_id {
         env.insert("AICAD_SESSION_ID".to_string(), session_id.to_string());
@@ -1527,14 +1596,14 @@ pub async fn test_ai_connection(
 
 #[tauri::command]
 pub async fn run_ai_agent(
-    request: AgentGenerateRequest,
+    request: AgentRunRequest,
     workspace: tauri::State<'_, crate::DesktopWorkspace>,
     app: tauri::AppHandle,
 ) -> Result<AgentRunResult, String> {
     let workspace = workspace.inner().clone();
     let sink = AppProgressSink(app);
     tauri::async_runtime::spawn_blocking(move || {
-        let root = workspace.authorized_root(request.workspace_root.as_deref())?;
+        let root = workspace.authorized_root(request.generate.workspace_root.as_deref())?;
         run_ai_agent_blocking(request, root, &sink)
     })
     .await
@@ -1547,10 +1616,14 @@ pub fn cancel_ai_agent(request: CancelAgentRequest) -> bool {
 }
 
 fn run_ai_agent_blocking(
-    mut request: AgentGenerateRequest,
+    run: AgentRunRequest,
     workspace_root: &Path,
     sink: &dyn ProgressSink,
 ) -> Result<AgentRunResult, String> {
+    let AgentRunRequest {
+        generate: mut request,
+        locale,
+    } = run;
     let store = default_store_path()?;
     apply_saved_profile(&mut request, &store)?;
     // Guard unconfigured LLM before any Python / cad_agent / cad-cli runtime probe,
@@ -1592,7 +1665,13 @@ fn run_ai_agent_blocking(
         workspace_root: strip_verbatim_prefix(workspace_root),
     };
     let help = probe_agent_help(&paths);
-    let prepared = prepare_agent_invocation(&request, &paths, &help, &current_env())?;
+    let prepared = prepare_agent_invocation_for_locale(
+        &request,
+        locale.as_deref(),
+        &paths,
+        &help,
+        &current_env(),
+    )?;
     let mut result = run_prepared_agent(&prepared, &SystemAgentRunner, sink)?;
     if let Some(session_file) = ephemeral_project_file.as_deref() {
         hydrate_ephemeral_v2_result(&mut result, session_file);
@@ -1902,6 +1981,30 @@ pub(crate) fn build_agent_pythonpath_with(
                 .collect::<Vec<_>>()
                 .join(sep)
         })
+}
+
+pub(crate) fn resolve_bundled_font_dir_with(
+    base_env: &BTreeMap<String, String>,
+    repo_root: &Path,
+    exe_dir: Option<&Path>,
+    resource_dir: Option<&Path>,
+) -> Option<PathBuf> {
+    if let Some(explicit) = base_env
+        .get("CAD_PDF_FONT_DIR")
+        .map(String::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        return Some(strip_verbatim_prefix(Path::new(explicit)));
+    }
+    for root in probe_search_roots(repo_root, exe_dir, resource_dir) {
+        for candidate in [root.join("fonts"), root.join("runtime").join("pdf-fonts")] {
+            if candidate.is_dir() {
+                return Some(strip_verbatim_prefix(&candidate));
+            }
+        }
+    }
+    None
 }
 
 pub(crate) fn resolve_materials_catalog_path_with(

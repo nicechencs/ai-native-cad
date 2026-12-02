@@ -36,10 +36,13 @@ pub use drawing::{
     try_render_drawing_svg_with_metadata,
 };
 pub use drawing_sheet::{
-    AutoDraftOptions, AutoDraftOutput, DrawingBundle, RefreshReport,
-    auto_dimension_existing_document, auto_draft_drawing_sheet, refresh_drawing_document,
-    render_drawing_bundle_with_kernel, render_gbt_sheet_dxf_with_kernel,
-    render_gbt_sheet_pdf_with_kernel, render_gbt_sheet_svg_with_kernel,
+    AutoDraftOptions, AutoDraftOutput, DrawingBundle, DrawingStandard, PdfFontMode,
+    PdfRenderOptions, ProjectionStandard, RefreshReport, auto_dimension_existing_document,
+    auto_draft_drawing_sheet, refresh_drawing_document, register_bundled_font_dir,
+    render_drawing_bundle_with_kernel, render_drawing_bundle_with_options, render_dxf_for_locale,
+    render_gbt_sheet_dxf_with_kernel, render_gbt_sheet_pdf_with_kernel,
+    render_gbt_sheet_pdf_with_options, render_gbt_sheet_svg_with_kernel, render_pdf_with_options,
+    render_svg_to_pdf_with_options,
 };
 pub use dxf::{
     DxfExportMetadata, DxfExportOutput, DxfProjectionKind, render_dxf, render_dxf_view,

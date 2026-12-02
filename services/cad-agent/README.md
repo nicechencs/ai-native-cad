@@ -26,6 +26,7 @@ python -m pip install -e services/cad-agent
 # Run semantic planning against an .aicad project (requires OPENAI_API_KEY or GEMINI_API_KEY; pass --candidates >1 for Best-of-N rollouts)
 python -m cad_agent.cli \
   --semantic-v2 \
+  --locale de-DE \
   --project part.aicad \
   --workspace-root . \
   --candidates 3 \
@@ -33,9 +34,11 @@ python -m cad_agent.cli \
   --json
 ```
 
-Pass repeatable `--image <path>` flags (PNG, JPEG, WebP, or 2D PDF drawings, up to 4 attachments / 10 MiB each) for multimodal cross-section or multi-view drawing modeling. If `cad-cli` is located elsewhere (for example an OCCT-enabled build), point `CAD_CLI_BIN` to that executable.
+Pass repeatable `--image <path>` flags (PNG, JPEG, WebP, or 2D PDF drawings, up to 4 attachments / 10 MiB each) for multimodal cross-section or multi-view drawing modeling. Pass `--locale <TAG>` (or set `AICAD_LOCALE`, supporting `en`, `zh-CN`, `ja`, and `de`) to localize progress and diagnostic messages; 4-language CAD terms, decimal commas, units, and `--mode edit` local edits are normalized through `i18n_lexicon.py` and `_i18n_terminology.py`. If `cad-cli` is located elsewhere (for example an OCCT-enabled build), point `CAD_CLI_BIN` to that executable.
 
 ## Module Layout
+
+- `src/cad_agent/i18n_lexicon.py` & `src/cad_agent/_i18n_terminology.py` — 4-language (`en`, `zh-CN`, `ja`, `de`) locale resolution (`--locale` / `AICAD_LOCALE`), generated terminology alias index, decimal-comma/unit normalization, and localized progress/error message formatting.
 
 - `src/cad_agent/reference_images.py` — Validated PNG/JPEG/WebP/PDF attachment loader (`--image`, max 4 attachments / 10 MiB each).
 - `src/cad_agent/pdf_vector_extract.py`, `geometry_audit.py`, & `bom_resolver.py` — Layered PDF vector & stroked-circle extractor, 2D HLR-to-PDF Chamfer/Hausdorff diff & STEP B-Rep bbox/cylinder metrology, and BOM parser / electromechanical stdlib matcher / Note-2 placeholder command builder.

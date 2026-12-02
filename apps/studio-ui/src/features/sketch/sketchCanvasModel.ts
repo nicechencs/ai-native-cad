@@ -1,3 +1,4 @@
+import { translateStudio } from "../../core/i18n/catalog.ts";
 import type {
   IntInput, ParametricCurveInput, SketchConstraint2D, SketchDimValue, SketchEntity2D, SketchLinearPatternAxis2D,
   SketchPattern2D, SketchPointRef, SketchProfileLoop, Vec2, Vec3,
@@ -693,29 +694,29 @@ export interface SketchControl {
   readonly point: Vec2;
 }
 
-export function getSketchControls(entity: SketchEntity2D): readonly SketchControl[] {
+export function getSketchControls(entity: SketchEntity2D, locale?: Parameters<typeof translateStudio>[2]): readonly SketchControl[] {
   switch (entity.kind) {
-    case "point": return entity.fixed ? [] : [{ id: "point", label: "位置", point: entity.position_mm }];
+    case "point": return entity.fixed ? [] : [{ id: "point", label: translateStudio("modeling.sketch.control.position", undefined, locale), point: entity.position_mm }];
     case "line": return [
-      { id: "start", label: "起点", point: entity.start_mm },
-      { id: "end", label: "终点", point: entity.end_mm },
+      { id: "start", label: translateStudio("modeling.sketch.control.start", undefined, locale), point: entity.start_mm },
+      { id: "end", label: translateStudio("modeling.sketch.control.end", undefined, locale), point: entity.end_mm },
     ];
     case "rectangle": return [
-      { id: "start", label: entity.centered ? "中心" : "原点", point: entity.origin_mm },
-      { id: "opposite", label: "对角点", point: rectangleCorners(entity)[2] },
+      { id: "start", label: entity.centered ? translateStudio("modeling.sketch.control.center", undefined, locale) : translateStudio("modeling.field.origin", undefined, locale), point: entity.origin_mm },
+      { id: "opposite", label: translateStudio("modeling.sketch.control.opposite", undefined, locale), point: rectangleCorners(entity)[2] },
     ];
     case "circle": return [
-      { id: "center", label: "圆心", point: entity.center_mm },
-      { id: "radius", label: "半径控制点", point: polar(entity.center_mm, entity.radius_mm, 0) },
+      { id: "center", label: translateStudio("modeling.sketch.control.circleCenter", undefined, locale), point: entity.center_mm },
+      { id: "radius", label: translateStudio("modeling.sketch.control.radius", undefined, locale), point: polar(entity.center_mm, entity.radius_mm, 0) },
     ];
     case "arc": {
       const shape = sketchShape(entity);
       if (shape?.kind !== "curve") return [];
       return [
-        { id: "start", label: "起点", point: entity.start_mm },
-        { id: "end", label: "终点", point: entity.end_mm },
-        { id: "through", label: "弧中点", point: polar(shape.center, shape.radius, shape.start + shape.sweep / 2) },
-        { id: "center", label: "圆心", point: shape.center },
+        { id: "start", label: translateStudio("modeling.sketch.control.start", undefined, locale), point: entity.start_mm },
+        { id: "end", label: translateStudio("modeling.sketch.control.end", undefined, locale), point: entity.end_mm },
+        { id: "through", label: translateStudio("modeling.sketch.control.arcMidpoint", undefined, locale), point: polar(shape.center, shape.radius, shape.start + shape.sweep / 2) },
+        { id: "center", label: translateStudio("modeling.sketch.control.circleCenter", undefined, locale), point: shape.center },
       ];
     }
     case "ellipse":

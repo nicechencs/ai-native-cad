@@ -81,6 +81,7 @@ python -m pip install -e services/cad-agent
 # 需先配置 OPENAI_API_KEY 或 GEMINI_API_KEY（--candidates >1 时并发跑多方案并选优）
 python -m cad_agent.cli \
   --semantic-v2 \
+  --locale de-DE \
   --project part.aicad \
   --workspace-root . \
   --image cross_section.png \
@@ -89,9 +90,10 @@ python -m cad_agent.cli \
   --json
 ```
 
-**多模态图片/PDF 与局部改参说明**：
+**多语言、图片/PDF 与局部改参说明**：
+- 传入 `--locale <TAG>`（或设置环境变量 `AICAD_LOCALE`，`--locale` 优先）可将进度提示与用户消息切换为 `en`、`zh-CN`、`ja` 或 `de`。`i18n_lexicon.py` 与生成的 `_i18n_terminology.py` 索引会把 4 种语言的 CAD 术语（如 `Verrundung`、`フィレット`、「圆角」与 `fillet`）、物理单位与区域小数逗号归一为规范规划输入，同时保持规划器系统提示词为英文。
 - 传入 `--image`（PNG/JPEG/WebP 或 2D 工程图 PDF，最多 4 个）时，系统会区分单截面图与多视图工程图：单截面图自动抽取轮廓（支持离线 `--provider deterministic` 矢量化）；多视图零件图会切分视图区域辅助规划并核对总质量（`L2_PART_MASS`）；遇到标注了“未注尺寸按照三维数据执行”等欠约束装配图会如实报错，不盲目乱拟合。
-- 局部编辑模式（`--mode edit --target <path>`）支持中英文相对增减与绝对改尺寸（如 `"把型材长度增加1米，把所有孔的尺寸减少1.2毫米"`），会联动更新拉伸长度、草图圆孔与 3D 孔特征。
+- 局部编辑模式（`--mode edit --target <path>`）支持 `en`、`zh-CN`、`ja`、`de` 四种语言的相对增减与绝对改尺寸（如 `"把型材长度增加1米，把所有孔的尺寸减少1.2毫米"` 或 `"Durchgangsbohrungen auf 8,5 mm vergrößern"`），会联动更新拉伸长度、草图圆孔与 3D 孔特征。
 - 运行期诊断支持通过 `AICAD_LOG_DIR`（默认用户级日志目录）落盘按 PID 分片的脱敏 JSONL 日志（`cad-agent-<pid>.jsonl`），配合 `AICAD_TRACE_ID` 关联追踪且绝不记录 Prompt 或密钥。
 
 更多细节见 [services/cad-agent/README.md](../../services/cad-agent/README.md)。

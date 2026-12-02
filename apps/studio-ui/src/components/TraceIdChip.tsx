@@ -1,7 +1,9 @@
 import { useEffect, useRef, useState } from "react";
+import { useI18n } from "../core/i18n/i18nContext.tsx";
 import { copyTraceId, shortTraceId } from "../utils/trace.ts";
 
 export function TraceIdChip({ traceId }: { readonly traceId: string }) {
+  const { t } = useI18n();
   const [copied, setCopied] = useState(false);
   const timer = useRef<number | null>(null);
 
@@ -24,7 +26,7 @@ export function TraceIdChip({ traceId }: { readonly traceId: string }) {
           });
         }}
       >
-        {copied ? "已复制" : "复制 trace_id"}
+        {copied ? t("common.traceId.copied") : t("common.traceId.copy")}
       </button>
     </span>
   );

@@ -1,3 +1,6 @@
+import { SUPPORTED_LOCALES, type SupportedLocale } from "../../../../packages/workbench-shared/src/i18n/index.ts";
+import { translateStudio } from "../core/i18n/catalog.ts";
+
 /**
  * Guardrails determining when the workbench may apply a quick feature to the current
  * KCL source using the current viewport selection.
@@ -15,35 +18,64 @@ export interface QuickFeatureApplyInput {
   readonly sourceRevision?: number;
 }
 
+export type QuickFeatureRejectReasonCode =
+  | "transport_failure"
+  | "stale_selection"
+  | "pending_compile"
+  | "missing_target";
+
 export type QuickFeatureApplyDecision =
   | { readonly ok: true }
   | { readonly ok: false; readonly reason: string };
 
-const STALE_SELECTION_REASON =
-  "当前源码未编译通过，不能用上一份几何的选择改写当前源码。";
-const PENDING_REASON =
-  "当前源码尚未完成编译，不能用上一份几何的选择改写当前源码。";
-const TRANSPORT_REASON =
-  "工作台传输失败，不能把上一份几何的选择写进当前源码。";
-export const MISSING_TARGET_REASON =
-  "请先选中目标实体的边或面。多体 return [...] 工程不会在未选中时静默改写源码。";
+const REASON_KEYS: Readonly<Record<QuickFeatureRejectReasonCode, string>> = {
+  stale_selection: "modeling.quickFeature.staleSelection",
+  pending_compile: "modeling.quickFeature.pendingCompile",
+  transport_failure: "modeling.quickFeature.transportFailure",
+  missing_target: "modeling.quickFeature.missingTarget",
+};
 
-export function canApplyQuickFeature(input: QuickFeatureApplyInput): QuickFeatureApplyDecision {
+const UNAVAILABLE_FEATURE_SUMMARIES = new Set(
+  SUPPORTED_LOCALES.map((loc) => translateStudio("common.workbenchAction.featureUnavailable", undefined, loc)),
+);
+
+export const MISSING_TARGET_REASON = translateStudio("modeling.quickFeature.missingTarget");
+
+export function getQuickFeatureRejectReason(
+  code: QuickFeatureRejectReasonCode,
+  locale?: SupportedLocale,
+): string {
+  return translateStudio(REASON_KEYS[code], undefined, locale);
+}
+
+export function canApplyQuickFeatureCode(
+  input: QuickFeatureApplyInput,
+): { readonly ok: true } | { readonly ok: false; readonly reasonCode: QuickFeatureRejectReasonCode } {
   if (input.transportError) {
-    return { ok: false, reason: TRANSPORT_REASON };
+    return { ok: false, reasonCode: "transport_failure" };
   }
   if (input.showingLastAccepted || input.diagnosticsStatus === "error") {
-    return { ok: false, reason: STALE_SELECTION_REASON };
+    return { ok: false, reasonCode: "stale_selection" };
   }
   if (input.diagnosticsStatus !== "ok") {
-    return { ok: false, reason: STALE_SELECTION_REASON };
+    return { ok: false, reasonCode: "stale_selection" };
   }
   const revisionsKnown =
     input.displayedRevision !== undefined && input.sourceRevision !== undefined;
   if (input.compilePending === true || (revisionsKnown && input.displayedRevision !== input.sourceRevision)) {
-    return { ok: false, reason: PENDING_REASON };
+    return { ok: false, reasonCode: "pending_compile" };
   }
   return { ok: true };
+}
+
+export function canApplyQuickFeature(
+  input: QuickFeatureApplyInput,
+  locale?: SupportedLocale,
+): QuickFeatureApplyDecision {
+  const decision = canApplyQuickFeatureCode(input);
+  return decision.ok
+    ? decision
+    : { ok: false, reason: getQuickFeatureRejectReason(decision.reasonCode, locale) };
 }
 
 export function isKclDressupDashboardKind(kind: string): kind is "hole" | "fillet" | "chamfer" {
@@ -57,25 +89,28 @@ export interface DashboardDressupCommitInput {
   readonly kclSource: string;
   readonly nextKclSource: string | null;
   readonly planSummary: string;
+  readonly applicable?: boolean;
   readonly applyInput: QuickFeatureApplyInput;
 }
 
 export function evaluateDashboardDressupCommit(
   input: DashboardDressupCommitInput,
+  locale?: SupportedLocale,
 ): QuickFeatureApplyDecision {
   if (!isKclDressupDashboardKind(input.kind)) {
     return { ok: true };
   }
-  const gate = canApplyQuickFeature(input.applyInput);
+  const gate = canApplyQuickFeature(input.applyInput, locale);
   if (!gate.ok) {
     return gate;
   }
   if (
     (input.isIrSchema && input.references.length === 0)
     || input.nextKclSource === input.kclSource
-    || input.planSummary === "无法应用该特征"
+    || input.applicable === false
+    || UNAVAILABLE_FEATURE_SUMMARIES.has(input.planSummary)
   ) {
-    return { ok: false, reason: MISSING_TARGET_REASON };
+    return { ok: false, reason: getQuickFeatureRejectReason("missing_target", locale) };
   }
   return { ok: true };
 }

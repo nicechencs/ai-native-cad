@@ -1,3 +1,4 @@
+import { useI18n } from "../../core/i18n/i18nContext.tsx";
 import type { SelectionTarget } from "../../types/scene.ts";
 import { CadIcon } from "../../ui/icons/CadIcons.tsx";
 
@@ -29,19 +30,20 @@ export function QuickPickPopover({
   onPickCandidate,
   onClose,
 }: QuickPickPopoverProps) {
+  const { t } = useI18n();
   if (!position || candidates.length < 2) return null;
 
   return (
     <div
       className="quickpick-popover"
       role="listbox"
-      aria-label="QuickPick 重叠几何候选列表"
+      aria-label={t("drawing.viewport.quickPick.region")}
       style={{ left: position.x + 14, top: position.y + 14 }}
       onPointerDown={(event) => event.stopPropagation()}
     >
       <div className="quickpick-header">
-        <span>QuickPick ({candidates.length}) · Tab 切换</span>
-        <button type="button" className="icon-ghost-btn" aria-label="关闭 QuickPick" onClick={onClose}>
+        <span>{t("drawing.viewport.quickPick.heading", { count: candidates.length })}</span>
+        <button type="button" className="icon-ghost-btn" aria-label={t("drawing.viewport.quickPick.close")} onClick={onClose}>
           <CadIcon name="close" size={11} />
         </button>
       </div>

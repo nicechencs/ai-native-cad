@@ -1,3 +1,5 @@
+import { translateStudio } from "../i18n/catalog.ts";
+
 export type ThemeMode = "dark" | "light";
 export type LayoutPreset = "standard" | "code" | "ai" | "zen";
 export type InspectorDockSide = "right" | "left" | "swap";
@@ -13,23 +15,23 @@ export interface RolePresetMeta {
 export const ROLE_PRESETS: readonly RolePresetMeta[] = [
   {
     id: "standard",
-    label: "标准建模",
-    description: "左侧显示建模步骤，右侧面板按需展开，保留最大画布空间",
+    get label() { return translateStudio("workbench.layout.preset.standard.label"); },
+    get description() { return translateStudio("workbench.layout.preset.standard.description"); },
   },
   {
     id: "code",
-    label: "代码编辑",
-    description: "加宽左侧建模代码编辑区，方便对照修改参数",
+    get label() { return translateStudio("workbench.layout.preset.code.label"); },
+    get description() { return translateStudio("workbench.layout.preset.code.description"); },
   },
   {
     id: "ai",
-    label: "AI 辅助",
-    description: "展开右侧 AI 助手对话与效果预览，收起左侧树状面板",
+    get label() { return translateStudio("workbench.layout.preset.ai.label"); },
+    get description() { return translateStudio("workbench.layout.preset.ai.description"); },
   },
   {
     id: "zen",
-    label: "全屏看图",
-    description: "隐藏两侧面板，专注查看 3D 模型或工程图",
+    get label() { return translateStudio("workbench.layout.preset.zen.label"); },
+    get description() { return translateStudio("workbench.layout.preset.zen.description"); },
     shortcut: "Ctrl+\\",
   },
 ] as const;

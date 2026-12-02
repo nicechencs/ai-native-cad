@@ -1,14 +1,16 @@
-import { Fragment } from "react";
+import { Fragment, useCallback, useEffect, useId, useState } from "react";
+import { getLocaleDecimalSeparator } from "../../../../../packages/workbench-shared/src/i18n/index.ts";
+import { EngineeringNumberInput } from "../../components/EngineeringNumberInput.tsx";
 import {
   createFeatureDashboardDraft,
   DEFAULT_PARAMETRIC_CURVE,
-  ENGINEERING_FEATURE_TITLES,
+  engineeringFeatureTitles,
   engineeringNumberFields,
   estimateSketchDof,
-  EXTRUDE_DEPTH_LABELS,
+  extrudeDepthLabels,
   featureDashboardMeta,
   isEngineeringFeatureKind,
-  PARAMETRIC_CURVE_FIELDS,
+  parametricCurveFields,
   featureDashboardTargetType,
   featureDashboardValidationError,
   ISO_METRIC_CLEARANCE_MM,
@@ -27,7 +29,7 @@ import type {
   SheetMetalBendSide,
   SheetMetalReliefKind,
 } from "../../types/apiCommands.ts";
-import { BROWSER_STEP_MODELING_BLOCKED_MESSAGE } from "../../preview/stepPreview.ts";
+import { useI18n } from "../../core/i18n/i18nContext.tsx";
 import { CadIcon, type CadIconName } from "../../ui/icons/CadIcons.tsx";
 
 export interface FeatureDashboardProps {
@@ -125,51 +127,48 @@ export function FeatureDashboard({
   onRemoveReference,
   onClearReferences,
 }: FeatureDashboardProps) {
+  const { t, resolvedLocale, decimalSeparator } = useI18n();
+  const [invalidFields, setInvalidFields] = useState<ReadonlySet<string>>(() => new Set());
+  useEffect(() => {
+    setInvalidFields(new Set());
+  }, [draft?.kind]);
+  const handleNumberValidityChange = useCallback((fieldId: string, valid: boolean) => {
+    setInvalidFields((prev) => {
+      const has = prev.has(fieldId);
+      if (valid && !has) return prev;
+      if (!valid && has) return prev;
+      const next = new Set(prev);
+      if (valid) next.delete(fieldId);
+      else next.add(fieldId);
+      return next;
+    });
+  }, []);
   if (!draft) return null;
 
-  const meta = featureDashboardMeta(draft);
+  const meta = featureDashboardMeta(draft, resolvedLocale);
   const engineeringKind = draft.engineeringKind;
-  const validationError = featureDashboardValidationError(draft);
+  const depthLabels = extrudeDepthLabels(resolvedLocale);
+  const curveFields = parametricCurveFields(resolvedLocale);
+  const validationError = featureDashboardValidationError(draft, undefined, resolvedLocale);
+  const expectedSeparator = decimalSeparator === "locale" && getLocaleDecimalSeparator(resolvedLocale) === "," ? "," : ".";
+  const effectiveValidationError = validationError
+    ?? (invalidFields.size > 0 ? t("common.numberInput.invalidFormat", { separator: expectedSeparator }) : null);
   const targetType = featureDashboardTargetType(draft);
   const patch = (partial: Partial<FeatureDashboardDraft>) => onChange({ ...draft, ...partial });
   const sketchDof = draft.kind === "sketch"
-    ? estimateSketchDof(draft.sketchEntities, draft.sketchConstraints)
+    ? estimateSketchDof(draft.sketchEntities, draft.sketchConstraints, resolvedLocale)
     : null;
 
-  const numInput = (
-    label: string,
-    value: number,
-    unit: string,
-    onSet: (n: number) => void,
-    options?: {
-      readonly min?: number;
-      readonly max?: number;
-      readonly step?: number;
-      readonly width?: number;
-      readonly allowEmpty?: boolean;
-      readonly testId?: string;
-    },
-  ) => (
-    <label className="fd-field">
-      <span className="fd-field-label">{label}</span>
-      <span className="fd-num-wrap">
-        <input
-          type="number"
-          className="fd-num-input"
-          data-testid={options?.testId}
-          style={options?.width ? { width: options.width } : undefined}
-          min={options?.min}
-          max={options?.max}
-          step={options?.step ?? 0.5}
-          value={options?.allowEmpty && !Number.isFinite(value) ? "" : value}
-          onChange={(event) => {
-            const parsed = event.target.valueAsNumber;
-            if (Number.isFinite(parsed) || options?.allowEmpty) onSet(parsed);
-          }}
-        />
-        {unit && <span className="fd-unit">{unit}</span>}
-      </span>
-    </label>
+  const numInput = (label: string, value: number, unit: string, onSet: (value: number) => void,
+    options?: DashboardNumberOptions) => (
+    <DashboardNumberField
+      label={label}
+      value={value}
+      unit={unit}
+      onSet={onSet}
+      options={options}
+      onValidityChange={handleNumberValidityChange}
+    />
   );
 
   const nodeSelect = (
@@ -177,7 +176,7 @@ export function FeatureDashboard({
     type: DashboardReferenceOption["type"],
     value: string,
     onSelect: (id: string) => void,
-    placeholder = "请选择",
+    placeholder = t("modeling.field.select"),
     exclude: readonly string[] = [],
     testId?: string,
   ) => (
@@ -211,7 +210,7 @@ export function FeatureDashboard({
   ) =>
     (["X", "Y", "Z"] as const).map((axis, index) => (
       <Fragment key={`${field}-${axis}`}>
-        {numInput(`${label} ${axis}`, draft[field][index]!, unit, (value) => {
+        {numInput(t("modeling.field.axisLabel", { label, axis }), draft[field][index]!, unit, (value) => {
           const vector: [number, number, number] = [...draft[field]];
           vector[index] = value;
           patch({ [field]: vector });
@@ -221,50 +220,50 @@ export function FeatureDashboard({
 
   const bendSideField = () => (
     <label className="fd-field">
-      <span className="fd-field-label">折弯方向</span>
+      <span className="fd-field-label">{t("modeling.field.bendSide")}</span>
       <select
         className="fd-select"
         value={draft.bendSide}
         onChange={(event) => patch({ bendSide: event.target.value as SheetMetalBendSide })}
       >
-        <option value="up">向上 (Up)</option>
-        <option value="down">向下 (Down)</option>
+        <option value="up">{t("modeling.field.bendUp")}</option>
+        <option value="down">{t("modeling.field.bendDown")}</option>
       </select>
     </label>
   );
 
   const bendPositionField = () => (
     <label className="fd-field">
-      <span className="fd-field-label">折弯位置</span>
+      <span className="fd-field-label">{t("modeling.field.bendPosition")}</span>
       <select
         className="fd-select"
         value={draft.bendPosition}
         onChange={(event) => patch({ bendPosition: event.target.value as SheetMetalBendPosition })}
       >
-        <option value="bend_outside">折弯在外 (Bend Outside)</option>
-        <option value="material_inside">料内 (Material Inside)</option>
-        <option value="material_outside">料外 (Material Outside)</option>
+        <option value="bend_outside">{t("modeling.field.bendOutside")}</option>
+        <option value="material_inside">{t("modeling.field.materialInside")}</option>
+        <option value="material_outside">{t("modeling.field.materialOutside")}</option>
       </select>
     </label>
   );
 
   const reliefKindField = () => (
     <label className="fd-field">
-      <span className="fd-field-label">止裂槽</span>
+      <span className="fd-field-label">{t("modeling.field.relief")}</span>
       <select
         className="fd-select"
         value={draft.reliefKind}
         onChange={(event) => patch({ reliefKind: event.target.value as SheetMetalReliefKind })}
       >
-        <option value="none">无 (None)</option>
-        <option value="rectangular">矩形 (Rectangular)</option>
-        <option value="obround">腰形 (Obround)</option>
+        <option value="none">{t("modeling.field.noRelief")}</option>
+        <option value="rectangular">{t("modeling.field.rectangularRelief")}</option>
+        <option value="obround">{t("modeling.field.obroundRelief")}</option>
       </select>
     </label>
   );
 
   const kFactorField = () =>
-    numInput("K 因子", draft.kFactor, "", (v) => patch({ kFactor: Math.min(0.99, Math.max(0.01, v)) }), {
+    numInput(t("modeling.field.kFactor"), draft.kFactor, "", (v) => patch({ kFactor: Math.min(0.99, Math.max(0.01, v)) }), {
       min: 0.01,
       max: 0.99,
       step: 0.02,
@@ -274,15 +273,15 @@ export function FeatureDashboard({
   const planeSourceFields = (label: string) => (
     <>
       <label className="fd-field">
-        <span className="fd-field-label">{label}来源</span>
+        <span className="fd-field-label">{t("modeling.field.sourceOf", { label })}</span>
         <select
           className="fd-select"
           value={draft.planeSourceMode}
           onChange={(event) => patch({ planeSourceMode: event.target.value as FeatureDashboardDraft["planeSourceMode"] })}
         >
-          <option value="datum">基础基准面</option>
-          <option value="frame_ref">参考坐标系</option>
-          <option value="plane_ref">基准参考面</option>
+          <option value="datum">{t("modeling.field.defaultDatumPlane")}</option>
+          <option value="frame_ref">{t("modeling.field.referenceFrame")}</option>
+          <option value="plane_ref">{t("modeling.feature.referencePlane")}</option>
         </select>
       </label>
       {draft.planeSourceMode === "datum" && (
@@ -293,17 +292,17 @@ export function FeatureDashboard({
             value={draft.datumPlane}
             onChange={(event) => patch({ datumPlane: event.target.value as DatumPlane })}
           >
-            <option value="xy">XY 平面</option>
-            <option value="xz">XZ 平面</option>
-            <option value="yz">YZ 平面</option>
+            <option value="xy">{t("modeling.reference.axisPlane", { plane: "XY" })}</option>
+            <option value="xz">{t("modeling.reference.axisPlane", { plane: "XZ" })}</option>
+            <option value="yz">{t("modeling.reference.axisPlane", { plane: "YZ" })}</option>
           </select>
         </label>
       )}
       {draft.planeSourceMode === "frame_ref" &&
-        nodeSelect("坐标系", "frame", draft.planeSourceFrameId, (id) => patch({ planeSourceFrameId: id }))}
+        nodeSelect(t("modeling.field.frame"), "frame", draft.planeSourceFrameId, (id) => patch({ planeSourceFrameId: id }))}
       {draft.planeSourceMode === "plane_ref" &&
-        nodeSelect("参考面", "plane", draft.planeSourcePlaneId, (id) => patch({ planeSourcePlaneId: id }))}
-      {numInput("偏移", draft.planeOffsetMm, "mm", (v) => patch({ planeOffsetMm: v }), { step: 0.5, width: 56 })}
+        nodeSelect(t("modeling.field.referencePlane"), "plane", draft.planeSourcePlaneId, (id) => patch({ planeSourcePlaneId: id }))}
+      {numInput(t("modeling.field.offset"), draft.planeOffsetMm, "mm", (v) => patch({ planeOffsetMm: v }), { step: 0.5, width: 56 })}
     </>
   );
 
@@ -311,7 +310,7 @@ export function FeatureDashboard({
     <section
       className={`feature-dashboard${draft.kind === "sketch" ? " is-sketch" : ""}`}
       role="region"
-      aria-label={`${meta.title} 特征仪表板`}
+      aria-label={t("modeling.dashboard.region", { title: meta.title })}
     >
       <div className="fd-main-row">
         <div className="fd-identity">
@@ -321,7 +320,7 @@ export function FeatureDashboard({
           <input
             type="text"
             className="fd-name-input"
-            aria-label="特征名称"
+            aria-label={t("modeling.dashboard.featureName")}
             value={draft.featureName}
             onChange={(event) => patch({ featureName: event.target.value })}
           />
@@ -331,11 +330,11 @@ export function FeatureDashboard({
         {meta.collectorTarget !== "none" && (
           <div
             className={`fd-collector${draft.references.length === 0 ? " is-collecting" : " is-filled"}`}
-            title={`${meta.collectorLabel}：在 3D 视口点击几何体即可收集`}
+            title={t("modeling.dashboard.collectHint", { label: meta.collectorLabel })}
           >
             <span className="fd-collector-label">{meta.collectorLabel}</span>
             {draft.references.length === 0 ? (
-              <span className="fd-collector-placeholder">点击视口拾取…</span>
+              <span className="fd-collector-placeholder">{t("modeling.dashboard.pickViewport")}</span>
             ) : (
               <div className="fd-collector-chips">
                 {draft.references.slice(0, 3).map((refId) => (
@@ -343,7 +342,7 @@ export function FeatureDashboard({
                     <span>{refId}</span>
                     <button
                       type="button"
-                      aria-label={`移除参考 ${refId}`}
+                      aria-label={t("modeling.dashboard.removeReference", { id: refId })}
                       onClick={() => onRemoveReference(refId)}
                     >
                       ×
@@ -356,10 +355,10 @@ export function FeatureDashboard({
                 <button
                   type="button"
                   className="fd-ref-clear"
-                  title="清空收集器"
+                  title={t("modeling.dashboard.clearCollector")}
                   onClick={onClearReferences}
                 >
-                  清空
+                  {t("modeling.action.clear")}
                 </button>
               </div>
             )}
@@ -368,38 +367,38 @@ export function FeatureDashboard({
 
         {/* Primary contextual parameters */}
         <div className="fd-params-strip">
-          {targetType && nodeSelect(targetType === "sheet_metal" ? "钣金实体" : "目标实体", targetType,
+          {targetType && nodeSelect(targetType === "sheet_metal" ? t("modeling.field.sheetMetalBody") : t("modeling.dashboard.collect.targetBody"), targetType,
             draft.targetSolidNodeId, (id) => patch({ targetSolidNodeId: id, ...(draft.booleanToolNodeId === id ? { booleanToolNodeId: "" } : {}) }))}
           {(draft.kind === "extrude" || draft.kind === "revolve" || draft.kind === "sheet_metal_base_flange") &&
-            nodeSelect("截面草图", "sketch", draft.sketchNodeId, (id) => patch({ sketchNodeId: id }))}
-          {draft.kind === "boolean" && nodeSelect("工具实体", "solid", draft.booleanToolNodeId,
-            (id) => patch({ booleanToolNodeId: id }), "请选择", [draft.targetSolidNodeId])}
+            nodeSelect(t("modeling.field.sectionSketch"), "sketch", draft.sketchNodeId, (id) => patch({ sketchNodeId: id }))}
+          {draft.kind === "boolean" && nodeSelect(t("modeling.field.toolBody"), "solid", draft.booleanToolNodeId,
+            (id) => patch({ booleanToolNodeId: id }), t("modeling.field.select"), [draft.targetSolidNodeId])}
           {draft.kind === "mate" && <>
-            {nodeSelect("第一个零件", "component", draft.mateLeftNodeId,
-              (id) => patch({ mateLeftNodeId: id }), "请选择", [draft.mateRightNodeId])}
-            {nodeSelect("第二个零件", "component", draft.mateRightNodeId,
-              (id) => patch({ mateRightNodeId: id }), "请选择", [draft.mateLeftNodeId])}
+            {nodeSelect(t("modeling.field.firstPart"), "component", draft.mateLeftNodeId,
+              (id) => patch({ mateLeftNodeId: id }), t("modeling.field.select"), [draft.mateRightNodeId])}
+            {nodeSelect(t("modeling.field.secondPart"), "component", draft.mateRightNodeId,
+              (id) => patch({ mateRightNodeId: id }), t("modeling.field.select"), [draft.mateLeftNodeId])}
           </>}
           {draft.kind === "hole" && (
             <>
               <label className="fd-field">
-                <span className="fd-field-label">孔型</span>
+                <span className="fd-field-label">{t("modeling.field.holeType")}</span>
                 <select
                   className="fd-select"
                   value={draft.holeMode}
                   onChange={(event) => patch({ holeMode: event.target.value as FeatureDashboardDraft["holeMode"] })}
                 >
-                  <option value="simple">通孔 / 简单孔</option>
-                  <option value="counterbore">沉头孔</option>
-                  <option value="countersink">沉锥孔</option>
-                  <option value="standard">ISO 标准孔</option>
+                  <option value="simple">{t("modeling.field.simpleThroughHole")}</option>
+                  <option value="counterbore">{t("modeling.featureName.counterbore")}</option>
+                  <option value="countersink">{t("modeling.field.countersink")}</option>
+                  <option value="standard">{t("modeling.featureName.isoHole")}</option>
                 </select>
               </label>
 
               {draft.holeMode === "standard" ? (
                 <>
                   <label className="fd-field">
-                    <span className="fd-field-label">规格</span>
+                    <span className="fd-field-label">{t("modeling.field.specification")}</span>
                     <select
                       className="fd-select"
                       value={draft.holeDesignation}
@@ -424,176 +423,176 @@ export function FeatureDashboard({
                     </select>
                   </label>
                   <label className="fd-field">
-                    <span className="fd-field-label">标准</span>
+                    <span className="fd-field-label">{t("modeling.field.standard")}</span>
                     <select
                       className="fd-select"
                       value={draft.holeStandard}
                       onChange={(event) => patch({ holeStandard: event.target.value as FastenerHoleStandard })}
                     >
-                      <option value="iso4762_counterbore">ISO 4762 沉头</option>
-                      <option value="iso10642_countersink">ISO 10642 沉锥</option>
-                      <option value="metric_clearance">公制通孔</option>
-                      <option value="metric_tap_drill">螺纹底孔</option>
+                      <option value="iso4762_counterbore">{t("modeling.field.iso4762")}</option>
+                      <option value="iso10642_countersink">{t("modeling.field.iso10642")}</option>
+                      <option value="metric_clearance">{t("modeling.field.metricClearanceHole")}</option>
+                      <option value="metric_tap_drill">{t("modeling.field.tapDrill")}</option>
                     </select>
                   </label>
                 </>
               ) : (
-                numInput("孔径 Ø", draft.diameterMm, "mm", (v) => patch({ diameterMm: Math.max(0.5, v) }), { min: 0.5 })
+                numInput(t("modeling.field.diameterSymbol"), draft.diameterMm, "mm", (v) => patch({ diameterMm: Math.max(0.5, v) }), { min: 0.5 })
               )}
 
               <label className="fd-field">
-                <span className="fd-field-label">深度</span>
+                <span className="fd-field-label">{t("modeling.field.depth")}</span>
                 <select
                   className="fd-select"
                   value={draft.holeDepthKind}
                   onChange={(event) => patch({ holeDepthKind: event.target.value as "through_all" | "blind" })}
                 >
-                  <option value="through_all">贯穿</option>
-                  <option value="blind">盲孔</option>
+                  <option value="through_all">{t("modeling.field.through")}</option>
+                  <option value="blind">{t("modeling.field.blindHole")}</option>
                 </select>
               </label>
               {draft.holeDepthKind === "blind" &&
-                numInput("深", draft.depthMm, "mm", (v) => patch({ depthMm: Math.max(0.5, v) }), { min: 0.5 })}
+                numInput(t("modeling.field.depthShort"), draft.depthMm, "mm", (v) => patch({ depthMm: Math.max(0.5, v) }), { min: 0.5 })}
             </>
           )}
 
           {draft.kind === "fillet" && (
             <>
-              {numInput("半径 R", draft.radiusMm, "mm", (v) => patch({ radiusMm: Math.max(0.2, v) }), { min: 0.2 })}
+              {numInput(t("modeling.field.radiusSymbol"), draft.radiusMm, "mm", (v) => patch({ radiusMm: Math.max(0.2, v) }), { min: 0.2 })}
               <label className="fd-check-inline">
                 <input type="checkbox" checked={draft.filletEndRadiusMm !== undefined}
                   onChange={(event) => patch({ filletEndRadiusMm: event.target.checked ? draft.radiusMm : undefined })} />
-                <span>可变半径</span>
+                <span>{t("modeling.field.variableRadius")}</span>
               </label>
-              {draft.filletEndRadiusMm !== undefined && numInput("末端半径", draft.filletEndRadiusMm, "mm",
+              {draft.filletEndRadiusMm !== undefined && numInput(t("modeling.field.endRadius"), draft.filletEndRadiusMm, "mm",
                 (v) => patch({ filletEndRadiusMm: v }), { min: 0.01, step: 0.1 })}
             </>
           )}
 
           {draft.kind === "chamfer" && (
             <>
-              {numInput("距离 C", draft.chamferDistanceMm, "mm", (v) => patch({ chamferDistanceMm: Math.max(0.2, v) }), { min: 0.2 })}
+              {numInput(t("modeling.field.distanceC"), draft.chamferDistanceMm, "mm", (v) => patch({ chamferDistanceMm: Math.max(0.2, v) }), { min: 0.2 })}
               {!draft.chamferSymmetric &&
-                numInput("距离 C2", draft.chamferDistance2Mm, "mm", (v) => patch({ chamferDistance2Mm: Math.max(0.2, v) }), { min: 0.2 })}
+                numInput(t("modeling.field.distanceC2"), draft.chamferDistance2Mm, "mm", (v) => patch({ chamferDistance2Mm: Math.max(0.2, v) }), { min: 0.2 })}
             </>
           )}
 
           {(draft.kind === "primitive_box" || draft.kind === "primitive_cylinder") && (
             <label className="fd-field">
-              <span className="fd-field-label">特征类型</span>
+              <span className="fd-field-label">{t("modeling.field.featureType")}</span>
               <select className="fd-select" value={engineeringKind ?? draft.kind} onChange={(event) => {
                 const kind = event.target.value;
                 if (kind !== "primitive_box" && kind !== "primitive_cylinder" && !isEngineeringFeatureKind(kind)) return;
                 onChange({ ...createFeatureDashboardDraft(kind), graphAvailable: draft.graphAvailable,
                   graphReferences: draft.graphReferences, targetSolidNodeId: draft.targetSolidNodeId });
               }}>
-                <option value="primitive_box">长方体</option><option value="primitive_cylinder">圆柱体</option>
-                {Object.entries(ENGINEERING_FEATURE_TITLES).map(([kind, title]) => <option key={kind} value={kind}>{title}</option>)}
+                <option value="primitive_box">{t("modeling.feature.box")}</option><option value="primitive_cylinder">{t("modeling.feature.cylinder")}</option>
+                {Object.entries(engineeringFeatureTitles(resolvedLocale)).map(([kind, title]) => <option key={kind} value={kind}>{title}</option>)}
               </select>
             </label>
           )}
           {engineeringKind && <>
-            {engineeringNumberFields(engineeringKind).map(([field, [label, unit, fallback]]) => {
+            {engineeringNumberFields(engineeringKind, resolvedLocale).map(([field, [label, unit, fallback]]) => {
               if (field.startsWith("custom_") && !draft.engineeringCustomKeyway) return null;
               return <Fragment key={field}>{numInput(label, draft.engineeringValues?.[field] ?? fallback, unit,
                 (value) => patch({ engineeringValues: { ...draft.engineeringValues, [field]: value } }),
                 { step: field === "teeth" ? 1 : 0.1 })}</Fragment>;
             })}
-            {engineeringKind !== "split_body" && vectorInputs("原点", "positionMm", "mm")}
+            {engineeringKind !== "split_body" && vectorInputs(t("modeling.field.origin"), "positionMm", "mm")}
             {(engineeringKind === "spur_gear" || engineeringKind === "helical_gear") && <label className="fd-check-inline">
               <input type="checkbox" checked={Boolean(draft.engineeringKeyway)}
-                onChange={(event) => patch({ engineeringKeyway: event.target.checked })} />轴孔键槽
+                onChange={(event) => patch({ engineeringKeyway: event.target.checked })} />{t("modeling.field.shaftKeyway")}
             </label>}
             {engineeringKind === "keyway_bore" && <>
               <label className="fd-check-inline"><input type="checkbox" checked={Boolean(draft.engineeringCustomKeyway)}
-                onChange={(event) => patch({ engineeringCustomKeyway: event.target.checked })} /> 自定义键槽（不用 DIN 6885）</label>
-              <label className="fd-field"><span className="fd-field-label">孔深方式</span>
+                onChange={(event) => patch({ engineeringCustomKeyway: event.target.checked })} /> {t("modeling.field.customKeyway")}</label>
+              <label className="fd-field"><span className="fd-field-label">{t("modeling.field.holeDepthMode")}</span>
                 <select className="fd-select" value={draft.holeDepthKind} onChange={(event) => patch({ holeDepthKind: event.target.value === "blind" ? "blind" : "through_all" })}>
-                  <option value="through_all">通孔</option><option value="blind">盲孔</option>
+                  <option value="through_all">{t("modeling.feature.throughHole")}</option><option value="blind">{t("modeling.field.blindHole")}</option>
                 </select>
               </label>
-              {draft.holeDepthKind === "blind" && numInput("孔深", draft.depthMm, "mm", (v) => patch({ depthMm: v }), { min: 0.01 })}
+              {draft.holeDepthKind === "blind" && numInput(t("modeling.field.holeDepth"), draft.depthMm, "mm", (v) => patch({ depthMm: v }), { min: 0.01 })}
             </>}
             {engineeringKind === "helical_spring" && <>
-              <label className="fd-field"><span className="fd-field-label">端部形式</span>
+              <label className="fd-field"><span className="fd-field-label">{t("modeling.field.springEndStyle")}</span>
                 <select className="fd-select" value={draft.springEndStyle ?? "closed_ground"}
                   onChange={(event) => patch({ springEndStyle: event.target.value as FeatureDashboardDraft["springEndStyle"] })}>
-                  <option value="open">开放</option><option value="closed">并紧</option><option value="closed_ground">并紧磨平</option>
+                  <option value="open">{t("modeling.field.coilOpen")}</option><option value="closed">{t("modeling.field.coilClosed")}</option><option value="closed_ground">{t("modeling.field.coilGround")}</option>
                 </select>
               </label>
               <label className="fd-check-inline"><input type="checkbox" checked={Boolean(draft.springLeftHanded)}
-                onChange={(event) => patch({ springLeftHanded: event.target.checked })} /> 左旋</label>
+                onChange={(event) => patch({ springLeftHanded: event.target.checked })} /> {t("modeling.field.handedLeft")}</label>
             </>}
             {engineeringKind === "split_body" && <>
-              <label className="fd-field"><span className="fd-field-label">分割工具</span>
+              <label className="fd-field"><span className="fd-field-label">{t("modeling.field.splitTool")}</span>
                 <select className="fd-select" value={draft.splitToolMode ?? "plane"}
                   onChange={(event) => patch({ splitToolMode: event.target.value === "solid" ? "solid" : "plane" })}>
-                  <option value="plane">平面</option><option value="solid">实体</option>
+                  <option value="plane">{t("modeling.field.plane")}</option><option value="solid">{t("modeling.field.body")}</option>
                 </select>
               </label>
               {draft.splitToolMode === "solid"
-                ? nodeSelect("工具实体", "solid", draft.booleanToolNodeId, (id) => patch({ booleanToolNodeId: id }), "请选择", [draft.targetSolidNodeId])
+                ? nodeSelect(t("modeling.field.toolBody"), "solid", draft.booleanToolNodeId, (id) => patch({ booleanToolNodeId: id }), t("modeling.field.select"), [draft.targetSolidNodeId])
                 : <>
-                  <label className="fd-field"><span className="fd-field-label">分割平面</span>
+                  <label className="fd-field"><span className="fd-field-label">{t("modeling.field.splitPlane")}</span>
                     <select className="fd-select" value={draft.datumPlane} onChange={(event) => patch({ datumPlane: event.target.value as DatumPlane })}>
                       <option value="xy">XY</option><option value="xz">XZ</option><option value="yz">YZ</option>
                     </select>
                   </label>
-                  {numInput("平面偏移", draft.planeOffsetMm, "mm", (v) => patch({ planeOffsetMm: v }))}
+                  {numInput(t("modeling.field.planeOffset"), draft.planeOffsetMm, "mm", (v) => patch({ planeOffsetMm: v }))}
                 </>}
               <label className="fd-check-inline"><input type="checkbox" checked={draft.splitKeepPositive ?? true}
-                onChange={(event) => patch({ splitKeepPositive: event.target.checked })} /> {draft.splitToolMode === "solid" ? "保留内部" : "保留正侧"}</label>
+                onChange={(event) => patch({ splitKeepPositive: event.target.checked })} /> {draft.splitToolMode === "solid" ? t("modeling.field.keepInside") : t("modeling.field.keepPositive")}</label>
             </>}
           </>}
 
           {draft.kind === "primitive_box" && !engineeringKind && (
             <>
-              {numInput("长 X", draft.widthMm, "mm", (v) => patch({ widthMm: Math.max(1, v) }), { min: 1 })}
-              {numInput("宽 Y", draft.lengthMm, "mm", (v) => patch({ lengthMm: Math.max(1, v) }), { min: 1 })}
-              {numInput("高 Z", draft.heightMm, "mm", (v) => patch({ heightMm: Math.max(1, v) }), { min: 1 })}
+              {numInput(t("modeling.field.lengthX"), draft.widthMm, "mm", (v) => patch({ widthMm: Math.max(1, v) }), { min: 1 })}
+              {numInput(t("modeling.field.widthY"), draft.lengthMm, "mm", (v) => patch({ lengthMm: Math.max(1, v) }), { min: 1 })}
+              {numInput(t("modeling.field.heightZ"), draft.heightMm, "mm", (v) => patch({ heightMm: Math.max(1, v) }), { min: 1 })}
             </>
           )}
 
           {draft.kind === "primitive_cylinder" && (
             <>
-              {numInput("直径 Ø", draft.diameterMm, "mm", (v) => patch({ diameterMm: Math.max(1, v) }), { min: 1 })}
-              {numInput("高度 H", draft.heightMm, "mm", (v) => patch({ heightMm: Math.max(1, v) }), { min: 1 })}
+              {numInput(t("modeling.field.diameter"), draft.diameterMm, "mm", (v) => patch({ diameterMm: Math.max(1, v) }), { min: 1 })}
+              {numInput(t("modeling.field.height"), draft.heightMm, "mm", (v) => patch({ heightMm: Math.max(1, v) }), { min: 1 })}
             </>
           )}
 
           {draft.kind === "extrude" && (
             <>
               <label className="fd-field">
-                <span className="fd-field-label">终止方式</span>
+                <span className="fd-field-label">{t("modeling.field.depthMode")}</span>
                 <select className="fd-select" value={draft.extrudeDepthMode ?? "blind"}
-                  onChange={(event) => patch({ extrudeDepthMode: event.target.value as keyof typeof EXTRUDE_DEPTH_LABELS })}>
-                  {Object.entries(EXTRUDE_DEPTH_LABELS).map(([mode, label]) => <option key={mode} value={mode}>{label}</option>)}
+                  onChange={(event) => patch({ extrudeDepthMode: event.target.value as keyof typeof depthLabels })}>
+                  {Object.entries(depthLabels).map(([mode, label]) => <option key={mode} value={mode}>{label}</option>)}
                 </select>
               </label>
               {(draft.extrudeDepthMode ?? "blind") === "blind" &&
-                numInput("拉伸距离", draft.heightMm, "mm", (v) => patch({ heightMm: Math.max(0.5, v) }), { min: 0.5 })}
+                numInput(t("modeling.field.extrudeDistance"), draft.heightMm, "mm", (v) => patch({ heightMm: Math.max(0.5, v) }), { min: 0.5 })}
               {draft.extrudeDepthMode === "up_to_face" && <label className="fd-field">
-                <span className="fd-field-label">终止面引用</span>
+                <span className="fd-field-label">{t("modeling.field.endFaceRef")}</span>
                 <input className="fd-select" value={draft.extrudeEndFace ?? ""}
                   onChange={(event) => patch({ extrudeEndFace: event.target.value })} />
               </label>}
               <label className="fd-field">
-                <span className="fd-field-label">布尔</span>
+                <span className="fd-field-label">{t("modeling.field.boolean")}</span>
                 <select
                   className="fd-select"
                   value={draft.bodyOp}
                   onChange={(event) => patch({ bodyOp: event.target.value as FeatureBodyOp })}
                 >
-                  <option value="join">合并</option>
-                  <option value="cut">切除</option>
-                  <option value="new_body">新建实体</option>
-                  <option value="intersect">求交</option>
+                  <option value="join">{t("modeling.field.union")}</option>
+                  <option value="cut">{t("modeling.field.cut")}</option>
+                  <option value="new_body">{t("modeling.field.newBody")}</option>
+                  <option value="intersect">{t("modeling.field.intersect")}</option>
                 </select>
               </label>
               {(draft.extrudeDepthMode ?? "blind") === "blind" && <label className="fd-check-inline">
                 <input type="checkbox" checked={draft.symmetric}
                   onChange={(event) => patch({ symmetric: event.target.checked })} />
-                <span>对称</span>
+                <span>{t("modeling.field.symmetric")}</span>
               </label>}
             </>
           )}
@@ -601,7 +600,7 @@ export function FeatureDashboard({
           {draft.kind === "revolve" && (
             <>
               <label className="fd-field">
-                <span className="fd-field-label">旋转轴</span>
+                <span className="fd-field-label">{t("modeling.field.revolveAxis")}</span>
                 <select className="fd-select" value={draft.revolveAxis}
                   onChange={(event) => patch({ revolveAxis: event.target.value as FeatureDashboardDraft["revolveAxis"] })}>
                   <option value="x">X</option>
@@ -610,34 +609,34 @@ export function FeatureDashboard({
                 </select>
               </label>
               {nodeSelect(
-                "轴参考坐标系",
+                t("modeling.field.axisFrame"),
                 "frame",
                 draft.revolveAxisFrameId,
                 (id) => patch({ revolveAxisFrameId: id }),
-                "全局坐标系 / 无",
+                t("modeling.field.globalFrameOrNone"),
                 [],
                 "fd-revolve-axis-frame",
               )}
               {nodeSelect(
-                "轴经过基准点",
+                t("modeling.field.axisThroughPoint"),
                 "point3",
                 draft.revolveAxisPointId,
                 (id) => patch({ revolveAxisPointId: id }),
-                "全局坐标系 / 无",
+                t("modeling.field.globalFrameOrNone"),
                 [],
                 "fd-revolve-axis-point",
               )}
-              {numInput("旋转角", draft.angleDeg, "°", (v) => patch({ angleDeg: Math.max(1, Math.min(360, v)) }), { min: 1, max: 360, step: 15 })}
+              {numInput(t("modeling.field.rotationAngle"), draft.angleDeg, "°", (v) => patch({ angleDeg: Math.max(1, Math.min(360, v)) }), { min: 1, max: 360, step: 15 })}
               <label className="fd-field">
-                <span className="fd-field-label">布尔</span>
+                <span className="fd-field-label">{t("modeling.field.boolean")}</span>
                 <select
                   className="fd-select"
                   value={draft.bodyOp}
                   onChange={(event) => patch({ bodyOp: event.target.value as FeatureBodyOp })}
                 >
-                  <option value="join">合并</option>
-                  <option value="cut">切除</option>
-                  <option value="new_body">新建实体</option>
+                  <option value="join">{t("modeling.field.union")}</option>
+                  <option value="cut">{t("modeling.field.cut")}</option>
+                  <option value="new_body">{t("modeling.field.newBody")}</option>
                 </select>
               </label>
             </>
@@ -645,31 +644,31 @@ export function FeatureDashboard({
 
           {draft.kind === "sweep" && (
             <>
-              {nodeSelect("截面草图", "sketch", draft.sweepProfileId, (id) => patch({
+              {nodeSelect(t("modeling.field.sectionSketch"), "sketch", draft.sweepProfileId, (id) => patch({
                 sweepProfileId: id,
                 sweepPathSketchId: id === draft.sweepPathSketchId ? "" : draft.sweepPathSketchId,
               }))}
               <label className="fd-field">
-                <span className="fd-field-label">路径来源</span>
+                <span className="fd-field-label">{t("modeling.field.pathSource")}</span>
                 <select
                   className="fd-select"
                   value={draft.sweepPathMode}
                   onChange={(event) => patch({ sweepPathMode: event.target.value as FeatureDashboardDraft["sweepPathMode"] })}
                 >
-                  <option value="sketch">草图</option>
-                  <option value="polyline">坐标折线</option>
-                  <option value="curve_3d">3D 曲线</option>
+                  <option value="sketch">{t("modeling.sketch.title")}</option>
+                  <option value="polyline">{t("modeling.field.polylineCoordinates")}</option>
+                  <option value="curve_3d">{t("modeling.feature.curve3d")}</option>
                 </select>
               </label>
               {draft.sweepPathMode === "sketch" ? (
-                nodeSelect("路径草图", "sketch", draft.sweepPathSketchId,
-                  (id) => patch({ sweepPathSketchId: id }), "请选择", [draft.sweepProfileId])
+                nodeSelect(t("modeling.field.pathSketch"), "sketch", draft.sweepPathSketchId,
+                  (id) => patch({ sweepPathSketchId: id }), t("modeling.field.select"), [draft.sweepProfileId])
               ) : draft.sweepPathMode === "curve_3d" ? (
-                nodeSelect("3D 曲线", "curve_3d", draft.sweepPathCurveId,
+                nodeSelect(t("modeling.feature.curve3d"), "curve_3d", draft.sweepPathCurveId,
                   (id) => patch({ sweepPathCurveId: id }))
               ) : (
                 <label className="fd-field">
-                  <span className="fd-field-label">路径点（mm，用分号分隔）</span>
+                  <span className="fd-field-label">{t("modeling.field.pathPoints")}</span>
                   <input className="fd-text-input" type="text" placeholder="0,0,0; 0,0,20"
                     value={draft.sweepPathText} onChange={(event) => patch({ sweepPathText: event.target.value })} />
                 </label>
@@ -680,15 +679,15 @@ export function FeatureDashboard({
                   checked={draft.sweepKeepNormal}
                   onChange={(event) => patch({ sweepKeepNormal: event.target.checked })}
                 />
-                <span>保持法向</span>
+                <span>{t("modeling.field.keepNormal")}</span>
               </label>
-              {numInput("扭转角", draft.sweepTwistDeg, "°", (v) => patch({ sweepTwistDeg: v }), {
+              {numInput(t("modeling.field.twistAngle"), draft.sweepTwistDeg, "°", (v) => patch({ sweepTwistDeg: v }), {
                 step: 15,
                 width: 56,
                 allowEmpty: true,
                 testId: "fd-sweep-twist",
               })}
-              {numInput("末端缩放", draft.sweepEndScale, "", (v) => patch({ sweepEndScale: v }), {
+              {numInput(t("modeling.field.endScale"), draft.sweepEndScale, "", (v) => patch({ sweepEndScale: v }), {
                 min: 0.01,
                 step: 0.1,
                 width: 56,
@@ -703,26 +702,26 @@ export function FeatureDashboard({
               {draft.loftSectionIds.map((id, index) => (
                 <span className="fd-ref-chip" key={id}>
                   {index + 1}. {draft.graphReferences.find((ref) => ref.id === id)?.name ?? id}
-                  <button type="button" aria-label={`移除截面 ${index + 1}`}
+                  <button type="button" aria-label={t("modeling.dashboard.removeSection", { index: index + 1 })}
                     onClick={() => patch({ loftSectionIds: draft.loftSectionIds.filter((section) => section !== id) })}>
                     <CadIcon name="close" size={11} />
                   </button>
                 </span>
               ))}
-              {nodeSelect(`添加截面 ${draft.loftSectionIds.length + 1}`, "sketch", "", (id) => {
+              {nodeSelect(t("modeling.dashboard.addSection", { index: draft.loftSectionIds.length + 1 }), "sketch", "", (id) => {
                 if (id) patch({ loftSectionIds: [...draft.loftSectionIds, id] });
-              }, "选择草图", [...draft.loftSectionIds, ...draft.loftGuideIds])}
+              }, t("modeling.field.chooseSketch"), [...draft.loftSectionIds, ...draft.loftGuideIds])}
               {draft.loftGuideIds.map((id, index) => (
                 <span className="fd-ref-chip" key={`guide-${id}`} data-testid={`fd-loft-guide-chip-${index}`}>
-                  引导 {index + 1}. {draft.graphReferences.find((ref) => ref.id === id)?.name ?? id}
-                  <button type="button" aria-label={`移除引导线 ${index + 1}`}
+                  {t("modeling.field.guide")} {index + 1}. {draft.graphReferences.find((ref) => ref.id === id)?.name ?? id}
+                  <button type="button" aria-label={t("modeling.dashboard.removeGuide", { index: index + 1 })}
                     onClick={() => patch({ loftGuideIds: draft.loftGuideIds.filter((guide) => guide !== id) })}>
                     <CadIcon name="close" size={11} />
                   </button>
                 </span>
               ))}
               <label className="fd-field">
-                <span className="fd-field-label">添加引导线 (可选)</span>
+                <span className="fd-field-label">{t("modeling.dashboard.addGuide")}</span>
                 <select
                   className="fd-select"
                   data-testid="fd-loft-guide-select"
@@ -732,7 +731,7 @@ export function FeatureDashboard({
                     if (id) patch({ loftGuideIds: [...draft.loftGuideIds, id] });
                   }}
                 >
-                  <option value="">选择曲线或草图</option>
+                  <option value="">{t("modeling.field.chooseGuide")}</option>
                   {draft.graphReferences
                     .filter((ref) =>
                       (ref.type === "curve_3d" || ref.type === "sketch")
@@ -740,7 +739,7 @@ export function FeatureDashboard({
                       && !draft.loftGuideIds.includes(ref.id))
                     .map((ref) => (
                       <option key={ref.id} value={ref.id}>
-                        {ref.name} ({ref.id}) [{ref.type === "curve_3d" ? "3D曲线" : "草图"}]
+                        {ref.name} ({ref.id}) [{ref.type === "curve_3d" ? t("modeling.feature.compactCurve3d") : t("modeling.sketch.title")}]
                       </option>
                     ))}
                 </select>
@@ -750,34 +749,34 @@ export function FeatureDashboard({
 
           {draft.kind === "datum_point" && (
             <>
-              {nodeSelect("父坐标系", "frame", draft.parentFrameId, (id) => patch({ parentFrameId: id }), "全局坐标系")}
-              {vectorInputs("坐标", "positionMm", "mm")}
+              {nodeSelect(t("modeling.field.parentFrame"), "frame", draft.parentFrameId, (id) => patch({ parentFrameId: id }), t("modeling.field.globalFrame"))}
+              {vectorInputs(t("modeling.field.coordinates"), "positionMm", "mm")}
             </>
           )}
 
           {draft.kind === "datum_frame" && (
             <>
-              {nodeSelect("父坐标系", "frame", draft.parentFrameId, (id) => patch({ parentFrameId: id }), "全局坐标系")}
+              {nodeSelect(t("modeling.field.parentFrame"), "frame", draft.parentFrameId, (id) => patch({ parentFrameId: id }), t("modeling.field.globalFrame"))}
               <label className="fd-field">
-                <span className="fd-field-label">构建方式</span>
+                <span className="fd-field-label">{t("modeling.field.frameDefinition")}</span>
                 <select
                   className="fd-select"
                   value={draft.datumFrameMode}
                   onChange={(event) => patch({ datumFrameMode: event.target.value as FeatureDashboardDraft["datumFrameMode"] })}
                 >
-                  <option value="pose">位姿平移/旋转</option>
-                  <option value="three_point_refs">三点定系</option>
-                  <option value="on_curve">曲线标架</option>
+                  <option value="pose">{t("modeling.field.framePose")}</option>
+                  <option value="three_point_refs">{t("modeling.field.frameThreePoints")}</option>
+                  <option value="on_curve">{t("modeling.field.curveFrame")}</option>
                 </select>
               </label>
               {draft.datumFrameMode === "pose" && (
                 <>
-                  {vectorInputs("原点", "positionMm", "mm")}
-                  {vectorInputs("旋转", "rotationDeg", "°")}
+                  {vectorInputs(t("modeling.field.origin"), "positionMm", "mm")}
+                  {vectorInputs(t("modeling.feature.rotation"), "rotationDeg", "°")}
                 </>
               )}
               {draft.datumFrameMode === "three_point_refs" && (
-                (["原点 P1", "X 向点 P2", "XY 面点 P3"] as const).map((label, idx) => (
+                ([t("modeling.field.originP1"), t("modeling.field.xPointP2"), t("modeling.field.xyPointP3")] as const).map((label, idx) => (
                   <Fragment key={label}>
                     {nodeSelect(
                       label,
@@ -788,7 +787,7 @@ export function FeatureDashboard({
                         next[idx] = id;
                         patch({ datumFramePointIds: next });
                       },
-                      "选择基准点",
+                      t("modeling.field.chooseDatumPoint"),
                       draft.datumFramePointIds.filter((_, i) => i !== idx && Boolean(draft.datumFramePointIds[i])),
                     )}
                   </Fragment>
@@ -796,9 +795,9 @@ export function FeatureDashboard({
               )}
               {draft.datumFrameMode === "on_curve" && (
                 <>
-                  {nodeSelect("3D 曲线", "curve_3d", draft.datumFrameCurveId,
+                  {nodeSelect(t("modeling.feature.curve3d"), "curve_3d", draft.datumFrameCurveId,
                     (id) => patch({ datumFrameCurveId: id }))}
-                  {numInput("曲线参数 t", draft.datumFrameCurveParam, "",
+                  {numInput(t("modeling.field.curveParameter"), draft.datumFrameCurveParam, "",
                     (v) => patch({ datumFrameCurveParam: Math.min(1, Math.max(0, v)) }), { min: 0, max: 1, step: 0.05, width: 56 })}
                   <label className="fd-check-inline">
                     <input
@@ -806,9 +805,9 @@ export function FeatureDashboard({
                       checked={draft.datumFrameUpHintEnabled}
                       onChange={(event) => patch({ datumFrameUpHintEnabled: event.target.checked })}
                     />
-                    <span>向上参考</span>
+                    <span>{t("modeling.field.upReference")}</span>
                   </label>
-                  {draft.datumFrameUpHintEnabled && vectorInputs("向上", "datumFrameUpHint", "")}
+                  {draft.datumFrameUpHintEnabled && vectorInputs(t("modeling.field.upVector"), "datumFrameUpHint", "")}
                 </>
               )}
             </>
@@ -817,25 +816,25 @@ export function FeatureDashboard({
           {draft.kind === "datum_plane" && (
             <>
               <label className="fd-field">
-                <span className="fd-field-label">构建方式</span>
+                <span className="fd-field-label">{t("modeling.field.frameDefinition")}</span>
                 <select
                   className="fd-select"
                   value={draft.datumPlaneMode}
                   onChange={(event) => patch({ datumPlaneMode: event.target.value as FeatureDashboardDraft["datumPlaneMode"] })}
                 >
-                  <option value="from_frame">坐标系平面</option>
-                  <option value="offset_datum">全局基准面偏移</option>
-                  <option value="through_three_points">三点定面</option>
-                  <option value="normal_to_curve">曲线法向面</option>
+                  <option value="from_frame">{t("modeling.field.coordinatePlane")}</option>
+                  <option value="offset_datum">{t("modeling.field.datumOffset")}</option>
+                  <option value="through_three_points">{t("modeling.field.threePointPlane")}</option>
+                  <option value="normal_to_curve">{t("modeling.field.curveNormalPlane")}</option>
                 </select>
               </label>
               {(draft.datumPlaneMode === "from_frame" || draft.datumPlaneMode === "offset_datum") && (
                 <>
                   {draft.datumPlaneMode === "from_frame" &&
-                    nodeSelect("参考坐标系", "frame", draft.datumPlaneSourceFrameId,
+                    nodeSelect(t("modeling.field.referenceFrame"), "frame", draft.datumPlaneSourceFrameId,
                       (id) => patch({ datumPlaneSourceFrameId: id }))}
                   <label className="fd-field">
-                    <span className="fd-field-label">主平面</span>
+                    <span className="fd-field-label">{t("modeling.field.primaryPlane")}</span>
                     <select
                       className="fd-select"
                       value={draft.datumPlaneAxis}
@@ -846,12 +845,12 @@ export function FeatureDashboard({
                       <option value="yz">YZ</option>
                     </select>
                   </label>
-                  {numInput("法向偏移", draft.datumPlaneOffsetMm, "mm",
+                  {numInput(t("modeling.field.normalOffset"), draft.datumPlaneOffsetMm, "mm",
                     (v) => patch({ datumPlaneOffsetMm: v }), { step: 0.5, width: 56 })}
                 </>
               )}
               {draft.datumPlaneMode === "through_three_points" && (
-                (["原点 P1", "X 向点 P2", "平面点 P3"] as const).map((label, idx) => (
+                ([t("modeling.field.originP1"), t("modeling.field.xPointP2"), t("modeling.field.planePointP3")] as const).map((label, idx) => (
                   <Fragment key={label}>
                     {nodeSelect(
                       label,
@@ -862,7 +861,7 @@ export function FeatureDashboard({
                         next[idx] = id;
                         patch({ datumPlanePointIds: next });
                       },
-                      "选择基准点",
+                      t("modeling.field.chooseDatumPoint"),
                       draft.datumPlanePointIds.filter((_, i) => i !== idx && Boolean(draft.datumPlanePointIds[i])),
                     )}
                   </Fragment>
@@ -870,9 +869,9 @@ export function FeatureDashboard({
               )}
               {draft.datumPlaneMode === "normal_to_curve" && (
                 <>
-                  {nodeSelect("3D 曲线", "curve_3d", draft.datumPlaneCurveId,
+                  {nodeSelect(t("modeling.feature.curve3d"), "curve_3d", draft.datumPlaneCurveId,
                     (id) => patch({ datumPlaneCurveId: id }))}
-                  {numInput("曲线参数 t", draft.datumPlaneCurveParam, "",
+                  {numInput(t("modeling.field.curveParameter"), draft.datumPlaneCurveParam, "",
                     (v) => patch({ datumPlaneCurveParam: Math.min(1, Math.max(0, v)) }), { min: 0, max: 1, step: 0.05, width: 56 })}
                 </>
               )}
@@ -881,45 +880,45 @@ export function FeatureDashboard({
 
           {draft.kind === "curve_3d" && (
             <>
-              {nodeSelect("父坐标系", "frame", draft.parentFrameId, (id) => patch({ parentFrameId: id }), "全局坐标系")}
+              {nodeSelect(t("modeling.field.parentFrame"), "frame", draft.parentFrameId, (id) => patch({ parentFrameId: id }), t("modeling.field.globalFrame"))}
               <label className="fd-field">
-                <span className="fd-field-label">曲线类型</span>
+                <span className="fd-field-label">{t("modeling.field.curveType")}</span>
                 <select
                   className="fd-select"
                   value={draft.curveKind}
                   onChange={(event) => patch({ curveKind: event.target.value as FeatureDashboardDraft["curveKind"] })}
                 >
-                  <option value="spline_interpolate">插值样条</option>
-                  <option value="polyline">空间折线</option>
-                  <option value="helix">螺旋线</option>
-                  <option value="parametric">参数曲线</option>
+                  <option value="spline_interpolate">{t("modeling.field.spline")}</option>
+                  <option value="polyline">{t("modeling.field.spatialPolyline")}</option>
+                  <option value="helix">{t("modeling.field.helix")}</option>
+                  <option value="parametric">{t("modeling.field.parametricCurve")}</option>
                 </select>
               </label>
               {draft.curveKind === "parametric" ? <>
-                {(Object.keys(PARAMETRIC_CURVE_FIELDS) as (keyof typeof PARAMETRIC_CURVE_FIELDS)[]).map((field) => (
-                  <label className="fd-field" key={field}><span className="fd-field-label">{PARAMETRIC_CURVE_FIELDS[field]}</span>
+                {(Object.keys(curveFields) as (keyof typeof curveFields)[]).map((field) => (
+                  <label className="fd-field" key={field}><span className="fd-field-label">{curveFields[field]}</span>
                     <input className="fd-select" value={(draft.parametricCurve ?? DEFAULT_PARAMETRIC_CURVE)[field] ?? "t"}
                       onChange={(event) => patch({ parametricCurve: { ...(draft.parametricCurve ?? DEFAULT_PARAMETRIC_CURVE), [field]: event.target.value } })} />
                   </label>
                 ))}
                 <label className="fd-check-inline"><input type="checkbox" checked={Boolean(draft.parametricCurve?.closed)}
-                  onChange={(event) => patch({ parametricCurve: { ...(draft.parametricCurve ?? DEFAULT_PARAMETRIC_CURVE), closed: event.target.checked } })} /> 闭合曲线</label>
+                  onChange={(event) => patch({ parametricCurve: { ...(draft.parametricCurve ?? DEFAULT_PARAMETRIC_CURVE), closed: event.target.checked } })} /> {t("modeling.field.closedCurve")}</label>
               </> : draft.curveKind === "helix" ? (
                 <>
-                  {numInput("半径 R", draft.curveHelixRadiusMm, "mm",
+                  {numInput(t("modeling.field.radiusSymbol"), draft.curveHelixRadiusMm, "mm",
                     (v) => patch({ curveHelixRadiusMm: Math.max(0.1, v) }), { min: 0.1, step: 0.5, width: 56 })}
-                  {numInput("螺距 P", draft.curveHelixPitchMm, "mm",
+                  {numInput(t("modeling.field.pitchSymbol"), draft.curveHelixPitchMm, "mm",
                     (v) => patch({ curveHelixPitchMm: Math.max(0.1, v) }), { min: 0.1, step: 0.5, width: 56 })}
-                  {numInput("圈数", draft.curveHelixTurns, "圈",
+                  {numInput(t("modeling.field.turns"), draft.curveHelixTurns, t("modeling.field.turnUnit"),
                     (v) => patch({ curveHelixTurns: Math.max(0.1, v) }), { min: 0.1, step: 0.5, width: 52 })}
-                  {vectorInputs("原点", "curveHelixOriginMm", "mm")}
+                  {vectorInputs(t("modeling.field.origin"), "curveHelixOriginMm", "mm")}
                   <label className="fd-check-inline">
                     <input
                       type="checkbox"
                       checked={draft.curveHelixLeftHanded}
                       onChange={(event) => patch({ curveHelixLeftHanded: event.target.checked })}
                     />
-                    <span>左旋</span>
+                    <span>{t("modeling.field.handedLeft")}</span>
                   </label>
                 </>
               ) : (
@@ -929,23 +928,23 @@ export function FeatureDashboard({
                       {index + 1}. {draft.graphReferences.find((ref) => ref.id === id)?.name ?? id}
                       <button
                         type="button"
-                        aria-label={`移除控制点 ${index + 1}`}
+                        aria-label={t("modeling.dashboard.removeControlPoint", { index: index + 1 })}
                         onClick={() => patch({ curvePointIds: draft.curvePointIds.filter((_, i) => i !== index) })}
                       >
                         <CadIcon name="close" size={11} />
                       </button>
                     </span>
                   ))}
-                  {nodeSelect(`添加控制点 ${draft.curvePointIds.length + 1}`, "point3", "", (id) => {
+                  {nodeSelect(t("modeling.dashboard.addControlPoint", { index: draft.curvePointIds.length + 1 }), "point3", "", (id) => {
                     if (id) patch({ curvePointIds: [...draft.curvePointIds, id] });
-                  }, "选择基准点")}
+                  }, t("modeling.field.chooseDatumPoint"))}
                   <label className="fd-check-inline">
                     <input
                       type="checkbox"
                       checked={draft.curveClosed}
                       onChange={(event) => patch({ curveClosed: event.target.checked })}
                     />
-                    <span>闭合曲线</span>
+                    <span>{t("modeling.field.closedCurve")}</span>
                   </label>
                   {draft.curveKind === "spline_interpolate" && (
                     <>
@@ -955,18 +954,18 @@ export function FeatureDashboard({
                           checked={draft.curveStartTangentEnabled}
                           onChange={(event) => patch({ curveStartTangentEnabled: event.target.checked })}
                         />
-                        <span>起点切向</span>
+                        <span>{t("modeling.field.startTangent")}</span>
                       </label>
-                      {draft.curveStartTangentEnabled && vectorInputs("起点切", "curveStartTangent", "")}
+                      {draft.curveStartTangentEnabled && vectorInputs(t("modeling.field.startTangential"), "curveStartTangent", "")}
                       <label className="fd-check-inline">
                         <input
                           type="checkbox"
                           checked={draft.curveEndTangentEnabled}
                           onChange={(event) => patch({ curveEndTangentEnabled: event.target.checked })}
                         />
-                        <span>终点切向</span>
+                        <span>{t("modeling.field.endTangent")}</span>
                       </label>
-                      {draft.curveEndTangentEnabled && vectorInputs("终点切", "curveEndTangent", "")}
+                      {draft.curveEndTangentEnabled && vectorInputs(t("modeling.field.endTangential"), "curveEndTangent", "")}
                     </>
                   )}
                 </>
@@ -976,91 +975,91 @@ export function FeatureDashboard({
 
           {draft.kind === "transform_solid" && (
             <>
-              {nodeSelect("目标实体", "solid", draft.transformSolidId, (id) => patch({ transformSolidId: id }))}
+              {nodeSelect(t("modeling.dashboard.collect.targetBody"), "solid", draft.transformSolidId, (id) => patch({ transformSolidId: id }))}
               <label className="fd-field">
-                <span className="fd-field-label">变换方式</span>
+                <span className="fd-field-label">{t("modeling.field.transformMode")}</span>
                 <select className="fd-select" value={draft.transformMode}
                   onChange={(event) => patch({ transformMode: event.target.value === "frame_to_frame" ? "frame_to_frame" : "translate_rotate" })}>
-                  <option value="translate_rotate">平移与旋转</option>
-                  <option value="frame_to_frame">坐标系对齐</option>
+                  <option value="translate_rotate">{t("modeling.field.translateRotate")}</option>
+                  <option value="frame_to_frame">{t("modeling.field.alignFrames")}</option>
                 </select>
               </label>
               {draft.transformMode === "frame_to_frame" ? (
                 <>
-                  {nodeSelect("源坐标系", "frame", draft.transformFromFrameId, (id) => patch({
+                  {nodeSelect(t("modeling.field.sourceFrame"), "frame", draft.transformFromFrameId, (id) => patch({
                     transformFromFrameId: id,
                     transformToFrameId: id === draft.transformToFrameId ? "" : draft.transformToFrameId,
-                  }), "全局坐标系")}
-                  {nodeSelect("目标坐标系", "frame", draft.transformToFrameId,
-                    (id) => patch({ transformToFrameId: id }), "请选择", [draft.transformFromFrameId])}
+                  }), t("modeling.field.globalFrame"))}
+                  {nodeSelect(t("modeling.field.targetFrame"), "frame", draft.transformToFrameId,
+                    (id) => patch({ transformToFrameId: id }), t("modeling.field.select"), [draft.transformFromFrameId])}
                 </>
               ) : (
                 <>
-                  {vectorInputs("平移", "positionMm", "mm")}
-                  {vectorInputs("旋转", "rotationDeg", "°")}
+                  {vectorInputs(t("modeling.field.translate"), "positionMm", "mm")}
+                  {vectorInputs(t("modeling.feature.rotation"), "rotationDeg", "°")}
                 </>
               )}
               <label className="fd-field fd-check">
                 <input type="checkbox" checked={draft.transformCopy}
                   onChange={(event) => patch({ transformCopy: event.target.checked })} />
-                <span>保留并合并原实体</span>
+                <span>{t("modeling.field.keepAndJoin")}</span>
               </label>
             </>
           )}
 
           {draft.kind === "shell" && (
             <>
-              {numInput("壁厚", draft.thicknessMm, "mm", (v) => patch({ thicknessMm: Math.max(0.4, v) }), { min: 0.4 })}
+              {numInput(t("modeling.feature.wallThickness"), draft.thicknessMm, "mm", (v) => patch({ thicknessMm: Math.max(0.4, v) }), { min: 0.4 })}
               <label className="fd-check-inline">
                 <input
                   type="checkbox"
                   checked={draft.inward}
                   onChange={(event) => patch({ inward: event.target.checked })}
                 />
-                <span>向内抽壳</span>
+                <span>{t("modeling.field.shellInward")}</span>
               </label>
             </>
           )}
 
           {draft.kind === "draft" && (
             <>
-              {numInput("拔模角", draft.angleDeg, "°", (v) => patch({ angleDeg: Math.max(0.1, Math.min(45, v)) }), { min: 0.1, max: 45, step: 0.5 })}
-              {planeSourceFields("中性面")}
+              {numInput(t("modeling.field.draftAngle"), draft.angleDeg, "°", (v) => patch({ angleDeg: Math.max(0.1, Math.min(45, v)) }), { min: 0.1, max: 45, step: 0.5 })}
+              {planeSourceFields(t("modeling.field.neutralPlane"))}
             </>
           )}
 
           {draft.kind === "pattern" && (
             <>
               <label className="fd-field">
-                <span className="fd-field-label">模式</span>
+                <span className="fd-field-label">{t("modeling.field.mode")}</span>
                 <select
                   className="fd-select"
                   value={draft.patternType}
                   onChange={(event) => patch({ patternType: event.target.value as "linear" | "polar" })}
                 >
-                  <option value="polar">环形阵列</option>
-                  <option value="linear">线性阵列</option>
+                  <option value="polar">{t("modeling.field.circularPattern")}</option>
+                  <option value="linear">{t("modeling.field.linearPattern")}</option>
                 </select>
               </label>
-              {numInput("数量", draft.patternCount, "个", (v) => patch({ patternCount: Math.max(2, Math.round(v)) }), { min: 2, step: 1, width: 48 })}
+              {numInput(t("modeling.field.count"), draft.patternCount, t("modeling.field.countUnit"), (v) => patch({ patternCount: Math.max(2, Math.round(v)) }), { min: 2, step: 1, width: 48 })}
               {draft.patternType === "polar"
-                ? numInput("总角度", draft.angleDeg, "°", (v) => patch({ angleDeg: Math.max(10, Math.min(360, v)) }), { min: 10, max: 360, step: 15 })
-                : numInput("间距", draft.patternSpacingMm, "mm", (v) => patch({ patternSpacingMm: Math.max(1, v) }), { min: 1 })}
+                ? numInput(t("modeling.field.totalAngle"), draft.angleDeg, "°", (v) => patch({ angleDeg: Math.max(10, Math.min(360, v)) }), { min: 10, max: 360, step: 15 })
+                : numInput(t("modeling.field.spacing"), draft.patternSpacingMm, "mm", (v) => patch({ patternSpacingMm: Math.max(1, v) }), { min: 1 })}
               {nodeSelect(
-                "参考坐标系",
+                t("modeling.field.referenceFrame"),
                 "frame",
                 draft.patternFrameId,
                 (id) => patch({ patternFrameId: id }),
-                "全局坐标系 / 无",
+                t("modeling.field.globalFrameOrNone"),
                 [],
                 "fd-pattern-frame",
               )}
               {draft.patternType === "polar" && nodeSelect(
-                "轴基准点",
+                t("modeling.field.axisPoint"),
                 "point3",
                 draft.patternAxisPointId,
                 (id) => patch({ patternAxisPointId: id }),
-                "全局坐标系 / 无",
+                t("modeling.field.globalFrameOrNone"),
                 [],
                 "fd-pattern-axis-point",
               )}
@@ -1069,29 +1068,29 @@ export function FeatureDashboard({
 
           {draft.kind === "mirror" && (
             <>
-              {planeSourceFields("对称平面")}
+              {planeSourceFields(t("modeling.field.mirrorPlane"))}
               <label className="fd-check-inline">
                 <input
                   type="checkbox"
                   checked={draft.keepOriginal}
                   onChange={(event) => patch({ keepOriginal: event.target.checked })}
                 />
-                <span>保留原体</span>
+                <span>{t("modeling.field.keepOriginal")}</span>
               </label>
             </>
           )}
 
           {draft.kind === "boolean" && (
             <label className="fd-field">
-              <span className="fd-field-label">运算类型</span>
+              <span className="fd-field-label">{t("modeling.field.booleanType")}</span>
               <select
                 className="fd-select"
                 value={draft.booleanOp}
                 onChange={(event) => patch({ booleanOp: event.target.value as BooleanOpKind })}
               >
-                <option value="union">布尔合并 (Union)</option>
-                <option value="subtract">布尔切除 (Subtract)</option>
-                <option value="intersect">布尔求交 (Intersect)</option>
+                <option value="union">{t("modeling.field.booleanUnion")}</option>
+                <option value="subtract">{t("modeling.field.booleanSubtract")}</option>
+                <option value="intersect">{t("modeling.field.booleanIntersect")}</option>
               </select>
             </label>
           )}
@@ -1099,43 +1098,43 @@ export function FeatureDashboard({
           {draft.kind === "direct_edit" && (
             <>
               <label className="fd-field">
-                <span className="fd-field-label">操作</span>
+                <span className="fd-field-label">{t("modeling.field.operation")}</span>
                 <select
                   className="fd-select"
                   value={draft.directEditOp}
                   onChange={(event) => patch({ directEditOp: event.target.value as FeatureDashboardDraft["directEditOp"] })}
                 >
-                  <option value="offset">偏移面 (Offset)</option>
-                  <option value="move">移动面 (Move)</option>
-                  <option value="delete_and_heal">删面修补</option>
+                  <option value="offset">{t("modeling.field.offsetFace")}</option>
+                  <option value="move">{t("modeling.field.moveFace")}</option>
+                  <option value="delete_and_heal">{t("modeling.field.deleteAndHeal")}</option>
                 </select>
               </label>
               {draft.directEditOp !== "delete_and_heal" &&
-                numInput("偏移量", draft.offsetMm, "mm", (v) => patch({ offsetMm: v }), { step: 0.5 })}
+                numInput(t("modeling.field.offsetAmount"), draft.offsetMm, "mm", (v) => patch({ offsetMm: v }), { step: 0.5 })}
             </>
           )}
 
           {draft.kind === "mate" && (
             <>
               <label className="fd-field">
-                <span className="fd-field-label">配合类型</span>
+                <span className="fd-field-label">{t("modeling.field.mateType")}</span>
                 <select
                   className="fd-select"
                   value={draft.mateKind}
                   onChange={(event) => patch({ mateKind: event.target.value as MateKindSpec["kind"] })}
                 >
-                  <option value="coincident">重合 (Coincident)</option>
-                  <option value="concentric">同心 (Concentric)</option>
-                  <option value="distance">距离 (Distance)</option>
-                  <option value="angle">角度 (Angle)</option>
-                  <option value="parallel">平行 (Parallel)</option>
-                  <option value="perpendicular">垂直 (Perpendicular)</option>
-                  <option value="gear">齿轮比 (Gear)</option>
+                  <option value="coincident">{t("modeling.field.mateCoincident")}</option>
+                  <option value="concentric">{t("modeling.field.mateConcentric")}</option>
+                  <option value="distance">{t("modeling.field.mateDistance")}</option>
+                  <option value="angle">{t("modeling.field.mateAngle")}</option>
+                  <option value="parallel">{t("modeling.field.mateParallel")}</option>
+                  <option value="perpendicular">{t("modeling.field.matePerpendicular")}</option>
+                  <option value="gear">{t("modeling.field.mateGear")}</option>
                 </select>
               </label>
               {(draft.mateKind === "distance" || draft.mateKind === "angle" || draft.mateKind === "gear") &&
                 numInput(
-                  draft.mateKind === "distance" ? "距离" : draft.mateKind === "angle" ? "角度" : "传动比",
+                  draft.mateKind === "distance" ? t("modeling.field.distance") : draft.mateKind === "angle" ? t("modeling.field.angle") : t("modeling.field.gearRatio"),
                   draft.mateValue,
                   draft.mateKind === "distance" ? "mm" : draft.mateKind === "angle" ? "°" : ":1",
                   (v) => patch({ mateValue: v }),
@@ -1145,11 +1144,11 @@ export function FeatureDashboard({
 
           {draft.kind === "tag_topology" && (
             <label className="fd-field">
-              <span className="fd-field-label">语义标签</span>
+              <span className="fd-field-label">{t("modeling.field.semanticTag")}</span>
               <input
                 type="text"
                 className="fd-text-input"
-                placeholder="如 bearing_seat_wall"
+                placeholder={t("modeling.field.tagExample")}
                 value={draft.semanticTag}
                 onChange={(event) => patch({ semanticTag: event.target.value })}
               />
@@ -1159,22 +1158,22 @@ export function FeatureDashboard({
           {draft.kind === "design_assertion" && (
             <>
               <label className="fd-field">
-                <span className="fd-field-label">断言规则</span>
+                <span className="fd-field-label">{t("modeling.field.assertionRule")}</span>
                 <select
                   className="fd-select"
                   value={draft.assertionRule}
                   onChange={(event) => patch({ assertionRule: event.target.value as FeatureDashboardDraft["assertionRule"] })}
                 >
-                  <option value="min_wall_thickness">最小壁厚</option>
-                  <option value="volume_bounds">体积上下限</option>
-                  <option value="boolean_condition">表达式条件</option>
+                  <option value="min_wall_thickness">{t("modeling.field.walledMinimum")}</option>
+                  <option value="volume_bounds">{t("modeling.field.volumeRange")}</option>
+                  <option value="boolean_condition">{t("modeling.field.expressionCondition")}</option>
                 </select>
               </label>
               {draft.assertionRule === "min_wall_thickness" &&
-                numInput("最小壁厚", draft.assertionMin, "mm", (v) => patch({ assertionMin: Math.max(0.2, v) }), { min: 0.2 })}
+                numInput(t("modeling.field.walledMinimum"), draft.assertionMin, "mm", (v) => patch({ assertionMin: Math.max(0.2, v) }), { min: 0.2 })}
               {draft.assertionRule === "volume_bounds" && <>
-                {numInput("最小体积", draft.minVolumeMm3, "mm³", (v) => patch({ minVolumeMm3: v }), { min: 0, step: 1, allowEmpty: true })}
-                {numInput("最大体积", draft.maxVolumeMm3, "mm³", (v) => patch({ maxVolumeMm3: v }), { min: 0, step: 1, allowEmpty: true })}
+                {numInput(t("modeling.field.minimumVolume"), draft.minVolumeMm3, "mm³", (v) => patch({ minVolumeMm3: v }), { min: 0, step: 1, allowEmpty: true })}
+                {numInput(t("modeling.field.maximumVolume"), draft.maxVolumeMm3, "mm³", (v) => patch({ maxVolumeMm3: v }), { min: 0, step: 1, allowEmpty: true })}
               </>}
               {draft.assertionRule === "boolean_condition" && (
                 <input
@@ -1189,20 +1188,20 @@ export function FeatureDashboard({
 
           {draft.kind === "sketch" && sketchDof && (
             <>
-              {draft.references.length === 0 && planeSourceFields("基准面")}
+              {draft.references.length === 0 && planeSourceFields(t("modeling.field.datumPlane"))}
               <span className={`status-pill${sketchDof.status === "fully" ? " is-ok" : sketchDof.status === "over" ? " is-error" : " is-warn"}`}>
                 {sketchDof.label}
               </span>
               <span className="mini-badge">
-                {draft.sketchEntities.length} 图元 · {draft.sketchConstraints.length} 约束
+                {t("modeling.dashboard.sketchCounts", { entities: draft.sketchEntities.length, constraints: draft.sketchConstraints.length })}
               </span>
             </>
           )}
 
           {draft.kind === "sheet_metal_base_flange" && (
             <>
-              {numInput("板厚 T", draft.thicknessMm, "mm", (v) => patch({ thicknessMm: Math.max(0.1, v) }), { min: 0.1, step: 0.1 })}
-              {numInput("折弯半径 R", draft.bendRadiusMm, "mm", (v) => patch({ bendRadiusMm: Math.max(0.1, v) }), { min: 0.1, step: 0.1 })}
+              {numInput(t("modeling.field.sheetThickness"), draft.thicknessMm, "mm", (v) => patch({ thicknessMm: Math.max(0.1, v) }), { min: 0.1, step: 0.1 })}
+              {numInput(t("modeling.field.bendRadius"), draft.bendRadiusMm, "mm", (v) => patch({ bendRadiusMm: Math.max(0.1, v) }), { min: 0.1, step: 0.1 })}
               {kFactorField()}
               {reliefKindField()}
             </>
@@ -1210,9 +1209,9 @@ export function FeatureDashboard({
 
           {draft.kind === "sheet_metal_edge_flange" && (
             <>
-              {numInput("折弯角", draft.bendAngleDeg, "°", (v) => patch({ bendAngleDeg: Math.max(1, Math.min(179, v)) }), { min: 1, max: 179, step: 5 })}
-              {numInput("法兰长 L", draft.flangeLengthMm, "mm", (v) => patch({ flangeLengthMm: Math.max(0.5, v) }), { min: 0.5 })}
-              {numInput("内半径 R", draft.bendRadiusMm, "mm", (v) => patch({ bendRadiusMm: Math.max(0.1, v) }), { min: 0.1, step: 0.1 })}
+              {numInput(t("modeling.field.bendAngle"), draft.bendAngleDeg, "°", (v) => patch({ bendAngleDeg: Math.max(1, Math.min(179, v)) }), { min: 1, max: 179, step: 5 })}
+              {numInput(t("modeling.field.flangeLength"), draft.flangeLengthMm, "mm", (v) => patch({ flangeLengthMm: Math.max(0.5, v) }), { min: 0.5 })}
+              {numInput(t("modeling.field.innerRadius"), draft.bendRadiusMm, "mm", (v) => patch({ bendRadiusMm: Math.max(0.1, v) }), { min: 0.1, step: 0.1 })}
               {bendSideField()}
               {bendPositionField()}
               {kFactorField()}
@@ -1222,8 +1221,8 @@ export function FeatureDashboard({
 
           {draft.kind === "sheet_metal_curl" && (
             <>
-              {numInput("内半径 R", draft.bendRadiusMm, "mm", (v) => patch({ bendRadiusMm: Math.max(0.1, v) }), { min: 0.1, step: 0.1 })}
-              {numInput("卷边包角", draft.curlSweepAngleDeg, "°", (v) => patch({ curlSweepAngleDeg: Math.max(15, Math.min(330, v)) }), { min: 15, max: 330, step: 15 })}
+              {numInput(t("modeling.field.innerRadius"), draft.bendRadiusMm, "mm", (v) => patch({ bendRadiusMm: Math.max(0.1, v) }), { min: 0.1, step: 0.1 })}
+              {numInput(t("modeling.field.curlAngle"), draft.curlSweepAngleDeg, "°", (v) => patch({ curlSweepAngleDeg: Math.max(15, Math.min(330, v)) }), { min: 15, max: 330, step: 15 })}
               {bendSideField()}
               <label className="fd-check-inline">
                 <input
@@ -1231,7 +1230,7 @@ export function FeatureDashboard({
                   checked={draft.symmetricUCrimp}
                   onChange={(event) => patch({ symmetricUCrimp: event.target.checked })}
                 />
-                <span>对称 U 形压边</span>
+                <span>{t("modeling.field.symmetricCrimp")}</span>
               </label>
               {kFactorField()}
               {reliefKindField()}
@@ -1246,9 +1245,9 @@ export function FeatureDashboard({
               type="button"
               className={`fd-btn${draft.advancedOpen ? " is-active" : ""}`}
               onClick={() => patch({ advancedOpen: !draft.advancedOpen })}
-              title="展开或收起更多设置"
+              title={t("modeling.dashboard.toggleOptions")}
             >
-              <span>更多选项</span>
+              <span>{t("modeling.dashboard.moreOptions")}</span>
               <CadIcon name="chevronDown" size={11} />
             </button>
           )}
@@ -1257,11 +1256,11 @@ export function FeatureDashboard({
             <button
               type="button"
               className="fd-btn"
-              title={validationError ?? "应用本次操作并继续添加下一个"}
-              disabled={Boolean(validationError)}
+              title={effectiveValidationError ?? t("modeling.dashboard.applyAndContinue")}
+              disabled={Boolean(effectiveValidationError)}
               onClick={onApply}
             >
-              应用
+              {t("modeling.action.apply")}
             </button>
           )}
 
@@ -1269,19 +1268,19 @@ export function FeatureDashboard({
             type="button"
             className="fd-btn is-confirm"
             title={offlineStepPreview
-              ? BROWSER_STEP_MODELING_BLOCKED_MESSAGE
-              : (validationError ?? "确认并生成该特征（或单击鼠标中键）")}
-            disabled={Boolean(validationError) && !offlineStepPreview}
+              ? t("modeling.dashboard.offlineStep")
+              : (effectiveValidationError ?? t("modeling.dashboard.confirmHint"))}
+            disabled={Boolean(effectiveValidationError) && !offlineStepPreview}
             onClick={onConfirm}
           >
             <CadIcon name="check" size={13} />
-            <span>{draft.kind === "sketch" ? "完成草图" : "确定"}</span>
+            <span>{draft.kind === "sketch" ? t("modeling.dashboard.finishSketch") : t("modeling.action.confirm")}</span>
           </button>
 
           <button
             type="button"
             className="fd-btn is-cancel"
-            title="取消特征创建 (Esc)"
+            title={t("modeling.dashboard.cancelHint")}
             onClick={onCancel}
           >
             <CadIcon name="close" size={13} />
@@ -1294,32 +1293,32 @@ export function FeatureDashboard({
         <div className="fd-advanced-drawer">
           {(draft.kind === "sheet_metal_edge_flange" || draft.kind === "sheet_metal_curl") && <>
             <div className="fd-advanced-row">
-              {vectorInputs("边线起点", "bendLineStartMm", "mm")}
-              {vectorInputs("边线终点", "bendLineEndMm", "mm")}
+              {vectorInputs(t("modeling.field.edgeStart"), "bendLineStartMm", "mm")}
+              {vectorInputs(t("modeling.field.edgeEnd"), "bendLineEndMm", "mm")}
             </div>
             <div className="fd-advanced-row">
-              {vectorInputs("板面法向", "sheetNormal", "")}
-              {vectorInputs("朝外方向", "outwardDirection", "")}
+              {vectorInputs(t("modeling.field.sheetNormal"), "sheetNormal", "")}
+              {vectorInputs(t("modeling.field.outwardDirection"), "outwardDirection", "")}
             </div>
           </>}
           {draft.kind === "hole" && <>
-            <div className="fd-advanced-row">{vectorInputs("孔中心", "holeOriginMm", "mm")}</div>
-            <div className="fd-advanced-row">{vectorInputs("钻孔方向", "holeAxis", "")}</div>
+            <div className="fd-advanced-row">{vectorInputs(t("modeling.field.holeCenter"), "holeOriginMm", "mm")}</div>
+            <div className="fd-advanced-row">{vectorInputs(t("modeling.field.drillDirection"), "holeAxis", "")}</div>
           </>}
           {draft.kind === "hole" && (
             <div className="fd-advanced-row">
-              {numInput("沉头孔径", draft.cboreDiameterMm, "mm", (v) => patch({ cboreDiameterMm: Math.max(1, v) }), { min: 1 })}
-              {numInput("沉头深度", draft.cboreDepthMm, "mm", (v) => patch({ cboreDepthMm: Math.max(0.5, v) }), { min: 0.5 })}
+              {numInput(t("modeling.field.counterboreDiameter"), draft.cboreDiameterMm, "mm", (v) => patch({ cboreDiameterMm: Math.max(1, v) }), { min: 1 })}
+              {numInput(t("modeling.field.counterboreDepth"), draft.cboreDepthMm, "mm", (v) => patch({ cboreDepthMm: Math.max(0.5, v) }), { min: 0.5 })}
               <label className="fd-field">
-                <span className="fd-field-label">配合等级</span>
+                <span className="fd-field-label">{t("modeling.field.clearanceFit")}</span>
                 <select
                   className="fd-select"
                   value={draft.holeClearance}
                   onChange={(event) => patch({ holeClearance: event.target.value as FastenerClearance })}
                 >
-                  <option value="close">精密 (Close)</option>
-                  <option value="normal">中等 (Normal)</option>
-                  <option value="loose">宽松 (Loose)</option>
+                  <option value="close">{t("modeling.field.fitClose")}</option>
+                  <option value="normal">{t("modeling.field.fitNormal")}</option>
+                  <option value="loose">{t("modeling.field.fitLoose")}</option>
                 </select>
               </label>
             </div>
@@ -1333,26 +1332,67 @@ export function FeatureDashboard({
                   checked={draft.chamferSymmetric}
                   onChange={(event) => patch({ chamferSymmetric: event.target.checked })}
                 />
-                <span>等距对称倒角 (45°)</span>
+                <span>{t("modeling.field.symmetricChamfer")}</span>
               </label>
             </div>
           )}
 
           {draft.kind === "sketch" && (
             <div className="fd-advanced-row">
-              <span className="fd-field-label">当前草图图元：</span>
+              <span className="fd-field-label">{t("modeling.dashboard.currentSketchEntities")}</span>
               <div className="fd-collector-chips">
                 {draft.sketchEntities.map((ent) => (
                   <span key={ent.id} className="fd-ref-chip">
                     <span>{ent.kind}:{ent.id}</span>
                   </span>
                 ))}
-                {draft.sketchEntities.length === 0 && <span className="muted-text">使用上方「草图」功能区添加矩形/圆/直线</span>}
+                {draft.sketchEntities.length === 0 && <span className="muted-text">{t("modeling.dashboard.addSketchGeometry")}</span>}
               </div>
             </div>
           )}
         </div>
       )}
     </section>
+  );
+}
+
+
+interface DashboardNumberOptions {
+  readonly min?: number;
+  readonly max?: number;
+  readonly step?: number;
+  readonly width?: number;
+  readonly allowEmpty?: boolean;
+  readonly testId?: string;
+}
+
+function DashboardNumberField({ label, value, unit, onSet, options, onValidityChange }: {
+  readonly label: string;
+  readonly value: number;
+  readonly unit: string;
+  readonly onSet: (value: number) => void;
+  readonly options?: DashboardNumberOptions;
+  readonly onValidityChange?: (fieldId: string, valid: boolean) => void;
+}) {
+  const fieldId = useId();
+  return (
+    <label className="fd-field">
+      <span className="fd-field-label">{label}</span>
+      <EngineeringNumberInput
+        value={value}
+        commitOnChange
+        onValidityChange={onValidityChange ? (valid) => onValidityChange(fieldId, valid) : undefined}
+        onCommit={onSet}
+        min={options?.min}
+        max={options?.max}
+        step={options?.step ?? 0.5}
+        allowEmpty={options?.allowEmpty}
+        className="fd-num-input"
+        inputWrapClassName="fd-num-wrap"
+        testId={options?.testId}
+        style={options?.width ? { width: options.width } : undefined}
+        suffix={unit ? <span className="fd-unit">{unit}</span> : undefined}
+      />
+    </label>
   );
 }

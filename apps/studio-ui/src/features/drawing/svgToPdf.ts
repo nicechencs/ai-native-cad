@@ -1,3 +1,6 @@
+import { normalizeBcp47Locale } from "../../../../../packages/workbench-shared/src/i18n/index.ts";
+import { translateStudio } from "../../core/i18n/catalog.ts";
+
 // The Studio drawing renderers emit standalone SVG sheets. Interpret their SVG directly,
 // so export works without a DOM, a canvas, or access to the preview's zoom and pan.
 type Point = readonly [number, number];
@@ -482,8 +485,8 @@ function strokeOperators(style: Style, color: number[], width: number): string[]
   ];
 }
 
-// PDF's standard Helvetica faces use WinAnsi. Use the standard Adobe-GB1 CMap
-// for Chinese drawing titles, and keep all strings in the PDF stream ASCII-safe.
+// PDF's standard Helvetica and Courier faces use WinAnsi. Encode the text as
+// hex so the PDF stream stays ASCII even when a drawing contains Unicode.
 const WIN_ANSI_EXTENDED = "€\0‚ƒ„…†‡ˆ‰Š‹Œ\0Ž\0\0‘’“”•–—˜™š›œ\0žŸ";
 const HELVETICA_WIDTHS = [
   278, 278, 355, 556, 556, 889, 667, 191, 333, 333, 389, 584, 278, 333, 278, 278,
@@ -505,13 +508,79 @@ const LATIN_FONT_NAMES = [
   "Helvetica", "Helvetica-Bold", "Helvetica-Oblique", "Helvetica-BoldOblique",
   "Courier", "Courier-Bold", "Courier-Oblique", "Courier-BoldOblique",
 ];
-const CHINESE_FONT = LATIN_FONT_NAMES.length;
+const CJK_FONT = LATIN_FONT_NAMES.length;
+const JAPANESE_KANA = /[\u3040-\u30ff\u31f0-\u31ff\uff66-\uff9f]/;
+const EXTRA_LATIN_WIDTHS: Readonly<Record<string, number>> = {
+  "–": 556,
+  "—": 1000,
+  "…": 1000,
+  "ß": 611,
+  "°": 400,
+  "Ø": 778,
+  "Æ": 1000,
+};
+const ENGINEERING_SYMBOL_PATHS: Readonly<Record<string, readonly string[]>> = {
+  "⌀": [
+    "215 400 m",
+    ...arc([215, 400], [785, 400], [285, 285, 0, 0, 1]),
+    ...arc([785, 400], [215, 400], [285, 285, 0, 0, 1]),
+    "250 80 m",
+    "750 720 l",
+  ],
+  "⌴": ["160 650 m", "160 130 l", "840 130 l", "840 650 l"],
+  "⌵": ["160 650 m", "500 130 l", "840 650 l"],
+  "↧": ["250 730 m", "750 730 l", "500 730 m", "500 90 l", "290 310 m", "500 90 l", "710 310 l"],
+  "↑": ["500 90 m", "500 750 l", "290 530 m", "500 750 l", "710 530 l"],
+  "↓": ["500 750 m", "500 90 l", "290 310 m", "500 90 l", "710 310 l"],
+  "−": ["220 400 m", "780 400 l"],
+  "√": ["145 350 m", "245 390 l", "385 100 l", "570 780 l", "850 780 l"],
+  "α": [
+    "665 520 m",
+    "620 385 585 105 385 105 c",
+    "150 105 155 560 405 560 c",
+    "570 560 610 360 665 210 c",
+    "710 95 760 80 850 130 c",
+  ],
+  "β": [
+    "280 5 m",
+    "280 545 l",
+    "280 700 365 790 510 790 c",
+    "755 790 755 510 530 470 c",
+    "790 460 835 100 557 100 c",
+    "414 100 315 171 280 255 c",
+  ],
+  "μ": [
+    "255 5 m",
+    "255 560 l",
+    "255 240 260 100 455 100 c",
+    "650 100 700 280 700 560 c",
+    "700 200 l",
+    "700 128 747 100 820 100 c",
+  ],
+};
+const CID_FONTS = {
+  japanese: {
+    name: "HeiseiKakuGo-W5",
+    encoding: "UniJIS-UCS2-H",
+    ordering: "Japan1",
+    metrics: "/Flags 4 /FontBBox [-92 -250 1010 922] /Ascent 752 /Descent -221 /CapHeight 737 /StemV 114",
+  },
+  chinese: {
+    name: "STSong-Light",
+    encoding: "UniGB-UCS2-H",
+    ordering: "GB1",
+    metrics: "/Flags 6 /FontBBox [-25 -254 1000 880] /Ascent 880 /Descent -120 /CapHeight 880 /StemV 80",
+  },
+} as const;
 
-interface TextRun {
-  readonly font: number;
-  hex: string;
-  width: number;
+function hasJapaneseText(node: SvgElement): boolean {
+  if (node.name === "text") return JAPANESE_KANA.test(textContent(node));
+  return childElements(node).some(hasJapaneseText);
 }
+
+type TextRun =
+  | { readonly kind: "font"; readonly font: number; hex: string; width: number }
+  | { readonly kind: "symbol"; readonly symbol: string; readonly width: number };
 
 function textRuns(text: string, style: Style, unicode: Set<string>): TextRun[] {
   const bold = style["font-weight"] === "bold" || Number(style["font-weight"]) >= 600;
@@ -521,16 +590,20 @@ function textRuns(text: string, style: Style, unicode: Set<string>): TextRun[] {
   const widths = bold ? HELVETICA_BOLD_WIDTHS : HELVETICA_WIDTHS;
   const runs: TextRun[] = [];
   for (const char of text) {
+    if (Object.hasOwn(ENGINEERING_SYMBOL_PATHS, char)) {
+      runs.push({ kind: "symbol", symbol: char, width: 1000 });
+      continue;
+    }
     const code = char.codePointAt(0)!;
-    const symbol = WIN_ANSI_EXTENDED.indexOf(char);
+    const symbol = code > 0xff ? WIN_ANSI_EXTENDED.indexOf(char) : -1;
     const plain = char.normalize("NFD").codePointAt(0)!;
-    const width = widths[plain - 32] ?? (char === "–" ? 556 : char === "—" || char === "…" ? 1000 : 556);
+    const width = widths[plain - 32] ?? EXTRA_LATIN_WIDTHS[char] ?? 556;
     const latin = (code >= 32 && code <= 126) || (code >= 160 && code <= 255) || symbol >= 0;
-    const font = latin ? latinFont : CHINESE_FONT;
+    const font = latin ? latinFont : CJK_FONT;
     const encoded = latin ? (symbol >= 0 ? symbol + 128 : code) : code <= 0xffff ? code : 0xfffd;
     let run = runs[runs.length - 1];
-    if (run?.font !== font) {
-      run = { font, hex: "", width: 0 };
+    if (run?.kind !== "font" || run.font !== font) {
+      run = { kind: "font", font, hex: "", width: 0 };
       runs.push(run);
     }
     const hex = encoded.toString(16).padStart(latin ? 2 : 4, "0");
@@ -541,8 +614,15 @@ function textRuns(text: string, style: Style, unicode: Set<string>): TextRun[] {
   return runs;
 }
 
-function textOperators(node: SvgElement, style: Style, viewport: Viewport, resources: DrawingResources): string[] {
-  const text = textContent(node).replace(/[\t\r\n ]+/g, " ").trim();
+function textOperators(
+  node: SvgElement,
+  style: Style,
+  viewport: Viewport,
+  resources: DrawingResources,
+  fill: number[] | null,
+  stroke: number[] | null,
+): string[] {
+  const text = textContent(node).normalize("NFC").replace(/[\t\r\n ]+/g, " ").trim();
   const size = length(style["font-size"]);
   if (!text || size <= 0) return [];
   const runs = textRuns(text, style, resources.unicode);
@@ -553,14 +633,40 @@ function textOperators(node: SvgElement, style: Style, viewport: Viewport, resou
   const y = length(style.y, viewport.height) + length(style.dy, viewport.height);
   if (style["text-anchor"] === "middle") x -= width / 2;
   if (style["text-anchor"] === "end") x -= width;
-  const operators = ["BT"];
+  const hScale = width / naturalWidth;
+  const emScale = size / 1000;
+  const renderMode = fill ? (stroke ? 2 : 0) : 1;
+  const symbolStrokeColor = fill ?? stroke;
+  const operators: string[] = [];
   for (const run of runs) {
-    resources.fonts.add(run.font);
-    operators.push(`/F${run.font} ${pdfNumber(size)} Tf`,
-      `${operands([width / naturalWidth, 0, 0, -1, x, y])} Tm`, `<${run.hex}> Tj`);
-    x += run.width / 1000 * size * width / naturalWidth;
+    if (run.kind === "symbol") {
+      if (symbolStrokeColor) {
+        operators.push(
+          "q",
+          `${operands(symbolStrokeColor.slice(0, 3))} RG`,
+          `${operands([hScale * emScale, 0, 0, -emScale, x, y])} cm`,
+          "[] 0 d",
+          "65 w",
+          "1 J",
+          "1 j",
+          ...ENGINEERING_SYMBOL_PATHS[run.symbol],
+          "S",
+          "Q",
+        );
+      }
+    } else {
+      resources.fonts.add(run.font);
+      operators.push(
+        "BT",
+        `/F${run.font} ${pdfNumber(size)} Tf`,
+        `${renderMode} Tr`,
+        `${operands([hScale, 0, 0, -1, x, y])} Tm`,
+        `<${run.hex}> Tj`,
+        "ET",
+      );
+    }
+    x += run.width / 1000 * size * hScale;
   }
-  operators.push("ET");
   return operators;
 }
 
@@ -588,6 +694,7 @@ interface DrawingResources {
   readonly fonts: Set<number>;
   readonly alpha: Map<string, number>;
   readonly unicode: Set<string>;
+  readonly cidFont: (typeof CID_FONTS)[keyof typeof CID_FONTS];
 }
 
 function alphaOperator(fill: number, stroke: number, resources: DrawingResources): string[] {
@@ -677,14 +784,13 @@ function drawingOperators(root: SvgElement, viewport: Viewport, rootScale: numbe
       const fillAlpha = combinedOpacity * opacity(style["fill-opacity"]) * (fill?.[3] ?? 1);
       const strokeAlpha = combinedOpacity * opacity(style["stroke-opacity"]) * (stroke?.[3] ?? 1);
       if (node.name === "text") {
-        const text = fill || stroke ? textOperators(node, style, size, resources) : [];
+        const text = fill || stroke ? textOperators(node, style, size, resources, fill, stroke) : [];
         if (text.length) {
           // Keep color and transparency local to the text object.
-          output.push("q", ...alphaOperator(fill ? fillAlpha : 1, stroke ? strokeAlpha : 1, resources));
+          output.push("q", ...alphaOperator(fill ? fillAlpha : 1, stroke ? strokeAlpha : (fill ? fillAlpha : 1), resources));
           if (fill) output.push(`${operands(fill.slice(0, 3))} rg`);
           if (stroke) output.push(...strokeOperators(style, stroke, strokeWidth));
-          output.push(text[0], `${fill ? stroke ? 2 : 0 : 1} Tr`);
-          for (let index = 1; index < text.length; index++) output.push(text[index]);
+          for (const op of text) output.push(op);
           output.push("Q");
         }
       } else if (fill || stroke) {
@@ -744,13 +850,13 @@ function writePdf(width: number, height: number, content: string, resources: Dra
   for (const font of resources.fonts) {
     const name = LATIN_FONT_NAMES[font];
     let reference: number;
-    if (font === CHINESE_FONT) {
-      const descriptor = addObject("<< /Type /FontDescriptor /FontName /STSong-Light /Flags 6 "
-        + "/FontBBox [-25 -254 1000 880] /ItalicAngle 0 /Ascent 880 /Descent -120 /CapHeight 880 /StemV 80 >>");
-      const cidFont = addObject("<< /Type /Font /Subtype /CIDFontType0 /BaseFont /STSong-Light /DW 1000 "
-        + `/CIDSystemInfo << /Registry (Adobe) /Ordering (GB1) /Supplement 4 >> /FontDescriptor ${descriptor} 0 R >>`);
+    if (font === CJK_FONT) {
+      const { name, encoding, ordering, metrics } = resources.cidFont;
+      const descriptor = addObject(`<< /Type /FontDescriptor /FontName /${name} /ItalicAngle 0 ${metrics} >>`);
+      const cidFont = addObject(`<< /Type /Font /Subtype /CIDFontType0 /BaseFont /${name} /DW 1000 `
+        + `/CIDSystemInfo << /Registry (Adobe) /Ordering (${ordering}) /Supplement 4 >> /FontDescriptor ${descriptor} 0 R >>`);
       const toUnicode = addObject(pdfStream(unicodeMap(resources.unicode)));
-      reference = addObject("<< /Type /Font /Subtype /Type0 /BaseFont /STSong-Light /Encoding /UniGB-UCS2-H "
+      reference = addObject(`<< /Type /Font /Subtype /Type0 /BaseFont /${name} /Encoding /${encoding} `
         + `/DescendantFonts [${cidFont} 0 R] /ToUnicode ${toUnicode} 0 R >>`);
     } else {
       reference = addObject(`<< /Type /Font /Subtype /Type1 /BaseFont /${name} /Encoding /WinAnsiEncoding >>`);
@@ -778,8 +884,16 @@ function writePdf(width: number, height: number, content: string, resources: Dra
   return new TextEncoder().encode(chunks.join(""));
 }
 
+export interface SvgToPdfOptions {
+  readonly locale?: string;
+  /** Requested native mode. The SVG fallback uses the viewer's built-in font references. */
+  readonly fontMode?: "embed_subset" | "reference_only" | "outline_paths";
+  readonly drawingJson?: string;
+  readonly drawingStandard?: string;
+}
+
 export interface AuthoritativeDrawingExport {
-  readonly exportAuthoritativeDrawingPdf?: (signal: AbortSignal) => Promise<void>;
+  readonly exportAuthoritativeDrawingPdf?: (signal: AbortSignal, options?: SvgToPdfOptions) => Promise<void>;
   readonly loadAuthoritativeDrawingSvg?: (signal: AbortSignal) => Promise<string | Uint8Array | null>;
 }
 
@@ -787,7 +901,7 @@ export function isCancelledDrawingExportError(error: unknown): boolean {
   if (!(error instanceof Error)) return false;
   return (
     error.name === "AbortError" ||
-    error.message === "导出已取消" ||
+    error.message === translateStudio("drawing.export.cancelled") ||
     error.name.endsWith("ExportDiscardError")
   );
 }
@@ -797,12 +911,13 @@ export async function resolveDrawingPdfExport(
   previewSvg: string,
   { exportAuthoritativeDrawingPdf, loadAuthoritativeDrawingSvg }: AuthoritativeDrawingExport,
   signal: AbortSignal,
+  options?: SvgToPdfOptions,
 ): Promise<{ kind: "native" } | { kind: "download"; bytes: Uint8Array<ArrayBuffer>; usedPreview: boolean }> {
   signal.throwIfAborted();
   let authoritativeError: unknown;
   if (exportAuthoritativeDrawingPdf) {
     try {
-      await exportAuthoritativeDrawingPdf(signal);
+      await exportAuthoritativeDrawingPdf(signal, options);
       signal.throwIfAborted();
       return { kind: "native" };
     } catch (error) {
@@ -816,19 +931,20 @@ export async function resolveDrawingPdfExport(
       const content = await loadAuthoritativeDrawingSvg(signal);
       signal.throwIfAborted();
       const svg = typeof content === "string" ? content : content ? new TextDecoder().decode(content) : "";
-      if (svg.trim()) return { kind: "download", bytes: svgToPdf(svg), usedPreview: false };
+      if (svg.trim()) return { kind: "download", bytes: svgToPdf(svg, options), usedPreview: false };
     } catch (error) {
       signal.throwIfAborted();
       if (isCancelledDrawingExportError(error)) throw error;
       authoritativeError = error;
     }
   }
-  if (!previewSvg.trim()) throw authoritativeError ?? new Error("没有可导出的工程图");
-  return { kind: "download", bytes: svgToPdf(previewSvg), usedPreview: true };
+  const resolvedLocale = options?.locale ? (normalizeBcp47Locale(options.locale) ?? undefined) : undefined;
+  if (!previewSvg.trim()) throw authoritativeError ?? new Error(translateStudio("drawing.export.noDrawing", undefined, resolvedLocale));
+  return { kind: "download", bytes: svgToPdf(previewSvg, options), usedPreview: true };
 }
 
 /** Convert a Studio drawing SVG into a single-page, vector PDF 1.4 document. */
-export function svgToPdf(svgMarkup: string): Uint8Array<ArrayBuffer> {
+export function svgToPdf(svgMarkup: string, options?: SvgToPdfOptions): Uint8Array<ArrayBuffer> {
   const root = parseSvg(svgMarkup);
   const box = viewBox(root);
   const defaultWidth = box?.[2] ?? 300;
@@ -841,7 +957,13 @@ export function svgToPdf(svgMarkup: string): Uint8Array<ArrayBuffer> {
   const viewport: Viewport = { width: box?.[2] ?? widthPx, height: box?.[3] ?? heightPx };
   const matrix: Matrix = box ? viewportMatrix(box, width, height, root.attributes.preserveAspectRatio)
     : [POINTS_PER_PX, 0, 0, POINTS_PER_PX, 0, 0];
-  const resources: DrawingResources = { fonts: new Set(), alpha: new Map(), unicode: new Set() };
+  const useJapaneseCid = options?.locale?.toLowerCase().startsWith("ja") || hasJapaneseText(root);
+  const resources: DrawingResources = {
+    fonts: new Set(),
+    alpha: new Map(),
+    unicode: new Set(),
+    cidFont: useJapaneseCid ? CID_FONTS.japanese : CID_FONTS.chinese,
+  };
   const operators = ["q", matrixOperator([1, 0, 0, -1, 0, height]), matrixOperator(matrix)];
   const drawing = drawingOperators(root, viewport, matrixScale(matrix) / POINTS_PER_PX, resources);
   return writePdf(width, height, `${operators.join("\n")}\n${drawing.join("\n")}\nQ\n`, resources);

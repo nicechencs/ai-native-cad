@@ -1,4 +1,4 @@
-//! GB/T drawing documents and their format-independent vector scene.
+//! Engineering drawing documents and their format-independent vector scene.
 //!
 //! All paper points are millimetres from the lower-left corner, with +Y up.
 //! Angles are counterclockwise from +X. View-relative annotations use the same
@@ -29,7 +29,11 @@ pub use auto_dim::{
     AutoDraftOptions, AutoDraftOutput, RefreshReport, auto_dimension_existing_document,
     auto_draft_drawing_sheet, auto_draft_drawing_sheet_with_threads, refresh_drawing_document,
 };
-pub use pdf_sheet::render_svg_to_pdf;
+pub use dxf_sheet::render_dxf_for_locale;
+pub use pdf_sheet::{
+    PdfFontMode, PdfRenderOptions, register_bundled_font_dir, render_pdf_with_options,
+    render_svg_to_pdf, render_svg_to_pdf_with_options,
+};
 pub use tables::SpringCharacteristic;
 pub use views::hatch_polygon_loops;
 
@@ -51,6 +55,10 @@ pub struct FlatPatternViewSpec {
 pub struct GbtDrawingDocument {
     #[serde(flatten)]
     pub sheet: DrawingSheetExt,
+    #[serde(default)]
+    pub standard: DrawingStandard,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub locale: Option<String>,
     #[serde(default)]
     pub projection: ProjectionStandard,
     #[serde(default = "default_true")]
@@ -77,6 +85,8 @@ impl From<DrawingSheetExt> for GbtDrawingDocument {
     fn from(sheet: DrawingSheetExt) -> Self {
         Self {
             sheet,
+            standard: DrawingStandard::default(),
+            locale: None,
             projection: ProjectionStandard::default(),
             gbt_frame: true,
             gbt_title_block: None,
@@ -88,6 +98,33 @@ impl From<DrawingSheetExt> for GbtDrawingDocument {
             custom_primitives: Vec::new(),
             flat_pattern: None,
         }
+    }
+}
+
+impl GbtDrawingDocument {
+    fn effective_locale(&self) -> Option<&str> {
+        self.standard.effective_locale(self.locale.as_deref())
+    }
+
+    fn frame_margins(&self, page_w: f64, page_h: f64) -> (f64, f64, f64, f64) {
+        if self.gbt_frame {
+            self.standard.frame_margins_mm(page_w, page_h)
+        } else {
+            (0.0, 0.0, 0.0, 0.0)
+        }
+    }
+
+    fn title_block_geometry(&self, page_w: f64, page_h: f64) -> Option<(Point, Point)> {
+        let title = self.gbt_title_block.as_ref()?;
+        let size = self
+            .standard
+            .title_block_size()
+            .unwrap_or([title.width_mm, title.height_mm]);
+        let (_, right, _, bottom) = self.frame_margins(page_w, page_h);
+        let origin = title
+            .origin_mm
+            .unwrap_or([page_w - right - size[0], bottom]);
+        Some((origin, size))
     }
 }
 
@@ -103,7 +140,83 @@ pub enum ProjectionStandard {
     ThirdAngle,
 }
 
-/// Structured GB/T title. An explicit origin is the block's bottom-left.
+/// Drawing convention for the sheet frame, title block, and auto-drafting defaults.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DrawingStandard {
+    #[default]
+    Gbt,
+    DinIso,
+    Jis,
+    Asme,
+}
+
+impl DrawingStandard {
+    pub fn parse_loose(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "gbt" | "gb/t" => Some(Self::Gbt),
+            "din_iso" | "din-iso" | "din" | "iso" => Some(Self::DinIso),
+            "jis" => Some(Self::Jis),
+            "asme" | "ansi" => Some(Self::Asme),
+            _ => None,
+        }
+    }
+
+    pub fn default_projection(self) -> ProjectionStandard {
+        match self {
+            Self::Gbt | Self::DinIso => ProjectionStandard::FirstAngle,
+            Self::Jis | Self::Asme => ProjectionStandard::ThirdAngle,
+        }
+    }
+
+    pub fn default_locale(self) -> &'static str {
+        match self {
+            Self::Gbt => "zh-CN",
+            Self::DinIso => "de",
+            Self::Jis => "ja",
+            Self::Asme => "en",
+        }
+    }
+
+    pub fn default_paper_size(self) -> &'static str {
+        match self {
+            Self::Gbt | Self::DinIso | Self::Jis => "A3",
+            Self::Asme => "ANSI-B",
+        }
+    }
+
+    /// Left, right, top, and bottom frame margins, in millimetres.
+    pub fn frame_margins_mm(self, page_w: f64, page_h: f64) -> (f64, f64, f64, f64) {
+        let longest = page_w.max(page_h);
+        match self {
+            Self::Gbt => {
+                let narrow = if longest > 420.0 { 10.0 } else { 5.0 };
+                (25.0, narrow, narrow, narrow)
+            }
+            Self::DinIso | Self::Jis => (20.0, 10.0, 10.0, 10.0),
+            Self::Asme => {
+                let margin = if longest <= 450.0 { 12.7 } else { 19.05 };
+                (margin, margin, margin, margin)
+            }
+        }
+    }
+
+    /// `None` selects the legacy GB/T labels and default font fallback.
+    fn effective_locale(self, locale: Option<&str>) -> Option<&str> {
+        locale.or_else(|| (self != Self::Gbt).then(|| self.default_locale()))
+    }
+
+    fn title_block_size(self) -> Option<Point> {
+        match self {
+            Self::Gbt => None,
+            Self::DinIso => Some([180.0, 54.0]),
+            Self::Jis => Some([185.0, 55.0]),
+            Self::Asme => Some([177.8, 50.8]),
+        }
+    }
+}
+
+/// Structured title block. An explicit origin is the block's bottom-left.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct GbtStandardTitleBlock {
@@ -112,6 +225,12 @@ pub struct GbtStandardTitleBlock {
     pub drawing_number: String,
     pub material: String,
     pub stage: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub revision: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub date: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub tolerances_note: String,
     pub mass_kg: Option<f64>,
     pub scale: String,
     pub sheet_index: u32,
@@ -143,6 +262,9 @@ impl Default for GbtStandardTitleBlock {
             drawing_number: String::new(),
             material: String::new(),
             stage: String::new(),
+            revision: String::new(),
+            date: String::new(),
+            tolerances_note: String::new(),
             mass_kg: None,
             scale: String::new(),
             sheet_index: 1,
@@ -680,22 +802,16 @@ pub fn prepare_vector_sheet_with_kernel(
         page_h_mm,
         items: Vec::new(),
     };
-    let inset = if doc.gbt_frame {
-        let narrow_margin = if page_w_mm.max(page_h_mm) > 420.0 {
-            10.0
-        } else {
-            5.0
-        };
+    let (left, right, top, bottom) = doc.frame_margins(page_w_mm, page_h_mm);
+    let locale = doc.locale.as_deref();
+    if doc.gbt_frame {
         vector.rect(VectorLayer::Frame, [0.0, 0.0], [page_w_mm, page_h_mm]);
         vector.rect(
             VectorLayer::Frame,
-            [25.0, narrow_margin],
-            [page_w_mm - narrow_margin, page_h_mm - narrow_margin],
+            [left, bottom],
+            [page_w_mm - right, page_h_mm - top],
         );
-        narrow_margin
-    } else {
-        0.0
-    };
+    }
     if let Err(err) = views::render_views(&mut vector, doc, solid, kernel) {
         cad_observe::tracing::error!(
             component = "cad-render.drawing_sheet",
@@ -710,8 +826,19 @@ pub fn prepare_vector_sheet_with_kernel(
     if let Some(flat_pattern) = &doc.flat_pattern {
         render_flat_pattern_view(&mut vector, flat_pattern);
     }
-    if let Some(title) = &doc.gbt_title_block {
-        tables::render_standard_title(&mut vector, title, doc.projection, inset);
+    if let (Some(title), Some((origin, size))) = (
+        &doc.gbt_title_block,
+        doc.title_block_geometry(page_w_mm, page_h_mm),
+    ) {
+        tables::render_standard_title(
+            &mut vector,
+            title,
+            origin,
+            size,
+            doc.projection,
+            doc.standard,
+            locale,
+        );
     } else if let Some(title) = &doc.sheet.title_block {
         tables::render_table(&mut vector, &title.table, VectorLayer::TitleBlock);
     }
@@ -719,16 +846,13 @@ pub fn prepare_vector_sheet_with_kernel(
         tables::render_table(&mut vector, table, VectorLayer::Table);
     }
     for chart in &doc.sheet.charts {
-        tables::render_chart(&mut vector, chart);
+        tables::render_chart(&mut vector, chart, doc.standard, locale);
     }
     if let Some(notes) = &doc.sheet.technical_notes {
-        tables::render_notes(&mut vector, notes);
+        tables::render_notes(&mut vector, notes, doc.standard, locale);
     }
     if let Some(roughness) = &doc.general_roughness {
-        let placement = roughness
-            .placement_mm
-            .unwrap_or([page_w_mm - inset - 15.0, page_h_mm - inset - 15.0]);
-        symbols::render_general_roughness(&mut vector, roughness, placement);
+        tables::render_roughness_corner(&mut vector, roughness, [right, top], doc.standard, locale);
     }
     for centerline in &doc.centerlines {
         render_centerline(&mut vector, centerline);
@@ -1055,6 +1179,16 @@ fn render_custom(scene: &mut VectorSheet, primitive: &CustomPrimitive) {
 
 /// Render shared paper geometry as SVG. This is the only Y-axis inversion.
 pub fn render_vector_sheet_svg(sheet: &VectorSheet) -> String {
+    render_vector_sheet_svg_for_locale(sheet, None)
+}
+
+/// Render shared paper geometry as SVG with locale-appropriate font preferences.
+pub fn render_vector_sheet_svg_for_locale(sheet: &VectorSheet, locale: Option<&str>) -> String {
+    let font_family = if pdf_ttf::is_japanese_locale(locale) {
+        "'BIZ UDGothic', 'Yu Gothic', 'Meiryo', 'Hiragino Kaku Gothic ProN', 'Noto Sans CJK JP', sans-serif"
+    } else {
+        "Arial, 'Microsoft YaHei', 'SimSun', 'PingFang SC', 'Noto Sans CJK SC', sans-serif"
+    };
     let VectorSheet {
         page_w_mm: w,
         page_h_mm: h,
@@ -1179,7 +1313,7 @@ pub fn render_vector_sheet_svg(sheet: &VectorSheet) -> String {
                 };
                 let _ = writeln!(
                     svg,
-                    r#"<text x="{x:.6}" y="{y:.6}" font-size="{size_mm:.6}" text-anchor="{anchor}" font-weight="{weight}" font-family="Arial, 'Microsoft YaHei', 'SimSun', 'PingFang SC', 'Noto Sans CJK SC', sans-serif" fill="{color}" stroke="none"{space}{transform}>{}</text>"#,
+                    r#"<text x="{x:.6}" y="{y:.6}" font-size="{size_mm:.6}" text-anchor="{anchor}" font-weight="{weight}" font-family="{font_family}" fill="{color}" stroke="none"{space}{transform}>{}</text>"#,
                     escape_xml(text)
                 );
             }
@@ -1199,8 +1333,9 @@ pub fn render_gbt_sheet_svg_with_kernel(
     snapshot: Option<&TopoSnapshot>,
     kernel: &dyn GeometryKernel,
 ) -> Result<String, KernelError> {
-    Ok(render_vector_sheet_svg(
+    Ok(render_vector_sheet_svg_for_locale(
         &prepare_vector_sheet_with_kernel(doc, solid, snapshot, kernel)?.vector,
+        doc.effective_locale(),
     ))
 }
 
@@ -1211,8 +1346,9 @@ pub fn render_gbt_sheet_dxf_with_kernel(
     snapshot: Option<&TopoSnapshot>,
     kernel: &dyn GeometryKernel,
 ) -> Result<String, KernelError> {
-    Ok(dxf_sheet::render_dxf(
+    Ok(render_dxf_for_locale(
         &prepare_vector_sheet_with_kernel(doc, solid, snapshot, kernel)?.vector,
+        doc.effective_locale(),
     ))
 }
 
@@ -1223,13 +1359,51 @@ pub fn render_gbt_sheet_pdf_with_kernel(
     snapshot: Option<&TopoSnapshot>,
     kernel: &dyn GeometryKernel,
 ) -> Result<Vec<u8>, KernelError> {
-    Ok(pdf_sheet::render_pdf(
-        &prepare_vector_sheet_with_kernel(doc, solid, snapshot, kernel)?.vector,
-    ))
+    render_gbt_sheet_pdf_with_options(
+        doc,
+        solid,
+        snapshot,
+        kernel,
+        &PdfRenderOptions {
+            locale: doc.locale.clone(),
+            ..PdfRenderOptions::default()
+        },
+    )
+}
+
+/// Render a vector PDF with control over the font mode and font locale.
+pub fn render_gbt_sheet_pdf_with_options(
+    doc: &GbtDrawingDocument,
+    solid: &SolidShape,
+    snapshot: Option<&TopoSnapshot>,
+    kernel: &dyn GeometryKernel,
+    pdf_options: &PdfRenderOptions,
+) -> Result<Vec<u8>, KernelError> {
+    let prepared = prepare_vector_sheet_with_kernel(doc, solid, snapshot, kernel)?;
+    Ok(render_sheet_pdf(doc, &prepared.vector, pdf_options))
 }
 
 /// Compute shared paper geometry once, then export it to SVG, DXF and PDF.
 pub fn render_drawing_bundle_with_kernel(
+    doc: &GbtDrawingDocument,
+    solid: &SolidShape,
+    snapshot: Option<&TopoSnapshot>,
+    kernel: &dyn GeometryKernel,
+) -> Result<DrawingBundle, KernelError> {
+    render_drawing_bundle_with_options(
+        doc,
+        solid,
+        snapshot,
+        kernel,
+        &PdfRenderOptions {
+            locale: doc.locale.clone(),
+            ..PdfRenderOptions::default()
+        },
+    )
+}
+
+/// Prepare shared paper geometry once and render only the SVG preview (skipping DXF/PDF generation).
+pub fn render_drawing_preview_with_kernel(
     doc: &GbtDrawingDocument,
     solid: &SolidShape,
     snapshot: Option<&TopoSnapshot>,
@@ -1241,10 +1415,51 @@ pub fn render_drawing_bundle_with_kernel(
         dangling_dimensions,
     } = prepare_vector_sheet_with_kernel(doc, solid, snapshot, kernel)?;
     Ok(DrawingBundle {
-        svg: render_vector_sheet_svg(&vector),
-        dxf: dxf_sheet::render_dxf(&vector),
-        pdf: pdf_sheet::render_pdf(&vector),
+        svg: render_vector_sheet_svg_for_locale(&vector, doc.effective_locale()),
+        dxf: String::new(),
+        pdf: Vec::new(),
         resolved_dimensions,
         dangling_dimensions,
     })
+}
+
+/// Export the shared sheet scene with the requested PDF font options.
+pub fn render_drawing_bundle_with_options(
+    doc: &GbtDrawingDocument,
+    solid: &SolidShape,
+    snapshot: Option<&TopoSnapshot>,
+    kernel: &dyn GeometryKernel,
+    pdf_options: &PdfRenderOptions,
+) -> Result<DrawingBundle, KernelError> {
+    let PreparedDrawingSheet {
+        vector,
+        resolved_dimensions,
+        dangling_dimensions,
+    } = prepare_vector_sheet_with_kernel(doc, solid, snapshot, kernel)?;
+    Ok(DrawingBundle {
+        svg: render_vector_sheet_svg_for_locale(&vector, doc.effective_locale()),
+        dxf: render_dxf_for_locale(&vector, doc.effective_locale()),
+        pdf: render_sheet_pdf(doc, &vector, pdf_options),
+        resolved_dimensions,
+        dangling_dimensions,
+    })
+}
+
+fn render_sheet_pdf(
+    doc: &GbtDrawingDocument,
+    vector: &VectorSheet,
+    options: &PdfRenderOptions,
+) -> Vec<u8> {
+    if options.locale.is_none()
+        && let Some(locale) = doc.effective_locale()
+    {
+        return render_pdf_with_options(
+            vector,
+            &PdfRenderOptions {
+                locale: Some(locale.to_owned()),
+                ..options.clone()
+            },
+        );
+    }
+    render_pdf_with_options(vector, options)
 }

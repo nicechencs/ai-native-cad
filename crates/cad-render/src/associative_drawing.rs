@@ -378,7 +378,7 @@ pub fn render_associative_sheet_svg(resolved: &ResolvedDrawingSheet, solid: &Sol
     let mut svg = String::with_capacity(8 * 1024);
     let _ = writeln!(
         svg,
-        r#"<svg xmlns="http://www.w3.org/2000/svg" width="{page_w:.0}mm" height="{page_h:.0}mm" viewBox="0 0 {page_w:.0} {page_h:.0}" role="img">"#
+        r#"<svg xmlns="http://www.w3.org/2000/svg" width="{page_w}mm" height="{page_h}mm" viewBox="0 0 {page_w} {page_h}" role="img">"#
     );
     let _ = writeln!(svg, "<title>{}</title>", escape_xml(&resolved.title));
     svg.push_str(
@@ -408,12 +408,23 @@ text{font-family:Arial,sans-serif;fill:#142130;font-size:3.5px}
 }
 
 pub(crate) fn paper_size_mm(name: &str) -> (f64, f64) {
-    match name.trim().to_ascii_uppercase().as_str() {
-        "A4" | "A4-LANDSCAPE" | "A4L" => (297.0, 210.0),
-        "A4-PORTRAIT" | "A4P" => (210.0, 297.0),
-        "A3-PORTRAIT" | "A3P" => (297.0, 420.0),
-        _ => (420.0, 297.0),
+    let name = name.trim().to_ascii_uppercase();
+    for (size, w, h) in [
+        ("A4", 297.0, 210.0),
+        ("A3", 420.0, 297.0),
+        ("ANSI-A", 279.4, 215.9),
+        ("ANSI-B", 431.8, 279.4),
+        ("ANSI-C", 558.8, 431.8),
+        ("ANSI-D", 863.6, 558.8),
+        ("ANSI-E", 1117.6, 863.6),
+    ] {
+        match name.strip_prefix(size) {
+            Some("P" | "-PORTRAIT") => return (h, w),
+            Some("" | "L" | "-LANDSCAPE") => return (w, h),
+            _ => {}
+        }
     }
+    (420.0, 297.0)
 }
 
 fn write_paper_and_title(

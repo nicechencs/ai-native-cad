@@ -21,10 +21,26 @@ AI-Native CAD 主仓库源码采用 **GNU 宽通用公共许可证 v2.1 或更�
 | Layer / 层级 | Key Dependencies / 核心依赖 | License / 许可证 |
 | :--- | :--- | :--- |
 | **Rust Core (`crates/`)** | `serde`, `clap`, `rusqlite` (SQLite bundled, public domain), `zstd`, `wgpu`, `bytemuck`, `nalgebra`, `tauri` | MIT / Apache-2.0 / BSD / MPL-2.0 / Public Domain |
+| **Desktop Shell (`apps/desktop/`)** | `Tauri v2` runtime & updater (`tauri-plugin-updater`); uses Windows system `WebView2` / macOS `WKWebView` / Linux `WebKitGTK` | MIT / Apache-2.0 (`WebView2` is a Microsoft OS/runtime component) |
 | **Frontend (`apps/studio-ui/`)** | `react`, `react-dom`, `monaco-editor`, `@monaco-editor/react`, `vite`, `typescript`, `occt-import-js` (LGPL-2.1 WASM module for optional browser STEP preview) | MIT / Apache-2.0 / LGPL-2.1 (`occt-import-js`) |
-| **Python SDK & Agent (`packages/`, `services/`)** | Production runtime uses **Python 3.12+ standard library only** | PSF License |
+| **Python SDK & Agent Core (`packages/`, `services/`)** | When used from source without optional `[pdf]` / `[llm]` extras: **Python 3.12+ standard library only** | PSF-2.0 License |
+| **Bundled Desktop Agent Extras (`[pdf]`, Optional)** | Release installers/portable bundles optionally ship standalone CPython 3.12 (`python-build-standalone`), `Pillow`, and `PyMuPDF` (`fitz`) for 2D PDF drawing rasterization (omit via `--skip-python-deps` / `--without-python`) | PSF-2.0 / MIT-CMU (`Pillow`) / **AGPL-3.0-or-later** or Artifex commercial (`PyMuPDF`) |
 
-## 3. Prohibited Copyleft & Proprietary SDK Boundary
+## 3. Optional PDF Font Pack / 可选 PDF 字体包
 
-- **GPLv3 / strong copyleft modules** (such as GPL-only geometry kernels) are not permitted in the core runtime.
+Desktop distributions can include three unmodified TrueType fonts under the **SIL Open Font License 1.1 (`OFL-1.1`)**. The bundle includes the upstream copyright and license text. The manifest pins source revisions, filenames, locale coverage, and SHA-256 checksums. [Font manifest](assets/fonts/manifest.json)
+
+| Font / 字体 | Bundle File / 文件名 | Locales / 语言 |
+| :--- | :--- | :--- |
+| Noto Sans Regular | `NotoSans-Regular.ttf` | `en`, `de` |
+| BIZ UD Gothic Regular | `BIZUDGothic-Regular.ttf` | `ja` |
+| ZCOOL XiaoWei Regular | `ZCOOLXiaoWei-Regular.ttf` | `zh-CN` |
+
+Use `--without-pdf-fonts` when staging or packaging a custom distribution to omit the pack.
+
+桌面发行包可附带以上三款未经修改的 TrueType 字体，采用 **SIL 开放字体许可证 1.1（`OFL-1.1`）**，并附带上游版权声明和许可全文。清单锁定字体来源、文件名、适用语言与 SHA-256 校验值。自定义打包时可用 `--without-pdf-fonts` 省去字体包。
+
+## 4. Prohibited Copyleft & Proprietary SDK Boundary
+
+- **GPLv3 / strong copyleft modules in core geometry kernels** (Rust crates and C++ `occt-bridge` / `cad-geomd`) are not permitted. Optional PDF drawing rasterization inside the desktop agent's isolated Python environment uses `PyMuPDF` (`AGPL-3.0-or-later`), which is dynamically invoked out-of-process and can be omitted from custom distributions via `--skip-python-deps` / `--without-python`.
 - **Commercial format/kernel SDKs** (e.g. proprietary CAD exchange adapters) are never bundled into this open-source repository; any future enterprise adapter must load dynamically across an out-of-process or ABI plugin boundary.

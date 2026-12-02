@@ -69,11 +69,21 @@
 | **3MF** | 三角网格 | 三角面片与毫米坐标 | 精确解析曲面、建模步骤历史与配合约束 |
 | **DXF**（`--out-dxf` / `--out-dxf-view`） | `APPROXIMATE`（`0.05 mm` 弦高折线离散投影） | 1:1 毫米切割轮廓（`--out-dxf-view` 含实/虚线工程视图） | 精确 B-Rep / 解析圆弧曲线、任意 3D 展平或机床刀路（钣金 2D 展开请用 `cad-cli project unfold --mode auto\|history\|brep --out-dxf`，输出标准分层 DXF） |
 | **SVG 工程图**（`build --out-drawing` / `--out-views`） | 原生 OCCT HLR 成功时为 `EXACT`，回退路径为 `APPROXIMATE` | 正投影和等轴测投影 | 不替代国标或 ISO 出图合规认证 |
-| **GB/T 工程图**（`drawing auto-draft`、`drawing refresh`、`drawing render --out-svg` / `--out-dxf` / `--out-pdf`） | 按设定图幅和视图比例输出二维矢量图；原生 OCCT HLR 精确输出解析圆与圆弧（DXF `AcDbCircle` / `AcDbArc`、SVG `<circle>` / `<path>`） | 图纸布局、多视图、自动关联标注（支持改参刷新与锁定保留）和国标标注符号 | 不是 DXF 切割轮廓或机床刀路，也不代表通过出图合规认证 |
+| **工程图**（`drawing auto-draft`、`drawing refresh`、`drawing render --out-svg` / `--out-dxf` / `--out-pdf`） | 按设定图幅和视图比例输出二维矢量图。原生 OCCT HLR 精确输出解析圆与圆弧（DXF `AcDbCircle` / `AcDbArc`、SVG `<circle>` / `<path>`）。 | GB/T、DIN/ISO、JIS、ASME 图纸布局、多视图、本地化表格标签和可刷新、可锁定的关联标注 | 加工下料轮廓和机床刀路请使用对应的切割或 CAM 流程。 |
 | **带 PMI 的 STEP AP242**（`drawing render --out-step-pmi`） | 原生 OCCT（`occt-ffi`） | 模型几何和支持的 PMI 标注 | 不保证所有标注及其几何关联都能作为语义 PMI 被第三方 CAD 读回 |
 | **SceneMesh JSON / CMS2** | 三角网格 | 视口渲染三角网格、拓扑槽位与编辑手柄 | 仅用于界面显示和拾取，不作加工交付 |
 
-原生 OCCT 可为 GB/T 图纸提供精确消隐和剖切几何；解析内核可生成预览图。仅导出为矢量格式，并不代表投影是精确的。
+启用原生 OCCT 后可生成精确消隐和剖切几何。解析内核生成的是预览几何，即使导出为矢量图也是如此。正式出图合规性仍需独立审查。
+
+### 制图标准与 PDF 导出
+
+在 Studio 的 **2D 工程图**面板中选择**制图标准**后再生成标注。GB/T 和 DIN/ISO 默认使用第一角投影，JIS 和 ASME 默认使用第三角投影。Web 与桌面端均可在**设置 → 外观与字体**中配置 **PDF 字体模式**；在**桌面端应用**（Tauri 运行时）中，**导出交付件**弹窗还会显示 PDF 导出按钮与同步修改同一偏好的 **PDF 字体模式** 下拉框，而 Web Studio 直接从 **2D 工程图**面板导出 PDF。如果 **2D 工程图**面板回退到从 SVG 转换 PDF，生成的 PDF 使用阅读器字体引用。
+
+- **嵌入字形子集**（`embed_subset`，默认）将可用字形及 Unicode 映射写入 PDF，便于跨设备显示、复制与搜索。
+- **仅引用字体**（`reference_only`）通常可减小 PDF 体积，显示和文本提取取决于接收方的阅读器和字体。
+- **将文字转换为路径**（`outline_paths`）以矢量路径保留已转换字形的形状。转为轮廓的文字无法复制或搜索，文件也可能更大。
+
+Studio 的**诊断**面板用当前界面语言显示支持本地化的消息，并保留诊断码。检查导出弹窗中的文字是否被裁切时，可用 `/?pseudo=1` 打开 Web Studio。[多语言、制图标准与 PDF 字体](i18n-and-drawing-standards.md)
 
 ### STEP AP242 的 PMI 往返交换
 

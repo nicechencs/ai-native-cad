@@ -28,7 +28,7 @@ import type {
   AutoDimSectionSuggestionDto,
   AutoDimStyle,
   AutoDraftDrawingDimensionMeta,
-  AutoDraftDrawingRequest,
+  AutoDraftDrawingRequest as SharedAutoDraftDrawingRequest,
   AutoDraftDrawingResult,
   DimLayoutLock,
   DimOriginKind,
@@ -52,7 +52,6 @@ export type {
   AutoDimSectionSuggestionDto,
   AutoDimStyle,
   AutoDraftDrawingDimensionMeta,
-  AutoDraftDrawingRequest,
   AutoDraftDrawingResult,
   DimLayoutLock,
   DimOriginKind,
@@ -111,6 +110,37 @@ import {
   type UiLogRecord,
   type UsageSummaryDocument,
 } from "../../../packages/workbench-shared/src/telemetry.ts";
+import type { I18nEngine, SupportedLocale } from "../../../packages/workbench-shared/src/i18n/index.ts";
+
+type TranslateDesktop = (key: string, params?: Parameters<I18nEngine["t"]>[1], locale?: SupportedLocale) => string;
+
+let translateDesktop: TranslateDesktop = (key) => key;
+
+// The application supplies its catalog without making the desktop host depend on Studio.
+export function configureDesktopIpcI18n(translate: TranslateDesktop): void {
+  translateDesktop = translate;
+}
+
+interface DesktopFileFilter {
+  readonly name: string;
+  readonly extensions: string[];
+}
+
+export function buildDesktopFileFilters(locale: SupportedLocale) {
+  const filter = (format: string, ...extensions: string[]): DesktopFileFilter => ({
+    name: translateDesktop(`desktop.fileFilter.${format}`, undefined, locale),
+    extensions,
+  });
+  return {
+    step: filter("step", "step", "stp"),
+    dxf: filter("dxf", "dxf"),
+    svg: filter("svg", "svg"),
+    pdf: filter("pdf", "pdf"),
+    threeMf: filter("threeMf", "3mf"),
+    project: filter("project", "aicad"),
+    kcl: filter("kcl", "kcl"),
+  };
+}
 
 export { createLazyCms2SceneMesh, HLOD_LEVELS, HLOD_SECTION_KIND };
 export type {
@@ -254,6 +284,7 @@ export interface AnalyzeKclLspRequest extends WorkspaceIpcRequest {
   /** One-based cursor position; omitted coordinates default to 1. */
   readonly line?: number;
   readonly col?: number;
+  readonly locale?: string;
 }
 
 interface LspPosition {
@@ -321,6 +352,18 @@ export class Cms2IpcUnavailableError extends Error {
   }
 }
 
+export type PdfFontMode = "embed_subset" | "reference_only" | "outline_paths";
+export type DrawingStandardId = "gbt" | "din_iso" | "jis" | "asme";
+
+export interface AutoDraftDrawingSheetRequest extends SharedAutoDraftDrawingRequest {
+  readonly drawingStandard?: string;
+  readonly projection?: string;
+  readonly locale?: string;
+  readonly pdfFontMode?: PdfFontMode;
+}
+
+export type AutoDraftDrawingRequest = AutoDraftDrawingSheetRequest;
+
 export interface ExportRequest {
   readonly file_name: string;
   readonly source: string;
@@ -333,7 +376,14 @@ export interface ExportRequest {
   /** Workbench trace id. Required for desktop export cancellation to name one publication. */
   readonly trace_id?: string;
   readonly allow_non_authoritative_preview?: boolean;
+  readonly drawing_standard?: string;
+  readonly pdf_font_mode?: PdfFontMode;
+  readonly locale?: string;
+  readonly drawing_json?: string;
+  readonly drawingJson?: string;
 }
+
+export type ExportDrawingPdfRequest = ExportRequest;
 
 export interface ExportResult {
   readonly format: "STEP_AP242" | "DXF" | "DRAWING_SVG" | "DRAWING_PDF" | "3MF" | "IGES" | "URDF" | "USDA" | "SCENE_MESH_JSON";
@@ -469,7 +519,7 @@ function documentRevisionWire<T extends DocumentRevisionIpcRequest>(request: T) 
   const { branch, ...wire } = request;
   if (branch === undefined) return wire;
   if (request.expected_branch !== undefined && request.expected_branch !== branch) {
-    throw new Error("E409_REVISION_CONFLICT: branch and expected_branch disagree");
+    throw new Error(`E409_REVISION_CONFLICT: ${translateDesktop("desktop.error.revisionBranchMismatch")}`);
   }
   return { ...wire, expected_branch: branch };
 }
@@ -546,6 +596,8 @@ export interface RenderProjectDrawingSheetRequest {
   readonly traceId?: string;
   readonly includeDxf?: boolean;
   readonly includePdf?: boolean;
+  readonly pdfFontMode?: string;
+  readonly locale?: string;
 }
 
 export interface RenderedSheetViewMeta {
@@ -792,6 +844,8 @@ export interface AppUpdaterInfo {
   readonly configured: boolean;
   readonly endpoint: string;
   readonly message: string;
+  readonly messageKey?: string;
+  readonly messageArgs?: Readonly<Record<string, string>>;
   readonly suppressed?: boolean;
   readonly suppressReason?: string | null;
   readonly effectiveRunMode?: TelemetryRunMode;
@@ -807,6 +861,8 @@ export interface AppUpdateCheckResult {
   readonly downloadUrl?: string;
   readonly configured: boolean;
   readonly message: string;
+  readonly messageKey?: string;
+  readonly messageArgs?: Readonly<Record<string, string>>;
   readonly suppressed?: boolean;
   readonly suppressReason?: string | null;
 }
@@ -821,6 +877,8 @@ export interface AppUpdateInstallResult {
   readonly installedVersion?: string;
   readonly restarted: boolean;
   readonly message: string;
+  readonly messageKey?: string;
+  readonly messageArgs?: Readonly<Record<string, string>>;
   readonly suppressed?: boolean;
   readonly suppressReason?: string | null;
 }
@@ -847,6 +905,7 @@ export interface AiAgentRunRequest {
   readonly trace_id?: string;
   readonly traceId?: string;
   readonly prompt: string;
+  readonly locale?: string;
   readonly material?: string;
   readonly manufacturing_method?: string;
   readonly manufacturingMethod?: string;
@@ -884,7 +943,7 @@ export interface SaveAiProfilesIpcRequest {
 }
 
 function abortError(): DOMException {
-  return new DOMException("The operation was aborted.", "AbortError");
+  return new DOMException(translateDesktop("desktop.error.aborted"), "AbortError");
 }
 
 function errorText(error: unknown): string {
@@ -913,7 +972,7 @@ async function invokePublishedExport(
   const invoker = getTauriInvoker();
   if (!invoker) {
     if (standalone) return { ...standalone, format: publication.format };
-    throw new Error(`${publication.format} 导出需要 Tauri 桌面端。`);
+    throw new Error(translateDesktop("desktop.error.exportRequiresDesktop", { format: publication.format }));
   }
   const traceId = request.trace_id?.trim() ?? "";
   const cancel = () => {
@@ -929,7 +988,7 @@ async function invokePublishedExport(
     if (outPath === null || (requiresPath && !outPath.trim()) || result.format !== publication.format || typeof result.message !== "string" ||
         !Number.isSafeInteger(result.bytes_written) || result.bytes_written < 0 ||
         !Number.isSafeInteger(result.pmi_entity_count) || result.pmi_entity_count < 0) {
-      throw new Error(`Invalid ${publication.command} IPC response`);
+      throw new Error(translateDesktop("desktop.error.ipcResponse", { command: publication.command }));
     }
     return result;
   } catch (error) {
@@ -957,7 +1016,7 @@ function getTauriInvoker(): TauriInternals | null {
 function requireTauri(command: string): TauriInternals {
   const invoker = getTauriInvoker();
   if (!invoker) {
-    throw new Error(`${command} IPC is only available inside the Tauri v2 desktop runtime.`);
+    throw new Error(translateDesktop("desktop.error.ipcUnavailable", { command }));
   }
   return invoker;
 }
@@ -974,6 +1033,15 @@ function isReportStatus(value: unknown): value is "ok" | "error" {
   return value === "ok" || value === "error";
 }
 
+function hasValidUpdaterMessageFields(value: Record<string, unknown>): boolean {
+  if (value.messageKey !== undefined && typeof value.messageKey !== "string") return false;
+  if (value.messageArgs !== undefined) {
+    if (!isObject(value.messageArgs)) return false;
+    if (!Object.values(value.messageArgs).every((entry) => typeof entry === "string")) return false;
+  }
+  return true;
+}
+
 function isValidAppUpdateCheckResult(value: unknown): value is AppUpdateCheckResult {
   if (!isObject(value)) return false;
   return (
@@ -985,6 +1053,7 @@ function isValidAppUpdateCheckResult(value: unknown): value is AppUpdateCheckRes
     typeof value.currentVersion === "string" &&
     typeof value.configured === "boolean" &&
     typeof value.message === "string" &&
+    hasValidUpdaterMessageFields(value) &&
     (value.suppressed === undefined || typeof value.suppressed === "boolean") &&
     (value.suppressReason === undefined || value.suppressReason === null || typeof value.suppressReason === "string")
   );
@@ -1000,6 +1069,7 @@ function isValidAppUpdateInstallResult(value: unknown): value is AppUpdateInstal
     typeof value.currentVersion === "string" &&
     typeof value.restarted === "boolean" &&
     typeof value.message === "string" &&
+    hasValidUpdaterMessageFields(value) &&
     (value.suppressed === undefined || typeof value.suppressed === "boolean") &&
     (value.suppressReason === undefined || value.suppressReason === null || typeof value.suppressReason === "string")
   );
@@ -1018,7 +1088,7 @@ async function invokeCheckedRead<T extends object>(
     ? await invoker.invoke<T>(command)
     : await invoker.invoke<T>(command, { request });
   signal?.throwIfAborted();
-  if (!isObject(result) || !isValid(result)) throw new Error(`Invalid ${command} IPC response`);
+  if (!isObject(result) || !isValid(result)) throw new Error(translateDesktop("desktop.error.ipcResponse", { command }));
   return result;
 }
 
@@ -1047,6 +1117,7 @@ function agentRequestBody(request: AiAgentRunRequest, traceId: string): AiAgentR
     selected_node_ids: request.selected_node_ids ?? request.selectedNodeIds,
     reference_images: request.reference_images ?? request.referenceImages,
     llm: request.llm,
+    ...(request.locale !== undefined ? { locale: request.locale } : {}),
   };
 }
 
@@ -1071,7 +1142,7 @@ async function listenTauriEvent<T>(
       void invoker.invoke<void>("plugin:event|unlisten", { event, eventId }).catch(() => {});
     };
   } catch (error) {
-    console.warn("Tauri event listen failed; continuing without streaming progress.", error);
+    console.warn(translateDesktop("desktop.error.eventListenFailed"), error);
     return () => {};
   }
 }
@@ -1156,7 +1227,7 @@ export interface DesktopIpcClient {
     signal?: AbortSignal,
   ): Promise<RenderProjectDrawingSheetResult>;
   autoDraftDrawingSheet?(
-    request: AutoDraftDrawingRequest,
+    request: AutoDraftDrawingSheetRequest,
     signal?: AbortSignal,
   ): Promise<AutoDraftDrawingResult>;
   startLiveAttach(projectPath: string): Promise<void>;
@@ -1191,26 +1262,26 @@ function decodeBinaryArtifact(payload: ArrayBuffer | number[]): BuildArtifactRes
   const buffer = Array.isArray(payload) ? Uint8Array.from(payload).buffer : payload;
   const view = new DataView(buffer);
   if (view.byteLength < 8 || view.getUint32(0) !== 0x434d5331) { // CMS1
-    throw new Error("Invalid binary SceneMesh header");
+    throw new Error(translateDesktop("desktop.error.sceneHeader"));
   }
   const metadataOffset = view.getUint32(4, true);
   if (metadataOffset < 8 || metadataOffset >= view.byteLength) {
-    throw new Error("Invalid binary SceneMesh metadata offset");
+    throw new Error(translateDesktop("desktop.error.sceneMetadataOffset"));
   }
   const metadata = JSON.parse(
     new TextDecoder("utf-8", { fatal: true }).decode(new Uint8Array(buffer, metadataOffset)),
   ) as BuildArtifactResponse;
   if (!Array.isArray(metadata?.scene_mesh?.faces) || !Array.isArray(metadata.scene_mesh.edges)) {
-    throw new Error("Invalid binary SceneMesh metadata");
+    throw new Error(translateDesktop("desktop.error.sceneMetadata"));
   }
 
   let cursor = 8;
   function readArray(elementBytes: number): { start: number; count: number } {
-    if (cursor + 4 > metadataOffset) throw new Error("Truncated binary SceneMesh array header");
+    if (cursor + 4 > metadataOffset) throw new Error(translateDesktop("desktop.error.sceneArrayHeader"));
     const count = view.getUint32(cursor, true);
     const start = Math.ceil((cursor + 4) / elementBytes) * elementBytes;
     cursor = start + count * elementBytes;
-    if (cursor > metadataOffset) throw new Error("Truncated binary SceneMesh array");
+    if (cursor > metadataOffset) throw new Error(translateDesktop("desktop.error.sceneArray"));
     return { start, count };
   }
   function readFloats(): Float64Array {
@@ -1232,7 +1303,7 @@ function decodeBinaryArtifact(payload: ArrayBuffer | number[]): BuildArtifactRes
     ...face, vertices: readFloats(), normals: readFloats(), indices: readIndices(),
   }));
   const edges = metadata.scene_mesh.edges.map((edge) => ({ ...edge, polyline: readFloats() }));
-  if (cursor !== metadataOffset) throw new Error("Unexpected data in binary SceneMesh");
+  if (cursor !== metadataOffset) throw new Error(translateDesktop("desktop.error.sceneUnexpectedData"));
   return { ...metadata, scene_mesh: { ...metadata.scene_mesh, faces, edges } };
 }
 
@@ -1242,14 +1313,14 @@ async function invokeCms2Artifact<T extends Cms2ArtifactMetadata>(
   signal?: AbortSignal,
 ) {
   const invoker = getTauriInvoker();
-  if (!invoker) throw new Cms2IpcUnavailableError("CMS2 Scene IPC requires the Tauri v2 desktop runtime");
+  if (!invoker) throw new Cms2IpcUnavailableError(translateDesktop("desktop.error.cms2Unavailable"));
   signal?.throwIfAborted();
   const payload = await invoker.invoke<ArrayBuffer | number[]>(command, { request });
   signal?.throwIfAborted();
   const artifact = decodeCms2EnvelopeAny<T>(payload);
   if (!isObject(artifact.metadata) || !isObject(artifact.metadata.diagnostics) ||
       !Number.isFinite(artifact.metadata.elapsed_ms)) {
-    throw new Error("Invalid CMS2 artifact metadata");
+    throw new Error(translateDesktop("desktop.error.cms2Metadata"));
   }
   return artifact;
 }
@@ -1278,7 +1349,7 @@ export function createDesktopIpcClient(): DesktopIpcClient {
       const command = "take_pending_open_project";
       const pending = await requireTauri(command).invoke<unknown>(command);
       if (pending === null || isPendingOpenProject(pending)) return pending;
-      throw new Error(`Invalid ${command} IPC response`);
+      throw new Error(translateDesktop("desktop.error.ipcResponse", { command }));
     },
 
     getDisplayEnvironment() {
@@ -1304,7 +1375,7 @@ export function createDesktopIpcClient(): DesktopIpcClient {
         runtime: "browser-standalone",
         engine_version: "0.1.0-preview",
         occt_available: false,
-        wgpu_backend: "WebGPU / Canvas2D Fallback",
+        wgpu_backend: translateDesktop("desktop.engine.webGpuFallback"),
         offline_ready: true,
       };
     },
@@ -1313,7 +1384,7 @@ export function createDesktopIpcClient(): DesktopIpcClient {
       const invoker = getTauriInvoker();
       if (!invoker) {
         throw new Error(
-          "compile_kcl IPC is only available inside Tauri v2 desktop runtime.",
+          translateDesktop("desktop.error.ipcUnavailable", { command: "compile_kcl" }),
         );
       }
       return invoker.invoke<DiagnosticsReport>("compile_kcl", { request });
@@ -1338,7 +1409,7 @@ export function createDesktopIpcClient(): DesktopIpcClient {
       signal?.throwIfAborted();
       const { kcl, graph } = artifact.metadata;
       if (typeof kcl !== "string" || !hasGraphId(graph)) {
-        throw new Error("Invalid graph CMS2 artifact metadata");
+        throw new Error(translateDesktop("desktop.error.graphCms2Metadata"));
       }
       return { ...toCms2Artifact(artifact), kcl, graph };
     },
@@ -1349,7 +1420,7 @@ export function createDesktopIpcClient(): DesktopIpcClient {
       const invoker = getTauriInvoker();
       if (!invoker) {
         throw new Error(
-          "build_cad_artifact IPC is only available inside Tauri v2 desktop runtime.",
+          translateDesktop("desktop.error.ipcUnavailable", { command: "build_cad_artifact" }),
         );
       }
       return invoker.invoke<BuildArtifactResponse>("build_cad_artifact", {
@@ -1359,7 +1430,7 @@ export function createDesktopIpcClient(): DesktopIpcClient {
 
     async buildCadArtifactBinary(request, signal) {
       const invoker = getTauriInvoker();
-      if (!invoker) throw new Error("Binary SceneMesh IPC requires the Tauri v2 desktop runtime");
+      if (!invoker) throw new Error(translateDesktop("desktop.error.binarySceneUnavailable"));
       signal?.throwIfAborted();
       const payload = await invoker.invoke<ArrayBuffer | number[]>("build_cad_artifact_binary", { request });
       signal?.throwIfAborted();
@@ -1374,7 +1445,7 @@ export function createDesktopIpcClient(): DesktopIpcClient {
 
     async listWorkspaceAssets() {
       const invoker = getTauriInvoker();
-      if (!invoker) throw new Error("Native workspace is not available");
+      if (!invoker) throw new Error(translateDesktop("desktop.error.nativeWorkspace"));
       return invoker.invoke<readonly WorkspaceAsset[]>("list_workspace_assets");
     },
 
@@ -1386,7 +1457,7 @@ export function createDesktopIpcClient(): DesktopIpcClient {
 
     async uploadWorkspaceAsset(name, bytes) {
       const invoker = getTauriInvoker();
-      if (!invoker) throw new Error("Native workspace is not available");
+      if (!invoker) throw new Error(translateDesktop("desktop.error.nativeWorkspace"));
       return invoker.invoke<WorkspaceAsset>("upload_workspace_asset", bytes, {
         headers: {
           "X-Asset-Name": encodeURIComponent(name),
@@ -1409,7 +1480,7 @@ export function createDesktopIpcClient(): DesktopIpcClient {
         out_path: request.out_path,
         bytes_written: 0,
         pmi_entity_count: 2,
-        message: "浏览器独立预览模式：已生成 STEP AP242 导出任务描述（需在 Tauri 桌面端调用本地 OCCT 写出物理文件）。",
+        message: translateDesktop("desktop.export.preview.step"),
       });
     },
 
@@ -1418,7 +1489,7 @@ export function createDesktopIpcClient(): DesktopIpcClient {
         out_path: request.out_path,
         bytes_written: 0,
         pmi_entity_count: 0,
-        message: "浏览器独立预览模式：已生成正交三视图 DXF 导出任务描述（需在 Tauri 桌面端生成）。",
+        message: translateDesktop("desktop.export.preview.dxf"),
       });
     },
 
@@ -1427,16 +1498,24 @@ export function createDesktopIpcClient(): DesktopIpcClient {
         out_path: request.out_path,
         bytes_written: 0,
         pmi_entity_count: 0,
-        message: "浏览器独立预览模式：已生成 2D 工程图 SVG 导出任务描述（需在 Tauri 桌面端生成）。",
+        message: translateDesktop("desktop.export.preview.svg"),
       });
     },
 
-    async exportDrawingPdf(request: ExportRequest, signal?: AbortSignal): Promise<ExportResult> {
-      return invokePublishedExport(request, signal, DRAWING_PDF_PUBLICATION, {
+    async exportDrawingPdf(request: ExportDrawingPdfRequest, signal?: AbortSignal): Promise<ExportResult> {
+      const { drawing_standard, pdf_font_mode, locale, drawing_json, drawingJson, ...baseRequest } = request;
+      const resolvedDrawingJson = drawing_json ?? drawingJson;
+      return invokePublishedExport({
+        ...baseRequest,
+        ...(drawing_standard !== undefined ? { drawing_standard } : {}),
+        ...(pdf_font_mode !== undefined ? { pdf_font_mode } : {}),
+        ...(locale !== undefined ? { locale } : {}),
+        ...(resolvedDrawingJson !== undefined ? { drawing_json: resolvedDrawingJson } : {}),
+      }, signal, DRAWING_PDF_PUBLICATION, {
         out_path: request.out_path,
         bytes_written: 0,
         pmi_entity_count: 0,
-        message: "浏览器独立预览模式：2D 工程图 PDF 需在 Tauri 桌面端生成，尚未写出文件。",
+        message: translateDesktop("desktop.export.preview.pdf"),
       });
     },
 
@@ -1517,7 +1596,7 @@ export function createDesktopIpcClient(): DesktopIpcClient {
 
     async initAicadProject(request: InitAicadProjectIpcRequest): Promise<ProjectInitResult> {
       const invoker = getTauriInvoker();
-      if (!invoker) throw new Error("init_aicad_project IPC requires the Tauri v2 desktop runtime.");
+      if (!invoker) throw new Error(translateDesktop("desktop.error.ipcRequired", { command: "init_aicad_project" }));
       return invoker.invoke<ProjectInitResult>("init_aicad_project", { request });
     },
 
@@ -1531,22 +1610,22 @@ export function createDesktopIpcClient(): DesktopIpcClient {
 
     async applyAicadPatch(request: ApplyAicadPatchIpcRequest): Promise<ProjectPatchResult> {
       const invoker = getTauriInvoker();
-      if (!invoker) throw new Error("apply_aicad_patch IPC requires the Tauri v2 desktop runtime.");
+      if (!invoker) throw new Error(translateDesktop("desktop.error.ipcRequired", { command: "apply_aicad_patch" }));
       return invoker.invoke<ProjectPatchResult>("apply_aicad_patch", { request });
     },
 
     async emitAicadKcl(request: EmitAicadKclIpcRequest): Promise<string> {
       const invoker = getTauriInvoker();
-      if (!invoker) throw new Error("emit_aicad_kcl IPC requires the Tauri v2 desktop runtime.");
+      if (!invoker) throw new Error(translateDesktop("desktop.error.ipcRequired", { command: "emit_aicad_kcl" }));
       return invoker.invoke<string>("emit_aicad_kcl", { request });
     },
 
     async branchAicadProject(request: BranchAicadProjectIpcRequest): Promise<DesktopBranchResponse> {
       const invoker = getTauriInvoker();
-      if (!invoker) throw new Error("branch_aicad_project IPC requires the Tauri v2 desktop runtime.");
+      if (!invoker) throw new Error(translateDesktop("desktop.error.ipcRequired", { command: "branch_aicad_project" }));
       const { expected_seq, ...wire } = request;
       if (expected_seq !== undefined && wire.branch_revision !== undefined && expected_seq !== wire.branch_revision) {
-        throw new Error("E409_REVISION_CONFLICT: expected_seq and branch_revision disagree");
+        throw new Error(`E409_REVISION_CONFLICT: ${translateDesktop("desktop.error.revisionSequenceMismatch")}`);
       }
       const branchRevision = wire.branch_revision ?? expected_seq;
       return invoker.invoke<DesktopBranchResponse>("branch_aicad_project", {
@@ -1556,59 +1635,66 @@ export function createDesktopIpcClient(): DesktopIpcClient {
 
     async sliceAicadContext(request: SliceAicadContextIpcRequest): Promise<DesktopContextSliceResponse> {
       const invoker = getTauriInvoker();
-      if (!invoker) throw new Error("slice_aicad_context IPC requires the Tauri v2 desktop runtime.");
+      if (!invoker) throw new Error(translateDesktop("desktop.error.ipcRequired", { command: "slice_aicad_context" }));
       return invoker.invoke<DesktopContextSliceResponse>("slice_aicad_context", { request });
     },
 
     async vacuumAicadProject(request: VacuumAicadProjectIpcRequest): Promise<DesktopVacuumReport> {
       const invoker = getTauriInvoker();
-      if (!invoker) throw new Error("vacuum_aicad_project IPC requires the Tauri v2 desktop runtime.");
+      if (!invoker) throw new Error(translateDesktop("desktop.error.ipcRequired", { command: "vacuum_aicad_project" }));
       return invoker.invoke<DesktopVacuumReport>("vacuum_aicad_project", { request });
     },
 
     async packAndGoAicadProject(request: PackAndGoAicadProjectIpcRequest): Promise<DesktopPackAndGoResponse> {
       const invoker = getTauriInvoker();
-      if (!invoker) throw new Error("pack_and_go_aicad_project IPC requires the Tauri v2 desktop runtime.");
+      if (!invoker) throw new Error(translateDesktop("desktop.error.ipcRequired", { command: "pack_and_go_aicad_project" }));
       return invoker.invoke<DesktopPackAndGoResponse>("pack_and_go_aicad_project", { request });
     },
 
     async openAicadDocument(request: OpenAicadDocumentIpcRequest): Promise<OpenAicadDocumentResult> {
       const invoker = getTauriInvoker();
-      if (!invoker) throw new Error("open_aicad_document IPC requires the Tauri v2 desktop runtime.");
+      if (!invoker) throw new Error(translateDesktop("desktop.error.ipcRequired", { command: "open_aicad_document" }));
       return invoker.invoke<OpenAicadDocumentResult>("open_aicad_document", { request });
     },
 
     async importAicadDocument(request: ImportAicadDocumentIpcRequest): Promise<OpenAicadDocumentResult> {
       const invoker = getTauriInvoker();
-      if (!invoker) throw new Error("import_aicad_document IPC requires the Tauri v2 desktop runtime.");
+      if (!invoker) throw new Error(translateDesktop("desktop.error.ipcRequired", { command: "import_aicad_document" }));
       return invoker.invoke<OpenAicadDocumentResult>("import_aicad_document", { request });
     },
 
     async importDroppedAicadDocument(request: ImportDroppedAicadDocumentIpcRequest): Promise<OpenAicadDocumentResult> {
       const invoker = getTauriInvoker();
-      if (!invoker) throw new Error("import_dropped_aicad_document IPC requires the Tauri v2 desktop runtime.");
+      if (!invoker) throw new Error(translateDesktop("desktop.error.ipcRequired", { command: "import_dropped_aicad_document" }));
       return invoker.invoke<OpenAicadDocumentResult>("import_dropped_aicad_document", { request });
     },
 
     async saveAicadDocument(request: SaveAicadDocumentIpcRequest): Promise<SaveAicadDocumentResult> {
       const invoker = getTauriInvoker();
-      if (!invoker) throw new Error("save_aicad_document IPC requires the Tauri v2 desktop runtime.");
+      if (!invoker) throw new Error(translateDesktop("desktop.error.ipcRequired", { command: "save_aicad_document" }));
       return invoker.invoke<SaveAicadDocumentResult>("save_aicad_document", { request: documentRevisionWire(request) });
     },
 
     async undoAicadContainer(request: UndoAicadContainerIpcRequest): Promise<UndoAicadContainerResult> {
       const invoker = getTauriInvoker();
-      if (!invoker) throw new Error("undo_aicad_container IPC requires the Tauri v2 desktop runtime.");
+      if (!invoker) throw new Error(translateDesktop("desktop.error.ipcRequired", { command: "undo_aicad_container" }));
       return invoker.invoke<UndoAicadContainerResult>("undo_aicad_container", { request: documentRevisionWire(request) });
     },
 
     async autoDraftDrawingSheet(
-      request: AutoDraftDrawingRequest,
+      request: AutoDraftDrawingSheetRequest,
       signal?: AbortSignal,
     ): Promise<AutoDraftDrawingResult> {
+      const { drawingStandard, projection, locale, pdfFontMode, ...baseRequest } = request;
       return invokeCheckedRead<AutoDraftDrawingResult>(
         "auto_draft_drawing_sheet",
-        request,
+        {
+          ...baseRequest,
+          ...(drawingStandard !== undefined ? { drawingStandard } : {}),
+          ...(projection !== undefined ? { projection } : {}),
+          ...(locale !== undefined ? { locale } : {}),
+          ...(pdfFontMode !== undefined ? { pdfFontMode } : {}),
+        },
         (result) => (
           result.status === "ok" &&
           typeof result.sheet_id === "string" &&
@@ -1677,7 +1763,11 @@ export function createDesktopIpcClient(): DesktopIpcClient {
     },
 
     async getAppUpdaterInfo(): Promise<AppUpdaterInfo> {
-      return invokeCheckedRead<AppUpdaterInfo>("get_app_updater_info", undefined, isValidAppUpdaterInfo);
+      return invokeCheckedRead<AppUpdaterInfo>(
+        "get_app_updater_info",
+        undefined,
+        (value) => isValidAppUpdaterInfo(value) && hasValidUpdaterMessageFields(value as unknown as Record<string, unknown>),
+      );
     },
 
     async checkAppUpdate(): Promise<AppUpdateCheckResult> {
@@ -1698,7 +1788,7 @@ export function createDesktopIpcClient(): DesktopIpcClient {
           request ? { request } : {},
         );
         if (!isValidAppUpdateInstallResult(result)) {
-          throw new Error("Invalid install_app_update IPC response");
+          throw new Error(translateDesktop("desktop.error.ipcResponse", { command: "install_app_update" }));
         }
         return result;
       } finally {
@@ -1824,6 +1914,7 @@ export interface DesktopWindowControls {
   isMaximized(): Promise<boolean>;
   close(): Promise<void>;
   startDragging(): Promise<void>;
+  setTitle(title: string): Promise<void>;
 }
 
 /**
@@ -1844,6 +1935,7 @@ export function createDesktopWindowControls(): DesktopWindowControls {
       },
       async close() {},
       async startDragging() {},
+      async setTitle() {},
     };
   }
   return {
@@ -1862,6 +1954,9 @@ export function createDesktopWindowControls(): DesktopWindowControls {
     },
     async startDragging() {
       await invoker.invoke<void>("window_start_dragging");
+    },
+    async setTitle(title) {
+      await invoker.invoke<void>("plugin:window|set_title", { value: title });
     },
   };
 }

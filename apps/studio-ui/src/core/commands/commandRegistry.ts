@@ -1,3 +1,5 @@
+import { normalizeBcp47Locale, type SupportedLocale } from "../../../../../packages/workbench-shared/src/i18n/index.ts";
+import { translateStudio } from "../i18n/catalog.ts";
 import type { NavigationPresetId, SelectionIntentRule } from "../viewport/navigationPreset.ts";
 import type { FeatureDashboardKind } from "../modeling/featureDashboardModel.ts";
 
@@ -35,43 +37,39 @@ export type LegacyCommandCategory =
 
 export type CommandCategory = CommandCategoryId | LegacyCommandCategory;
 
-type CommandCategoryLocale = "en" | "zh-CN" | "ja" | "de";
-type CommandCategoryLabels = Record<CommandCategoryLocale, string> & { "zh-CN": LegacyCommandCategory };
-
-const COMMAND_CATEGORY_LABELS: Record<CommandCategoryId, CommandCategoryLabels> = {
-  file: { en: "File", "zh-CN": "文件", ja: "ファイル", de: "Datei" },
-  edit: { en: "Edit", "zh-CN": "编辑", ja: "編集", de: "Bearbeiten" },
-  model: { en: "Model", "zh-CN": "建模", ja: "モデリング", de: "Modellierung" },
-  sketch: { en: "Sketch", "zh-CN": "草图", ja: "スケッチ", de: "Skizze" },
-  assembly: { en: "Assembly", "zh-CN": "装配", ja: "アセンブリ", de: "Baugruppe" },
-  analysis: { en: "Analysis", "zh-CN": "分析", ja: "解析", de: "Analyse" },
-  check: { en: "Check", "zh-CN": "检查", ja: "検査", de: "Prüfung" },
-  annotate: { en: "Annotate", "zh-CN": "标注", ja: "注釈", de: "Beschriften" },
-  view: { en: "View", "zh-CN": "视图", ja: "表示", de: "Ansicht" },
-  tools: { en: "Tools", "zh-CN": "工具", ja: "ツール", de: "Werkzeuge" },
-  ai: { en: "AI", "zh-CN": "AI", ja: "AI", de: "KI" },
-  settings: { en: "Settings", "zh-CN": "设置", ja: "設定", de: "Einstellungen" },
-  window: { en: "Window", "zh-CN": "窗口", ja: "ウィンドウ", de: "Fenster" },
-  help: { en: "Help", "zh-CN": "帮助", ja: "ヘルプ", de: "Hilfe" },
+const LEGACY_COMMAND_CATEGORIES: Readonly<Record<CommandCategoryId, LegacyCommandCategory>> = {
+  file: "文件",
+  edit: "编辑",
+  model: "建模",
+  sketch: "草图",
+  assembly: "装配",
+  analysis: "分析",
+  check: "检查",
+  annotate: "标注",
+  view: "视图",
+  tools: "工具",
+  ai: "AI",
+  settings: "设置",
+  window: "窗口",
+  help: "帮助",
 };
 
 const COMMAND_CATEGORY_IDS = new Map<string, CommandCategoryId>();
-for (const id of Object.keys(COMMAND_CATEGORY_LABELS) as CommandCategoryId[]) {
+for (const [id, legacy] of Object.entries(LEGACY_COMMAND_CATEGORIES) as [CommandCategoryId, LegacyCommandCategory][]) {
   COMMAND_CATEGORY_IDS.set(id, id);
-  COMMAND_CATEGORY_IDS.set(COMMAND_CATEGORY_LABELS[id]["zh-CN"].toLowerCase(), id);
+  COMMAND_CATEGORY_IDS.set(legacy.toLowerCase(), id);
 }
 
 export function normalizeCommandCategoryId(category: CommandCategory | string): CommandCategoryId {
   return COMMAND_CATEGORY_IDS.get(category.trim().toLowerCase()) ?? "tools";
 }
 
-function resolveCommandCategoryLocale(locale?: string): CommandCategoryLocale {
-  const language = locale?.split("-")[0].toLowerCase();
-  return language === "en" || language === "ja" || language === "de" ? language : "zh-CN";
+function resolveCommandCategoryLocale(locale?: string): SupportedLocale {
+  return normalizeBcp47Locale(locale) ?? "zh-CN";
 }
 
 export function getCommandCategoryLabel(category: CommandCategory | string, locale?: string): string {
-  return COMMAND_CATEGORY_LABELS[normalizeCommandCategoryId(category)][resolveCommandCategoryLocale(locale)];
+  return translateStudio(`commands.category.${normalizeCommandCategoryId(category)}`, undefined, resolveCommandCategoryLocale(locale));
 }
 
 export type ShortcutScope = "global" | "viewport";
@@ -157,7 +155,7 @@ export function searchCommands(
       cmd.title,
       cmd.category,
       categoryId,
-      COMMAND_CATEGORY_LABELS[categoryId][categoryLocale],
+      getCommandCategoryLabel(categoryId, categoryLocale),
       cmd.ribbonPath ?? "",
       cmd.id,
       cmd.description ?? "",
@@ -193,8 +191,13 @@ export interface NormalizedShortcut {
   readonly key: string;
 }
 
+export function splitShortcutParts(shortcut: string): string[] {
+  // A trailing plus can be the key itself in bindings such as "+" or "Ctrl++".
+  return shortcut.trim().split(/\+(?!$)/).map((part) => part.trim());
+}
+
 export function parseShortcut(shortcut: string): NormalizedShortcut {
-  const parts = shortcut.split("+").map((part) => part.trim());
+  const parts = splitShortcutParts(shortcut);
   let ctrlOrMeta = false;
   let shift = false;
   let alt = false;
@@ -215,28 +218,57 @@ export function parseShortcut(shortcut: string): NormalizedShortcut {
   return { ctrlOrMeta, shift, alt, key };
 }
 
-export function matchesKeyboardEvent(
-  shortcut: string,
-  event: {
-    readonly key: string;
-    readonly ctrlKey: boolean;
-    readonly metaKey: boolean;
-    readonly shiftKey: boolean;
-    readonly altKey: boolean;
-  },
-): boolean {
-  const parsed = parseShortcut(shortcut);
-  const hasMod = event.ctrlKey || event.metaKey;
-  if (parsed.ctrlOrMeta !== hasMod) return false;
-  if (parsed.shift !== event.shiftKey) return false;
-  if (parsed.alt !== event.altKey) return false;
+export function isImeComposingEvent(event: {
+  readonly isComposing?: boolean;
+  readonly key?: string;
+  readonly keyCode?: number;
+}): boolean {
+  return event.isComposing === true || event.key === "Process" || event.keyCode === 229;
+}
 
+export function isAltGraphEvent(event: {
+  readonly ctrlKey?: boolean;
+  readonly altKey?: boolean;
+  readonly metaKey?: boolean;
+  readonly getModifierState?: (key: string) => boolean;
+}): boolean {
+  return event.getModifierState?.("AltGraph") === true || (Boolean(event.ctrlKey) && Boolean(event.altKey) && !event.metaKey);
+}
+
+export type ShortcutKeyboardEvent = Pick<KeyboardEvent, "key" | "ctrlKey" | "metaKey" | "shiftKey" | "altKey">
+  & Partial<Pick<KeyboardEvent, "code" | "isComposing" | "keyCode" | "getModifierState">>;
+
+const PUNCTUATION_CODE_TO_KEY: Readonly<Record<string, string>> = {
+  Backslash: "\\",
+  BracketLeft: "[",
+  BracketRight: "]",
+};
+
+export function matchesKeyboardEvent(shortcut: string, event: ShortcutKeyboardEvent): boolean {
+  if (isImeComposingEvent(event)) return false;
+  const parsed = parseShortcut(shortcut);
   const eventKey = event.key.toLowerCase();
+  const codeKey = event.code ? PUNCTUATION_CODE_TO_KEY[event.code] : undefined;
+  const isPunctuationBinding = parsed.key === "\\" || parsed.key === "[" || parsed.key === "]";
+  const altGraphReported = event.getModifierState?.("AltGraph") === true;
+  // Permit native AltGr punctuation input (e.g. QWERTZ AltGr+8/9/ß for [, ], \) without matching Ctrl+AltGr.
+  const allowAltGraphPunctuation = altGraphReported && isPunctuationBinding
+    && !parsed.ctrlOrMeta && !parsed.alt && !event.metaKey;
+  if (isAltGraphEvent(event) && !(parsed.ctrlOrMeta && parsed.alt) && !allowAltGraphPunctuation) return false;
+  if (!allowAltGraphPunctuation) {
+    if (parsed.ctrlOrMeta !== (event.ctrlKey || event.metaKey)) return false;
+    if (parsed.alt !== event.altKey) return false;
+  }
+
+  const matchesKeyOrCode = eventKey === parsed.key || (codeKey !== undefined && codeKey === parsed.key);
+  // Some layouts use Shift to produce the symbol itself, such as Shift+7 for "/".
+  const shiftProducesSymbol = !parsed.shift && matchesKeyOrCode && /^[\\/?\[\]{}+\-=*;:]$/.test(parsed.key);
+  if (parsed.shift !== event.shiftKey && !shiftProducesSymbol && !allowAltGraphPunctuation) return false;
   if (parsed.key === "esc" || parsed.key === "escape") {
     return eventKey === "escape";
   }
   if (parsed.key === "space") {
     return eventKey === " " || eventKey === "spacebar";
   }
-  return eventKey === parsed.key;
+  return matchesKeyOrCode;
 }

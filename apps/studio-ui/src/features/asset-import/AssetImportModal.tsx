@@ -1,3 +1,4 @@
+import { useI18n } from "../../core/i18n/i18nContext.tsx";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useStudioModalFocus } from "../../ui/chrome/StudioOverlays.tsx";
 import { TraceIdChip } from "../../components/TraceIdChip.tsx";
@@ -12,8 +13,6 @@ import { CadIcon } from "../../ui/icons/CadIcons.tsx";
 import { traceIdFrom } from "../../utils/trace.ts";
 
 const MESH_ASSET_FORMATS = new Set(["stl", "3mf", "obj", "gltf"]);
-const OPEN_SHELL_NON_WATERTIGHT_HINT =
-  "该网格非水密开放壳，无法直接作为闭合实体参与布尔，可作为参考网格预览";
 
 function isMeshAssetFormat(format: string): boolean {
   return MESH_ASSET_FORMATS.has(format);
@@ -48,6 +47,8 @@ export function AssetImportModal({
   onOpenCadpack,
   onImportTelemetry,
 }: AssetImportModalProps) {
+  const { t } = useI18n();
+  const openShellHint = t("drawing.assetImport.openShellHint");
   const [hostAssets, setHostAssets] = useState<readonly WorkspaceAsset[]>([]);
   const [localAssets, setLocalAssets] = useState<readonly WorkspaceAsset[]>([]);
   const assets = [
@@ -96,27 +97,28 @@ export function AssetImportModal({
 
   const registerHandle = async () => {
     if (!backend.registerAssetHandle) {
-      throw new Error("当前后端不支持工作区大文件句柄挂载");
+      throw new Error(t("drawing.assetImport.noHandles"));
     }
     const rel = handlePathInput.trim();
     if (!rel) {
-      throw new Error("请输入工作区相对路径，例如 assets/large_assembly.step");
+      throw new Error(t("drawing.assetImport.relativePathRequired"));
     }
     const startedAt = Date.now();
     const registered = await backend.registerAssetHandle(rel);
     onImportTelemetry?.(registered.format || "asset", Date.now() - startedAt, false);
     setHostAssets((current) => [...current.filter((item) => item.path !== registered.path), registered]);
     setHandlePathInput("");
+    const size = (registered.sizeBytes / (1024 * 1024)).toFixed(1);
     setNotice(
       registered.format === "cadpack"
-        ? `已挂载 .cadpack 句柄 (${(registered.sizeBytes / (1024 * 1024)).toFixed(1)} MiB · SHA-256 ${registered.sha256?.slice(0, 12) ?? "verified"})`
-        : `已挂载大文件句柄：${registered.path} (${(registered.sizeBytes / (1024 * 1024)).toFixed(1)} MiB)`,
+        ? t("drawing.assetImport.cadpackAttached", { size, hash: registered.sha256?.slice(0, 12) ?? t("drawing.assetImport.verified") })
+        : t("drawing.assetImport.fileAttached", { path: registered.path, size }),
     );
   };
 
   const upload = async (file: File) => {
     if (!file.size || file.size > 32 * 1024 * 1024) {
-      throw new Error("请选择不超过 32 MiB 的非空文件");
+      throw new Error(t("drawing.assetImport.fileSize"));
     }
     const dot = file.name.lastIndexOf(".");
     const stem = dot > 0 ? file.name.slice(0, dot) : "";
@@ -126,7 +128,7 @@ export function AssetImportModal({
     const reservedWin = /^(?:con|prn|aux|nul|conin\$|conout\$|com[1-9¹²³]|lpt[1-9¹²³])$/i.test(firstSeg);
     const badChars = /^[\s.]|[\s.]$/.test(stem) || stem.includes("..") || /[<>:"/\\|?*\x00-\x1f\x7f]/.test(stem);
     if (!validExt || !stem || stem.length > 128 || reservedWin || badChars) {
-      throw new Error("文件名不能包含非法路径字符或保留名，格式须为 STEP、BREP、IGES、STL、3MF、OBJ 或 GLB / 内嵌 glTF");
+      throw new Error(t("drawing.assetImport.fileName"));
     }
     const startedAt = Date.now();
     const bytes = await file.arrayBuffer();
@@ -139,13 +141,13 @@ export function AssetImportModal({
       rememberBrowserStepFile(file.name, bytes);
       const asset = localStepAsset(file.name, bytes.byteLength);
       setLocalAssets((current) => [...current.filter((item) => item.path !== asset.path), asset]);
-      setNotice("工作台服务未连接，STEP 已留在这个页面。插入后由浏览器在后台读取原始网格。");
+      setNotice(t("drawing.assetImport.offlineStep"));
       onImportTelemetry?.(ext, Date.now() - startedAt, false);
       return;
     }
     if (backend.kind === "http" && stepFile) rememberBrowserStepFile(file.name, bytes);
     setHostAssets((current) => [...current.filter((item) => item.path !== uploaded.path), uploaded]);
-    setNotice("上传完成，可插入并预览");
+    setNotice(t("drawing.assetImport.uploaded"));
     onImportTelemetry?.(ext, Date.now() - startedAt, false);
   };
 
@@ -168,12 +170,12 @@ export function AssetImportModal({
         <div className="modal-header">
           <div className="modal-header-title">
             <CadIcon name="assetImport" size={16} />
-            <h2 id="asset-import-modal-title">导入 3D 模型</h2>
+            <h2 id="asset-import-modal-title">{t("drawing.assetImport.title")}</h2>
           </div>
           <button
             type="button"
             className="icon-ghost-btn"
-            aria-label="关闭导入 3D 模型弹窗"
+            aria-label={t("drawing.assetImport.closeAria")}
             onClick={onClose}
           >
             <CadIcon name="close" size={15} />
@@ -182,13 +184,13 @@ export function AssetImportModal({
 
         <div className="asset-import-body">
           <p className="asset-import-desc">
-            上传 STEP、BREP、IGES、STL、3MF、OBJ 或 GLB / 内嵌 glTF（单次上传最多 32 MiB；超过 32 MiB 请放入工作区后按相对路径挂载句柄）
+            {t("drawing.assetImport.instructions")}
           </p>
 
           <div className="asset-import-upload-row">
             <input
               type="file"
-              aria-label="上传外部 3D 资产"
+              aria-label={t("drawing.assetImport.upload")}
               accept=".step,.stp,.brep,.iges,.igs,.stl,.3mf,.obj,.gltf,.glb"
               disabled={busy}
               onChange={(event) => {
@@ -203,7 +205,7 @@ export function AssetImportModal({
               disabled={busy}
               onClick={() => void run(refresh)}
             >
-              刷新
+              {t("drawing.assetImport.refresh")}
             </button>
           </div>
 
@@ -212,7 +214,7 @@ export function AssetImportModal({
               <input
                 type="text"
                 className="text-input"
-                aria-label="工作区大文件相对路径"
+                aria-label={t("drawing.assetImport.path")}
                 placeholder="assets/large_assembly.step"
                 value={handlePathInput}
                 disabled={busy}
@@ -224,7 +226,7 @@ export function AssetImportModal({
                 disabled={busy || !handlePathInput.trim()}
                 onClick={() => void run(registerHandle)}
               >
-                挂载句柄
+                {t("drawing.assetImport.attach")}
               </button>
             </div>
           )}
@@ -237,7 +239,7 @@ export function AssetImportModal({
           {noticeTraceId && <TraceIdChip traceId={noticeTraceId} />}
 
           {assets.length === 0 ? (
-            <p className="muted-text">工作区暂无外部 3D 模型，可上传文件或挂载本地路径句柄。</p>
+            <p className="muted-text">{t("drawing.assetImport.empty")}</p>
           ) : (
             <ul className="model-items asset-import-list">
               {assets.map((asset) => {
@@ -255,10 +257,10 @@ export function AssetImportModal({
                     </div>
                     {isNonWatertightMesh && (
                       <div className="asset-import-open-shell">
-                        <p role="note">{OPEN_SHELL_NON_WATERTIGHT_HINT}</p>
+                        <p role="note">{openShellHint}</p>
                         {previewExpression && (
                           <div>
-                            <small>参考网格预览：</small>
+                            <small>{t("drawing.assetImport.reference")}</small>
                             <code>{previewExpression}</code>
                           </div>
                         )}
@@ -274,13 +276,13 @@ export function AssetImportModal({
                           const result = (await backend.inspectAsset(asset)) as AssetInspectionSummary;
                           setInspection({ path: asset.path, result });
                           if (isMeshAssetFormat(asset.format) && result?.watertight === false) {
-                            setNotice(`${asset.name} · ${OPEN_SHELL_NON_WATERTIGHT_HINT}`);
+                            setNotice(`${asset.name} · ${openShellHint}`);
                           } else {
-                            setNotice(`${asset.name} · 资产检查`);
+                            setNotice(t("drawing.assetImport.inspectionNotice", { name: asset.name }));
                           }
                         })}
                       >
-                        检查
+                        {t("drawing.assetImport.inspect")}
                       </button>
                       {isCadpackHandle && onOpenCadpack && (
                         <button
@@ -289,7 +291,7 @@ export function AssetImportModal({
                           disabled={busy}
                           onClick={() => onOpenCadpack(asset)}
                         >
-                          在装配树打开
+                          {t("drawing.assetImport.openAssembly")}
                         </button>
                       )}
                       {!isCadpackHandle && (
@@ -299,7 +301,7 @@ export function AssetImportModal({
                           disabled={busy || !asset.source}
                           onClick={() => onInsert(asset)}
                         >
-                          {isNonWatertightMesh ? "插入并预览（实体）" : "插入并预览"}
+                          {isNonWatertightMesh ? t("drawing.assetImport.insertSolid") : t("drawing.assetImport.insert")}
                         </button>
                       )}
                       {isNonWatertightMesh && (
@@ -309,7 +311,7 @@ export function AssetImportModal({
                           disabled={busy}
                           onClick={() => onInsert(asset, { previewOpenShell: true })}
                         >
-                          作为参考网格预览
+                          {t("drawing.assetImport.previewMesh")}
                         </button>
                       )}
                     </div>
@@ -321,7 +323,7 @@ export function AssetImportModal({
 
           {inspection != null && (
             <details open className="asset-import-inspection">
-              <summary>检查详情</summary>
+              <summary>{t("drawing.assetImport.inspectionDetails")}</summary>
               <pre>{JSON.stringify(inspection.result, null, 2)}</pre>
             </details>
           )}
@@ -329,7 +331,7 @@ export function AssetImportModal({
 
         <div className="confirm-actions">
           <button type="button" className="pill-btn" onClick={onClose}>
-            关闭
+            {t("drawing.export.close")}
           </button>
         </div>
       </div>

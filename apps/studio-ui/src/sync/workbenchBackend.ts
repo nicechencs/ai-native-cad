@@ -17,18 +17,23 @@ import {
   type AppUpdateInstallResult,
   type AppUpdaterInfo,
   type AppUpdaterProgressEvent,
+  type AutoDraftDrawingResult,
+  type AutoDraftDrawingSheetRequest,
   type DesktopDroppedFileInfo,
   type DesktopFileDragStateEvent,
   type DesktopFileDropEvent,
   type DesktopIpcClient,
+  type DrawingStandardId,
   type ExportUsageSummaryOptions,
   type InstallAppUpdateRequest,
   type McpConfigTarget,
   type McpSetupInfo,
+  type PdfFontMode,
   type WriteMcpConfigResult,
 } from "../../../desktop/src/ipcBridge.ts";
 import { transportExitCodeFrom } from "./cadSessionTransport.ts";
 import type { CadApiSemanticCommand } from "../../../../packages/workbench-shared/src/apiCommands.ts";
+import type { SupportedLocale } from "../../../../packages/workbench-shared/src/i18n/index.ts";
 import {
   isValidClearLocalLogsResult,
   isValidExportBundleResult,
@@ -78,13 +83,14 @@ export function classifyNativeAgentError(error: unknown): { readonly error_code:
   if (/event\.listen not allowed|allow-listen|core:event:allow-listen/i.test(message)) {
     return {
       error_code: "event_listen_denied",
-      error: "桌面应用未授予事件监听权限，无法订阅 AI 进度。请检查应用权限配置后重试。",
+      error: translateStudio("workbench.backend.eventListenDenied"),
     };
   }
   return { error_code: "ipc_error", error: message };
 }
 
 
+import { getActiveStudioLocale, translateStudio } from "../core/i18n/catalog.ts";
 import { evaluateDemoKclModel } from "../data/demoWorkbenchState.ts";
 import { browserStepBlockedMessage, previewBrowserStep } from "../preview/stepPreview.ts";
 import { DIAGNOSTIC_CODES } from "../types/schemaConstants.ts";
@@ -96,6 +102,7 @@ import type {
   AiProfilesResponse,
   AiTestConnectionPayload,
   AiTestConnectionResult,
+  CompilerDiagnostic,
   DiagnosticsReport,
   LspQueryResponse,
   SceneMeshPayload,
@@ -176,9 +183,13 @@ export interface WorkbenchGraphCompilation {
   readonly model: WorkbenchModel;
 }
 
+type WorkbenchLspDiagnostic = AnalyzeKclLspResult["diagnostics"][number]
+  & Pick<CompilerDiagnostic, "message_key" | "message_args" | "rule_layer">;
+
 export interface WorkbenchLspAnalysis extends Omit<LspQueryResponse, "backend">,
-  Partial<Pick<AnalyzeKclLspResult, "file" | "status" | "variables" | "symbols" | "diagnostics">> {
+  Partial<Pick<AnalyzeKclLspResult, "file" | "status" | "variables" | "symbols">> {
   readonly backend: LspQueryResponse["backend"] | AnalyzeKclLspResult["backend"];
+  readonly diagnostics?: readonly WorkbenchLspDiagnostic[];
 }
 
 export const STUDIO_WEB_EXPORTS = {
@@ -196,6 +207,14 @@ export function isStudioWebExportKind(kind: string): kind is StudioWebExportKind
 export type ExportKind = "step" | "dxf" | "drawing" | "pdf" | "3mf" | "mesh" | StudioWebExportKind;
 type HostExportKind = Exclude<ExportKind, "mesh">;
 type HttpExportKind = Exclude<HostExportKind, "pdf">;
+
+export interface WorkbenchExportOptions {
+  readonly allowNonAuthoritativePreview?: boolean;
+  readonly drawingStandard?: DrawingStandardId;
+  readonly pdfFontMode?: PdfFontMode;
+  readonly locale?: string;
+  readonly drawingJson?: string;
+}
 
 export interface WorkbenchExport {
   readonly message: string;
@@ -265,12 +284,13 @@ export interface WorkbenchBackend {
   compile(document: WorkbenchDocument, signal: AbortSignal): Promise<WorkbenchModel>;
   compileGraph?(request: WorkbenchGraphCompileRequest, signal: AbortSignal): Promise<WorkbenchGraphCompilation>;
   verify?(source: string, signal: AbortSignal): Promise<{ report: VerificationReport; graph: CanonicalGraph }>;
-  analyzeLsp?(source: string, line: number, col: number, signal: AbortSignal, fileName?: string): Promise<WorkbenchLspAnalysis>;
+  analyzeLsp?(source: string, line: number, col: number, signal: AbortSignal, locale?: SupportedLocale, fileName?: string): Promise<WorkbenchLspAnalysis>;
   listAssets(): Promise<readonly WorkspaceAsset[]>;
   uploadAsset(name: string, bytes: ArrayBuffer): Promise<WorkspaceAsset>;
   registerAssetHandle?(relativePath: string): Promise<WorkspaceAsset>;
   inspectAsset(asset: WorkspaceAsset): Promise<unknown>;
-  exportArtifact(kind: HostExportKind, document: WorkbenchDocument, model: WorkbenchModel, signal: AbortSignal, options?: { allowNonAuthoritativePreview?: boolean }): Promise<WorkbenchExport>;
+  exportArtifact(kind: HostExportKind, document: WorkbenchDocument, model: WorkbenchModel, signal: AbortSignal, options?: WorkbenchExportOptions): Promise<WorkbenchExport>;
+  autoDraftDrawingSheet?(request: AutoDraftDrawingSheetRequest, signal?: AbortSignal): Promise<AutoDraftDrawingResult>;
   getAiConfig(signal: AbortSignal): Promise<AiConfigStatus | null>;
   getAiProfiles?(signal: AbortSignal): Promise<AiProfilesResponse | null>;
   saveAiProfiles?(
@@ -423,7 +443,7 @@ export class WorkbenchTransportError extends Error {
   }
 }
 
-const OFFLINE_MESSAGE = "工作台服务未连接。";
+const offlineMessage = () => translateStudio("workbench.backend.offline");
 
 export const EMPTY_SCENE: SceneMeshPayload = {
   format_version: "0.1", part_name: "", units: "mm", faces: [], edges: [], edit_handles: [],
@@ -455,7 +475,9 @@ export function transportErrorFrom(error: unknown, traceId: string, operation: s
       operation,
     };
   }
-  const message = error instanceof Error && error.message.trim() ? error.message : "工作台服务请求失败。";
+  const message = error instanceof Error && error.message.trim()
+    ? error.message
+    : translateStudio("workbench.backend.requestFailed");
   return {
     code: TRANSPORT_IPC_FAILED,
     message,
@@ -526,7 +548,7 @@ function hostModel(
   if (!Array.isArray(diagnostics?.diagnostics) || !diagnostics.metrics?.bbox_mm) {
     throw new WorkbenchTransportError({
       code: TRANSPORT_IPC_FAILED,
-      message: "编译服务未返回有效诊断。",
+      message: translateStudio("workbench.backend.invalidDiagnostics"),
       traceId,
       operation: "compile",
     });
@@ -551,7 +573,7 @@ function hostModel(
   if (diagnostics.status !== "ok" || !isValidSceneMesh(sceneMesh)) {
     throw new WorkbenchTransportError({
       code: TRANSPORT_IPC_FAILED,
-      message: "编译服务未返回有效网格。",
+      message: translateStudio("workbench.backend.invalidMesh"),
       traceId,
       operation: "compile",
     });
@@ -571,17 +593,19 @@ export function selectHostExport(
   build: HttpBuild,
 ): { content: string; message: string } | { error: string } {
   const failure = build.diagnostics?.diagnostics?.find((item) => item.severity === "error")?.message
-    ?? "导出失败。";
+    ?? translateStudio("workbench.backend.exportFailed");
   if (kind === "dxf") {
     if (!build.dxfContent) return { error: failure };
     return {
       content: build.dxfContent,
-      message: build.dxfIsCutProfile ? "已下载 XY 投影 DXF。" : "已下载网格边线 DXF，仅供预览。",
+      message: build.dxfIsCutProfile
+        ? translateStudio("workbench.backend.downloadedDxfCut")
+        : translateStudio("workbench.backend.downloadedDxfPreview"),
     };
   }
   if (kind === "3mf") {
     if (!build.threemfBase64) return { error: failure };
-    return { content: build.threemfBase64, message: "已下载 3MF 文件。" };
+    return { content: build.threemfBase64, message: translateStudio("workbench.backend.downloadedThreeMf") };
   }
   if (kind === "step") {
     if (!build.stepContent) return { error: failure };
@@ -591,19 +615,24 @@ export function selectHostExport(
     if (build.stepAuthoritative === false || build.diagnostics?.metrics?.kernel_authoritative === false) {
       return {
         content: build.stepContent,
-        message: "已导出非权威预览 STEP。该文件不是精确 OCCT B-Rep。",
+        message: translateStudio("workbench.backend.exportedPreviewStep"),
       };
     }
-    return { content: build.stepContent, message: "已下载 STEP 文件。" };
+    return { content: build.stepContent, message: translateStudio("workbench.backend.downloadedStep") };
   }
   if (isStudioWebExportKind(kind)) {
     const { field, label } = STUDIO_WEB_EXPORTS[kind];
     const content = build[field];
     if (typeof content !== "string" || !content.trim()) return { error: failure };
-    return { content, message: kind === "urdf" ? "已下载 URDF 和 STL 网格压缩包。" : `已下载 ${label} 文件。` };
+    return {
+      content,
+      message: kind === "urdf"
+        ? translateStudio("workbench.backend.downloadedUrdf")
+        : translateStudio("workbench.backend.downloadedWebFormat", { label }),
+    };
   }
   if (!build.drawingSvg) return { error: failure };
-  return { content: build.drawingSvg, message: "已下载工程图 SVG。" };
+  return { content: build.drawingSvg, message: translateStudio("workbench.backend.downloadedDrawingSvg") };
 }
 
 function httpModel(build: HttpBuild, traceId: string): WorkbenchModel {
@@ -615,7 +644,7 @@ function httpModel(build: HttpBuild, traceId: string): WorkbenchModel {
     throw new WorkbenchTransportError({
       code: transportCode ?? TRANSPORT_IPC_FAILED,
       exitCode: transportExitCodeFrom(build),
-      message: rawTransportMsg || transportMessageFrom(build, "工作台 IPC 调用失败。"),
+      message: rawTransportMsg || transportMessageFrom(build, translateStudio("workbench.backend.ipcFailed")),
       traceId: finalTraceId,
       operation: "compile",
     });
@@ -623,7 +652,7 @@ function httpModel(build: HttpBuild, traceId: string): WorkbenchModel {
   if (!build.diagnostics || (build.ok === false && build.diagnostics.status === "ok")) {
     throw new WorkbenchTransportError({
       code: transportCode ?? TRANSPORT_IPC_FAILED,
-      message: "编译服务未返回有效诊断。",
+      message: translateStudio("workbench.backend.invalidDiagnostics"),
       traceId: finalTraceId,
       operation: "compile",
     });
@@ -640,11 +669,11 @@ export function aiPreviewFromResponse(backend: WorkbenchBackend, payload: Record
   } catch (error) {
     if (payload.ok !== false) return undefined;
     const info = error instanceof WorkbenchTransportError
-      ? { ...error.toInfo(), message: "AI 服务端编译失败，未返回有效诊断。", operation: "ai-preview" }
+      ? { ...error.toInfo(), message: translateStudio("workbench.backend.aiCompileFailed"), operation: "ai-preview" }
       : transportErrorFrom(error, traceId, "ai-preview");
     return transportFailureModel("ai_generated.kcl", {
       ...info,
-      message: "AI 服务端编译失败，未返回有效诊断。",
+      message: translateStudio("workbench.backend.aiCompileFailed"),
       operation: "ai-preview",
     });
   }
@@ -687,7 +716,6 @@ const EXPORT_FILES = {
 const NATIVE_EXPORT_METHODS = {
   dxf: "exportDxfDrawing",
   drawing: "exportDrawingSvg",
-  pdf: "exportDrawingPdf",
   "3mf": "exportThreeMf",
 } as const;
 
@@ -725,26 +753,28 @@ function downloadArtifact(
 function previewExport(kind: "dxf" | "drawing", { sceneMesh, diagnostics, traceId }: WorkbenchModel): WorkbenchExport {
   const partName = sceneMesh.part_name || "model";
   return kind === "dxf"
-    ? downloadArtifact(kind, partName, generateFallbackDxfFromMesh(sceneMesh), "已下载网格边线 DXF，仅供预览。", traceId)
-    : downloadArtifact(kind, partName, generateFallbackDrawingSvg(sceneMesh, diagnostics.metrics, {}), "已下载预览工程图 SVG。", traceId);
+    ? downloadArtifact(kind, partName, generateFallbackDxfFromMesh(sceneMesh), translateStudio("workbench.backend.downloadedDxfPreview"), traceId)
+    : downloadArtifact(kind, partName, generateFallbackDrawingSvg(sceneMesh, diagnostics.metrics, {}), translateStudio("workbench.backend.downloadedPreviewDrawingSvg"), traceId);
 }
 
-export async function exportWorkbenchModel(backend: WorkbenchBackend, kind: ExportKind, document: WorkbenchDocument, model: WorkbenchModel, signal: AbortSignal, options?: { allowNonAuthoritativePreview?: boolean }): Promise<WorkbenchExport> {
+export async function exportWorkbenchModel(backend: WorkbenchBackend, kind: ExportKind, document: WorkbenchDocument, model: WorkbenchModel, signal: AbortSignal, options?: WorkbenchExportOptions): Promise<WorkbenchExport> {
   signal.throwIfAborted();
   const { diagnostics, sceneMesh, origin } = model;
-  if (diagnostics.status !== "ok" || model.transportError) throw new Error("请先修复编译错误。");
+  if (diagnostics.status !== "ok" || model.transportError) {
+    throw new Error(translateStudio("workbench.backend.exportFixCompileFirst"));
+  }
   if (kind === "mesh") {
     const content = JSON.stringify(sceneMesh, (_key, value) =>
       value instanceof Float64Array || value instanceof Uint32Array ? Array.from(value) : value, 2);
-    return downloadArtifact(kind, sceneMesh.part_name || "model", content, "已下载 Scene-Mesh JSON。", model.traceId);
+    return downloadArtifact(kind, sceneMesh.part_name || "model", content, translateStudio("workbench.backend.downloadedMeshJson"), model.traceId);
   }
   if (origin === "host") return backend.exportArtifact(kind, document, model, signal, options);
-  if (kind === "step") throw new Error("STEP 导出需要已编译模型及支持该格式的工作台服务。");
-  if (kind === "3mf") throw new Error("3MF 导出需要已编译模型及支持该格式的工作台服务。");
+  if (kind === "step") throw new Error(translateStudio("workbench.backend.stepRequiresService"));
+  if (kind === "3mf") throw new Error(translateStudio("workbench.backend.threeMfRequiresService"));
   if (isStudioWebExportKind(kind)) {
-    throw new Error(`${STUDIO_WEB_EXPORTS[kind].label} 导出需要已编译模型及支持该格式的网页工作台服务。`);
+    throw new Error(translateStudio("workbench.backend.webFormatRequiresService", { label: STUDIO_WEB_EXPORTS[kind].label }));
   }
-  if (kind === "pdf") throw new Error("工程图 PDF 导出需要桌面端已编译的模型。");
+  if (kind === "pdf") throw new Error(translateStudio("workbench.backend.pdfRequiresDesktop"));
   return previewExport(kind, model);
 }
 
@@ -760,25 +790,24 @@ function responseWithTrace(response: Response, traceId: string): Response {
 }
 
 export function createHttpWorkbenchBackend(fetcher: typeof fetch = fetch): WorkbenchBackend {
-  async function request(path: string, init: RequestInit | undefined, operation: string): Promise<{ response: Response; traceId: string }> {
-    const traceId = createTraceId();
+  async function request(path: string, init: RequestInit | undefined, operation: string, traceId = createTraceId()): Promise<{ response: Response; traceId: string }> {
     try {
       const response = await fetcher(path, withTraceHeader(init, traceId));
       return { response, traceId: readTraceId(response.headers.get(TRACE_HEADER), undefined, traceId) };
     } catch (error) {
       init?.signal?.throwIfAborted();
-      if (error instanceof TypeError) throw new WorkbenchUnavailableError(OFFLINE_MESSAGE, traceId);
+      if (error instanceof TypeError) throw new WorkbenchUnavailableError(offlineMessage(), traceId);
       throw new WorkbenchTransportError({
         code: TRANSPORT_IPC_FAILED,
-        message: error instanceof Error && error.message.trim() ? error.message : OFFLINE_MESSAGE,
+        message: error instanceof Error && error.message.trim() ? error.message : offlineMessage(),
         traceId,
         operation,
       });
     }
   }
 
-  async function json<T>(path: string, init: RequestInit | undefined, operation: string): Promise<{ value: T; traceId: string }> {
-    const { response, traceId } = await request(path, init, operation);
+  async function json<T>(path: string, init: RequestInit | undefined, operation: string, requestedTraceId?: string): Promise<{ value: T; traceId: string }> {
+    const { response, traceId } = await request(path, init, operation, requestedTraceId);
     const type = response.headers.get("content-type") ?? "";
     const body = await response.json().catch(() => null);
     const finalTraceId = readTraceId(response.headers.get(TRACE_HEADER), body, traceId);
@@ -786,12 +815,12 @@ export function createHttpWorkbenchBackend(fetcher: typeof fetch = fetch): Workb
     // Static React hosts can answer with a 404/405 or the SPA HTML instead of an API response.
     if ((!type.includes("json") && [404, 405].includes(response.status)) ||
         (response.ok && type.includes("text/html"))) {
-      throw new WorkbenchUnavailableError(OFFLINE_MESSAGE, finalTraceId);
+      throw new WorkbenchUnavailableError(offlineMessage(), finalTraceId);
     }
     if (!response.ok || !body) {
       throw new WorkbenchTransportError({
         code: transportCodeFrom(body) ?? TRANSPORT_IPC_FAILED,
-        message: transportMessageFrom(body, `工作台服务请求失败 (HTTP ${response.status})`),
+        message: transportMessageFrom(body, translateStudio("workbench.backend.httpRequestFailed", { status: response.status })),
         exitCode: transportExitCodeFrom(body),
         traceId: finalTraceId,
         operation,
@@ -859,12 +888,12 @@ export function createHttpWorkbenchBackend(fetcher: typeof fetch = fetch): Workb
         (!type.includes("json") && [404, 405].includes(response.status)) ||
         (response.ok && type.includes("text/html"))
       ) {
-        throw new WorkbenchUnavailableError(OFFLINE_MESSAGE, finalTraceId);
+        throw new WorkbenchUnavailableError(offlineMessage(), finalTraceId);
       }
       if (!response.ok || !body) {
         throw new WorkbenchTransportError({
           code: transportCodeFrom(body) ?? TRANSPORT_IPC_FAILED,
-          message: transportMessageFrom(body, `工作台服务请求失败 (HTTP ${response.status})`),
+          message: transportMessageFrom(body, translateStudio("workbench.backend.httpRequestFailed", { status: response.status })),
           exitCode: transportExitCodeFrom(body),
           traceId: finalTraceId,
           operation: "compile",
@@ -882,7 +911,7 @@ export function createHttpWorkbenchBackend(fetcher: typeof fetch = fetch): Workb
       try {
         if (typeof value.kcl !== "string" || !value.kcl.trim() ||
             typeof value.graph?.graph_id !== "string" || !value.graph.graph_id.trim()) {
-          throw new Error("编译服务未返回有效的图结构或 KCL 源码。");
+          throw new Error(translateStudio("workbench.backend.invalidGraphOrKcl"));
         }
         const model = value.cms2Base64
           ? {
@@ -904,10 +933,10 @@ export function createHttpWorkbenchBackend(fetcher: typeof fetch = fetch): Workb
         "/api/verify", jsonPost({ source }, signal), "verify",
       )).value;
     },
-    async analyzeLsp(source, line, col, signal, fileName) {
+    async analyzeLsp(source, line, col, signal, locale = getActiveStudioLocale(), fileName) {
       signal.throwIfAborted();
       return (await json<WorkbenchLspAnalysis>(
-        "/api/lsp", jsonPost({ file: fileName, source, line, col }, signal), "analyze-lsp",
+        "/api/lsp", jsonPost({ file: fileName, source, line, col, locale }, signal), "analyze-lsp",
       )).value;
     },
     async listAssets() {
@@ -931,7 +960,7 @@ export function createHttpWorkbenchBackend(fetcher: typeof fetch = fetch): Workb
     async exportArtifact(kind, document, model, signal, options) {
       signal.throwIfAborted();
       // The Web compile route publishes SVG but has no PDF export.
-      if (kind === "pdf") throw new Error("工程图 PDF 导出仅在桌面端可用。");
+      if (kind === "pdf") throw new Error(translateStudio("workbench.backend.pdfRequiresDesktop"));
       const built = await build(
         document,
         false,
@@ -948,6 +977,12 @@ export function createHttpWorkbenchBackend(fetcher: typeof fetch = fetch): Workb
       const isBase64 = kind === "3mf" || (isStudioWebExportKind(kind) && STUDIO_WEB_EXPORTS[kind].base64);
       const content = isBase64 ? decodeBase64Bytes(selected.content) : selected.content;
       return downloadArtifact(kind, model.sceneMesh.part_name || "model", content, selected.message, traceId);
+    },
+    async autoDraftDrawingSheet({ traceId, ...body }, signal) {
+      signal?.throwIfAborted();
+      return (await json<AutoDraftDrawingResult>(
+        "/api/drawing/auto-draft", jsonPost(body, signal), "auto-draft-drawing", normalizeTraceId(traceId),
+      )).value;
     },
     async getAiConfig(signal) {
       const { value: config } = await json<Partial<AiConfigStatus>>("/api/ai-config", { signal }, "ai-config");
@@ -1157,7 +1192,7 @@ export function createHttpWorkbenchBackend(fetcher: typeof fetch = fetch): Workb
       if (!isValidPrivacySettingsState(value)) {
         throw new WorkbenchTransportError({
           code: TRANSPORT_IPC_FAILED,
-          message: "隐私设置接口返回格式无效。",
+          message: translateStudio("workbench.backend.invalidPrivacyResponse"),
           traceId,
           operation: "get-privacy-settings",
         });
@@ -1178,7 +1213,7 @@ export function createHttpWorkbenchBackend(fetcher: typeof fetch = fetch): Workb
       if (!isValidPrivacySettingsState(value)) {
         throw new WorkbenchTransportError({
           code: TRANSPORT_IPC_FAILED,
-          message: "更新隐私设置接口返回格式无效。",
+          message: translateStudio("workbench.backend.invalidPrivacyUpdateResponse"),
           traceId,
           operation: "update-privacy-settings",
         });
@@ -1194,7 +1229,7 @@ export function createHttpWorkbenchBackend(fetcher: typeof fetch = fetch): Workb
       if (!isValidPrivacySettingsState(value)) {
         throw new WorkbenchTransportError({
           code: TRANSPORT_IPC_FAILED,
-          message: "重置 install_id 接口返回格式无效。",
+          message: translateStudio("workbench.backend.invalidInstallIdResetResponse"),
           traceId,
           operation: "reset-install-id",
         });
@@ -1217,7 +1252,7 @@ export function createHttpWorkbenchBackend(fetcher: typeof fetch = fetch): Workb
       if (!isValidTelemetryFlushResult(value)) {
         throw new WorkbenchTransportError({
           code: TRANSPORT_IPC_FAILED,
-          message: "遥测汇总提交接口返回格式无效。",
+          message: translateStudio("workbench.backend.invalidTelemetrySubmitResponse"),
           traceId,
           operation: "submit-telemetry-rollup",
         });
@@ -1233,7 +1268,7 @@ export function createHttpWorkbenchBackend(fetcher: typeof fetch = fetch): Workb
       if (!isValidTelemetrySamplePreview(value)) {
         throw new WorkbenchTransportError({
           code: TRANSPORT_IPC_FAILED,
-          message: "待发样本预览接口返回格式无效。",
+          message: translateStudio("workbench.backend.invalidTelemetryPreviewResponse"),
           traceId,
           operation: "preview-telemetry-sample",
         });
@@ -1249,7 +1284,7 @@ export function createHttpWorkbenchBackend(fetcher: typeof fetch = fetch): Workb
       if (!isValidExportBundleResult(value)) {
         throw new WorkbenchTransportError({
           code: TRANSPORT_IPC_FAILED,
-          message: "故障诊断包导出接口返回格式无效。",
+          message: translateStudio("workbench.backend.invalidDiagnosticBundleResponse"),
           traceId,
           operation: "export-diagnostic-bundle",
         });
@@ -1277,7 +1312,7 @@ export function createHttpWorkbenchBackend(fetcher: typeof fetch = fetch): Workb
       if (!isValidExportSummaryResult(value)) {
         throw new WorkbenchTransportError({
           code: TRANSPORT_IPC_FAILED,
-          message: "匿名使用习惯导出接口返回格式无效。",
+          message: translateStudio("workbench.backend.invalidUsageSummaryResponse"),
           traceId,
           operation: "export-usage-summary",
         });
@@ -1293,7 +1328,7 @@ export function createHttpWorkbenchBackend(fetcher: typeof fetch = fetch): Workb
       if (!isValidLocalLogStats(value)) {
         throw new WorkbenchTransportError({
           code: TRANSPORT_IPC_FAILED,
-          message: "本地日志统计接口返回格式无效。",
+          message: translateStudio("workbench.backend.invalidLocalLogStatsResponse"),
           traceId,
           operation: "get-local-log-stats",
         });
@@ -1309,7 +1344,7 @@ export function createHttpWorkbenchBackend(fetcher: typeof fetch = fetch): Workb
       if (!isValidClearLocalLogsResult(value)) {
         throw new WorkbenchTransportError({
           code: TRANSPORT_IPC_FAILED,
-          message: "清理本地日志接口返回格式无效。",
+          message: translateStudio("workbench.backend.invalidClearLogsResponse"),
           traceId,
           operation: "clear-local-logs",
         });
@@ -1479,6 +1514,7 @@ function toNativeAiRunRequest(body: unknown, traceId: string): NativeAiRunReques
   return {
     trace_id: traceId,
     prompt,
+    ...(typeof raw.locale === "string" && raw.locale ? { locale: raw.locale } : {}),
     ...(typeof raw.material === "string" ? { material: raw.material } : {}),
     ...(manufacturingMethod ? { manufacturing_method: manufacturingMethod } : {}),
     mode,
@@ -1587,7 +1623,7 @@ async function normalizeNativeAiEvent(
         ? raw.error.trim()
         : typeof raw.message === "string" && raw.message.trim()
           ? raw.message.trim()
-          : "AI Agent 执行失败";
+          : translateStudio("workbench.backend.agentFailed");
     return {
       event: "error",
       data: {
@@ -1610,9 +1646,11 @@ async function normalizeNativeAiEvent(
     const reason =
       typeof raw.explanation === "string" && raw.explanation.trim()
         ? raw.explanation.trim()
-        : mode === "edit"
-          ? "V2 语义修改未通过几何门禁校验，已保留原分支。"
-          : "V2 语义建模未通过几何门禁校验。";
+        : translateStudio(
+            mode === "edit"
+              ? "workbench.backend.semanticEditGateFailed"
+              : "workbench.backend.semanticModelGateFailed",
+          );
     return {
       event: "error",
       data: {
@@ -1727,7 +1765,7 @@ function studioTauriInvoker(): StudioTauriInvoker | undefined {
 
 async function invokeStudioTauri<T>(command: string, args?: Readonly<Record<string, unknown>>): Promise<T> {
   const invoker = studioTauriInvoker();
-  if (!invoker) throw new WorkbenchUnavailableError("桌面工作台未连接。");
+  if (!invoker) throw new WorkbenchUnavailableError(translateStudio("workbench.backend.desktopDisconnected"));
   return invoker.invoke<T>(command, args);
 }
 
@@ -1778,9 +1816,8 @@ export function createTauriWorkbenchBackend(
   void _deprecatedHttpAi;
   const preferCms2 = options?.preferCms2 !== false;
 
-  async function runRead<T>(operation: string, signal: AbortSignal | undefined, invoke: (traceId: string) => Promise<T>): Promise<T> {
+  async function runRead<T>(operation: string, signal: AbortSignal | undefined, invoke: (traceId: string) => Promise<T>, traceId = createTraceId()): Promise<T> {
     signal?.throwIfAborted();
-    const traceId = createTraceId();
     try {
       const result = await invoke(traceId);
       signal?.throwIfAborted();
@@ -1835,9 +1872,9 @@ export function createTauriWorkbenchBackend(
     verify(source, signal) {
       return runRead("verify", signal, (traceId) => ipc.verifyKclDocument({ source, traceId }, signal));
     },
-    analyzeLsp(source, line, col, signal, fileName) {
+    analyzeLsp(source, line, col, signal, locale = getActiveStudioLocale(), fileName) {
       return runRead("analyze-lsp", signal, (traceId) => ipc.analyzeKclLsp({
-        source, line, col, ...(fileName !== undefined ? { fileName } : {}), traceId,
+        source, line, col, locale, ...(fileName !== undefined ? { fileName } : {}), traceId,
       }, signal));
     },
     async listAssets() {
@@ -1876,7 +1913,7 @@ export function createTauriWorkbenchBackend(
     async exportArtifact(kind, document, model, signal, options) {
       signal.throwIfAborted();
       if (isStudioWebExportKind(kind)) {
-        throw new Error(`桌面端暂不支持 ${STUDIO_WEB_EXPORTS[kind].label} 导出。`);
+        throw new Error(translateStudio("workbench.backend.webFormatUnsupportedDesktop", { label: STUDIO_WEB_EXPORTS[kind].label }));
       }
       const traceId = createTraceId();
       try {
@@ -1886,19 +1923,38 @@ export function createTauriWorkbenchBackend(
           ...nativeCompileRequest(document, traceId),
           out_path: `out/${safePart}${EXPORT_FILES[kind].suffix}`,
         };
+        const drawingMeta =
+          kind === "pdf" || kind === "drawing" || kind === "dxf"
+            ? {
+                ...(options?.drawingStandard !== undefined ? { drawing_standard: options.drawingStandard } : {}),
+                ...(options?.locale !== undefined ? { locale: options.locale } : {}),
+              }
+            : {};
         const result = await (kind === "step"
           ? ipc.exportStepAp242({
               ...request,
               include_pmi: true,
               allow_non_authoritative_preview: options?.allowNonAuthoritativePreview,
             }, signal)
-          : ipc[NATIVE_EXPORT_METHODS[kind]](request, signal));
+          : kind === "pdf"
+            ? ipc.exportDrawingPdf({
+                ...request,
+                ...drawingMeta,
+                ...(options?.pdfFontMode !== undefined ? { pdf_font_mode: options.pdfFontMode } : {}),
+                ...(options?.drawingJson !== undefined ? { drawing_json: options.drawingJson } : {}),
+              }, signal)
+            : ipc[NATIVE_EXPORT_METHODS[kind]]({
+                ...request,
+                ...drawingMeta,
+              }, signal));
         if (kind === "step" && result.authoritative === false && !options?.allowNonAuthoritativePreview) {
-          throw new Error("当前为解析预览内核，不能将结果作为权威 STEP AP242 导出。若仅需非权威预览 STEP，请在界面确认后再导出。");
+          throw new Error(translateStudio("workbench.backend.previewStepRequiresConfirm"));
         }
         const message =
-          kind === "step" && result.authoritative === false && !result.message.includes("非权威预览")
-            ? `已导出非权威预览 STEP。该文件不是精确 OCCT B-Rep。 → ${result.out_path}`
+          kind === "step" && result.authoritative === false
+            && !result.message.includes("非权威预览")
+            && !result.message.toLowerCase().includes("non-authoritative preview")
+            ? translateStudio("workbench.backend.exportedPreviewStepAt", { path: result.out_path })
             : `${result.message} → ${result.out_path}`;
         return { message, traceId: readTraceId(undefined, result, traceId) };
       } catch (error) {
@@ -1907,6 +1963,12 @@ export function createTauriWorkbenchBackend(
         if (error instanceof Error && error.name === "AbortError") throw error;
         rethrowIpc(error, traceId, "export");
       }
+    },
+    autoDraftDrawingSheet({ traceId, ...body }, signal) {
+      return runRead("auto-draft-drawing", signal, (requestTraceId) => {
+        if (!ipc.autoDraftDrawingSheet) throw new Error("Desktop drawing auto-draft is unavailable");
+        return ipc.autoDraftDrawingSheet({ ...body, traceId: requestTraceId }, signal);
+      }, normalizeTraceId(traceId));
     },
     async getAiConfig(signal) {
       signal.throwIfAborted();
@@ -2053,7 +2115,7 @@ export function createTauriWorkbenchBackend(
       if (!target) {
         throw new WorkbenchTransportError({
           code: TRANSPORT_IPC_FAILED,
-          message: "diff_preview 需要非空的预览分支名。",
+          message: translateStudio("workbench.backend.diffPreviewRequiresBranch"),
           traceId,
           operation: "preview-diff",
         });
@@ -2086,7 +2148,7 @@ export function createTauriWorkbenchBackend(
       if (!branch || branch === "main") {
         throw new WorkbenchTransportError({
           code: TRANSPORT_IPC_FAILED,
-          message: "不允许在受保护的 main 分支上执行 commit_preview。",
+          message: translateStudio("workbench.backend.commitPreviewMainForbidden"),
           traceId,
           operation: "preview-commit",
         });
@@ -2118,7 +2180,7 @@ export function createTauriWorkbenchBackend(
         if (typeof message === "string" && message.includes(`${conflictCode}:`)) {
           throw new WorkbenchTransportError({
             code: conflictCode,
-            message: "主分支已在预览创建后更新。请基于当前版本重新生成预览。",
+            message: translateStudio("workbench.backend.commitPreviewMainAdvanced"),
             traceId,
             operation: "preview-commit",
           });
@@ -2133,7 +2195,7 @@ export function createTauriWorkbenchBackend(
       if (!branch || branch === "main") {
         throw new WorkbenchTransportError({
           code: TRANSPORT_IPC_FAILED,
-          message: "不允许在受保护的 main 分支上执行 discard_preview。",
+          message: translateStudio("workbench.backend.discardPreviewMainForbidden"),
           traceId,
           operation: "preview-discard",
         });

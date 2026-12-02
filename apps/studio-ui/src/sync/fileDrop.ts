@@ -1,3 +1,4 @@
+import { translateStudio } from "../core/i18n/catalog.ts";
 import {
   DESKTOP_FILE_DRAG_STATE_EVENT,
   DESKTOP_FILE_DROP_EVENT,
@@ -106,17 +107,21 @@ export function hasFileDragPayload(
 
 function summarizeUnsupportedNames(names: readonly string[]): string {
   const cleaned = names.map((name) => name.trim()).filter((name) => name.length > 0);
-  const preview = cleaned.slice(0, 2).join("、");
-  const suffix = cleaned.length > 2 ? ` 等 ${cleaned.length} 个文件` : "";
-  const prefix = preview ? `已跳过 ${preview}${suffix}。` : "";
-  return `${prefix}如需导入 STEP / STL / KCL，请使用「文件 → 导入文件」。`;
+  const preview = cleaned.slice(0, 2).join(translateStudio("workbench.fileDrop.listSeparator"));
+  const suffix = cleaned.length > 2
+    ? translateStudio("workbench.fileDrop.moreFilesSuffix", { count: cleaned.length })
+    : "";
+  const prefix = preview
+    ? translateStudio("workbench.fileDrop.skippedPrefix", { names: preview, suffix })
+    : "";
+  return `${prefix}${translateStudio("workbench.fileDrop.importHint")}`;
 }
 
 export function buildBrowserDragOverlay(): FileDropOverlayState {
   return {
     mode: "valid",
-    title: "释放以打开 .aicad 模型文件",
-    detail: "支持拖入 .aicad 零件或装配体模型文件直接打开",
+    title: translateStudio("workbench.fileDrop.validTitle"),
+    detail: translateStudio("workbench.fileDrop.validDetail"),
   };
 }
 
@@ -127,18 +132,18 @@ export function buildDesktopDragOverlay(event: DesktopFileDragStateEvent): FileD
   if (event.aicad_count > 0) {
     const primary = event.files.find((file) => file.supported)?.name;
     const detail = event.total_count > 1 && primary
-      ? `${primary}（共 ${event.total_count} 个文件，将打开首个 .aicad 模型）`
-      : primary ?? "支持拖入 .aicad 零件或装配体模型文件直接打开";
+      ? translateStudio("workbench.fileDrop.multiDetail", { name: primary, count: event.total_count })
+      : primary ?? translateStudio("workbench.fileDrop.validDetail");
     return {
       mode: "valid",
-      title: "释放以打开 .aicad 模型文件",
+      title: translateStudio("workbench.fileDrop.validTitle"),
       detail,
       ...(primary ? { primaryFileName: primary } : {}),
     };
   }
   return {
     mode: "unsupported",
-    title: "仅支持拖入 .aicad 模型文件",
+    title: translateStudio("workbench.fileDrop.unsupportedTitle"),
     detail: summarizeUnsupportedNames(event.files.map((file) => file.name)),
   };
 }
@@ -153,14 +158,16 @@ export function classifyBrowserFileDrop<T extends { readonly name: string }>(
   if (!primary) {
     return {
       kind: "unsupported",
-      title: "仅支持拖入 .aicad 模型文件",
+      title: translateStudio("workbench.fileDrop.unsupportedTitle"),
       detail: summarizeUnsupportedNames(files.map((file) => file.name)),
     };
   }
   return {
     kind: "open",
     file: primary,
-    ...(files.length > 1 ? { extraNoticeDetail: `已忽略其余 ${files.length - 1} 个文件` } : {}),
+    ...(files.length > 1
+      ? { extraNoticeDetail: translateStudio("workbench.fileDrop.ignoredExtra", { count: files.length - 1 }) }
+      : {}),
   };
 }
 
@@ -171,7 +178,7 @@ export function classifyDesktopFileDrop(event: DesktopFileDropEvent): DesktopFil
   if (!event.drop_id || event.aicad_count <= 0) {
     return {
       kind: "unsupported",
-      title: "仅支持拖入 .aicad 模型文件",
+      title: translateStudio("workbench.fileDrop.unsupportedTitle"),
       detail: summarizeUnsupportedNames(event.files.map((file) => file.name)),
     };
   }
@@ -180,7 +187,9 @@ export function classifyDesktopFileDrop(event: DesktopFileDropEvent): DesktopFil
     kind: "open",
     dropId: event.drop_id,
     ...(primary ? { primaryFileName: primary } : {}),
-    ...(event.total_count > 1 ? { extraNoticeDetail: `已忽略其余 ${event.total_count - 1} 个文件` } : {}),
+    ...(event.total_count > 1
+      ? { extraNoticeDetail: translateStudio("workbench.fileDrop.ignoredExtra", { count: event.total_count - 1 }) }
+      : {}),
   };
 }
 

@@ -54,14 +54,17 @@ import {
 import { CadIcon } from "../ui/icons/CadIcons.tsx";
 import { TraceIdChip } from "./TraceIdChip.tsx";
 import { focusWorkbenchTab, WorkbenchTabPanel, WorkbenchTabs } from "./WorkbenchTabs.tsx";
+import { translateStudio } from "../core/i18n/catalog.ts";
+import { formatCompilerDiagnostic } from "../core/i18n/diagnosticFormat.ts";
+import { useI18n } from "../core/i18n/i18nContext.tsx";
 import { modelBrowserTopoBadge } from "./modelBrowserCounts.ts";
 
 const LEFT_TABS = [
-  { id: "model", label: "模型树" },
-  { id: "assembly", label: "装配树" },
-  { id: "source", label: "源码" },
-  { id: "checks", label: "诊断" },
-  { id: "ai", label: "AI" }, // Preserve the legacy LeftPanel prop value.
+  { id: "model", labelKey: "workbench.panel.modelTree" },
+  { id: "assembly", labelKey: "workbench.dock.assemblyTree" },
+  { id: "source", labelKey: "workbench.dock.source" },
+  { id: "checks", labelKey: "workbench.panel.diagnostics" },
+  { id: "ai", labelKey: "workbench.layout.preset.ai.shortLabel" }, // Preserve the legacy LeftPanel prop value.
 ] as const;
 
 // WorkbenchLayout now mounts AiAssistantPanel in the right dock. It still uses
@@ -72,7 +75,6 @@ export type LeftWorkbenchTab = (typeof LEFT_TABS)[number]["id"];
 const LSP_DEBOUNCE_MS = 250;
 type AnalyzeLsp = NonNullable<WorkbenchBackend["analyzeLsp"]>;
 type LspAnalysis = Awaited<ReturnType<AnalyzeLsp>>;
-const KCL_EDITOR_LABEL = "CAD-DSL 源码编辑器";
 const BOM_ROW_HEIGHT = 32;
 const BOM_VISIBLE_ROWS = 10;
 const BOM_OVERSCAN = 4;
@@ -302,16 +304,16 @@ export function resolveMountedAssemblySession(
 }
 
 /** Shown until a host session is available for the assembly tab. */
-export function assemblyTreeEmptyMessage(): string {
-  return "加载 .aicad 或 .cadpack 会话后，可以在这里分页浏览大型装配。树的数据留在主机上，这里只显示当前这一页。";
+export function assemblyTreeEmptyMessage(locale?: ReturnType<typeof useI18n>["resolvedLocale"]): string {
+  return translateStudio("common.leftPanel.assemblyEmpty", undefined, locale);
 }
 
-function selectionStatus(graph: CanonicalGraph, nodeId: string, recordedRefs: readonly string[] | undefined): string {
+function selectionStatus(t: ReturnType<typeof useI18n>["t"], graph: CanonicalGraph, nodeId: string, recordedRefs: readonly string[] | undefined): string {
   const node = graph.nodes[nodeId];
   const label = node?.name || nodeId;
   const refs = recordedRefs ?? (node?.state.status === "failed_with_rollback" ? node.state.failed_topo_refs : []);
-  if (refs.length === 0) return `已选择 ${label}`;
-  return `已选择 ${label}，标红 ${refs.join("、")}`;
+  if (refs.length === 0) return t("common.leftPanel.selected", { label });
+  return t("common.leftPanel.selectedWithRefs", { label, refs: refs.join("、") });
 }
 
 
@@ -337,6 +339,9 @@ function sourceDiagnostic(diagnostic: NonNullable<LspAnalysis["diagnostics"]>[nu
     code: diagnostic.code,
     severity: diagnostic.severity === 1 ? "error" : diagnostic.severity === 2 ? "warning" : "info",
     message: diagnostic.message,
+    message_key: diagnostic.message_key,
+    message_args: diagnostic.message_args,
+    rule_layer: diagnostic.rule_layer,
     span: {
       start_line: start.line + 1,
       start_col: start.character + 1,
@@ -350,6 +355,7 @@ type KclTextareaProps = Pick<ComponentProps<typeof import("./KclMonacoEditor.tsx
   "source" | "readOnly" | "requestedCaret" | "onCaretApplied" | "onChange" | "onCursorChange">;
 
 function KclTextarea({ source, readOnly, requestedCaret, onCaretApplied, onChange, onCursorChange }: KclTextareaProps) {
+  const { t } = useI18n();
   const textarea = useRef<HTMLTextAreaElement>(null);
   useLayoutEffect(() => {
     const input = textarea.current;
@@ -376,7 +382,7 @@ function KclTextarea({ source, readOnly, requestedCaret, onCaretApplied, onChang
         onCursorChange(getLineColFromOffset(currentTarget.value, currentTarget.selectionStart));
       }}
       spellCheck={false}
-      aria-label={KCL_EDITOR_LABEL}
+      aria-label={t("common.leftPanel.editorAria")}
     />
   );
 }
@@ -389,6 +395,7 @@ function BomList({ components, selectedId, revealVersion, renderRow }: {
   readonly revealVersion?: number;
   readonly renderRow: (component: BomComponent, index: number, windowed: boolean, selectedRow: Ref<HTMLLIElement>) => ReactNode;
 }) {
+  const { t } = useI18n();
   const list = useRef<HTMLUListElement>(null);
   const selectedRow = useRef<HTMLLIElement>(null);
   const [scrollTop, setScrollTop] = useState(0);
@@ -421,7 +428,7 @@ function BomList({ components, selectedId, revealVersion, renderRow }: {
       ref={list}
       className="model-items display-pane-list"
       tabIndex={windowed ? 0 : undefined}
-      aria-label={windowed ? "装配体 BOM" : undefined}
+      aria-label={windowed ? t("common.leftPanel.assemblyBom") : undefined}
       style={windowed ? { maxHeight: viewHeight, overflowY: "auto", overflowAnchor: "none", gap: 0 } : undefined}
       onScroll={windowed ? (event) => setScrollTop(event.currentTarget.scrollTop) : undefined}
     >
@@ -480,6 +487,7 @@ export const LeftPanel = memo(function LeftPanel({
   onImportKcl,
   onExportKcl,
 }: LeftPanelProps) {
+  const { t, resolvedLocale } = useI18n();
   const browserTopoBadge = modelBrowserTopoBadge(diagnosticsReport.metrics, sceneMesh, compactScene);
   const totalFaceCount = countSceneFacesWithoutUnpack(sceneMesh, compactScene, diagnosticsReport.metrics.face_count);
   const totalEdgeCount = countSceneEdgesWithoutUnpack(sceneMesh, compactScene, diagnosticsReport.metrics.edge_count);
@@ -520,6 +528,7 @@ export const LeftPanel = memo(function LeftPanel({
     source: string;
     cursor: CursorPosition;
     analyze: AnalyzeLsp;
+    locale: typeof resolvedLocale;
     result: LspAnalysis | null;
   }>();
   const [showLspDrawer, setShowLspDrawer] = useState<boolean>(initialUiPrefs.showLspDrawer);
@@ -536,7 +545,7 @@ export const LeftPanel = memo(function LeftPanel({
       showLspDrawer,
     });
   }, [checksSubTab, severityFilter, editMode, showLspDrawer]);
-  // The activity bar does not list 装配树 yet. Remember it when this panel draws its own tabs.
+  // Remember the assembly tab when this panel draws its own tabs.
   const [pinAssemblyTab, setPinAssemblyTab] = useState(false);
   const shownTab: LeftWorkbenchTab = pinAssemblyTab ? "assembly" : activeTab === "ai" ? "model" : activeTab;
   const mountedAssemblySession = resolveMountedAssemblySession(
@@ -554,9 +563,9 @@ export const LeftPanel = memo(function LeftPanel({
     const go = (step: number) => setTopologyPage({ scene: sceneMesh, faces: facePage, edges: edgePage, [kind]: page + step });
     return (
       <div className="model-page-controls">
-        <button type="button" className="pill-btn" disabled={page === 0} onClick={() => go(-1)}>上一页</button>
+        <button type="button" className="pill-btn" disabled={page === 0} onClick={() => go(-1)}>{t("modeling.assembly.previousPage")}</button>
         <span>{page + 1} / {count}</span>
-        <button type="button" className="pill-btn" disabled={page + 1 >= count} onClick={() => go(1)}>下一页</button>
+        <button type="button" className="pill-btn" disabled={page + 1 >= count} onClick={() => go(1)}>{t("modeling.assembly.nextPage")}</button>
       </div>
     );
   };
@@ -573,10 +582,10 @@ export const LeftPanel = memo(function LeftPanel({
           // The DOM counts UTF-16 units; Rust locates the cursor by Unicode character.
           const prefix = lines[cursorPos.line - 1]?.slice(0, cursorPos.col - 1);
           const col = prefix === undefined ? 1 : Array.from(prefix).length + 1;
-          const result = await analyzeLsp(kclSource, cursorPos.line, col, controller.signal);
-          if (!controller.signal.aborted) setAnalysis({ source: kclSource, cursor: cursorPos, analyze: analyzeLsp, result });
+          const result = await analyzeLsp(kclSource, cursorPos.line, col, controller.signal, resolvedLocale);
+          if (!controller.signal.aborted) setAnalysis({ source: kclSource, cursor: cursorPos, analyze: analyzeLsp, locale: resolvedLocale, result });
         } catch {
-          if (!controller.signal.aborted) setAnalysis({ source: kclSource, cursor: cursorPos, analyze: analyzeLsp, result: null });
+          if (!controller.signal.aborted) setAnalysis({ source: kclSource, cursor: cursorPos, analyze: analyzeLsp, locale: resolvedLocale, result: null });
         }
       })();
     }, LSP_DEBOUNCE_MS);
@@ -584,19 +593,20 @@ export const LeftPanel = memo(function LeftPanel({
       window.clearTimeout(timer);
       controller.abort();
     };
-  }, [analyzeLsp, cursorPos, kclSource, lines, lspVisible]);
+  }, [analyzeLsp, cursorPos, kclSource, lines, lspVisible, resolvedLocale]);
 
-  // Never show completions from an older cursor or diagnostics from an older source.
-  const currentAnalysis = analysis?.source === kclSource && analysis.analyze === analyzeLsp ? analysis : undefined;
+  // Diagnostics share the source and locale, while completions also depend on the cursor.
+  const currentAnalysis = analysis?.source === kclSource && analysis.analyze === analyzeLsp
+    && analysis.locale === resolvedLocale ? analysis : undefined;
   const currentQuery = currentAnalysis?.cursor === cursorPos ? currentAnalysis : undefined;
   const lspResult = useMemo(() => {
     if (!lspVisible) return null;
     if (currentQuery?.result) return currentQuery.result;
     if (!analyzeLsp || currentQuery?.result === null) {
-      return analyzeKclLspFallback(kclSource, cursorPos.line, cursorPos.col);
+      return analyzeKclLspFallback(kclSource, cursorPos.line, cursorPos.col, resolvedLocale);
     }
     return null;
-  }, [analyzeLsp, currentQuery, cursorPos, kclSource, lspVisible]);
+  }, [analyzeLsp, currentQuery, cursorPos, kclSource, lspVisible, resolvedLocale]);
   const lspDiagnostics = useMemo(
     () => currentAnalysis?.result?.diagnostics?.map(sourceDiagnostic) ?? [],
     [currentAnalysis],
@@ -652,9 +662,10 @@ export const LeftPanel = memo(function LeftPanel({
             <div className="diag-item-top">
               <span className={`severity-dot severity-${diag.severity}`} />
               <span className="diag-code">{diag.code}</span>
+              {diag.rule_layer && <span>{diag.rule_layer}</span>}
               <span className="diag-loc">L{diag.span.start_line}:{diag.span.start_col}</span>
             </div>
-            <div className="diag-msg">{diag.message}</div>
+            <div className="diag-msg">{formatCompilerDiagnostic(diag, resolvedLocale)}</div>
           </button>
         </li>
       ))}
@@ -698,19 +709,19 @@ export const LeftPanel = memo(function LeftPanel({
       [
         {
           id: "diagnostics" as const,
-          label: "诊断列表",
+          label: t("common.leftPanel.diagnosticList"),
           badge: diagnosticsReport.diagnostics.length + lspDiagnostics.length,
           isError: diagnosticsReport.diagnostics.some((d) => d.severity === "error") ||
             lspDiagnostics.some((d) => d.severity === "error"),
         },
         {
           id: "contract" as const,
-          label: "设计契约",
+          label: t("common.leftPanel.contract"),
           badge: contract?.interfaces.length ?? 0,
           isError: false,
         },
       ] as const,
-    [contract, diagnosticsReport.diagnostics, lspDiagnostics],
+    [contract, diagnosticsReport.diagnostics, lspDiagnostics, t],
   );
 
   const editorProps = {
@@ -724,9 +735,9 @@ export const LeftPanel = memo(function LeftPanel({
   const editorFallback = <KclTextarea {...editorProps} />;
 
   return (
-    <div className={embedded ? "panel-embedded" : "panel panel-left workbench-side"} aria-label="项目导航">
+    <div className={embedded ? "panel-embedded" : "panel panel-left workbench-side"} aria-label={t("workbench.dock.projectNavigation")}>
       {!embedded && (
-        <WorkbenchTabs prefix="left" label="项目导航" tabs={VISIBLE_LEFT_TABS} active={shownTab} onSelect={selectLeftTab} className="workbench-side-tabs" />
+        <WorkbenchTabs prefix="left" label={t("workbench.dock.projectNavigation")} tabs={VISIBLE_LEFT_TABS.map(({ id, labelKey }) => ({ id, label: t(labelKey) }))} active={shownTab} onSelect={selectLeftTab} className="workbench-side-tabs" />
       )}
       <WorkbenchTabPanel prefix="left" id="model" active={shownTab === "model"} className="workbench-side-tabpanel">
         {featureTree.graphIr ? (
@@ -736,6 +747,7 @@ export const LeftPanel = memo(function LeftPanel({
             {featureTree.selectedGraphNodeId ? (
               <p role="status">
                 {selectionStatus(
+                  t,
                   featureTree.graphIr,
                   featureTree.selectedGraphNodeId,
                   featureTree.highlightedFailedTopoRefs ?? featureTree.highlightedTopoRefs,
@@ -766,26 +778,26 @@ export const LeftPanel = memo(function LeftPanel({
           const browserSection = (
           <section className="card model-browser">
             <div className="card-header">
-              <h2 className="card-title">{sceneMesh.part_name || "零件拓扑"}</h2>
+              <h2 className="card-title">{sceneMesh.part_name || t("common.leftPanel.partTopology")}</h2>
               <div className="card-header-badges">
                 {displayState && hasActiveDisplayOverrides(displayState) && onShowAllEntities && (
                   <button
                     type="button"
                     className="mini-badge is-warn display-reset-btn"
-                    title="显示全部已隐藏或孤立的对象"
+                    title={t("common.leftPanel.showAllHint")}
                     onClick={onShowAllEntities}
                   >
                     <CadIcon name="eye" size={11} />
                     <span>
                       {displayState.isolatedIds
-                        ? "退出孤立"
-                        : `显示全部 (${countHiddenEntities(displayState) || countTranslucentEntities(displayState)})`}
+                        ? t("common.leftPanel.exitIsolation")
+                        : t("common.leftPanel.showAllCount", { count: countHiddenEntities(displayState) || countTranslucentEntities(displayState) })}
                     </span>
                   </button>
                 )}
                 <span
                   className="mini-badge"
-                  title={browserTopoBadge.source === "kernel" ? "内核面数 / 边数" : "预览网格面数 / 边数（暂无内核计数）"}
+                  title={browserTopoBadge.source === "kernel" ? t("common.leftPanel.kernelCounts") : t("common.leftPanel.previewCounts")}
                 >
                   {browserTopoBadge.faces}F / {browserTopoBadge.edges}E
                 </span>
@@ -793,7 +805,7 @@ export const LeftPanel = memo(function LeftPanel({
             </div>
             {components && components.length > 0 && (
               <details ref={modelComponentGroup} open>
-                <summary>组件 ({components.length})</summary>
+                <summary>{t("common.leftPanel.componentsCount", { count: components.length })}</summary>
                 {modelBrowserOpen && (
                   <ul className="model-items display-pane-list">
                     {components.map((comp) => {
@@ -817,12 +829,12 @@ export const LeftPanel = memo(function LeftPanel({
                             {comp.instance_name || comp.part_name || comp.component_id}
                           </button>
                           {onToggleEntityHidden && onToggleEntityTranslucent && onIsolateEntity && (
-                            <span className="display-pane-actions" role="group" aria-label={`${comp.component_id} 显示控制`}>
+                            <span className="display-pane-actions" role="group" aria-label={t("common.leftPanel.displayControls", { id: comp.component_id })}>
                               <button
                                 type="button"
                                 className={`dp-icon-btn${isHidden ? " is-active" : ""}`}
-                                title={isHidden ? "显示组件" : "隐藏组件"}
-                                aria-label={isHidden ? `显示 ${comp.component_id}` : `隐藏 ${comp.component_id}`}
+                                title={isHidden ? t("common.leftPanel.showComponent") : t("common.leftPanel.hideComponent")}
+                                aria-label={isHidden ? t("common.leftPanel.showEntity", { id: comp.component_id }) : t("common.leftPanel.hideEntity", { id: comp.component_id })}
                                 aria-pressed={isHidden}
                                 onClick={() => onToggleEntityHidden("component", comp.component_id)}
                               >
@@ -831,8 +843,8 @@ export const LeftPanel = memo(function LeftPanel({
                               <button
                                 type="button"
                                 className={`dp-icon-btn${isTranslucent ? " is-active" : ""}`}
-                                title={isTranslucent ? "恢复不透明" : "设为半透明"}
-                                aria-label={`切换 ${comp.component_id} 半透明`}
+                                title={isTranslucent ? t("common.leftPanel.makeOpaque") : t("common.leftPanel.makeTranslucent")}
+                                aria-label={t("common.leftPanel.toggleTranslucency", { id: comp.component_id })}
                                 aria-pressed={isTranslucent}
                                 onClick={() => onToggleEntityTranslucent("component", comp.component_id)}
                               >
@@ -841,8 +853,8 @@ export const LeftPanel = memo(function LeftPanel({
                               <button
                                 type="button"
                                 className={`dp-icon-btn${isIsolated ? " is-active" : ""}`}
-                                title={isIsolated ? "退出孤立" : "孤立此组件"}
-                                aria-label={`孤立 ${comp.component_id}`}
+                                title={isIsolated ? t("common.leftPanel.exitIsolation") : t("common.leftPanel.isolateComponent")}
+                                aria-label={t("common.leftPanel.isolateEntity", { id: comp.component_id })}
                                 aria-pressed={isIsolated}
                                 onClick={() => onIsolateEntity(comp.component_id)}
                               >
@@ -858,7 +870,7 @@ export const LeftPanel = memo(function LeftPanel({
               </details>
             )}
             <details open>
-              <summary>面 ({totalFaceCount})</summary>
+              <summary>{t("common.leftPanel.facesCount", { count: totalFaceCount })}</summary>
               {modelBrowserOpen && <ul className="model-items display-pane-list">
                 {(usesLazyFaces && compactScene
                   ? sliceCompactSceneFaceItems(compactScene, facePage * pageSize, (facePage + 1) * pageSize).map((item) => {
@@ -883,12 +895,12 @@ export const LeftPanel = memo(function LeftPanel({
                             {item.id}
                           </button>
                           {onToggleEntityHidden && onToggleEntityTranslucent && onIsolateEntity && (
-                            <span className="display-pane-actions" role="group" aria-label={`${item.id} 显示控制`}>
+                            <span className="display-pane-actions" role="group" aria-label={t("common.leftPanel.displayControls", { id: item.id })}>
                               <button
                                 type="button"
                                 className={`dp-icon-btn${isHidden ? " is-active" : ""}`}
-                                title={isHidden ? "显示面" : "隐藏面"}
-                                aria-label={isHidden ? `显示 ${item.id}` : `隐藏 ${item.id}`}
+                                title={isHidden ? t("common.leftPanel.showFace") : t("common.leftPanel.hideFace")}
+                                aria-label={isHidden ? t("common.leftPanel.showEntity", { id: item.id }) : t("common.leftPanel.hideEntity", { id: item.id })}
                                 aria-pressed={isHidden}
                                 onClick={() => onToggleEntityHidden("face", item.id)}
                               >
@@ -897,8 +909,8 @@ export const LeftPanel = memo(function LeftPanel({
                               <button
                                 type="button"
                                 className={`dp-icon-btn${isTranslucent ? " is-active" : ""}`}
-                                title={isTranslucent ? "恢复不透明" : "设为半透明"}
-                                aria-label={`切换 ${item.id} 半透明`}
+                                title={isTranslucent ? t("common.leftPanel.makeOpaque") : t("common.leftPanel.makeTranslucent")}
+                                aria-label={t("common.leftPanel.toggleTranslucency", { id: item.id })}
                                 aria-pressed={isTranslucent}
                                 onClick={() => onToggleEntityTranslucent("face", item.id)}
                               >
@@ -907,8 +919,8 @@ export const LeftPanel = memo(function LeftPanel({
                               <button
                                 type="button"
                                 className={`dp-icon-btn${isIsolated ? " is-active" : ""}`}
-                                title={isIsolated ? "退出孤立" : "孤立此面"}
-                                aria-label={`孤立 ${item.id}`}
+                                title={isIsolated ? t("common.leftPanel.exitIsolation") : t("common.leftPanel.isolateFace")}
+                                aria-label={t("common.leftPanel.isolateEntity", { id: item.id })}
                                 aria-pressed={isIsolated}
                                 onClick={() => onIsolateEntity(item.id)}
                               >
@@ -940,12 +952,12 @@ export const LeftPanel = memo(function LeftPanel({
                               {face.face_id}
                             </button>
                             {onToggleEntityHidden && onToggleEntityTranslucent && onIsolateEntity && (
-                              <span className="display-pane-actions" role="group" aria-label={`${face.face_id} 显示控制`}>
+                              <span className="display-pane-actions" role="group" aria-label={t("common.leftPanel.displayControls", { id: face.face_id })}>
                                 <button
                                   type="button"
                                   className={`dp-icon-btn${isHidden ? " is-active" : ""}`}
-                                  title={isHidden ? "显示面" : "隐藏面"}
-                                  aria-label={isHidden ? `显示 ${face.face_id}` : `隐藏 ${face.face_id}`}
+                                  title={isHidden ? t("common.leftPanel.showFace") : t("common.leftPanel.hideFace")}
+                                  aria-label={isHidden ? t("common.leftPanel.showEntity", { id: face.face_id }) : t("common.leftPanel.hideEntity", { id: face.face_id })}
                                   aria-pressed={isHidden}
                                   onClick={() => onToggleEntityHidden("face", face.face_id)}
                                 >
@@ -954,8 +966,8 @@ export const LeftPanel = memo(function LeftPanel({
                                 <button
                                   type="button"
                                   className={`dp-icon-btn${isTranslucent ? " is-active" : ""}`}
-                                  title={isTranslucent ? "恢复不透明" : "设为半透明"}
-                                  aria-label={`切换 ${face.face_id} 半透明`}
+                                  title={isTranslucent ? t("common.leftPanel.makeOpaque") : t("common.leftPanel.makeTranslucent")}
+                                  aria-label={t("common.leftPanel.toggleTranslucency", { id: face.face_id })}
                                   aria-pressed={isTranslucent}
                                   onClick={() => onToggleEntityTranslucent("face", face.face_id)}
                                 >
@@ -964,8 +976,8 @@ export const LeftPanel = memo(function LeftPanel({
                                 <button
                                   type="button"
                                   className={`dp-icon-btn${isIsolated ? " is-active" : ""}`}
-                                  title={isIsolated ? "退出孤立" : "孤立此面"}
-                                  aria-label={`孤立 ${face.face_id}`}
+                                  title={isIsolated ? t("common.leftPanel.exitIsolation") : t("common.leftPanel.isolateFace")}
+                                  aria-label={t("common.leftPanel.isolateEntity", { id: face.face_id })}
                                   aria-pressed={isIsolated}
                                   onClick={() => onIsolateEntity(face.face_id)}
                                 >
@@ -980,7 +992,7 @@ export const LeftPanel = memo(function LeftPanel({
               {pageControls("faces", facePage)}
             </details>
             <details open={edgesExpanded} onToggle={(event) => setEdgesExpanded(event.currentTarget.open)}>
-              <summary>边 ({totalEdgeCount})</summary>
+              <summary>{t("common.leftPanel.edgesCount", { count: totalEdgeCount })}</summary>
               {modelBrowserOpen && edgesExpanded && <ul className="model-items">
                 {(usesLazyEdges && compactScene
                   ? sliceCompactSceneEdgeItems(compactScene, edgePage * pageSize, (edgePage + 1) * pageSize).map((item) => (
@@ -1026,10 +1038,10 @@ export const LeftPanel = memo(function LeftPanel({
             >
               <summary className="tree-section-summary">
                 <CadIcon name="layers" size={12} />
-                <span>拓扑面与边</span>
+                <span>{t("common.leftPanel.topology")}</span>
                 <span
                   className="mini-badge"
-                  title={browserTopoBadge.source === "kernel" ? "内核面数 / 边数" : "预览网格面数 / 边数（暂无内核计数）"}
+                  title={browserTopoBadge.source === "kernel" ? t("common.leftPanel.kernelCounts") : t("common.leftPanel.previewCounts")}
                 >
                   {browserTopoBadge.faces}F / {browserTopoBadge.edges}E
                 </span>
@@ -1045,14 +1057,14 @@ export const LeftPanel = memo(function LeftPanel({
           <div className="panel-stack">
             {/* Local scene Assembly BOM unified into Left Assembly Navigator (no duplicate right tab) */}
             {components && components.length > 0 && (
-              <section className="card" aria-label="装配体 BOM 清单">
+              <section className="card" aria-label={t("common.leftPanel.assemblyBomAria")}>
                 <div className="card-header">
                   <h2 className="card-title">
-                    装配体 BOM ({components.length})
+                    {t("common.leftPanel.assemblyBomCount", { count: components.length })}
                   </h2>
                   {selectedComponentId && onSelectComponent && (
                     <button type="button" className="pill-btn" onClick={() => onSelectComponent(null)}>
-                      全部显示
+                      {t("common.leftPanel.showAll")}
                     </button>
                   )}
                 </div>
@@ -1084,11 +1096,11 @@ export const LeftPanel = memo(function LeftPanel({
                           {comp.instance_name || comp.part_name || comp.component_id}
                         </button>
                         {onToggleEntityHidden && onToggleEntityTranslucent && onIsolateEntity && (
-                          <span className="display-pane-actions" role="group" aria-label={`${comp.component_id} 显示控制`}>
+                          <span className="display-pane-actions" role="group" aria-label={t("common.leftPanel.displayControls", { id: comp.component_id })}>
                             <button
                               type="button"
                               className={`dp-icon-btn${isHidden ? " is-active" : ""}`}
-                              title={isHidden ? "显示组件" : "隐藏组件"}
+                              title={isHidden ? t("common.leftPanel.showComponent") : t("common.leftPanel.hideComponent")}
                               onClick={() => onToggleEntityHidden("component", comp.component_id)}
                             >
                               <CadIcon name={isHidden ? "eyeOff" : "eye"} size={12} />
@@ -1096,7 +1108,7 @@ export const LeftPanel = memo(function LeftPanel({
                             <button
                               type="button"
                               className={`dp-icon-btn${isTranslucent ? " is-active" : ""}`}
-                              title={isTranslucent ? "恢复不透明" : "半透明"}
+                              title={isTranslucent ? t("common.leftPanel.makeOpaque") : t("workbench.ribbon.button.translucent")}
                               onClick={() => onToggleEntityTranslucent("component", comp.component_id)}
                             >
                               <CadIcon name="translucent" size={12} />
@@ -1104,7 +1116,7 @@ export const LeftPanel = memo(function LeftPanel({
                             <button
                               type="button"
                               className={`dp-icon-btn${isIsolated ? " is-active" : ""}`}
-                              title={isIsolated ? "退出孤立" : "孤立此组件"}
+                              title={isIsolated ? t("common.leftPanel.exitIsolation") : t("common.leftPanel.isolateComponent")}
                               onClick={() => onIsolateEntity(comp.component_id)}
                             >
                               <CadIcon name="isolate" size={12} />
@@ -1135,9 +1147,9 @@ export const LeftPanel = memo(function LeftPanel({
                 />
               </>
             ) : (
-              <section className="card" aria-label="装配树">
-                <h2 className="card-title">大型装配会话树</h2>
-                <p className="muted-text">{assemblyTreeEmptyMessage()}</p>
+              <section className="card" aria-label={t("workbench.dock.assemblyTree")}>
+                <h2 className="card-title">{t("common.leftPanel.assemblySession")}</h2>
+                <p className="muted-text">{assemblyTreeEmptyMessage(resolvedLocale)}</p>
               </section>
             )}
           </div>
@@ -1147,7 +1159,7 @@ export const LeftPanel = memo(function LeftPanel({
       <WorkbenchTabPanel prefix="left" id="checks" active={shownTab === "checks"} className="workbench-side-tabpanel">
         <WorkbenchTabs
           prefix="left-checks-sub"
-          label="诊断与契约视图"
+          label={t("common.leftPanel.checksAndContract")}
           tabs={checksSubTabs}
           active={checksSubTab}
           onSelect={setChecksSubTab}
@@ -1173,15 +1185,15 @@ export const LeftPanel = memo(function LeftPanel({
         >
           <section className="card diagnostics-card">
             <div className="card-header">
-              <h2 className="card-title">诊断 ({diagnosticsReport.diagnostics.length})</h2>
+              <h2 className="card-title">{t("common.leftPanel.diagnosticCount", { count: diagnosticsReport.diagnostics.length })}</h2>
               {traceId && diagnosticsReport.status === "error" ? <TraceIdChip traceId={traceId} /> : null}
-              <div className="pill-group" role="group" aria-label="诊断级别筛选">
+              <div className="pill-group" role="group" aria-label={t("common.leftPanel.severityFilter")}>
                 {(
                   [
-                    { id: "all", label: "全部" },
-                    { id: "error", label: "错误" },
-                    { id: "warning", label: "警告" },
-                    { id: "info", label: "信息" },
+                    { id: "all", label: t("workbench.notifications.filter.all") },
+                    { id: "error", label: t("workbench.notifications.filter.error") },
+                    { id: "warning", label: t("workbench.notifications.filter.warning") },
+                    { id: "info", label: t("workbench.notifications.filter.info") },
                   ] as const
                 ).map((level) => (
                   <button
@@ -1197,8 +1209,8 @@ export const LeftPanel = memo(function LeftPanel({
             </div>
             {renderDiagnosticList(filteredDiagnostics)}
             {filteredLspDiagnostics.length > 0 && (
-              <section aria-label="源码诊断 (LSP)">
-                <h3 className="card-title">源码诊断 (LSP)</h3>
+              <section aria-label={t("common.leftPanel.lspDiagnostics")}>
+                <h3 className="card-title">{t("common.leftPanel.lspDiagnostics")}</h3>
                 {renderDiagnosticList(filteredLspDiagnostics)}
               </section>
             )}
@@ -1212,20 +1224,20 @@ export const LeftPanel = memo(function LeftPanel({
           className="panel-subtabpanel"
         >
           <section className="card contract-card">
-            <h2 className="card-title">设计契约</h2>
+            <h2 className="card-title">{t("common.leftPanel.contract")}</h2>
             {contract ? (
               <>
                 <div className="contract-summary">
                   {verificationReport.summary ?? contract.summary ?? contract.part_name}
                 </div>
-                <p className="workbench-panel-empty">验证状态 {verificationReport.overall_status}</p>
+                <p className="workbench-panel-empty">{t("common.leftPanel.verificationStatus", { status: verificationReport.overall_status })}</p>
                 <dl className="contract-grid">
                   <div>
-                    <dt>零件</dt>
+                    <dt>{t("common.leftPanel.part")}</dt>
                     <dd>{contract.part_name}</dd>
                   </div>
                   <div>
-                    <dt>材料</dt>
+                    <dt>{t("modeling.material.label")}</dt>
                     <dd>
                       {typeof contract.material === "string"
                         ? contract.material
@@ -1233,11 +1245,11 @@ export const LeftPanel = memo(function LeftPanel({
                     </dd>
                   </div>
                   <div>
-                    <dt>制造工艺</dt>
+                    <dt>{t("common.leftPanel.manufacturingMethod")}</dt>
                     <dd>{contract.manufacturing_method}</dd>
                   </div>
                   <div>
-                    <dt>Keep-In 包络</dt>
+                    <dt>{t("common.leftPanel.keepInEnvelope")}</dt>
                     <dd>
                       [{contract.keep_in_bbox_mm.min.join(", ")}] .. [
                       {contract.keep_in_bbox_mm.max.join(", ")}]{" "}
@@ -1247,11 +1259,11 @@ export const LeftPanel = memo(function LeftPanel({
                     </dd>
                   </div>
                   <div>
-                    <dt>配合接口</dt>
+                    <dt>{t("common.leftPanel.matingInterfaces")}</dt>
                     <dd>
                       {contract.interfaces
                         .map((item) => item.tolerance ?? item.interface_id)
-                        .join(" · ") || "无"}
+                        .join(" · ") || t("modeling.field.absent")}
                     </dd>
                   </div>
                 </dl>
@@ -1263,7 +1275,7 @@ export const LeftPanel = memo(function LeftPanel({
               </>
             ) : (
               <>
-                <div className="contract-summary">暂未设置设计要求</div>
+                <div className="contract-summary">{t("common.leftPanel.noContract")}</div>
                 <ValidationPanel
                   report={verificationReport}
                   graph={featureTree.graphIr}
@@ -1278,7 +1290,9 @@ export const LeftPanel = memo(function LeftPanel({
       <WorkbenchTabPanel prefix="left" id="source" active={shownTab === "source"} className="workbench-side-tabpanel">
       {shownTab === "source" && <section className="card editor-card">
         <h2 className="card-title" title={highlightLabel ?? undefined}>
-          KCL 源码{highlightedSpan && ` · 第 ${highlightedSpan.start_line} 行`}
+          {highlightedSpan
+            ? t("common.leftPanel.kclSourceLine", { line: highlightedSpan.start_line })
+            : t("common.leftPanel.kclSource")}
         </h2>
         <div className="card-header">
           <div className="pill-group">
@@ -1287,30 +1301,30 @@ export const LeftPanel = memo(function LeftPanel({
               className={`pill-btn ${showLspDrawer ? "active" : ""}`}
               onClick={() => setShowLspDrawer((prev) => !prev)}
             >
-              LSP 补全
+              {t("common.leftPanel.lspCompletion")}
             </button>
             <button
               type="button"
               className={`pill-btn ${editMode === "highlighted" ? "active" : ""}`}
               onClick={() => setEditMode("highlighted")}
             >
-              高亮
+              {t("common.leftPanel.highlighted")}
             </button>
             <button
               type="button"
               className={`pill-btn ${editMode === "raw" ? "active" : ""}`}
               onClick={() => setEditMode("raw")}
             >
-              直接编辑
+              {t("common.leftPanel.rawEdit")}
             </button>
             {onImportKcl && (
-              <button type="button" className="pill-btn" title="导入本地 .kcl 建模脚本" onClick={onImportKcl}>
-                导入 .kcl
+              <button type="button" className="pill-btn" title={t("common.leftPanel.importKclHint")} onClick={onImportKcl}>
+                {t("common.leftPanel.importKcl")}
               </button>
             )}
             {onExportKcl && (
-              <button type="button" className="pill-btn" title="导出当前 .kcl 建模脚本" onClick={onExportKcl}>
-                导出 .kcl
+              <button type="button" className="pill-btn" title={t("common.leftPanel.exportKclHint")} onClick={onExportKcl}>
+                {t("common.leftPanel.exportKcl")}
               </button>
             )}
           </div>
@@ -1320,7 +1334,7 @@ export const LeftPanel = memo(function LeftPanel({
           <div className="lsp-card">
             {lspDiagnostics.length > 0 && (
               <details>
-                <summary>源码诊断 (LSP) · {lspDiagnostics.length}</summary>
+                <summary>{t("common.leftPanel.lspDiagnosticCount", { count: lspDiagnostics.length })}</summary>
                 {renderDiagnosticList(lspDiagnostics)}
               </details>
             )}
@@ -1352,14 +1366,14 @@ export const LeftPanel = memo(function LeftPanel({
         )}
 
         <div role={editMode === "highlighted" ? "region" : undefined}
-          aria-label={editMode === "highlighted" ? "CAD-DSL 语法高亮视图" : undefined}>
+          aria-label={editMode === "highlighted" ? t("common.leftPanel.syntaxHighlightView") : undefined}>
           {editMode === "raw" ? editorFallback : (
             <Suspense fallback={editorFallback}>
               {typeof window === "undefined" || typeof document === "undefined" ? editorFallback : (
                 <KclMonacoEditor
                   {...editorProps}
                   cursor={cursorPos}
-                  ariaLabel="CAD-DSL 语法高亮源码编辑器"
+                  ariaLabel={t("common.leftPanel.syntaxHighlightEditor")}
                   analyzeLsp={analyzeLsp}
                   diagnostics={lspDiagnostics}
                   highlightedSpan={highlightedSpan}

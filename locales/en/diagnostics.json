@@ -2,5 +2,19 @@
   "diag.e102.unit_mismatch": "Incompatible units: expected {expectedUnit}, got {actualUnit}.",
   "diag.e404.node_not_found": "Node {nodeId} was not found.",
   "diag.e400.invalid_command": "Command {command} is invalid: {reason}.",
-  "diag.e422.validation_failed": "Model validation failed: {reason}."
+  "diag.e422.validation_failed": "Model validation failed: {reason}.",
+  "diag.e002.syntax_error": "Syntax error: {detail}",
+  "diag.e101.undefined_identifier": "Undefined identifier: {name}",
+  "diag.e102.dimensional_mismatch": "Incompatible dimensions: {detail}",
+  "diag.e103.type_mismatch": "Type mismatch: expected {expected}, got {actual}.",
+  "diag.e104.argument_error": "Invalid argument: {detail}",
+  "diag.e105.division_by_zero": "Division by zero.",
+  "diag.e110.tier_violation": "Sync tier {tier} violation: {detail}",
+  "diag.e120.constraint_error": "Constraint error: {detail}",
+  "diag.e201.boolean_failed": "Boolean operation failed: {detail}",
+  "diag.e202.kernel_error": "Geometry kernel error: {detail}",
+  "diag.e203.import_failed": "Geometry import failed: {detail}",
+  "diag.e204.mesh_failed": "Mesh processing failed: {detail}",
+  "diag.e301.internal_error": "Internal error: {detail}",
+  "diag.fallback.with_code": "[{code}] {message}"
 }

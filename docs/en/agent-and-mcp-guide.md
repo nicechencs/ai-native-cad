@@ -81,6 +81,7 @@ python -m pip install -e services/cad-agent
 # Requires OPENAI_API_KEY or GEMINI_API_KEY (pass --candidates >1 for concurrent Best-of-N rollouts)
 python -m cad_agent.cli \
   --semantic-v2 \
+  --locale de-DE \
   --project part.aicad \
   --workspace-root . \
   --image cross_section.png \
@@ -89,9 +90,10 @@ python -m cad_agent.cli \
   --json
 ```
 
-**Image / PDF & Local Edit Support**:
+**Image / PDF, 4-Language & Local Edit Support**:
+- Pass `--locale <TAG>` (or set `AICAD_LOCALE`, with `--locale` taking precedence) to localize user-facing progress updates and messages across `en`, `zh-CN`, `ja`, and `de`. `i18n_lexicon.py` and the generated `_i18n_terminology.py` index normalize 4-language terminology (such as `Verrundung`, `フィレット`, `圆角`, and `fillet`), units, and localized decimal commas into canonical planner inputs while keeping the system prompt in canonical English.
 - With `--image` (up to 4 PNG/JPEG/WebP or 2D PDF files), single cross-sections route through profile extraction (supporting offline `--provider deterministic` vectorization), multi-view part drawings segment view ROIs and verify part mass (`L2_PART_MASS`), and under-constrained assemblies referencing 3D master data return honest diagnostics instead of tracing sheet borders.
-- Local edit mode (`--mode edit --target <path>`) accepts bilingual relative or absolute dimension changes (e.g., `"把型材长度增加1米，把所有孔的尺寸减少1.2毫米"`) across extrusions, sketch circles, and 3D holes.
+- Local edit mode (`--mode edit --target <path>`) accepts 4-language (`en`, `zh-CN`, `ja`, `de`) relative or absolute dimension changes (e.g., `"把型材长度增加1米，把所有孔的尺寸减少1.2毫米"` or `"Durchgangsbohrungen auf 8,5 mm vergrößern"`) across extrusions, sketch circles, and 3D holes.
 - Runtime diagnostics write PID-sharded redacted JSONL logs (`cad-agent-<pid>.jsonl`) to `AICAD_LOG_DIR` (or the per-user log directory) with `AICAD_TRACE_ID` correlation and zero prompt/key logging.
 
 See [services/cad-agent/README.md](../../services/cad-agent/README.md) for full details.

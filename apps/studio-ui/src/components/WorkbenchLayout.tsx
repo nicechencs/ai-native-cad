@@ -1,15 +1,19 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { INITIAL_DEMO_KCL, MATERIAL_PRESETS, NEW_ASSEMBLY_KCL, NEW_PART_KCL } from "../data/demoWorkbenchState.ts";
 import { parameterFromDimension, type WorkbenchSessionCommand } from "../core/session/engineeringSession.ts";
 import { workbenchCommandsToCadApi } from "../core/session/cadApiAdapter.ts";
 import { isTauriRuntime } from "../../../desktop/src/ipcBridge.ts";
 import {
+  LOCALE_OPTIONS,
+  resolveDrawingStandardForLocale,
   resolveLocale,
   type DecimalSeparatorMode,
   type DrawingStandardId,
   type LocalePreference,
+  type SupportedLocale,
 } from "../../../../packages/workbench-shared/src/i18n/index.ts";
-import { I18nProvider } from "../core/i18n/i18nContext.tsx";
+import { translateStudio } from "../core/i18n/catalog.ts";
+import { I18nProvider, useI18n } from "../core/i18n/i18nContext.tsx";
 import { materialIdInSource, sourceWithMaterial } from "../sync/materialAnnotation.ts";
 import {
   buildBrowserDragOverlay,
@@ -57,6 +61,7 @@ import {
   loadWorkbenchUiPrefs,
   updateWorkbenchUiPrefs,
   type PersistedLeftTab,
+  type PersistedPdfFontMode,
   type PersistedRightTab,
   type WorkbenchControlPrefs,
 } from "../core/layout/workbenchPrefsStore.ts";
@@ -73,7 +78,6 @@ import {
   type FeatureDashboardDraft,
   type FeatureDashboardKind,
 } from "../core/modeling/featureDashboardModel.ts";
-import { getNavigationPresetMeta } from "../core/viewport/navigationPreset.ts";
 import { collectSemanticTags } from "../core/viewport/displayState.ts";
 import { SessionChangePreviewCard } from "../features/ai-assistant/ChangePreviewCard.tsx";
 import { ViewportChangePreviewBar } from "../features/ai-assistant/ViewportChangePreviewBar.tsx";
@@ -81,6 +85,7 @@ import { InlinePointPromptPopover } from "../features/ai-assistant/InlinePointPr
 import { AiAssistantPanel } from "../features/ai-assistant/AiAssistantPanel.tsx";
 import { buildLlmConfigFromProfile, resolveActiveAiStatus } from "../features/ai-assistant/aiConfigStore.ts";
 import { FeatureDashboard } from "../features/modeling/FeatureDashboard.tsx";
+import type { AuthoritativeDrawingExport } from "../features/drawing/svgToPdf.ts";
 import { ExportDeliverablesModal } from "../features/export/ExportDeliverablesModal.tsx";
 import { AssetImportModal, buildOpenShellPreviewSource } from "../features/asset-import/AssetImportModal.tsx";
 import { ProfileImportModal } from "../features/profile-import/ProfileImportModal.tsx";
@@ -88,12 +93,10 @@ import { ValidationVerifyProvider } from "../features/validation/ValidationPanel
 import { useDesktopUpdater } from "../hooks/useDesktopUpdater.ts";
 import { useEngineeringSession } from "../hooks/useEngineeringSession.ts";
 import { useWorkbenchCommands } from "../hooks/useWorkbenchCommands.ts";
-import { useWorkbenchDocument } from "../hooks/useWorkbenchDocument.ts";
+import { localizedSourceUndoAction, useWorkbenchDocument } from "../hooks/useWorkbenchDocument.ts";
 import { useWorkbenchViewport } from "../hooks/useWorkbenchViewport.ts";
 import { canApplyQuickFeature, clearRefsOnSourceRevision, isKclDressupDashboardKind } from "../hooks/quickFeatureApplyPolicy.ts";
-import { BROWSER_STEP_MODELING_BLOCKED_MESSAGE } from "../preview/stepPreview.ts";
-import { sourceUndoAction } from "../hooks/workbenchSource.ts";
-import { createCancellableArtifactExport, EXPORT_CANCELLED_MESSAGE } from "../utils/studioHelpers.ts";
+import { createCancellableArtifactExport } from "../utils/studioHelpers.ts";
 import { makePlanePick } from "../utils/viewportMeasurement.ts";
 import { RibbonBar } from "../ui/chrome/RibbonBar.tsx";
 import { FileBackstage } from "../ui/chrome/FileBackstage.tsx";
@@ -102,7 +105,7 @@ import { SettingsModal, type LiveAttachControl, type SettingsTabId } from "../ui
 import { QuickStartModal } from "../ui/chrome/QuickStartModal.tsx";
 import { TopBorderBar } from "../ui/chrome/TopBorderBar.tsx";
 import { CommandPalette } from "../ui/chrome/CommandPalette.tsx";
-import { CommandStatusBar } from "../ui/chrome/CommandStatusBar.tsx";
+import { CommandStatusBar, getNavigationPresetMessageId } from "../ui/chrome/CommandStatusBar.tsx";
 import { NotificationDrawer, ToastStack } from "../ui/chrome/NotificationCenter.tsx";
 import { ConfirmDialog, ContextMenu, ShortcutsModal } from "../ui/chrome/StudioOverlays.tsx";
 import { DockPanel, ActivityBar, type DockTabItem } from "../ui/chrome/DockPanel.tsx";
@@ -186,6 +189,32 @@ export function resolveSemanticPartName(
   return scenePartName;
 }
 
+export function WorkbenchLocaleProvider({ children }: { readonly children: ReactNode }) {
+  const [initialUiPrefs] = useState(loadWorkbenchUiPrefs);
+  const [localePreference, setLocalePreference] = useState<LocalePreference>(initialUiPrefs.locale);
+  const [decimalSeparator, setDecimalSeparator] = useState<DecimalSeparatorMode>(initialUiPrefs.decimalSeparator);
+  const [defaultDrawingStandard, setDefaultDrawingStandard] = useState<DrawingStandardId>(initialUiPrefs.defaultDrawingStandard);
+  const resolvedLocale = resolveLocale(localePreference, typeof navigator !== "undefined" ? navigator.languages : undefined, "en");
+
+  useEffect(() => {
+    updateWorkbenchUiPrefs({ locale: localePreference, decimalSeparator, defaultDrawingStandard });
+  }, [localePreference, decimalSeparator, defaultDrawingStandard]);
+
+  return (
+    <I18nProvider
+      localePreference={localePreference}
+      resolvedLocale={resolvedLocale}
+      decimalSeparator={decimalSeparator}
+      defaultDrawingStandard={defaultDrawingStandard}
+      onChangeLocalePreference={setLocalePreference}
+      onChangeDecimalSeparator={setDecimalSeparator}
+      onChangeDefaultDrawingStandard={setDefaultDrawingStandard}
+    >
+      {children}
+    </I18nProvider>
+  );
+}
+
 export function WorkbenchLayout({
   backend,
   activeProjectPath = null,
@@ -212,10 +241,24 @@ export function WorkbenchLayout({
   const featureTree = useFeatureTreeMount();
   const assemblyPreview = useAssemblyTreeMount()?.assemblyPreview;
   const [initialUiPrefs] = useState(loadWorkbenchUiPrefs);
-  const [localePreference, setLocalePreference] = useState<LocalePreference>(initialUiPrefs.locale);
-  const [decimalSeparator, setDecimalSeparator] = useState<DecimalSeparatorMode>(initialUiPrefs.decimalSeparator);
-  const [defaultDrawingStandard, setDefaultDrawingStandard] = useState<DrawingStandardId>(initialUiPrefs.defaultDrawingStandard);
-  const resolvedLocale = resolveLocale(localePreference, typeof navigator !== "undefined" ? navigator.languages : undefined, "zh-CN");
+  const {
+    t, localePreference, resolvedLocale, decimalSeparator, defaultDrawingStandard,
+    setLocalePreference, setDecimalSeparator, setDefaultDrawingStandard,
+  } = useI18n();
+  const drawingStandard = resolveDrawingStandardForLocale(defaultDrawingStandard, resolvedLocale);
+  const [pdfFontMode, setPdfFontMode] = useState(initialUiPrefs.pdfFontMode);
+  const handleChangePdfFontMode = useCallback((mode: PersistedPdfFontMode) => {
+    setPdfFontMode(mode);
+    updateWorkbenchUiPrefs({ pdfFontMode: mode });
+  }, []);
+  const previousLocaleRef = useRef(resolvedLocale);
+  const [localeAnnouncement, setLocaleAnnouncement] = useState("");
+  useEffect(() => {
+    if (previousLocaleRef.current === resolvedLocale) return;
+    previousLocaleRef.current = resolvedLocale;
+    const meta = LOCALE_OPTIONS.find((item) => item.code === resolvedLocale);
+    setLocaleAnnouncement(t("common.localeSwitched", { language: meta?.nativeLabel ?? resolvedLocale }));
+  }, [resolvedLocale, t]);
   const [layoutPrefs, setLayoutPrefs] = useState(loadLayoutPrefs);
   const [leftTab, setLeftTab] = useState<PersistedLeftTab>(initialUiPrefs.leftTab);
   const [rightTab, setRightTab] = useState<PersistedRightTab>(initialUiPrefs.rightTab);
@@ -268,10 +311,6 @@ export function WorkbenchLayout({
     applyFontPrefsToDocument(fontPrefs, undefined, resolvedLocale);
     updateWorkbenchUiPrefs(fontPrefs);
   }, [fontPrefs, resolvedLocale]);
-
-  useEffect(() => {
-    updateWorkbenchUiPrefs({ locale: localePreference, decimalSeparator, defaultDrawingStandard });
-  }, [localePreference, decimalSeparator, defaultDrawingStandard]);
 
   useEffect(() => {
     updateWorkbenchUiPrefs(controlPrefs);
@@ -445,14 +484,6 @@ export function WorkbenchLayout({
     };
     return { documentBackend, projectedSource };
   }, [backend, artifactExport, compileAttempt]);
-  const notifyDocument = useCallback((input: PushNotificationInput) => {
-    // The document owns the export log and reports backend exceptions; a user cancellation is informational.
-    if (input.source === "导出" && input.detail === EXPORT_CANCELLED_MESSAGE) {
-      notify({ level: "info", title: EXPORT_CANCELLED_MESSAGE, source: "导出" });
-      return;
-    }
-    notify(input);
-  }, [notify]);
   const telemetryCollector = useMemo(
     () =>
       createTelemetryCollector({
@@ -487,12 +518,13 @@ export function WorkbenchLayout({
   );
   const documentState = useWorkbenchDocument(
     documentBackend,
-    notifyDocument,
+    notify,
     viewport,
     openLeftDock,
     activeProjectPath,
     handleDocumentKindLoaded,
     documentTelemetry,
+    { drawingStandard, locale: resolvedLocale, pdfFontMode },
   );
   const {
     kclSource, activeSource, revision, designContract, verificationReport, handleVerify, dispatchSemanticCommand,
@@ -624,19 +656,20 @@ export function WorkbenchLayout({
     setExperimentalEnabled(enabled);
     notify({
       level: "info",
-      title: enabled ? "已开启实验性造型功能" : "已关闭实验性造型功能",
+      title: enabled ? t("common.workbenchLayout.experimentalOn") : t("common.workbenchLayout.experimentalOff"),
       detail: enabled
-        ? "「建模」功能区已显示 SubD / TPMS / GPU Slang 入口。"
-        : "已隐藏实验性造型入口，保持标准机械工作台。",
-      source: "设置",
+        ? t("common.workbenchLayout.experimentalOnDetail")
+        : t("common.workbenchLayout.experimentalOffDetail"),
+      source: t("workbench.settings.title"),
     });
-  }, [notify]);
+  }, [notify, t]);
 
   const handleResetAllUiPrefs = useCallback(() => {
     setFontPrefs(DEFAULT_FONT_PREFS);
     setLocalePreference(DEFAULT_WORKBENCH_UI_PREFS.locale);
     setDecimalSeparator(DEFAULT_WORKBENCH_UI_PREFS.decimalSeparator);
     setDefaultDrawingStandard(DEFAULT_WORKBENCH_UI_PREFS.defaultDrawingStandard);
+    handleChangePdfFontMode(DEFAULT_WORKBENCH_UI_PREFS.pdfFontMode);
     setControlPrefs({ shortcutOverrides: {}, radialMenuOverrides: {} });
     setLayoutPrefs(DEFAULT_LAYOUT_PREFS);
     setRibbonExpanded(true);
@@ -645,11 +678,11 @@ export function WorkbenchLayout({
     setSelectionIntent("single");
     notify({
       level: "info",
-      title: "已恢复全部默认界面偏好",
-      detail: "字体、主题、鼠标预设、面板停靠与功能区均已重置。",
-      source: "设置",
+      title: t("common.workbenchLayout.prefsRestored"),
+      detail: t("common.workbenchLayout.prefsRestoredDetail"),
+      source: t("workbench.settings.title"),
     });
-  }, [notify, setNavigationPreset, setSelectionIntent]);
+  }, [handleChangePdfFontMode, notify, setDecimalSeparator, setDefaultDrawingStandard, setLocalePreference, setNavigationPreset, setSelectionIntent, t]);
 
   useEffect(() => {
     const annotated = materialIdInSource(kclSource);
@@ -760,10 +793,10 @@ export function WorkbenchLayout({
       const { revision: expectedRevision } = await getStatus();
       await applyUiCommands(expectedRevision, commands);
     }).catch((error: unknown) => {
-      notify({ level: "warning", title: "特征已在本地更新，但 Live Attach 同步失败",
+      notify({ level: "warning", title: t("common.workbenchLayout.liveSyncFailed"),
         detail: error instanceof Error ? error.message : String(error), source: "Live Attach" });
     });
-  }, [liveAttachApi, liveAttachProjectPath, liveAttached, notify]);
+  }, [liveAttachApi, liveAttachProjectPath, liveAttached, notify, t]);
 
   const applyFeatureHistory = useCallback((commands: readonly WorkbenchSessionCommand[], summary?: string) => {
     const nextRevision = applySemanticCommands(commands, summary);
@@ -780,16 +813,16 @@ export function WorkbenchLayout({
       if (model?.origin === "browser-step") {
         notify({
           level: "warning",
-          title: "无法在离线 STEP 上建模",
-          detail: BROWSER_STEP_MODELING_BLOCKED_MESSAGE,
-          source: "离线 STEP",
+          title: t("common.workbenchLayout.stepModelingBlocked"),
+          detail: t("common.workbenchLayout.stepModelingBlockedDetail"),
+          source: t("workbench.runtime.offlineStep"),
         });
         return;
       }
       try {
         const current = getStore().state;
         if (current.revision !== revision || current.graphIr !== graphIr) {
-          throw new Error("文档已变化，请重新选择特征参考。");
+          throw new Error(t("common.workbenchLayout.staleReference"));
         }
         const plan = buildFeatureExecutionPlan(activeDashboard, kclSource, current.graphIr ?? null);
         const commitGate = isKclDressupDashboardKind(activeDashboard.kind)
@@ -805,9 +838,9 @@ export function WorkbenchLayout({
         if (!commitGate.ok) {
           notify({
             level: "warning",
-            title: "无法应用该特征",
+            title: t("common.workbenchAction.featureUnavailable"),
             detail: commitGate.reason,
-            source: "快速建模",
+            source: t("common.workbenchAction.quickModeling"),
           });
           return;
         }
@@ -817,10 +850,10 @@ export function WorkbenchLayout({
         syncLiveCommands([plan.semanticCommand]);
         notify({
           level: "info",
-          title: "特征修改已提交，等待编译",
+          title: t("common.workbenchLayout.featureSubmitted"),
           detail: plan.summary,
-          source: "建模",
-          action: sourceUndoAction(undoRev),
+          source: t("workbench.ribbon.tab.model"),
+          action: localizedSourceUndoAction(undoRev),
         });
         if (!keepOpen) {
           setActiveDashboard(null);
@@ -832,9 +865,9 @@ export function WorkbenchLayout({
       } catch (error) {
         notify({
           level: "error",
-          title: "特征提交失败",
+          title: t("common.workbenchLayout.featureSubmissionFailed"),
           detail: error instanceof Error ? error.message : String(error),
-          source: "建模",
+          source: t("workbench.ribbon.tab.model"),
         });
       }
     },
@@ -855,6 +888,7 @@ export function WorkbenchLayout({
       showingLastAccepted,
       syncLiveCommands,
       transportError,
+      t,
     ],
   );
 
@@ -927,15 +961,15 @@ export function WorkbenchLayout({
     if (regeneration.current || verificationInFlight.current) return;
     const current = getStore();
     if (current.state.preview || aiGenerating || exporting || pendingPreviewExport) {
-      notify({ level: "warning", title: "请先结束当前 AI 预览、生成或导出", source: "验证" });
+      notify({ level: "warning", title: t("common.workbenchLayout.verifyBusy"), source: t("common.workbenchAction.verify") });
       return;
     }
     const attempt = compileAttempt + 1;
     const revision = current.state.revision;
     regeneration.current = { backend, revision, nextSeq: current.nextSeq, fileName: documentFileName, attempt };
     setCompileAttempt(attempt);
-    notify({ level: "info", title: "正在重新编译模型", detail: `rev.${revision}`, source: "验证" });
-  }, [aiGenerating, backend, compileAttempt, documentFileName, exporting, getStore, notify, pendingPreviewExport]);
+    notify({ level: "info", title: t("common.workbenchLayout.recompiling"), detail: `rev.${revision}`, source: t("common.workbenchAction.verify") });
+  }, [aiGenerating, backend, compileAttempt, documentFileName, exporting, getStore, notify, pendingPreviewExport, t]);
 
   useEffect(() => {
     const request = regeneration.current;
@@ -947,16 +981,16 @@ export function WorkbenchLayout({
     if (request.backend !== backend || request.fileName !== documentFileName || changePreview
       || current.nextSeq !== request.nextSeq || (request.revision !== revision && !compilerProjectedSource)) {
       regeneration.current = null;
-      notify({ level: "info", title: "文档已变化，已停止本次重新生成与校验", source: "验证" });
+      notify({ level: "info", title: t("common.workbenchLayout.recompileStale"), source: t("common.workbenchAction.verify") });
       return;
     }
     if (compiling || currentCompileRevision !== revision || verificationInFlight.current) return;
 
     if (transportError || showingLastAccepted || model?.diagnostics.status !== "ok") {
-      notify({ level: "warning", title: "模型重新编译未通过", source: "验证" });
+      notify({ level: "warning", title: t("common.workbenchLayout.recompileFailed"), source: t("common.workbenchAction.verify") });
     } else {
-      const title = model.origin === "host" ? "模型重新编译完成" : "离线预览重新编译完成";
-      notify({ level: "info", title, source: "验证" });
+      const title = model.origin === "host" ? t("common.workbenchLayout.recompiled") : t("common.workbenchLayout.previewRecompiled");
+      notify({ level: "info", title, source: t("common.workbenchAction.verify") });
     }
     void runQuickVerify().finally(() => {
       if (regeneration.current === request) regeneration.current = null;
@@ -973,57 +1007,57 @@ export function WorkbenchLayout({
       if (undoRevision !== undefined) markDrawingDiffStale();
       notify({
         level: "success",
-        title: `已更新参数 ${name}`,
-        source: "参数",
-        action: sourceUndoAction(undoRevision),
+        title: t("common.featureNotice.parameterUpdated", { name }),
+        source: t("workbench.panel.parameters"),
+        action: localizedSourceUndoAction(undoRevision),
       });
     } catch (error) {
       notify({
         level: "error",
-        title: "参数更新失败",
+        title: t("common.workbenchLayout.parameterUpdateFailed"),
         detail: error instanceof Error ? error.message : String(error),
-        source: "参数",
+        source: t("workbench.panel.parameters"),
       });
     }
-  }, [dispatchSemanticCommand, markDrawingDiffStale, notify]);
+  }, [dispatchSemanticCommand, markDrawingDiffStale, notify, t]);
 
   const handleSelectMaterial = useCallback((material: (typeof MATERIAL_PRESETS)[number]) => {
     setSelectedMaterial(material);
     if (materialIdInSource(kclSource) === material.id) return;
-    applySourceUpdate(sourceWithMaterial(kclSource, material.id), { summary: `材料改为 ${material.id}` });
-  }, [applySourceUpdate, kclSource, setSelectedMaterial]);
+    applySourceUpdate(sourceWithMaterial(kclSource, material.id), { summary: t("common.workbenchLayout.materialChanged", { id: material.id }) });
+  }, [applySourceUpdate, kclSource, setSelectedMaterial, t]);
 
   const handleNewPart = useCallback(async () => {
     if (!(await setDocumentFileName("new_part.aicad"))) return;
     setExplicitDocumentKind("part");
-    const undoRevision = applySourceUpdate(NEW_PART_KCL, { summary: "新建零件 (.aicad)", replaceDocument: true });
+    const undoRevision = applySourceUpdate(NEW_PART_KCL, { summary: t("workbench.backstage.action.file.newPart.label"), replaceDocument: true });
     setSectionCut({ enabled: false, axis: "Z", ratio: 0.55 });
     setExplodeFactor(0);
     setActiveDashboard(null);
     openLeftDock("model");
     notify({
       level: "info",
-      title: "已新建零件文档 (.aicad)",
-      source: "文件",
-      action: sourceUndoAction(undoRevision),
+      title: t("common.workbenchLayout.partCreated"),
+      source: t("workbench.ribbon.file"),
+      action: localizedSourceUndoAction(undoRevision),
     });
-  }, [applySourceUpdate, notify, openLeftDock, setDocumentFileName, setExplodeFactor, setSectionCut]);
+  }, [applySourceUpdate, notify, openLeftDock, setDocumentFileName, setExplodeFactor, setSectionCut, t]);
 
   const handleNewAssembly = useCallback(async () => {
     if (!(await setDocumentFileName("new_assembly.aicad"))) return;
     setExplicitDocumentKind("assembly");
-    const undoRevision = applySourceUpdate(NEW_ASSEMBLY_KCL, { summary: "新建装配体 (.aicad)", replaceDocument: true });
+    const undoRevision = applySourceUpdate(NEW_ASSEMBLY_KCL, { summary: t("workbench.backstage.action.file.newAssembly.label"), replaceDocument: true });
     setSectionCut({ enabled: false, axis: "Z", ratio: 0.55 });
     setExplodeFactor(0);
     setActiveDashboard(null);
     openLeftDock("assembly");
     notify({
       level: "info",
-      title: "已新建装配体文档 (.aicad)",
-      source: "文件",
-      action: sourceUndoAction(undoRevision),
+      title: t("common.workbenchLayout.assemblyCreated"),
+      source: t("workbench.ribbon.file"),
+      action: localizedSourceUndoAction(undoRevision),
     });
-  }, [applySourceUpdate, notify, openLeftDock, setDocumentFileName, setExplodeFactor, setSectionCut]);
+  }, [applySourceUpdate, notify, openLeftDock, setDocumentFileName, setExplodeFactor, setSectionCut, t]);
 
   const isAssemblyDetected =
     isAssembly ||
@@ -1238,7 +1272,7 @@ export function WorkbenchLayout({
             level: "warning",
             title: decision.title,
             detail: decision.detail,
-            source: "文件",
+            source: translateStudio("workbench.ribbon.file"),
           });
         }
       },
@@ -1303,7 +1337,7 @@ export function WorkbenchLayout({
           level: "warning",
           title: decision.title,
           detail: decision.detail,
-          source: "文件",
+          source: translateStudio("workbench.ribbon.file"),
         });
       }
     };
@@ -1339,12 +1373,28 @@ export function WorkbenchLayout({
     // An Analytic/fallback SVG can be generated successfully but is not HLR.
     return typeof text === "string" && /class="hlr-visible"/.test(text) ? text : null;
   }, [activeSource, documentBackend, documentFileName, model]);
-  const exportAuthoritativeDrawingPdf = useCallback(async (signal: AbortSignal) => {
-    if (model?.origin !== "host") throw new Error("原生工程图不可用");
+  const exportAuthoritativeDrawingPdf = useCallback<NonNullable<AuthoritativeDrawingExport["exportAuthoritativeDrawingPdf"]>>(async (signal, options) => {
+    if (model?.origin !== "host") throw new Error(t("common.workbenchLayout.nativeDrawingUnavailable"));
+    const pdfOptions = options as (typeof options & {
+      readonly drawingJson?: string;
+      readonly drawingStandard?: DrawingStandardId;
+    }) | undefined;
+    const effectiveLocale = pdfOptions?.locale ?? resolvedLocale;
+    const requestedStandard = pdfOptions?.drawingStandard ?? defaultDrawingStandard;
+    const effectiveStandard = requestedStandard === "auto"
+      ? resolveDrawingStandardForLocale("auto", effectiveLocale as SupportedLocale)
+      : requestedStandard;
+    const exportOptions: Parameters<typeof documentBackend.exportArtifact>[4] & { readonly drawingJson?: string } = {
+      allowNonAuthoritativePreview: false,
+      drawingStandard: effectiveStandard,
+      locale: effectiveLocale,
+      pdfFontMode: pdfOptions?.fontMode ?? pdfFontMode,
+      ...(pdfOptions?.drawingJson !== undefined ? { drawingJson: pdfOptions.drawingJson } : {}),
+    };
     const output = await documentBackend.exportArtifact("pdf", { fileName: documentFileName, source: activeSource },
-      model, signal, { allowNonAuthoritativePreview: false });
-    if (!signal.aborted) notify({ level: "success", title: "已导出工程图 PDF", detail: output.message, source: "导出" });
-  }, [activeSource, documentBackend, documentFileName, model, notify]);
+      model, signal, exportOptions);
+    if (!signal.aborted) notify({ level: "success", title: t("common.workbenchLayout.drawingPdfExported"), detail: output.message, source: t("commands.command.export") });
+  }, [activeSource, defaultDrawingStandard, documentBackend, documentFileName, model, notify, pdfFontMode, resolvedLocale, t]);
 
   const availableSemanticTags = useMemo(
     () => collectSemanticTags(evaluated.sceneMesh, evaluated.compactScene),
@@ -1360,12 +1410,12 @@ export function WorkbenchLayout({
   // Unified Left Resource Bar tabs (Model | contextual Assembly | Checks | Source)
   const leftDockTabs: readonly DockTabItem<PersistedLeftTab>[] = useMemo(
     () => [
-      { id: "model", label: "模型树", icon: "cube" },
+      { id: "model", label: t("workbench.panel.modelTree"), icon: "cube" },
       ...(showAssemblyTab
         ? [
             {
               id: "assembly" as const,
-              label: "装配树",
+              label: t("workbench.dock.assemblyTree"),
               icon: "assembly" as const,
               badge: evaluated.sceneMesh.components?.length || undefined,
             },
@@ -1373,14 +1423,14 @@ export function WorkbenchLayout({
         : []),
       {
         id: "checks",
-        label: "诊断",
+        label: t("workbench.panel.diagnostics"),
         icon: "shieldCheck",
         badge: errorCount > 0 ? errorCount : undefined,
         accent: errorCount > 0 ? "error" : undefined,
       },
-      { id: "source", label: "源码", icon: "code" },
+      { id: "source", label: t("workbench.dock.source"), icon: "code" },
     ],
-    [errorCount, evaluated.sceneMesh.components?.length, showAssemblyTab],
+    [errorCount, evaluated.sceneMesh.components?.length, showAssemblyTab, t],
   );
 
   // Right On-Demand Tool Rail tabs (2 focused entries: AI Copilot | Unified Inspector)
@@ -1388,24 +1438,24 @@ export function WorkbenchLayout({
     () => [
       {
         id: "ai",
-        label: "AI 助手",
+        label: t("workbench.dock.aiAssistant"),
         icon: "sparkles",
         accent: "ai",
-        badge: changePreview ? "预览" : undefined,
+        badge: changePreview ? t("workbench.dock.preview") : undefined,
       },
-      { id: "properties", label: "属性", icon: "properties" },
+      { id: "properties", label: t("workbench.panel.properties"), icon: "properties" },
     ],
-    [changePreview],
+    [changePreview, t],
   );
 
   const runtimeBadge =
     model?.origin === "demo"
-      ? "离线演示"
+      ? t("workbench.runtime.demo")
       : model?.origin === "browser-step"
-        ? "离线 STEP"
+        ? t("workbench.runtime.offlineStep")
         : backend.kind === "tauri"
-          ? "Tauri · OCCT"
-          : "本地编译服务";
+          ? t("common.workbenchLayout.nativeRuntime")
+          : t("workbench.runtime.localService");
 
   const runtimeTone: "host" | "demo" | "native" =
     model?.origin === "demo" || model?.origin === "browser-step"
@@ -1418,45 +1468,44 @@ export function WorkbenchLayout({
     activeDashboard
       ? FEATURE_DASHBOARD_META[activeDashboard.kind].title
       : measurementMode === "circle"
-        ? "测量：圆心距"
+        ? t("common.workbenchLayout.circleMeasure")
         : measurementMode === "face"
-          ? "测量：面间距"
+          ? t("common.workbenchLayout.faceMeasure")
           : sectionCut.enabled
-            ? `剖切：${sectionCut.axis} 轴`
+            ? t("common.workbenchLayout.sectionAxis", { axis: sectionCut.axis })
             : null;
 
   // Dynamic NX-style Cue Line prompt
   const cueLine = useMemo(() => {
     if (activeDashboard) {
       return {
-        text: buildFeatureCueText(activeDashboard),
+        text: buildFeatureCueText(activeDashboard, resolvedLocale),
         tone: activeDashboard.kind === "sketch" ? ("sketch" as const) : ("active" as const),
       };
     }
     if (measurementMode === "circle") {
-      return { text: "测量圆心距：请依次点击两个圆弧边或圆柱孔边 · 按 Esc 退出", tone: "active" as const };
+      return { text: t("common.workbenchLayout.circleMeasureCue"), tone: "active" as const };
     }
     if (measurementMode === "face") {
-      return { text: "测量平行面间距：请依次点击两个平行平面 · 按 Esc 退出", tone: "active" as const };
+      return { text: t("common.workbenchLayout.faceMeasureCue"), tone: "active" as const };
     }
     if (changePreview) {
-      return { text: `AI 已生成修改预览 (${changePreview.previewBranch})，请确认合入或放弃`, tone: "warn" as const };
+      return { text: t("common.workbenchLayout.aiPreviewCue", { branch: changePreview.previewBranch }), tone: "warn" as const };
     }
     if (selectedTargets.length > 0) {
       const primary = selectedTargets[selectedTargets.length - 1];
-      const name = primary.kind === "face" ? "面" : "边";
       return {
         text: selectedTargets.length > 1
-          ? `已选中 ${selectedTargets.length} 个部位 · 可直接圆角、倒角或让 AI 修改`
-          : `已选中 1 个${name} · 可直接打孔、倒角或让 AI 修改`,
+          ? t("common.workbenchLayout.multipleSelectionCue", { count: selectedTargets.length })
+          : t(primary.kind === "face" ? "common.workbenchLayout.faceSelectedCue" : "common.workbenchLayout.edgeSelectedCue"),
         tone: "active" as const,
       };
     }
     return {
-      text: getNavigationPresetMeta(navigationPreset).idleHint,
+      text: t(`workbench.navigation.preset.${getNavigationPresetMessageId(navigationPreset)}.idle`),
       tone: "idle" as const,
     };
-  }, [activeDashboard, changePreview, measurementMode, navigationPreset, selectedTargets]);
+  }, [activeDashboard, changePreview, measurementMode, navigationPreset, resolvedLocale, selectedTargets, t]);
 
   const activeSelectionTopoRefs = useMemo(() => {
     const refs = [...selectedTargets].reverse().map((item) =>
@@ -1486,14 +1535,14 @@ export function WorkbenchLayout({
   }, [activeSelectionNodeIds, activeSelectionTopoRefs, liveAttachApi, liveAttached]);
 
   const aiSummary = useMemo(() => {
-    const resolved = resolveActiveAiStatus(activeAiProfile, aiConfigStatus, aiProfileStorage);
+    const resolved = resolveActiveAiStatus(activeAiProfile, aiConfigStatus, aiProfileStorage, resolvedLocale);
     return {
-      activeName: activeAiProfile?.name ?? "环境变量 / 默认配置",
+      activeName: activeAiProfile?.name ?? t("common.workbenchLayout.defaultAiProfile"),
       modelLabel: resolved.label,
       ready: resolved.ready,
-      storageLabel: aiProfileStorage === "server-file" ? "本机安全存储 (~/.aicad-studio)" : "浏览器本地记忆",
+      storageLabel: aiProfileStorage === "server-file" ? t("ai.settings.secureStorage") : t("ai.settings.browserStorage"),
     };
-  }, [activeAiProfile, aiConfigStatus, aiProfileStorage]);
+  }, [activeAiProfile, aiConfigStatus, aiProfileStorage, resolvedLocale, t]);
 
   const selectionSummaryText = useMemo(() => {
     if (selectedTargets.length === 0) return null;
@@ -1531,12 +1580,12 @@ export function WorkbenchLayout({
       <button
         type="button"
         className="activity-btn activity-dock-switch-btn"
-        title="将 AI 与属性面板恢复至右侧"
-        aria-label="将 AI 与属性面板恢复至右侧"
+        title={t("common.workbenchLayout.dockRightHint")}
+        aria-label={t("common.workbenchLayout.dockRightHint")}
         onClick={() => setLayoutPrefs((prev) => toggleInspectorLeftSide(prev))}
       >
         <CadIcon name="sidebarRight" size={16} />
-        <span className="activity-label">右停靠</span>
+        <span className="activity-label">{t("common.workbenchLayout.dockRight")}</span>
       </button>
     ) : undefined;
 
@@ -1544,12 +1593,12 @@ export function WorkbenchLayout({
     <button
       type="button"
       className="activity-btn activity-dock-switch-btn"
-      title={inspectorDockSide === "swap" ? "将 AI 与属性合并到同一左侧栏" : "将 AI 与属性面板调至左侧"}
-      aria-label={inspectorDockSide === "swap" ? "将 AI 与属性合并到同一左侧栏" : "将 AI 与属性面板调至左侧"}
+      title={inspectorDockSide === "swap" ? t("common.workbenchLayout.dockMergeLeftHint") : t("common.workbenchLayout.dockLeftHint")}
+      aria-label={inspectorDockSide === "swap" ? t("common.workbenchLayout.dockMergeLeftHint") : t("common.workbenchLayout.dockLeftHint")}
       onClick={() => setLayoutPrefs((prev) => toggleInspectorLeftSide(prev))}
     >
       <CadIcon name="sidebarLeft" size={16} />
-      <span className="activity-label">{inspectorDockSide === "swap" ? "合并左栏" : "调至左"}</span>
+      <span className="activity-label">{inspectorDockSide === "swap" ? t("common.workbenchLayout.dockMergeLeft") : t("common.workbenchLayout.dockLeft")}</span>
     </button>
   );
 
@@ -1558,8 +1607,8 @@ export function WorkbenchLayout({
       type="button"
       className={`icon-ghost-btn${inspectorDockSide === "swap" ? " is-active" : ""}`}
       onClick={() => setLayoutPrefs((prev) => toggleSwapDocks(prev))}
-      title={inspectorDockSide === "swap" ? "恢复默认左右位置" : "左右互换侧边栏"}
-      aria-label={inspectorDockSide === "swap" ? "恢复默认左右位置" : "左右互换侧边栏"}
+      title={inspectorDockSide === "swap" ? t("common.workbenchLayout.dockRestoreHint") : t("common.workbenchLayout.dockSwapHint")}
+      aria-label={inspectorDockSide === "swap" ? t("common.workbenchLayout.dockRestoreHint") : t("common.workbenchLayout.dockSwapHint")}
     >
       <CadIcon name="flip" size={13} />
     </button>
@@ -1571,8 +1620,8 @@ export function WorkbenchLayout({
         type="button"
         className={`icon-ghost-btn${inspectorDockSide === "left" ? " is-active" : ""}`}
         onClick={() => setLayoutPrefs((prev) => toggleInspectorLeftSide(prev))}
-        title={inspectorDockSide === "left" ? "将 AI 与属性恢复至右侧" : "将 AI 与属性区域调至左侧"}
-        aria-label={inspectorDockSide === "left" ? "将 AI 与属性恢复至右侧" : "将 AI 与属性区域调至左侧"}
+        title={inspectorDockSide === "left" ? t("common.workbenchLayout.inspectorRightHint") : t("common.workbenchLayout.inspectorLeftHint")}
+        aria-label={inspectorDockSide === "left" ? t("common.workbenchLayout.inspectorRightHint") : t("common.workbenchLayout.inspectorLeftHint")}
       >
         <CadIcon name={inspectorDockSide === "left" ? "sidebarRight" : "sidebarLeft"} size={13} />
       </button>
@@ -1580,8 +1629,8 @@ export function WorkbenchLayout({
         type="button"
         className={`icon-ghost-btn${inspectorDockSide === "swap" ? " is-active" : ""}`}
         onClick={() => setLayoutPrefs((prev) => toggleSwapDocks(prev))}
-        title={inspectorDockSide === "swap" ? "恢复默认左右位置" : "左右互换模型树与 AI/属性栏"}
-        aria-label={inspectorDockSide === "swap" ? "恢复默认左右位置" : "左右互换模型树与 AI/属性栏"}
+        title={inspectorDockSide === "swap" ? t("common.workbenchLayout.dockRestoreHint") : t("common.workbenchLayout.dockSwapTreeHint")}
+        aria-label={inspectorDockSide === "swap" ? t("common.workbenchLayout.dockRestoreHint") : t("common.workbenchLayout.dockSwapTreeHint")}
       >
         <CadIcon name="flip" size={13} />
       </button>
@@ -1595,6 +1644,7 @@ export function WorkbenchLayout({
 
   const workbench = (
     <div className="studio-shell">
+      <div aria-live="polite" className="sr-only">{localeAnnouncement}</div>
       <input
         ref={sourceFileInput}
         type="file"
@@ -1670,7 +1720,7 @@ export function WorkbenchLayout({
         <ActivityBar
           side="left"
           visualSide={leftDockVisualSide}
-          ariaLabel="左侧资源导航栏"
+          ariaLabel={t("workbench.dock.leftRail")}
           items={leftDockTabs}
           activeId={leftTab}
           panelOpen={layoutPrefs.leftOpen}
@@ -1718,9 +1768,9 @@ export function WorkbenchLayout({
               setSelectedTarget(target);
               setSelectedComponentId((target.kind === "face" ? target.face.component_id : target.edge.component_id) ?? null);
               if (target.kind === "face") {
-                handleFocusAstSpan(target.face.ast_span, `Face: ${target.face.face_id}`);
+                handleFocusAstSpan(target.face.ast_span, t("drawing.viewport.selection.focusFace", { id: target.face.face_id }));
               } else {
-                handleFocusAstSpan(target.edge.ast_span, `Edge: ${target.edge.edge_id}`);
+                handleFocusAstSpan(target.edge.ast_span, t("drawing.viewport.selection.focusEdge", { id: target.edge.edge_id }));
               }
             }}
             contract={designContract}
@@ -1731,7 +1781,7 @@ export function WorkbenchLayout({
             analyzeLsp={backend.analyzeLsp}
             highlightedSpan={highlightedSpan}
             highlightLabel={highlightLabel}
-            onChangeSource={(next) => applySourceUpdate(next, { summary: "编辑 KCL 源码", replaceDocument: true })}
+            onChangeSource={(next) => applySourceUpdate(next, { intent: "edit", replaceDocument: true })}
             onSelectSpan={handleFocusAstSpan}
             displayState={displayState}
             onApplyFeatureCommands={applyFeatureHistory}
@@ -1750,7 +1800,7 @@ export function WorkbenchLayout({
               setAiGenMode("edit");
               openRightDock("ai");
               void handleAiGenerate(
-                `修复回退节点 ${nodeId}：${reason}`,
+                t("common.workbenchLayout.repairRollback", { id: nodeId, reason }),
                 selectedMaterial.id,
                 "CNC_3AXIS_MILLING",
                 {
@@ -1759,7 +1809,7 @@ export function WorkbenchLayout({
                   selectedNodeIds: [nodeId],
                   selectedTopoRefs: failedRefs,
                 },
-                `修复节点 ${nodeId}`,
+                t("common.workbenchLayout.repairNode", { id: nodeId }),
               );
             }}
           />
@@ -1815,7 +1865,7 @@ export function WorkbenchLayout({
             onFocusAstSpan={handleFocusAstSpan}
             onViewportContextMenu={handleViewportContextMenu}
             onConfirmActiveTool={() => commitDashboardDraft(false)}
-            onExecuteViewportCommand={(id, source) => executeCommand(id, undefined, source ?? "radial_menu")}
+            onExecuteViewportCommand={(id, source, args) => executeCommand(id, args, source ?? "radial_menu")}
             onRenderBackendChange={handleRenderBackendChange}
             dashboardActive={Boolean(activeDashboard)}
             sketchCanvas={activeDashboard?.kind === "sketch" ? {
@@ -1837,6 +1887,8 @@ export function WorkbenchLayout({
             onExitSavedSheet={clearRenderedSavedSheet}
             autoDraftingSheet={autoDraftingSheet}
             autoDraftStale={autoDraftStale}
+            drawingStandard={defaultDrawingStandard}
+            pdfFontMode={pdfFontMode}
             onAutoDraftDrawing={handleAutoDraftDrawing}
             onRefreshDrawing={handleRefreshDrawing}
             onToggleDimensionLock={handleToggleDimensionLock}
@@ -1853,7 +1905,7 @@ export function WorkbenchLayout({
                   llm: buildActiveLlmConfig(),
                   ...(item.featureId ? { selectedNodeIds: [item.featureId] } : {}),
                 },
-                `修正尺寸 ${item.label || item.id}`,
+                t("common.workbenchLayout.correctDimension", { name: item.label || item.id }),
               );
             }}
             topViewportOverlay={
@@ -1899,7 +1951,7 @@ export function WorkbenchLayout({
                         selectedTopoRefs: activeSelectionTopoRefs,
                         selectedNodeIds: activeSelectionNodeIds,
                       },
-                      activeSelectionTopoRefs.length > 0 ? `选区 ${activeSelectionTopoRefs[0]}` : undefined,
+                      activeSelectionTopoRefs.length > 0 ? t("common.workbenchLayout.selectionContext", { id: activeSelectionTopoRefs[0] }) : undefined,
                     );
                   }}
                   onOpenFullCopilot={() => openRightDock("ai")}
@@ -2074,7 +2126,7 @@ export function WorkbenchLayout({
           <ActivityBar
             side="right"
             visualSide={rightDockVisualSide}
-            ariaLabel="右侧工具轨"
+            ariaLabel={t("workbench.dock.rightRail")}
             items={rightDockTabs}
             activeId={rightTab}
             panelOpen={layoutPrefs.rightOpen}
@@ -2158,9 +2210,11 @@ export function WorkbenchLayout({
         resolvedLocale={resolvedLocale}
         decimalSeparator={decimalSeparator}
         defaultDrawingStandard={defaultDrawingStandard}
+        pdfFontMode={pdfFontMode}
         onChangeLocalePreference={setLocalePreference}
         onChangeDecimalSeparator={setDecimalSeparator}
         onChangeDefaultDrawingStandard={setDefaultDrawingStandard}
+        onChangePdfFontMode={handleChangePdfFontMode}
         defaultCommands={defaultCommands}
         {...controlPrefs}
         onChangeControlPrefs={handleChangeControlPrefs}
@@ -2235,10 +2289,10 @@ export function WorkbenchLayout({
         position={contextMenuPos}
         title={
           selectedTarget?.kind === "face"
-            ? `实体面 · ${selectedTarget.face.face_id}`
+            ? t("common.workbenchLayout.contextFace", { id: selectedTarget.face.face_id })
             : selectedTarget?.kind === "edge"
-              ? `拓扑边 · ${selectedTarget.edge.edge_id}`
-              : "3D 视口（长按右键划动触发 8 向手势）"
+              ? t("common.workbenchLayout.contextEdge", { id: selectedTarget.edge.edge_id })
+              : t("common.workbenchLayout.viewportContext")
         }
         items={contextMenuItems}
         onClose={() => setContextMenuPos(null)}
@@ -2246,23 +2300,23 @@ export function WorkbenchLayout({
 
       <ConfirmDialog
         open={resetConfirmOpen}
-        title="重置演示模型"
-        description="将当前 KCL 源码恢复为默认法兰轴承座演示模型。此操作支持通过 Ctrl+Z 撤销。"
-        confirmLabel="恢复演示模型"
+        title={t("commands.action.file.resetDemo.title")}
+        description={t("common.workbenchLayout.resetDemoDescription")}
+        confirmLabel={t("common.workbenchLayout.restoreDemo")}
         onConfirm={async () => {
           setResetConfirmOpen(false);
           if (!await setDocumentFileName("model.kcl")) return;
           setExplicitDocumentKind("part");
-          const undoRevision = applySourceUpdate(INITIAL_DEMO_KCL, { summary: "重置演示模型" });
+          const undoRevision = applySourceUpdate(INITIAL_DEMO_KCL, { intent: "reset" });
           setSelectedMaterial(MATERIAL_PRESETS[0]);
           setSectionCut({ enabled: false, axis: "Z", ratio: 0.55 });
           setExplodeFactor(0);
           setActiveDashboard(null);
           notify({
             level: "info",
-            title: "已恢复默认演示模型",
-            source: "文件",
-            action: sourceUndoAction(undoRevision),
+            title: t("common.workbenchLayout.demoRestored"),
+            source: t("workbench.ribbon.file"),
+            action: localizedSourceUndoAction(undoRevision),
           });
         }}
         onCancel={() => setResetConfirmOpen(false)}
@@ -2270,10 +2324,10 @@ export function WorkbenchLayout({
 
       <ConfirmDialog
         open={pendingPreviewExport === "step"}
-        title="导出非权威预览 STEP"
-        description="当前内核是解析预览，不是权威 OCCT B-Rep。导出的 STEP 仅供预览，不能当作精确可交付几何。确定仍要导出吗？"
-        confirmLabel="仍导出预览 STEP"
-        cancelLabel="取消"
+        title={t("common.workbenchLayout.previewStepTitle")}
+        description={t("common.workbenchLayout.previewStepDescription")}
+        confirmLabel={t("common.workbenchLayout.previewStepConfirm")}
+        cancelLabel={t("common.cancel")}
         onConfirm={() => confirmPreviewExport()}
         onCancel={() => cancelPreviewExport()}
       />
@@ -2290,6 +2344,8 @@ export function WorkbenchLayout({
         onClose={() => setExportModalOpen(false)}
         onExport={(kind) => executeCommand(`export.${kind}`, undefined, "export_modal")}
         onCancelExport={artifactExport.cancelExport}
+        pdfFontMode={pdfFontMode}
+        onChangePdfFontMode={handleChangePdfFontMode}
         backendKind={backend.kind}
         canExport={canExport}
         compilePending={compilePending}
@@ -2318,8 +2374,8 @@ export function WorkbenchLayout({
           const nextSource = options?.previewOpenShell
             ? (asset.previewSource ?? buildOpenShellPreviewSource(asset.path))
             : asset.source;
-          if (kclSource.trim() && kclSource !== nextSource && !window.confirm("用导入模型替换当前编辑器源码？")) return;
-          applySourceUpdate(nextSource, { summary: `导入 3D 模型 ${asset.name}` });
+          if (kclSource.trim() && kclSource !== nextSource && !window.confirm(t("common.workbenchLayout.replaceWithImport"))) return;
+          applySourceUpdate(nextSource, { summary: t("common.workbenchLayout.importModel", { name: asset.name }) });
           setAssetImportOpen(false);
           openLeftDock("source");
         }}
@@ -2334,14 +2390,14 @@ export function WorkbenchLayout({
           telemetryCollector.recordInterop({ kind: "import", format, durationMs, cancelled })
         }
         onGenerate={(kcl, result) => {
-          const undoRev = applySourceUpdate(kcl, { replaceDocument: true, summary: "导入 2D 型材截面" });
+          const undoRev = applySourceUpdate(kcl, { replaceDocument: true, intent: "profile-import" });
           setProfileImportOpen(false);
           notify({
             level: "success",
-            title: `已生成 3D 型材 ${result.partName}`,
-            detail: `${result.outerLoops.length} 外轮廓 · ${result.circleHoles.length} 圆孔`,
-            source: "建模",
-            action: sourceUndoAction(undoRev),
+            title: t("common.workbenchLayout.profileGenerated", { name: result.partName }),
+            detail: t("common.workbenchLayout.profileLoops", { loops: result.outerLoops.length, holes: result.circleHoles.length }),
+            source: t("workbench.ribbon.tab.model"),
+            action: localizedSourceUndoAction(undoRev),
           });
         }}
       />
@@ -2365,18 +2421,8 @@ export function WorkbenchLayout({
   );
 
   return (
-    <I18nProvider
-      localePreference={localePreference}
-      resolvedLocale={resolvedLocale}
-      decimalSeparator={decimalSeparator}
-      defaultDrawingStandard={defaultDrawingStandard}
-      onChangeLocalePreference={setLocalePreference}
-      onChangeDecimalSeparator={setDecimalSeparator}
-      onChangeDefaultDrawingStandard={setDefaultDrawingStandard}
-    >
-      <ValidationVerifyProvider onRunVerify={handleQuickVerify} verifying={verifying}>
-        {workbench}
-      </ValidationVerifyProvider>
-    </I18nProvider>
+    <ValidationVerifyProvider onRunVerify={handleQuickVerify} verifying={verifying}>
+      {workbench}
+    </ValidationVerifyProvider>
   );
 }

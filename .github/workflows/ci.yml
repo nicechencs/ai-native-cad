@@ -23,6 +23,8 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+      - name: Check localization catalogs and generated outputs
+        run: python3 scripts/ci/check_i18n.py
       - name: Check Rust workspace
         run: cargo check --workspace --locked
       - name: Check wgpu slicer feature

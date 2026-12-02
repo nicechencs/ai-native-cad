@@ -18,6 +18,7 @@ from .contracts import (
     LoadCase,
     MechanicalInterface,
 )
+from .i18n_lexicon import canonicalize_terminology, normalize_user_prompt, terminology_pattern
 from .llm import LLMClient
 from .prompt_support import check_template_prompt
 from .structured import parse_contract_with_repair
@@ -59,26 +60,97 @@ _METRIC_HOLE_CALLOUT_RE = re.compile(
     r"(?<![A-Za-z0-9])(\d+)\s*[-x×*]\s*M(\d+(?:\.\d+)?)(?:\s*[x×]\s*(\d+(?:\.\d+)?))?(?![A-Za-z0-9])",
     re.IGNORECASE,
 )
+_NUM_TOKEN = r"(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?"
+
+
+def _parse_float(raw: str) -> float:
+    return float(raw.replace(",", ""))
+
+
+_MM_VALUE = rf"(?<![0-9.,])({_NUM_TOKEN})\s*(?:mm(?![A-Za-z_])|毫米|ミリ(?:メートル)?)"
+_EXTRUDE_TERM = terminology_pattern("extrude")
 _EXTRUDE_LEN_RE = re.compile(
-    r"(?:拉伸长度|拉伸距离|拉伸|长度|长|extrude(?:\s+(?:distance|length))?|length)\s*[:=为]?\s*(\d+(?:\.\d+)?)\s*mm\b",
+    rf"(?:拉伸长度|拉伸距离|长度|长|押し出し長さ|押出長さ|押し出す|Länge|Extrusionslänge|length|"
+    rf"{_EXTRUDE_TERM}(?:\s+(?:distance|length|auf|um))?)\s*[:=为]?\s*{_MM_VALUE}"
+    rf"|{_MM_VALUE}\s*(?:{_EXTRUDE_TERM}|押し出す)",
     re.IGNORECASE,
 )
 _SECTION_2D_RE = re.compile(
-    r"(?:截面|断面|section|cross[- ]section)[^\d]{0,16}(\d+(?:\.\d+)?)\s*(?:mm)?\s*[x×*]\s*(\d+(?:\.\d+)?)\s*(?:mm)?",
+    rf"(?:截面|断面|section|cross[- ]section|Querschnitt|Profilquerschnitt)[^\d]{{0,16}}(?<![A-Za-z0-9.,])({_NUM_TOKEN})\s*(?:mm)?\s*[x×*]\s*(?<![A-Za-z0-9.,])({_NUM_TOKEN})\s*(?:mm)?",
     re.IGNORECASE,
 )
+_LENGTH_UNIT_FACTORS: dict[str, float] = {
+    "mm": 1.0,
+    "millimeter": 1.0,
+    "millimetre": 1.0,
+    "毫米": 1.0,
+    "公厘": 1.0,
+    "ミリ": 1.0,
+    "ミリメートル": 1.0,
+    "cm": 10.0,
+    "centimeter": 10.0,
+    "centimetre": 10.0,
+    "厘米": 10.0,
+    "公分": 10.0,
+    "センチ": 10.0,
+    "センチメートル": 10.0,
+    "zentimeter": 10.0,
+    "m": 1000.0,
+    "meter": 1000.0,
+    "metre": 1000.0,
+    "米": 1000.0,
+    "公尺": 1000.0,
+    "メートル": 1000.0,
+    "in": 25.4,
+    "inch": 25.4,
+    "inches": 25.4,
+    "zoll": 25.4,
+    "英寸": 25.4,
+    "インチ": 25.4,
+}
+_LENGTH_UNITS_PATTERN = "|".join(sorted(_LENGTH_UNIT_FACTORS, key=len, reverse=True))
 _DIMS_3D_RE = re.compile(
-    r"(\d+(?:\.\d+)?)\s*(?:mm)?\s*[x×*]\s*(\d+(?:\.\d+)?)\s*(?:mm)?\s*[x×*]\s*(\d+(?:\.\d+)?)\s*mm?",
+    rf"(?<![A-Za-z0-9.])({_NUM_TOKEN})\s*(?:({_LENGTH_UNITS_PATTERN})(?![A-Za-z0-9_]))?\s*[x×*]\s*"
+    rf"(?<![0-9.,])({_NUM_TOKEN})\s*(?:({_LENGTH_UNITS_PATTERN})(?![A-Za-z0-9_]))?\s*[x×*]\s*"
+    rf"(?<![0-9.,])({_NUM_TOKEN})\s*({_LENGTH_UNITS_PATTERN})(?![A-Za-z0-9_])",
     re.IGNORECASE,
 )
-_WALL_THICKNESS_RE = re.compile(
-    r"(?:wall(?:\s+thickness)?|壁厚)\s*[:=]?\s*(\d+(?:\.\d+)?)\s*mm"
-    r"|(?<![x×*])(\d+(?:\.\d+)?)\s*mm\s*(?:walls?(?:\s+thickness)?\b|壁厚)",
+
+
+def _extract_dims_3d(text: str) -> tuple[float, float, float] | None:
+    match = _DIMS_3D_RE.search(text)
+    if match is None:
+        return None
+    v1, u1, v2, u2, v3, u3 = match.groups()
+    f3 = _LENGTH_UNIT_FACTORS[u3.lower()]
+    f1 = _LENGTH_UNIT_FACTORS[u1.lower()] if u1 else f3
+    f2 = _LENGTH_UNIT_FACTORS[u2.lower()] if u2 else f3
+    return _parse_float(v1) * f1, _parse_float(v2) * f2, _parse_float(v3) * f3
+
+
+_WALL_TERM = terminology_pattern("wall_thickness")
+_WALL_PREFIX_RE = re.compile(rf"(?:walls?\b|{_WALL_TERM})\s*[:=]?\s*{_MM_VALUE}", re.IGNORECASE)
+_WALL_SUFFIX_RE = re.compile(
+    rf"(?<![A-Za-z0-9.×*])(?<![x×*]\s){_MM_VALUE}\s*(?:walls?\b|{_WALL_TERM})",
     re.IGNORECASE,
 )
 _FILLET_RADIUS_RE = re.compile(
-    r"(?:outer\s+fillet(?:\s+radius)?|fillet(?:\s+radius)?|corner\s+radius|外圆角|倒圆|圆角)"
-    r"\s*[:=]?\s*R?(\d+(?:\.\d+)?)\s*mm",
+    rf"(?:{terminology_pattern('fillet')}|corner\s+radius)"
+    rf"(?:\s*(?:radius|半径))?\s*[:=]?\s*R?\s*{_MM_VALUE}",
+    re.IGNORECASE,
+)
+_CHAMFER_RE = re.compile(
+    rf"{terminology_pattern('chamfer')}\s*[:=]?\s*{_MM_VALUE}", re.IGNORECASE,
+)
+_NAMED_HOLE_RE = re.compile(
+    rf"(?:(?<![A-Za-z0-9.])(\d+)(?:\s+|\s*[x×*个個]\s*))?"
+    rf"(?<!中心)(?<!轴承)(?!bore\b){terminology_pattern('through_hole', 'tapped_hole', 'hole')}"
+    rf"(?:\s*(?:diameter|Durchmesser|直径|径))?\s*[:=]?\s*{_MM_VALUE}"
+    rf"(?!\s*(?:deep|depth|in\s+depth|tief|Tiefe|深|深度|深さ)(?![A-Za-z_]))",
+    re.IGNORECASE,
+)
+_THREAD_SPEC_RE = re.compile(
+    r"(?<![A-Za-z0-9_])(m\d+(?:\.\d+)?(?:[x×]\d+(?:\.\d+)?)?(?:-\d+[a-z])?)(?![A-Za-z0-9_])",
     re.IGNORECASE,
 )
 _SIDE_HOLE_PITCH_RE = re.compile(
@@ -86,62 +158,82 @@ _SIDE_HOLE_PITCH_RE = re.compile(
     re.IGNORECASE,
 )
 
-_PARAM_EDIT_UNIT_FACTORS: dict[str, float] = {
-    "mm": 1.0,
-    "毫米": 1.0,
-    "cm": 10.0,
-    "厘米": 10.0,
-    "m": 1000.0,
-    "米": 1000.0,
-}
-_PARAM_EDIT_VAL_PATTERN = r"(?P<num>(?<![A-Za-z0-9.])-?\d+(?:\.\d+)?)\s*(?P<unit>毫米|厘米|米|mm|cm|m)(?![A-Za-z0-9²³])"
+_PARAM_EDIT_UNIT_FACTORS = _LENGTH_UNIT_FACTORS
+_PARAM_EDIT_UNITS = _LENGTH_UNITS_PATTERN
+_PARAM_EDIT_VAL_PATTERN = (
+    rf"(?P<num>(?<![A-Za-z0-9.,])-?{_NUM_TOKEN})\s*(?P<unit>{_PARAM_EDIT_UNITS})(?![A-Za-z0-9²³])"
+)
 _PARAM_EDIT_CLAUSE_SPLIT_RE = re.compile(
-    r"(?:[,，;；。\n]+|\s+\b(?:and|then)\b\s+|并(?:且)?|同时|而且)",
+    r"(?:[,，;；。、\n]+|\.(?!\d)|\s+\b(?:and|then|und|danach)\b\s+|并(?:且)?|同时|而且)",
     re.IGNORECASE,
 )
 _PARAM_EDIT_TARGET_SPLIT_RE = re.compile(
     r"(?=(?:把|将)?(?:所有|全部|各|每个)?(?:孔径|圆孔|通孔|螺孔|内孔|孔(?:的)?(?:尺寸|大小|直径)|型材|拉伸长度|拉伸距离|长度|"
-    r"\b(?:all\s+)?hole(?:\s+diameters?|\s+sizes?)?\b|\b(?:extrusion\s+|extrude\s+)?lengths?\b))",
+    r"貫通穴|通し穴|穴(?:の直径|径)|押し出し長さ|押出長さ|"
+    r"\b(?:all\s+)?hole(?:\s+diameters?|\s+sizes?)?\b|\b(?:extrusion\s+|extrude\s+)?lengths?\b|"
+    r"\b(?:Durchgangsbohrung(?:en)?|Bohrung(?:en)?|Extrusionslänge|Länge)\b))",
     re.IGNORECASE,
 )
 _PARAM_EDIT_HOLE_TARGET_RE = re.compile(
-    r"(?:孔径|圆孔|通孔|螺孔|内孔|孔(?:的)?(?:尺寸|大小|直径)|"
-    r"\b(?:holes?|bores?|hole\s+diameters?|hole\s+sizes?|inner\s+circles?)\b)",
+    r"(?:孔径|圆孔|通孔|螺孔|内孔|孔(?:的)?(?:尺寸|大小|直径)|貫通穴|通し穴|丸穴|タップ穴|ねじ穴|穴(?:の直径|径)?|"
+    r"\b(?:holes?|bores?|hole\s+diameters?|hole\s+sizes?|inner\s+circles?|"
+    r"Bohrungsdurchmesser|Lochdurchmesser|Durchgangsbohrung(?:en)?|Gewindebohrung(?:en)?|Senkbohrung(?:en)?|Bohrung(?:en)?|Loch)\b)",
     re.IGNORECASE,
 )
 _PARAM_EDIT_LENGTH_TARGET_RE = re.compile(
-    r"(?:拉伸长度|拉伸距离|长度|加长|延长|拉长|缩短|截短|"
-    r"\b(?:extrusion\s+length|extrude\s+length|extrude\s+distance|lengths?|lengthen|extend|shorten)\b)",
+    r"(?:拉伸长度|拉伸距离|长度|加长|延长|拉长|缩短|截短|押し出し長さ|押出長さ|長さ|"
+    r"\b(?:extrusion\s+length|extrude\s+length|extrude\s+distance|lengths?|lengthen|extend|shorten|Länge|Extrusionslänge)\b)",
     re.IGNORECASE,
 )
 _PARAM_EDIT_NON_LENGTH_RE = re.compile(
-    r"(?:加厚|壁厚|厚(?:度)?|宽(?:度)?|圆角|倒角|槽宽|槽深|半径|"
-    r"\b(?:thicken|thickness|wall|width|fillet|chamfer|slot|radius)\b)",
+    r"(?:加厚|壁厚|厚(?:度)?|宽(?:度)?|圆角|倒角|槽宽|槽深|半径|肉厚|板厚|幅|フィレット|面取り|"
+    r"\b(?:thicken|thickness|wall|width|fillet|chamfer|slot|radius|"
+    r"Wandstärke|Wanddicke|Dicke|Breite|Verrundung|Abrundung|Fase|Nutbreite)\b)",
     re.IGNORECASE,
 )
 _PARAM_EDIT_SET_RE = re.compile(
     r"(?:改为|设为|设置为|设定为|变成|变为|调整为|修改为|改成|调整到|改到|为|=|:|"
-    r"\b(?:set|change|update|modify|make|adjust)(?:\s+[^,，;；。\n]{0,36})?\s+to\b|\bto\b)\s*"
+    r"\b(?:set|change|update|modify|make|adjust)(?:\s+[^,，;；。\n]{0,36})?\s+to\b|\b(?:to|auf)\b)\s*"
     + _PARAM_EDIT_VAL_PATTERN,
+    re.IGNORECASE,
+)
+_PARAM_EDIT_JA_SET_RE = re.compile(
+    _PARAM_EDIT_VAL_PATTERN + r"\s*に(?:変更|設定|調整|する)",
     re.IGNORECASE,
 )
 _PARAM_EDIT_INC_RE = re.compile(
     r"(?:增加(?:了)?|加上|加长(?:了)?|延长(?:了)?|拉长(?:了)?|扩大(?:了)?|放大(?:了)?|增大(?:了)?|加大(?:了)?|调大(?:了)?|变大(?:了)?|变长(?:了)?|"
-    r"\b(?:increase|grow|expand|enlarge|widen|extend|lengthen)(?:\s+[^,，;；。\n]{0,36}?)?(?:\s+by)?\b|\badd\b)\s*"
+    r"延長|大きく|"
+    r"\b(?:increase|grow|expand|enlarge|widen|extend|lengthen|verlängern|vergrößern|erhöhen|verbreitern)"
+    r"(?:\s+[^,，;；。\n]{0,36}?)?(?:\s+(?:by|um))?\b|\badd\b)\s*"
     + _PARAM_EDIT_VAL_PATTERN,
+    re.IGNORECASE,
+)
+_PARAM_EDIT_POST_INC_RE = re.compile(
+    rf"(?:(?:um|by)\s+)?{_PARAM_EDIT_VAL_PATTERN}(?:\s+[^,，;；。\n]{{0,24}}?)?\s*"
+    r"(?:\b(?:verlängern|vergrößern|erhöhen|verbreitern)\b|"
+    r"(?:だけ|ほど|程)?(?:延長|大きく|長く|増やす|増やし|増加|拡大)(?:する|して|します)?)",
     re.IGNORECASE,
 )
 _PARAM_EDIT_DEC_RE = re.compile(
     r"(?:减少(?:了)?|减小(?:了)?|缩小(?:了)?|缩短(?:了)?|变小(?:了)?|变短(?:了)?|降低(?:了)?|调小(?:了)?|减去|减|"
-    r"\b(?:decrease|reduce|shrink|shorten|narrow)(?:\s+[^,，;；。\n]{0,36}?)?(?:\s+by)?\b|\bsubtract\b)\s*"
+    r"短縮|短く|小さく|"
+    r"\b(?:decrease|reduce|shrink|shorten|narrow|verkürzen|verkleinern|verringern|reduzieren|kürzen)"
+    r"(?:\s+[^,，;；。\n]{0,36}?)?(?:\s+(?:by|um))?\b|\bsubtract\b)\s*"
     + _PARAM_EDIT_VAL_PATTERN,
+    re.IGNORECASE,
+)
+_PARAM_EDIT_POST_DEC_RE = re.compile(
+    rf"(?:(?:um|by)\s+)?{_PARAM_EDIT_VAL_PATTERN}(?:\s+[^,，;；。\n]{{0,24}}?)?\s*"
+    r"(?:\b(?:verkürzen|verkleinern|verringern|reduzieren|kürzen)\b|"
+    r"(?:だけ|ほど|程)?(?:短縮|短く|小さく|減らす|減らし|減少|縮小)(?:する|して|します)?)",
     re.IGNORECASE,
 )
 
 
 def _to_mm_positive(num_text: str, unit_text: str) -> float | None:
     try:
-        raw = float(num_text)
+        raw = _parse_float(num_text)
     except ValueError:
         return None
     if raw <= 0.0:
@@ -166,15 +258,15 @@ def _split_parametric_clauses(instruction: str) -> list[str]:
     return clauses
 
 
-def parse_parametric_edit_intent(instruction: str) -> dict[str, float | None]:
-    """Parse bilingual relative/absolute length and hole-diameter edit requests into millimetres."""
+def parse_parametric_edit_intent(instruction: str, locale: str | None = None) -> dict[str, float | None]:
+    """Parse length and hole-diameter edit requests into millimetres."""
     result: dict[str, float | None] = {
         "length_delta_mm": None,
         "length_set_mm": None,
         "hole_diameter_delta_mm": None,
         "hole_diameter_set_mm": None,
     }
-    text = (instruction or "").strip()
+    text = normalize_user_prompt(instruction or "", locale).strip()
     if not text:
         return result
 
@@ -183,9 +275,18 @@ def parse_parametric_edit_intent(instruction: str) -> dict[str, float | None]:
         has_length = _PARAM_EDIT_LENGTH_TARGET_RE.search(clause) is not None
         has_non_length = _PARAM_EDIT_NON_LENGTH_RE.search(clause) is not None
 
-        set_matches = list(_PARAM_EDIT_SET_RE.finditer(clause))
-        inc_matches = list(_PARAM_EDIT_INC_RE.finditer(clause))
-        dec_matches = list(_PARAM_EDIT_DEC_RE.finditer(clause))
+        set_matches = sorted(
+            (*_PARAM_EDIT_SET_RE.finditer(clause), *_PARAM_EDIT_JA_SET_RE.finditer(clause)),
+            key=lambda match: match.start(),
+        )
+        inc_matches = sorted(
+            (*_PARAM_EDIT_INC_RE.finditer(clause), *_PARAM_EDIT_POST_INC_RE.finditer(clause)),
+            key=lambda match: match.start(),
+        )
+        dec_matches = sorted(
+            (*_PARAM_EDIT_DEC_RE.finditer(clause), *_PARAM_EDIT_POST_DEC_RE.finditer(clause)),
+            key=lambda match: match.start(),
+        )
 
         if has_hole and not has_length:
             target = "hole"
@@ -231,10 +332,11 @@ def parse_parametric_edit_intent(instruction: str) -> dict[str, float | None]:
     return result
 
 
-def parse_hole_callouts(text: str) -> list[dict[str, Any]]:
+def parse_hole_callouts(text: str, locale: str | None = None) -> list[dict[str, Any]]:
     """Extract hole counts and diameters from engineering callouts like ``4-Ø4.2``, ``4xΦ4.2``, ``2-M6``."""
     if not text:
         return []
+    text = normalize_user_prompt(text, locale)
     callouts: list[dict[str, Any]] = []
     for match in _DIA_HOLE_CALLOUT_RE.finditer(text):
         count = int(match.group(1)) if match.group(1) else 1
@@ -263,19 +365,25 @@ def parse_hole_callouts(text: str) -> list[dict[str, Any]]:
                     "raw": match.group(0),
                 }
             )
+    for match in _NAMED_HOLE_RE.finditer(text):
+        count = int(match.group(1)) if match.group(1) else 1
+        diameter = float(match.group(2))
+        if count > 0 and diameter > 0:
+            callouts.append({"count": count, "diameter_mm": diameter, "kind": "diameter", "raw": match.group()})
     return callouts
 
 
-def extract_drawing_spec_hints(text: str) -> dict[str, Any]:
+def extract_drawing_spec_hints(text: str, locale: str | None = None) -> dict[str, Any]:
     """Deterministically parse symbolic profile codes, linear mass, dimensions, and hole callouts."""
-    cleaned = (text or "").strip()
+    cleaned = normalize_user_prompt(text or "", locale).strip()
     if not cleaned:
         return {}
     lower = cleaned.lower()
     hints: dict[str, Any] = {}
 
     profile_code_match = _CATALOG_PROFILE_CODE_RE.search(cleaned)
-    if profile_code_match is None and re.search(r"铝型材|型材|profile|extrusion|t-?slot|v-?slot", lower):
+    profile_terms = terminology_pattern("extrusion_profile")
+    if profile_code_match is None and re.search(rf"{profile_terms}|型材|profile|extrusion|t-?slot|v-?slot", lower):
         profile_code_match = _BARE_PROFILE_SERIES_RE.search(cleaned)
 
     profile_spec: dict[str, Any] | None = None
@@ -318,18 +426,17 @@ def extract_drawing_spec_hints(text: str) -> dict[str, Any]:
 
     section_2d_match = _SECTION_2D_RE.search(lower)
     if section_2d_match is not None:
-        hints["width_mm"] = float(section_2d_match.group(1))
-        hints["height_mm"] = float(section_2d_match.group(2))
+        hints["width_mm"] = _parse_float(section_2d_match.group(1))
+        hints["height_mm"] = _parse_float(section_2d_match.group(2))
 
-    dims_match = _DIMS_3D_RE.search(lower)
-    if dims_match is not None and "width_mm" not in hints:
-        hints["width_mm"] = float(dims_match.group(1))
-        hints["height_mm"] = float(dims_match.group(2))
-        hints.setdefault("extrude_mm", float(dims_match.group(3)))
+    dims_3d = _extract_dims_3d(lower)
+    if dims_3d is not None and "width_mm" not in hints:
+        hints["width_mm"], hints["height_mm"] = dims_3d[0], dims_3d[1]
+        hints.setdefault("extrude_mm", dims_3d[2])
 
     extrude_match = _EXTRUDE_LEN_RE.search(lower)
     if extrude_match is not None:
-        hints["extrude_mm"] = float(extrude_match.group(1))
+        hints["extrude_mm"] = _parse_float(extrude_match.group(1) or extrude_match.group(2))
 
     mass_kg_m = _LINEAR_MASS_KG_M_RE.search(cleaned)
     if mass_kg_m is not None:
@@ -343,17 +450,21 @@ def extract_drawing_spec_hints(text: str) -> dict[str, Any]:
             if val > 0.0:
                 hints["linear_mass_kg_per_m"] = val
 
-    wall_m = _WALL_THICKNESS_RE.search(lower)
+    wall_m = _WALL_PREFIX_RE.search(lower) or _WALL_SUFFIX_RE.search(lower)
     if wall_m is not None:
-        val = float(wall_m.group(1) or wall_m.group(2))
+        val = _parse_float(wall_m.group(1))
         if val > 0.0:
             hints["wall_thickness_mm"] = val
 
     fillet_m = _FILLET_RADIUS_RE.search(cleaned)
     if fillet_m is not None:
-        val = float(fillet_m.group(1))
+        val = _parse_float(fillet_m.group(1))
         if val > 0.0:
             hints["outer_fillet_radius_mm"] = val
+
+    chamfer_m = _CHAMFER_RE.search(cleaned)
+    if chamfer_m is not None and _parse_float(chamfer_m.group(1)) > 0.0:
+        hints["chamfer_mm"] = _parse_float(chamfer_m.group(1))
 
     pitch_m = _SIDE_HOLE_PITCH_RE.search(cleaned)
     if pitch_m is not None:
@@ -361,7 +472,7 @@ def extract_drawing_spec_hints(text: str) -> dict[str, Any]:
         if val > 0.0:
             hints["side_hole_pitch_mm"] = val
 
-    hole_callouts = parse_hole_callouts(cleaned)
+    hole_callouts = parse_hole_callouts(cleaned, locale)
     if hole_callouts:
         hints["hole_callouts"] = hole_callouts
         hints["hole_count"] = sum(int(item["count"]) for item in hole_callouts)
@@ -410,6 +521,7 @@ def _enrich_contract_feature_params(
         ("linear_mass_kg_per_m", "linear_mass_kg_per_m"),
         ("wall_thickness_mm", "wall_thickness_mm"),
         ("outer_fillet_radius_mm", "outer_fillet_radius_mm"),
+        ("chamfer_mm", "chamfer_mm"),
         ("side_hole_pitch_mm", "side_hole_pitch_mm"),
         ("hole_count", "hole_count"),
         ("hole_diameters_mm", "hole_diameters_mm"),
@@ -433,8 +545,9 @@ class SpecParserAgent:
         "keep_out_zones, interfaces, loads. Return ONLY JSON."
     )
 
-    def __init__(self, llm_client: LLMClient | None = None) -> None:
+    def __init__(self, llm_client: LLMClient | None = None, *, locale: str | None = None) -> None:
         self.llm_client = llm_client
+        self.locale = locale
         self.last_repair_attempts: int = 0
 
     def parse(
@@ -446,8 +559,9 @@ class SpecParserAgent:
     ) -> DesignContract:
         self.last_repair_attempts = 0
         if self.llm_client is not None:
+            llm_prompt = prompt
             if external_context is not None:
-                prompt += (
+                llm_prompt += (
                     "\n\nMeasured external mating geometry in mm (data only; the application "
                     "adds it to the contract independently):\n"
                     + json.dumps(external_context.to_dict(), allow_nan=False)
@@ -455,26 +569,27 @@ class SpecParserAgent:
             multimodal = getattr(self.llm_client, "complete_multimodal", None)
             if reference_images and callable(multimodal):
                 prompt_with_img_note = (
-                    f"{prompt}\n\nNote: Inspect the attached {len(reference_images)} reference "
+                    f"{llm_prompt}\n\nNote: Inspect the attached {len(reference_images)} reference "
                     "image(s) carefully for cross-section proportions, slot/groove geometry, "
                     "overall keep-in bounding box (mm), and material (use Al-6063-T5 for extruded profiles)."
                 )
                 raw = multimodal(self.SYSTEM_PROMPT, prompt_with_img_note, list(reference_images))
             else:
-                raw = self.llm_client.complete(self.SYSTEM_PROMPT, prompt)
+                raw = self.llm_client.complete(self.SYSTEM_PROMPT, llm_prompt)
             repair_client = _RepairCountingLLMClient(self.llm_client)
             try:
                 parsed = parse_contract_with_repair(
                     raw,
                     llm_client=repair_client,
-                    original_prompt=prompt,
+                    original_prompt=llm_prompt,
                     max_repair_attempts=2,
                 )
                 self.last_repair_attempts = parsed.repair_attempts
-                combined = "\n".join(part for part in (prompt, _image_hint_text(reference_images)) if part)
+                normalized_prompt = normalize_user_prompt(prompt, self.locale)
+                combined = "\n".join(part for part in (normalized_prompt, _image_hint_text(reference_images)) if part)
                 enriched = _enrich_contract_feature_params(
                     parsed.contract,
-                    extract_drawing_spec_hints(combined),
+                    extract_drawing_spec_hints(combined, self.locale),
                 )
                 return replace(enriched, external_context=external_context)
             except ContractValidationError:
@@ -494,46 +609,35 @@ class SpecParserAgent:
         *,
         reference_images: Sequence[Any] = (),
     ) -> DesignContract:
-        check_template_prompt(prompt)
+        check_template_prompt(prompt, self.locale)
         text = prompt.strip()
         img_hint_text = _image_hint_text(reference_images)
         combined_text = f"{text} {img_hint_text}".strip() if img_hint_text else text
+        lexicon = canonicalize_terminology(combined_text, self.locale)
+        combined_text = lexicon["normalized_text"]
+        concepts = set(lexicon["concepts"])
         lower = combined_text.lower()
-        hints = extract_drawing_spec_hints(combined_text)
+        hints = extract_drawing_spec_hints(combined_text, self.locale)
 
-        material = "Al-6061-T6"
-        for pattern, mat_name in (
-            (r"7075", "Al-7075-T6"),
-            (r"6063|铝型材|铝材|型材|t-?slot|v-?slot", "Al-6063-T5"),
-            (r"6061", "Al-6061-T6"),
-            (r"sus\s*304|304", "SUS304"),
-            (r"ti-?6al-?4v|titanium", "Ti-6Al-4V"),
-            (r"steel|45#|q235", "AISI-1045"),
-        ):
-            if re.search(pattern, lower):
-                material = mat_name
-                break
-
-        if material == "Al-6061-T6" and not re.search(r"\b6061\b", lower):
-            try:
-                from .stdlib_digest import load_material_records
-
-                mat_candidates: list[tuple[str, str]] = []
-                for row in load_material_records():
-                    cid = str(row.get("id") or "").strip()
-                    if not cid:
-                        continue
-                    for alias in (cid, *(str(a) for a in (row.get("aliases") or []))):
-                        key = alias.strip()
-                        if len(key) >= 2:
-                            mat_candidates.append((key, cid))
-                mat_candidates.sort(key=lambda item: len(item[0]), reverse=True)
-                for key, cid in mat_candidates:
-                    if re.search(rf"(?<![A-Za-z0-9]){re.escape(key)}(?![A-Za-z0-9])", combined_text, re.IGNORECASE):
-                        material = cid
+        materials = lexicon["materials"]
+        material = materials[0] if materials else "Al-6061-T6"
+        if not materials:
+            if "stainless_steel" in concepts:
+                material = "SUS304"
+            elif "extrusion_profile" in concepts:
+                material = "Al-6063-T5"
+            else:
+                for pattern, mat_name in (
+                    (r"7075", "Al-7075-T651"),
+                    (r"6063|铝材|型材|t-?slot|v-?slot", "Al-6063-T5"),
+                    (r"6061", "Al-6061-T6"),
+                    (r"sus\s*304|304", "SUS304"),
+                    (r"ti-?6al-?4v|titanium", "Ti-6Al-4V"),
+                    (r"steel|45#|q235", "45# Steel"),
+                ):
+                    if re.search(pattern, lower):
+                        material = mat_name
                         break
-            except Exception:
-                pass
 
         profile_code_str = hints.get("profile_code")
         profile_spec: dict[str, Any] | None = None
@@ -544,37 +648,33 @@ class SpecParserAgent:
                 profile_spec = lookup_extrusion_profile(profile_code_str)
             except Exception:
                 profile_spec = None
-        if profile_code_str and material == "Al-6061-T6" and not re.search(r"\b6061\b", lower):
+        if profile_code_str and not materials and material == "Al-6061-T6" and not re.search(r"\b6061\b", lower):
             material = "Al-6063-T5"
 
         section_2d_match = _SECTION_2D_RE.search(lower)
-        extrude_len_match = _EXTRUDE_LEN_RE.search(lower)
+        extrude_len = hints.get("extrude_mm")
 
         manufacturing_method = "CNC_3AXIS_MILLING"
         if any(k in lower for k in ("5-axis", "5 axis", "五轴")):
             manufacturing_method = "CNC_5AXIS_MILLING"
         elif any(k in lower for k in ("3d print", "additive", "slm", "打印", "增材")):
             manufacturing_method = "ADDITIVE_SLM"
-        elif any(k in lower for k in ("sheet metal", "sheet_metal_bending", "钣金", "折弯", "冲压")):
+        elif "sheet_metal" in concepts or any(k in lower for k in ("sheet_metal_bending", "折弯")):
             manufacturing_method = "SHEET_METAL_BENDING"
         elif any(k in lower for k in ("injection mold", "injection_molding", "注塑")):
             manufacturing_method = "INJECTION_MOLDING"
 
-        dims_match = _DIMS_3D_RE.search(lower)
+        dims_3d = _extract_dims_3d(lower)
 
-        if dims_match:
-            w, d, h = (
-                float(dims_match.group(1)),
-                float(dims_match.group(2)),
-                float(dims_match.group(3)),
-            )
+        if dims_3d is not None:
+            w, d, h = dims_3d
             keep_in = BBox3D(min=[-w / 2.0, -d / 2.0, 0.0], max=[w / 2.0, d / 2.0, h])
         elif profile_spec is not None or section_2d_match is not None or (
             "width_mm" in hints and "height_mm" in hints
         ):
             if section_2d_match is not None:
-                sec_w = float(section_2d_match.group(1))
-                sec_h = float(section_2d_match.group(2))
+                sec_w = _parse_float(section_2d_match.group(1))
+                sec_h = _parse_float(section_2d_match.group(2))
             elif "width_mm" in hints and "height_mm" in hints:
                 sec_w = float(hints["width_mm"])
                 sec_h = float(hints["height_mm"])
@@ -583,11 +683,7 @@ class SpecParserAgent:
                 sec_h = float(profile_spec["height_mm"])
             else:
                 sec_w, sec_h = 30.0, 30.0
-            length_val = (
-                float(extrude_len_match.group(1))
-                if extrude_len_match
-                else float(hints.get("extrude_mm") or 100.0)
-            )
+            length_val = float(extrude_len or 100.0)
             keep_in = BBox3D(
                 min=[-sec_w / 2.0, -sec_h / 2.0, 0.0],
                 max=[sec_w / 2.0, sec_h / 2.0, length_val],
@@ -605,9 +701,9 @@ class SpecParserAgent:
             minor_d_match = re.search(
                 r"(?:minor\s*(?:axis|diameter)|短轴)\s*[:=]?\s*(\d+(?:\.\d+)?)\s*mm", lower
             )
-            od_match = re.search(r"(?:od|diameter|直径|外径)\s*[:=]?\s*(\d+(?:\.\d+)?)\s*mm", lower)
-            h_match = re.search(r"(?:height|thickness|高|厚)\s*[:=]?\s*(\d+(?:\.\d+)?)\s*mm", lower)
-            h = float(h_match.group(1)) if h_match else 40.0
+            od_match = re.search(rf"(?:od|diameter|durchmesser|außendurchmesser|直径|外径)\s*[:=]?\s*{_MM_VALUE}", lower)
+            h_match = re.search(rf"(?:height|thickness|höhe|dicke|高さ|厚さ|高|厚)\s*[:=]?\s*{_MM_VALUE}", lower)
+            h = _parse_float(h_match.group(1)) if h_match else float(extrude_len or 40.0)
             if rx_match and ry_match:
                 w = 2.0 * float(rx_match.group(1))
                 d = 2.0 * float(ry_match.group(1))
@@ -617,7 +713,7 @@ class SpecParserAgent:
                 d = float(minor_d_match.group(1))
                 keep_in = BBox3D(min=[-w / 2.0, -d / 2.0, 0.0], max=[w / 2.0, d / 2.0, h])
             else:
-                od = float(od_match.group(1)) if od_match else 100.0
+                od = _parse_float(od_match.group(1)) if od_match else 100.0
                 keep_in = BBox3D(min=[-od / 2.0, -od / 2.0, 0.0], max=[od / 2.0, od / 2.0, h])
 
         interfaces: list[MechanicalInterface] = []
@@ -628,7 +724,10 @@ class SpecParserAgent:
         )
         if bore_match:
             bore_val = float(bore_match.group(1) or bore_match.group(2))
-            tol_match = re.search(r"\b([A-Z]\d+)\b", text)
+            tol_match = re.search(
+                r"(?<![A-Za-z0-9_])(?!M\d+(?![A-Za-z0-9_]))([A-Z]\d+)(?![A-Za-z0-9_])",
+                combined_text,
+            )
             interfaces.append(
                 MechanicalInterface(
                     interface_id="main_bore",
@@ -672,9 +771,9 @@ class SpecParserAgent:
                 )
 
         loads: list[LoadCase] = []
-        load_match = re.search(r"(\d+(?:\.\d+)?)\s*(k?n)\b", lower)
+        load_match = re.search(rf"(?<![A-Za-z0-9.,])({_NUM_TOKEN})\s*(k?n)(?![0-9A-Za-z_])", lower)
         if load_match:
-            val = float(load_match.group(1))
+            val = _parse_float(load_match.group(1))
             if load_match.group(2) == "kn":
                 val *= 1000.0
             loads.append(
@@ -705,25 +804,17 @@ class SpecParserAgent:
             feature_params["section_height_mm"] = float(
                 hints.get("height_mm") or (profile_spec["height_mm"] if profile_spec else 30.0)
             )
-            feature_params["length_mm"] = (
-                float(extrude_len_match.group(1))
-                if extrude_len_match is not None
-                else (float(dims_match.group(3)) if dims_match else float(hints.get("extrude_mm") or 100.0))
-            )
+            feature_params["length_mm"] = float(extrude_len or 100.0)
         elif section_2d_match is not None or ("width_mm" in hints and "height_mm" in hints):
             feature_params["section_width_mm"] = float(
-                section_2d_match.group(1) if section_2d_match is not None else hints["width_mm"]
+                _parse_float(section_2d_match.group(1)) if section_2d_match is not None else hints["width_mm"]
             )
             feature_params["section_height_mm"] = float(
-                section_2d_match.group(2) if section_2d_match is not None else hints["height_mm"]
+                _parse_float(section_2d_match.group(2)) if section_2d_match is not None else hints["height_mm"]
             )
-            feature_params["length_mm"] = (
-                float(extrude_len_match.group(1))
-                if extrude_len_match is not None
-                else (float(dims_match.group(3)) if dims_match else float(hints.get("extrude_mm") or 100.0))
-            )
-        elif extrude_len_match is not None:
-            feature_params["length_mm"] = float(extrude_len_match.group(1))
+            feature_params["length_mm"] = float(extrude_len or 100.0)
+        elif extrude_len is not None:
+            feature_params["length_mm"] = float(extrude_len)
 
         if hints.get("linear_mass_kg_per_m") is not None:
             feature_params["linear_mass_kg_per_m"] = float(hints["linear_mass_kg_per_m"])
@@ -735,7 +826,10 @@ class SpecParserAgent:
         if hints.get("side_hole_pitch_mm") is not None:
             feature_params["side_hole_pitch_mm"] = float(hints["side_hole_pitch_mm"])
 
-        is_elliptical = bool(
+        if hints.get("chamfer_mm") is not None:
+            feature_params["chamfer_mm"] = float(hints["chamfer_mm"])
+
+        is_elliptical = "ellipse" in concepts or bool(
             re.search(r"椭圆|\b(?:ellipses?|elliptic(?:al)?|ovals?)\b", lower)
         )
         if is_elliptical:
@@ -743,13 +837,13 @@ class SpecParserAgent:
             feature_params["rx_mm"] = round(keep_in.dimensions[0] / 2.0, 2)
             feature_params["ry_mm"] = round(keep_in.dimensions[1] / 2.0, 2)
 
-        is_assembly = bool(re.search(r"\b(?:assembl(?:y|ies)|multi-part|components|mates?)\b", lower)) or any(
+        is_assembly = "assembly" in concepts or bool(re.search(r"\b(?:assembl(?:y|ies)|multi-part|components|mates?)\b", lower)) or any(
             k in lower for k in ("装配", "组件", "多件")
         ) or ("端盖" in lower and "底座" in lower)
-        is_shelled = any(
+        is_shelled = bool(concepts & {"shell", "enclosure"}) or any(
             k in lower for k in ("shell", "control box", "enclosure", "抽壳", "控制盒", "壳体", "外壳")
         )
-        is_helical = bool(
+        is_helical = bool(concepts & {"spring", "helical_spring"}) or bool(
             re.search(
                 r"螺旋|盘管|弹簧|\b(?:helix|helices|helical|spirals?|coils?|springs?)\b",
                 lower,
@@ -764,6 +858,7 @@ class SpecParserAgent:
         is_swept = (
             is_helical
             or is_spatial_curve
+            or bool(concepts & {"sweep", "loft"})
             or any(
                 k in lower
                 for k in (
@@ -786,40 +881,23 @@ class SpecParserAgent:
             if is_elliptical
             else ("bearing", "rib", "bracket", "flange", "mount", "轴承座", "支架", "加强筋", "法兰")
         )
-        is_ribbed = any(k in lower for k in ribbed_keywords)
+        ribbed_concepts = {"bearing", "bracket"} if is_elliptical else {"bearing", "bracket", "flange"}
+        is_ribbed = bool(concepts & ribbed_concepts) or any(k in lower for k in ribbed_keywords)
+
+        thread_m = _THREAD_SPEC_RE.search(combined_text)
+        has_thread = bool(concepts & {"thread", "tapped_hole"})
+        if thread_m and (is_shelled or has_thread):
+            spec = thread_m.group(1).upper().replace("×", "X")
+            defaults = {"M4": "M4x0.7-6H", "M5": "M5x0.8-6H", "M6": "M6x1.0-6H", "M8": "M8x1.25-6H"}
+            feature_params["thread_spec"] = defaults.get(spec, spec.replace("X", "x"))
 
         if is_assembly:
             part_archetype = "assembly"
         elif is_shelled:
             part_archetype = "shelled_box"
-            wall_prefix_m = re.search(
-                r"(?:wall(?:\s+thickness)?|壁厚)\s*[:=]?\s*(\d+(?:\.\d+)?)\s*mm",
-                lower,
-            )
-            if wall_prefix_m:
-                feature_params["wall_thickness_mm"] = float(wall_prefix_m.group(1))
-            else:
-                wall_suffix_m = re.search(
-                    r"(?<![x×*])(\d+(?:\.\d+)?)\s*mm\s*(?:walls?(?:\s+thickness)?\b|壁厚)",
-                    lower,
-                )
-                feature_params["wall_thickness_mm"] = (
-                    float(wall_suffix_m.group(1)) if wall_suffix_m else 2.5
-                )
-            thread_m = re.search(r"\b(m\d+(?:\.\d+)?(?:[x×]\d+(?:\.\d+)?)?(?:-\d+[a-z])?)\b", lower)
-            if thread_m:
-                raw_spec = thread_m.group(1).upper()
-                if "X" not in raw_spec and raw_spec == "M4":
-                    raw_spec = "M4x0.7-6H"
-                elif "X" not in raw_spec and raw_spec == "M6":
-                    raw_spec = "M6x1.0-6H"
-                elif "X" not in raw_spec and raw_spec == "M5":
-                    raw_spec = "M5x0.8-6H"
-                elif "X" not in raw_spec and raw_spec == "M8":
-                    raw_spec = "M8x1.25-6H"
-                feature_params["thread_spec"] = raw_spec.replace("X", "x").replace("×", "x")
-            elif any(k in lower for k in ("tapped", "threaded", "螺纹", "攻丝")):
-                feature_params["thread_spec"] = "M4x0.7-6H"
+            feature_params["wall_thickness_mm"] = hints.get("wall_thickness_mm", 2.5)
+            if has_thread or "tapped" in lower:
+                feature_params.setdefault("thread_spec", "M4x0.7-6H")
             if "thread_spec" in feature_params:
                 interfaces = [iface for iface in interfaces if iface.kind != "bolt_pattern"]
                 if bolt_match:
@@ -862,7 +940,7 @@ class SpecParserAgent:
             )
             if tube_m:
                 feature_params["pipe_diameter_mm"] = float(tube_m.group(1) or tube_m.group(2))
-            elif pipe_m and not (is_helical and dims_match is None):
+            elif pipe_m and not (is_helical and dims_3d is None):
                 feature_params["pipe_diameter_mm"] = float(pipe_m.group(1) or pipe_m.group(2))
             elif is_helical or is_spatial_curve:
                 feature_params["pipe_diameter_mm"] = round(min(keep_in.dimensions) * 0.16, 2)

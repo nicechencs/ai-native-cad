@@ -13,6 +13,7 @@ use cad_telemetry::{
     PrivacyEnv, PrivacyGate, RunMode, TelemetryPaths, TelemetrySettings, TelemetrySettingsStore,
 };
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use tauri::{AppHandle, Emitter};
 use tauri_plugin_updater::UpdaterExt;
 
@@ -39,6 +40,10 @@ pub struct AppUpdaterInfo {
     pub configured: bool,
     pub endpoint: String,
     pub message: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message_key: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub message_args: BTreeMap<String, String>,
     #[serde(default)]
     pub suppressed: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -65,6 +70,10 @@ pub struct AppUpdateCheckResult {
     pub download_url: Option<String>,
     pub configured: bool,
     pub message: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message_key: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub message_args: BTreeMap<String, String>,
     #[serde(default)]
     pub suppressed: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -92,6 +101,10 @@ pub struct AppUpdateInstallResult {
     pub installed_version: Option<String>,
     pub restarted: bool,
     pub message: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message_key: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub message_args: BTreeMap<String, String>,
     #[serde(default)]
     pub suppressed: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -169,6 +182,14 @@ pub(crate) fn current_updater_gate() -> UpdaterGate {
     evaluate_updater_gate(&settings, &env)
 }
 
+fn version_args(version: &str) -> BTreeMap<String, String> {
+    BTreeMap::from([("version".to_owned(), version.to_owned())])
+}
+
+fn reason_args(reason: &str) -> BTreeMap<String, String> {
+    BTreeMap::from([("reason".to_owned(), reason.to_owned())])
+}
+
 pub(crate) fn build_updater_info(
     current_version: &str,
     plugin_config: Option<&serde_json::Value>,
@@ -177,18 +198,29 @@ pub(crate) fn build_updater_info(
 ) -> AppUpdaterInfo {
     let configured = extract_configured_pubkey(plugin_config, compile_override).is_some();
     let endpoint = extract_configured_endpoint(plugin_config);
-    let message = if let Some(reason) = gate.suppress_reason.as_ref().filter(|_| gate.suppressed) {
-        reason.clone()
-    } else if configured {
-        format!("当前版本 v{current_version}，已启用签名自动更新。")
-    } else {
-        format!("当前版本 v{current_version}（未配置更新签名公钥，请使用官方签名安装包启用自动更新）。")
-    };
+    let (message, message_key, message_args) =
+        if let Some(reason) = gate.suppress_reason.as_ref().filter(|_| gate.suppressed) {
+            (reason.clone(), "desktop.updater.suppressed", reason_args(reason))
+        } else if configured {
+            (
+                format!("当前版本 v{current_version}，已启用签名自动更新。"),
+                "desktop.updater.configured",
+                version_args(current_version),
+            )
+        } else {
+            (
+                format!("当前版本 v{current_version}（未配置更新签名公钥，请使用官方签名安装包启用自动更新）。"),
+                "desktop.updater.unconfigured",
+                version_args(current_version),
+            )
+        };
     AppUpdaterInfo {
         current_version: current_version.to_string(),
         configured,
         endpoint,
         message,
+        message_key: Some(message_key.to_owned()),
+        message_args,
         suppressed: gate.suppressed,
         suppress_reason: gate.suppress_reason.clone(),
         effective_run_mode: gate.effective_run_mode.clone(),
@@ -206,6 +238,8 @@ pub(crate) fn unconfigured_check_result(current_version: &str) -> AppUpdateCheck
         download_url: None,
         configured: false,
         message: "当前构建未嵌入更新签名公钥（开发版或未签名构建），无法验证远程更新包。".to_string(),
+        message_key: Some("desktop.updater.unconfigured".to_owned()),
+        message_args: version_args(current_version),
         suppressed: false,
         suppress_reason: None,
     }
@@ -229,6 +263,8 @@ pub(crate) fn suppressed_check_result(
         download_url: None,
         configured,
         message: reason.clone(),
+        message_key: Some("desktop.updater.suppressed".to_owned()),
+        message_args: reason_args(&reason),
         suppressed: true,
         suppress_reason: Some(reason),
     }
@@ -248,6 +284,8 @@ pub(crate) fn suppressed_install_result(
         installed_version: None,
         restarted: false,
         message: reason.clone(),
+        message_key: Some("desktop.updater.suppressed".to_owned()),
+        message_args: reason_args(&reason),
         suppressed: true,
         suppress_reason: Some(reason),
     }
@@ -302,6 +340,7 @@ pub async fn check_app_update(app: AppHandle) -> Result<AppUpdateCheckResult, St
             let release_date = update.date.map(|dt| dt.to_string());
             let available_version = update.version.clone();
             let message = format!("发现新版本 v{available_version}（当前 v{current_version}）。");
+            let args = version_args(&available_version);
             Ok(AppUpdateCheckResult {
                 status: "available".to_string(),
                 current_version,
@@ -311,6 +350,8 @@ pub async fn check_app_update(app: AppHandle) -> Result<AppUpdateCheckResult, St
                 download_url: Some(update.download_url.to_string()),
                 configured: true,
                 message,
+                message_key: Some("desktop.updater.available".to_owned()),
+                message_args: args,
                 suppressed: false,
                 suppress_reason: None,
             })
@@ -324,6 +365,8 @@ pub async fn check_app_update(app: AppHandle) -> Result<AppUpdateCheckResult, St
             download_url: None,
             configured: true,
             message: format!("当前 v{current_version} 已是最新版本。"),
+            message_key: Some("desktop.updater.upToDate".to_owned()),
+            message_args: BTreeMap::new(),
             suppressed: false,
             suppress_reason: None,
         }),
@@ -346,10 +389,12 @@ pub async fn install_app_update(
     if !configured {
         return Ok(AppUpdateInstallResult {
             status: "unconfigured".to_string(),
-            current_version,
+            current_version: current_version.clone(),
             installed_version: None,
             restarted: false,
             message: "当前构建未嵌入更新签名公钥，无法安装自动更新。".to_string(),
+            message_key: Some("desktop.updater.unconfigured".to_owned()),
+            message_args: version_args(&current_version),
             suppressed: false,
             suppress_reason: None,
         });
@@ -369,6 +414,8 @@ pub async fn install_app_update(
             installed_version: None,
             restarted: false,
             message: format!("当前 v{current_version} 已是最新版本，无需安装。"),
+            message_key: Some("desktop.updater.upToDate".to_owned()),
+            message_args: BTreeMap::new(),
             suppressed: false,
             suppress_reason: None,
         });
@@ -426,6 +473,8 @@ pub async fn install_app_update(
         installed_version: Some(installed_version.clone()),
         restarted: restart_after_install,
         message: format!("已安装 v{installed_version}，应用将重启以生效。"),
+        message_key: Some("desktop.updater.installedVersion".to_owned()),
+        message_args: version_args(&installed_version),
         suppressed: false,
         suppress_reason: None,
     })

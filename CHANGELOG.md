@@ -5,12 +5,25 @@ All notable user-facing changes to **AI-Native CAD** are documented in this file
 
 ---
 
+## [0.1.5] - 2026-12-02
+
+### Highlights / 核心更新
+
+- **End-to-End 4-Language Localization / 全链路四语本地化（`en` / `zh-CN` / `ja` / `de`）**
+  - Completed full localization across the Studio Workbench (Ribbon, all 7 Settings tabs, File Backstage, Feature Dashboard, fault-tolerant feature & virtual assembly trees, property inspector, interactive 2D sketch canvas, viewport HUD, validation & import/export dialogs, localized command-line parser, QWERTZ/JIS/IME shortcut handling, NFKC engineering number input with regional decimal formatting, and `/?pseudo=1` layout inspection), `cad-cli --lang` / `AICAD_LOCALE`, `cad-cli lsp` locale negotiation & localized hover/completion docs, and `cad-agent --locale` multilingual CAD terminology normalization.
+- **4 Engineering Drawing Standards & 3 PDF Font Modes / 四大工程制图标准与三模式 PDF 字体引擎**
+  - Added end-to-end support for `GB/T`, `DIN/ISO`, `JIS`, and `ASME` associative 2D engineering drawings with automatic first- and third-angle projection layout, ISO (`A0`–`A4`) & ANSI (`ANSI-A`–`ANSI-E`) paper formats, UTF-8 DXF text styles, and 3 vector PDF font modes (`embed_subset`, `reference_only`, `outline_paths`) backed by an optional bundled SIL `OFL-1.1` static TrueType font pack (`NotoSans-Regular.ttf`, `BIZUDGothic-Regular.ttf`, `ZCOOLXiaoWei-Regular.ttf`) with pinned SHA-256 verification.
+- **Signed Desktop Auto-Updates, Release Packaging & Bilingual Guides / 桌面签名自动更新、跨平台打包与双语指南**
+  - Localized Tauri v2 Ed25519-signed desktop auto-updater notifications and status messages (`latest.json` + `.sig`), added isolated release bundle smoke verification for bundled `locales/` catalogs and `fonts/` glyph embedding across Windows, Linux, and macOS, and added bilingual localization & drawing standards documentation (`docs/{zh,en}/i18n-and-drawing-standards.md`).
+
+---
+
 ## [0.1.4] - 2026-12-01
 
 ### Highlights / 核心更新
 
 - **Parametric CAD, Standard Parts, Multi-Language & Simulation / 参数化造型、标准件、多语言与仿真**
-  - Ships full 2D/3D parametric modeling (NURBS & elliptical arc sketches, formula-driven curves, sketch patterns, variable-radius fillets, `split_body`), ISO 53 gears, DIN 6885 keyways, DIN 2095 springs, GB/T 2D associative auto-dimensioning (SVG/DXF/vector PDF), IGES/URDF/OpenUSD export, and localized workbench/CLI/agent UI (`en`, `zh-CN`, `ja`, `de`).
+  - Ships full 2D/3D parametric modeling (NURBS & elliptical arc sketches, formula-driven curves, sketch patterns, variable-radius fillets, `split_body`), ISO 53 gears, DIN 6885 keyways, DIN 2095 springs, IGES/URDF/OpenUSD export, 4 engineering drawing standards (`GB/T`, `DIN/ISO`, `JIS`, `ASME`) with first- and third-angle projections, 3 PDF font export modes (`embed_subset`, `reference_only`, `outline_paths`) backed by an optional bundled OFL-1.1 TrueType font pack (`NotoSans-Regular.ttf`, `BIZUDGothic-Regular.ttf`, `ZCOOLXiaoWei-Regular.ttf`), and 4-language Workbench, CLI, LSP, and AI agent support (`en`, `zh-CN`, `ja`, `de`).
 - **Desktop Workbench & Cryptographically Signed Auto-Updates / 桌面工作台与签名自动更新**
   - Includes single-instance `cad-cli open`, `.aicad` file associations, SQLite CAS snapshots, bundled OCCT 7.9+ & standalone Python 3.12 runtime, and Ed25519-signed Tauri v2 updates (`latest.json` + `.sig`) across Windows, Linux, and macOS.
 - **Windows Packaging Fix / Windows 打包修复**

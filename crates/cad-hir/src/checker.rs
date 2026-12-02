@@ -139,6 +139,27 @@ struct Checker {
     next_node_id: usize,
 }
 
+/// Default category-level i18n message key for a diagnostic code when only a
+/// `detail` argument is available.
+pub fn default_message_key_for_code(code: &str) -> Option<&'static str> {
+    match code {
+        "E002_SYNTAX_ERROR" => Some("diag.e002.syntax_error"),
+        "E_DIM_MISMATCH" | "E102_UNIT_MISMATCH" => Some("diag.e102.dimensional_mismatch"),
+        "E_ARG_UNKNOWN"
+        | "E_ARG_MISSING"
+        | "E_ARG_DUPLICATE"
+        | "E_ARG_TYPE_MISMATCH"
+        | "E103_INVALID_VALUE"
+        | "E_UNKNOWN_UNIT"
+        | "E_UNKNOWN_TYPE"
+        | "E_SKETCH_RETURN"
+        | "E_TYPE_MISMATCH"
+        | "E_RETURN_TYPE_MISMATCH"
+        | "E_ARRAY_TYPE_MISMATCH" => Some("diag.e104.argument_error"),
+        _ => None,
+    }
+}
+
 impl Checker {
     fn new() -> Self {
         let mut root_env = HashMap::new();
@@ -185,12 +206,42 @@ impl Checker {
     }
 
     fn emit(&mut self, code: &str, severity: Severity, message: impl Into<String>, span: Span) {
-        self.diagnostics.push(Diagnostic {
-            code: code.to_string(),
-            severity,
-            message: message.into(),
-            span,
+        let diagnostic = Diagnostic::new(code, severity, message, span);
+        self.diagnostics.push(match default_message_key_for_code(code) {
+            Some(key) => diagnostic.with_message_detail(key),
+            None => diagnostic,
         });
+    }
+
+    fn emit_type_mismatch(
+        &mut self,
+        code: &str,
+        message: String,
+        span: Span,
+        expected: impl ToString,
+        actual: impl ToString,
+    ) {
+        self.diagnostics.push(
+            Diagnostic::new(code, Severity::Error, message, span)
+                .with_message_key("diag.e103.type_mismatch")
+                .with_message_arg("expected", expected.to_string())
+                .with_message_arg("actual", actual.to_string()),
+        );
+    }
+
+    fn emit_unit_mismatch(
+        &mut self,
+        message: impl Into<String>,
+        span: Span,
+        expected_unit: impl Into<String>,
+        actual_unit: impl Into<String>,
+    ) {
+        self.diagnostics.push(
+            Diagnostic::new("E102_UNIT_MISMATCH", Severity::Error, message, span)
+                .with_message_key("diag.e102.unit_mismatch")
+                .with_message_arg("expectedUnit", expected_unit)
+                .with_message_arg("actualUnit", actual_unit),
+        );
     }
 
     fn check_source_file(&mut self, file: &SourceFile) -> IrModule {
@@ -346,13 +397,14 @@ impl Checker {
                         || (expected_ret == DimType::Assembly
                             && matches!(ty, DimType::Array(ref inner) if **inner == DimType::Component));
                     if !ret_ok {
-                        self.emit(
+                        self.emit_type_mismatch(
                             "E_RETURN_TYPE_MISMATCH",
-                            Severity::Error,
                             format!(
                                 "return type mismatch: expected `{expected_ret}`, found `{ty}`"
                             ),
                             ret.span,
+                            &expected_ret,
+                            &ty,
                         );
                     }
                     let id = self.next_node_id;
@@ -525,11 +577,10 @@ impl Checker {
                             span: *span,
                         }
                     } else {
-                        self.emit(
-                            "E_UNDEFINED_SYMBOL",
-                            Severity::Error,
-                            format!("undefined symbol `{name}`"),
-                            *span,
+                        self.diagnostics.push(
+                            Diagnostic::new("E_UNDEFINED_SYMBOL", Severity::Error, format!("undefined symbol `{name}`"), *span)
+                                .with_message_key("diag.e101.undefined_identifier")
+                                .with_message_arg("name", name.as_str()),
                         );
                         IrExpr::Var {
                             name: name.clone(),
@@ -554,14 +605,15 @@ impl Checker {
                     .unwrap_or(DimType::Unknown);
                 for elem in checked.iter().skip(1) {
                     if !types_compatible(&elem_ty, elem.ty()) {
-                        self.emit(
+                        self.emit_type_mismatch(
                             "E_ARRAY_TYPE_MISMATCH",
-                            Severity::Error,
                             format!(
                                 "heterogeneous array element: expected `{elem_ty}`, found `{}`",
                                 elem.ty()
                             ),
                             elem.span(),
+                            &elem_ty,
+                            elem.ty(),
                         );
                     }
                 }
@@ -577,11 +629,12 @@ impl Checker {
                     UnaryOp::Plus | UnaryOp::Minus => inner.ty().clone(),
                     UnaryOp::Not => {
                         if *inner.ty() != DimType::Bool && *inner.ty() != DimType::Unknown {
-                            self.emit(
+                            self.emit_type_mismatch(
                                 "E_TYPE_MISMATCH",
-                                Severity::Error,
                                 format!("logical `!` requires `bool`, found `{}`", inner.ty()),
                                 *span,
+                                DimType::Bool,
+                                inner.ty(),
                             );
                         }
                         DimType::Bool
@@ -774,11 +827,12 @@ impl Checker {
             }
             BinaryOp::And | BinaryOp::Or => {
                 if *lt != DimType::Bool || *rt != DimType::Bool {
-                    self.emit(
+                    self.emit_type_mismatch(
                         "E_TYPE_MISMATCH",
-                        Severity::Error,
                         format!("logical operator requires `bool`, found `{lt}` and `{rt}`"),
                         span,
+                        DimType::Bool,
+                        format!("{lt} / {rt}"),
                     );
                 }
                 DimType::Bool
@@ -869,11 +923,12 @@ impl Checker {
 
         let ret_ty = if let (Some(expected), Some(actual)) = (selector_receiver, piped_input) {
             if !types_compatible(&expected, actual) {
-                self.emit(
+                self.emit_type_mismatch(
                     "E_ARG_TYPE_MISMATCH",
-                    Severity::Error,
                     format!("`{callee_name}` expects `{expected}` as pipe input, found `{actual}`"),
                     span,
+                    expected,
+                    actual,
                 );
             }
             DimType::FaceSet
@@ -1153,17 +1208,13 @@ impl Checker {
     fn check_argument_type(&mut self, callee: &str, name: &str, expected: &DimType, arg: &IrArg) {
         let actual = arg.value.ty();
         if !types_compatible(expected, actual) {
-            let code = if *expected == DimType::Length {
-                "E102_UNIT_MISMATCH"
+            let message = format!("`{callee}` parameter `{name}` expects `{expected}`, found `{actual}`");
+            let span = arg.value.span();
+            if *expected == DimType::Length {
+                self.emit_unit_mismatch(message, span, expected.canonical_unit(), unit_label(actual));
             } else {
-                "E_ARG_TYPE_MISMATCH"
-            };
-            self.emit(
-                code,
-                Severity::Error,
-                format!("`{callee}` parameter `{name}` expects `{expected}`, found `{actual}`"),
-                arg.value.span(),
-            );
+                self.emit_type_mismatch("E_ARG_TYPE_MISMATCH", message, span, expected, actual);
+            }
         }
     }
 
@@ -1225,13 +1276,13 @@ impl Checker {
                     | "depth_cbore" | "radius" | "spacing" | "min" | "max",
                 ) => {
                     if *ty != DimType::Length {
-                        self.emit(
-                            "E102_UNIT_MISMATCH",
-                            Severity::Error,
+                        self.emit_unit_mismatch(
                             format!(
                                 "argument `{name}` of `{callee}` expects `Length`, found `{ty}`"
                             ),
                             arg.span,
+                            DimType::Length.canonical_unit(),
+                            unit_label(ty),
                         );
                     }
                 }
@@ -1239,11 +1290,11 @@ impl Checker {
                 | ("loft", "height")
                 | ("mate::coincident", "offset") => {
                     if *ty != DimType::Length {
-                        self.emit(
-                            "E102_UNIT_MISMATCH",
-                            Severity::Error,
+                        self.emit_unit_mismatch(
                             format!("argument `{name}` of `{callee}` expects `Length`, found `{ty}`"),
                             arg.span,
+                            DimType::Length.canonical_unit(),
+                            unit_label(ty),
                         );
                     }
                 }
@@ -1252,13 +1303,13 @@ impl Checker {
                     "rx" | "ry" | "major_radius" | "minor_radius" | "a" | "b",
                 ) => {
                     if *ty != DimType::Length {
-                        self.emit(
-                            "E102_UNIT_MISMATCH",
-                            Severity::Error,
+                        self.emit_unit_mismatch(
                             format!(
                                 "argument `{name}` of `{callee}` expects `Length`, found `{ty}`"
                             ),
                             arg.span,
+                            DimType::Length.canonical_unit(),
+                            unit_label(ty),
                         );
                     } else if let Some(v) = eval_const_preview(&arg.value) {
                         if !v.is_finite() || v <= 0.0 {
@@ -1358,13 +1409,13 @@ impl Checker {
                     "radius" | "r" | "d" | "diameter" | "pitch" | "height" | "h",
                 ) => {
                     if *ty != DimType::Length {
-                        self.emit(
-                            "E102_UNIT_MISMATCH",
-                            Severity::Error,
+                        self.emit_unit_mismatch(
                             format!(
                                 "argument `{name}` of `{callee}` expects `Length`, found `{ty}`"
                             ),
                             arg.span,
+                            DimType::Length.canonical_unit(),
+                            unit_label(ty),
                         );
                     } else if let Some(v) = eval_const_preview(&arg.value) {
                         if !v.is_finite() || v <= 0.0 {
@@ -1422,7 +1473,7 @@ impl Checker {
                 }
                 ("loft", "offsets") => {
                     if !matches!(ty, DimType::Array(inner) if **inner == DimType::Length) {
-                        self.emit("E102_UNIT_MISMATCH", Severity::Error, "loft offsets must be lengths", arg.span);
+                        self.emit_unit_mismatch("loft offsets must be lengths", arg.span, "[mm]", unit_label(ty));
                     }
                 }
                 ("sweep", "path") => {
@@ -1434,13 +1485,13 @@ impl Checker {
                 }
                 ("revolve" | "array::polar", "angle" | "start_angle") => {
                     if *ty != DimType::Angle {
-                        self.emit(
-                            "E102_UNIT_MISMATCH",
-                            Severity::Error,
+                        self.emit_unit_mismatch(
                             format!(
                                 "argument `{name}` of `{callee}` expects `Angle`, found `{ty}`"
                             ),
                             arg.span,
+                            DimType::Angle.canonical_unit(),
+                            unit_label(ty),
                         );
                     }
                 }
@@ -1537,13 +1588,13 @@ impl Checker {
         match ty {
             DimType::Array(inner) => {
                 if **inner != DimType::Unknown && !types_compatible(expected_elem, inner) {
-                    self.emit(
-                        "E102_UNIT_MISMATCH",
-                        Severity::Error,
+                    self.emit_unit_mismatch(
                         format!(
                             "argument `{arg_name}` of `{callee}` expects `[{expected_elem}; {expected_len}]`, found `[{inner}]`"
                         ),
                         span,
+                        unit_label(expected_elem),
+                        unit_label(inner),
                     );
                     return;
                 }
@@ -1563,13 +1614,13 @@ impl Checker {
                     for elem in elements {
                         let et = elem.ty();
                         if *et != DimType::Unknown && !types_compatible(expected_elem, et) {
-                            self.emit(
-                                "E102_UNIT_MISMATCH",
-                                Severity::Error,
+                            self.emit_unit_mismatch(
                                 format!(
                                     "element of `{arg_name}` in `{callee}` expects `{expected_elem}`, found `{et}`"
                                 ),
                                 elem.span(),
+                                unit_label(expected_elem),
+                                unit_label(et),
                             );
                         }
                     }
@@ -1577,13 +1628,13 @@ impl Checker {
             }
             DimType::Unknown => {}
             other => {
-                self.emit(
-                    "E102_UNIT_MISMATCH",
-                    Severity::Error,
+                self.emit_unit_mismatch(
                     format!(
                         "argument `{arg_name}` of `{callee}` expects `[{expected_elem}; {expected_len}]`, found `{other}`"
                     ),
                     span,
+                    format!("[{}; {expected_len}]", unit_label(expected_elem)),
+                    unit_label(other),
                 );
             }
         }
@@ -1692,25 +1743,25 @@ impl Checker {
                     _ => false,
                 };
                 if !ok {
-                    self.emit(
-                        "E102_UNIT_MISMATCH",
-                        Severity::Error,
+                    self.emit_unit_mismatch(
                         format!(
                             "argument `{arg_name}` of `{callee}` expects `[[Length; 3]]`, found `{}`",
                             expr.ty()
                         ),
                         span,
+                        "[[mm; 3]]",
+                        unit_label(expr.ty()),
                     );
                 }
             }
             other => {
-                self.emit(
-                    "E102_UNIT_MISMATCH",
-                    Severity::Error,
+                self.emit_unit_mismatch(
                     format!(
                         "argument `{arg_name}` of `{callee}` expects `[[Length; 3]]`, found `{other}`"
                     ),
                     span,
+                    "[[mm; 3]]",
+                    unit_label(other),
                 );
             }
         }
@@ -1776,6 +1827,15 @@ impl Checker {
             stmts,
             span,
         }
+    }
+}
+
+// Keep the canonical unit symbols while preserving type/array information when needed.
+fn unit_label(ty: &DimType) -> String {
+    match ty {
+        DimType::Array(inner) => format!("[{}]", unit_label(inner)),
+        _ if ty.canonical_unit().is_empty() => ty.to_string(),
+        _ => ty.canonical_unit().to_owned(),
     }
 }
 

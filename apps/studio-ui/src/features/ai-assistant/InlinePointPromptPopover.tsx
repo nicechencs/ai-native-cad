@@ -1,3 +1,4 @@
+import { useI18n } from "../../core/i18n/i18nContext.tsx";
 import { useRef, useState } from "react";
 import { useStudioModalFocus } from "../../ui/chrome/StudioOverlays.tsx";
 import { CadIcon } from "../../ui/icons/CadIcons.tsx";
@@ -25,6 +26,7 @@ export function InlinePointPromptPopover({
   onOpenFullCopilot,
   onClose,
 }: InlinePointPromptPopoverProps) {
+  const { t } = useI18n();
   const [prompt, setPrompt] = useState("");
   const inputRef = useRef<HTMLInputElement>(null);
 
@@ -48,7 +50,7 @@ export function InlinePointPromptPopover({
       tabIndex={-1}
       className="inline-ai-popover"
       role="dialog"
-      aria-label="画面快捷 AI 修改"
+      aria-label={t("ai.inline.title")}
       onPointerDown={(event) => event.stopPropagation()}
     >
       <form className="inline-ai-form" onSubmit={handleSubmit}>
@@ -58,31 +60,31 @@ export function InlinePointPromptPopover({
         <div className="inline-ai-body">
           <div className="inline-ai-context">
             {selectedTopoRefs.length > 0 ? (
-              <span className="mini-badge">已选中部位: {selectedTopoRefs.slice(0, 3).join(", ")}{selectedTopoRefs.length > 3 ? ` +${selectedTopoRefs.length - 3}` : ""}</span>
+              <span className="mini-badge">{t("ai.inline.selectedRegions", { ids: selectedTopoRefs.slice(0, 3).join(", ") })}{selectedTopoRefs.length > 3 ? ` +${selectedTopoRefs.length - 3}` : ""}</span>
             ) : selectedNodeIds.length > 0 ? (
-              <span className="mini-badge">已选中步骤: {selectedNodeIds.join(", ")}</span>
+              <span className="mini-badge">{t("ai.inline.selectedSteps", { ids: selectedNodeIds.join(", ") })}</span>
             ) : (
-              <span className="muted-text">将修改整个零件（点选面或边可局部修改）</span>
+              <span className="muted-text">{t("ai.inline.wholePart")}</span>
             )}
           </div>
           <input
             ref={inputRef}
             type="text"
             className="inline-ai-input"
-            placeholder="输入想怎么改，如：打 4 个 M5 沉头孔 / 外边倒圆角 R3…"
+            placeholder={t("ai.inline.placeholder")}
             value={prompt}
             disabled={busy}
             onChange={(event) => setPrompt(event.target.value)}
           />
         </div>
         <button type="submit" className="fd-btn is-confirm" disabled={busy || !prompt.trim()}>
-          {busy ? "执行中…" : "发送"}
+          {busy ? t("ai.inline.running") : t("ai.ai.panel.send")}
         </button>
         <button
           type="button"
           className="icon-ghost-btn"
-          title="展开完整 AI 副驾面板"
-          aria-label="展开完整 AI 副驾面板"
+          title={t("ai.inline.expand")}
+          aria-label={t("ai.inline.expand")}
           onClick={() => {
             onClose();
             onOpenFullCopilot();
@@ -93,8 +95,8 @@ export function InlinePointPromptPopover({
         <button
           type="button"
           className="icon-ghost-btn"
-          title="关闭 (Esc)"
-          aria-label="关闭内联 AI"
+          title={t("ai.inline.closeShortcut")}
+          aria-label={t("ai.inline.close")}
           onClick={onClose}
         >
           <CadIcon name="close" size={13} />

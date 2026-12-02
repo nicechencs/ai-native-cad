@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import io
 import re
+import unicodedata
 from collections import deque
 from dataclasses import dataclass
 from pathlib import Path
@@ -126,11 +127,13 @@ _ISO_PAPER_SIZES_MM: tuple[tuple[str, float, float], ...] = (
 
 _ASSEMBLY_TEXT_RE = re.compile(
     r"(?:总成|装配图|明细表|物料编码|assembly|bill\s*of\s*materials|\bBOM\b|"
+    r"組立図|部品表|Zusammenbau(?:zeichnung)?|Stückliste|"
     r"未注尺寸按照三维数据执行|未注尺寸按三维)",
     re.IGNORECASE,
 )
 _TITLE_TEXT_RE = re.compile(
-    r"(?:比例|材料|质量|图号|图名|第\s*\d+\s*页|scale|material|weight|mass|drawing)",
+    r"(?:比例|材料|质量|图号|图名|第\s*\d+\s*页|scale|material|weight|mass|drawing|"
+    r"尺度|材質|図番|Maßstab|Werkstoff|Zeichnungsnummer)",
     re.IGNORECASE,
 )
 
@@ -444,6 +447,7 @@ def analyze_drawing_sheet_image(
         else "portrait"
     )
     text_clean = extracted_text.strip()
+    text_nfkc = unicodedata.normalize("NFKC", text_clean)
     is_stroked_vector_cad = (
         (vector_segment_count >= 5000 and len(text_clean) <= 40)
         or vector_segment_count >= 1500
@@ -508,7 +512,7 @@ def analyze_drawing_sheet_image(
                             horizontal=False,
                             min_coverage=0.40,
                         )
-                        has_title_block = (h_peaks >= 2 and v_peaks >= 2) or bool(_TITLE_TEXT_RE.search(text_clean))
+                        has_title_block = (h_peaks >= 2 and v_peaks >= 2) or bool(_TITLE_TEXT_RE.search(text_nfkc))
                         bom_rows = _count_ruling_peaks(
                             ink,
                             int(work_w * 0.52),
@@ -527,8 +531,8 @@ def analyze_drawing_sheet_image(
                             horizontal=False,
                             min_coverage=0.35,
                         )
-                        has_bom_table = (bom_rows >= 5 and bom_cols >= 2) or bool(_ASSEMBLY_TEXT_RE.search(text_clean))
-                    elif _ASSEMBLY_TEXT_RE.search(text_clean):
+                        has_bom_table = (bom_rows >= 5 and bom_cols >= 2) or bool(_ASSEMBLY_TEXT_RE.search(text_nfkc))
+                    elif _ASSEMBLY_TEXT_RE.search(text_nfkc):
                         has_bom_table = True
 
                     view_regions = _segment_view_regions(
@@ -544,7 +548,7 @@ def analyze_drawing_sheet_image(
         except Exception:
             pass
 
-    if not has_bom_table and _ASSEMBLY_TEXT_RE.search(text_clean):
+    if not has_bom_table and _ASSEMBLY_TEXT_RE.search(text_nfkc):
         has_bom_table = True
 
     if has_bom_table or (has_border and vector_segment_count >= 150_000):

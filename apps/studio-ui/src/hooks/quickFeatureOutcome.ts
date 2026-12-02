@@ -1,9 +1,11 @@
+import type { SupportedLocale } from "../../../../packages/workbench-shared/src/i18n/index.ts";
+import { translateStudio } from "../core/i18n/catalog.ts";
 import type { NotificationLevel } from "../core/notifications/notificationStore.ts";
 
 export interface QuickFeatureNotice {
   readonly level: NotificationLevel;
   readonly title: string;
-  readonly source: "快速建模";
+  readonly source: string;
 }
 
 /**
@@ -14,9 +16,14 @@ export function quickFeatureNotice(
   phase: "submitted" | "compiled",
   summary: string,
   diagnosticsStatus: "ok" | "error" | undefined,
+  locale?: SupportedLocale,
 ): QuickFeatureNotice | null {
   if (phase !== "compiled" || diagnosticsStatus !== "ok" || summary.trim() === "") return null;
-  return { level: "success", title: summary, source: "快速建模" };
+  return {
+    level: "success",
+    title: summary,
+    source: translateStudio("common.workbenchAction.quickModeling", undefined, locale),
+  };
 }
 
 export function geometryAvailabilityBadge(input: {
@@ -25,14 +32,22 @@ export function geometryAvailabilityBadge(input: {
   readonly diagnosticsStatus: "ok" | "error";
   readonly watertight: boolean;
   readonly kernelAuthoritative?: boolean;
-}): string {
-  if (input.pending) return "正在编译";
-  if (input.faceCount <= 0) return "暂无可用模型";
-  if (input.diagnosticsStatus === "error") return "特征未生效";
+}, locale?: SupportedLocale): string {
+  if (input.pending) return translateStudio("common.rightPanel.compiling", undefined, locale);
+  if (input.faceCount <= 0) return translateStudio("common.rightPanel.noModel", undefined, locale);
+  if (input.diagnosticsStatus === "error") return translateStudio("common.rightPanel.featureInactive", undefined, locale);
   if (input.kernelAuthoritative === false) {
-    return input.watertight ? "网格闭合（预览）" : "预览网格未闭合";
+    return translateStudio(
+      input.watertight ? "common.rightPanel.closedPreview" : "common.rightPanel.openPreview",
+      undefined,
+      locale,
+    );
   }
-  return input.watertight ? "L0 水密流形" : "未通过水密检查";
+  return translateStudio(
+    input.watertight ? "common.rightPanel.watertight" : "common.rightPanel.notWatertight",
+    undefined,
+    locale,
+  );
 }
 
 export function exportBlockedDetail(input: {
@@ -41,12 +56,12 @@ export function exportBlockedDetail(input: {
   readonly diagnosticsStatus: "ok" | "error";
   /** True only when the mesh and metrics on screen are the last accepted solid. */
   readonly showingLastAccepted?: boolean;
-}): string | null {
-  if (input.pending) return "正在编译当前源码。";
+}, locale?: SupportedLocale): string | null {
+  if (input.pending) return translateStudio("drawing.export.compiling", undefined, locale);
   if (input.diagnosticsStatus === "error" && input.showingLastAccepted && input.faceCount > 0) {
-    return "当前特征未生效，显示的是上一份有效实体。";
+    return translateStudio("drawing.export.lastAccepted", undefined, locale);
   }
-  if (input.faceCount <= 0) return "当前源码没有可导出的网格。";
-  if (input.diagnosticsStatus === "error") return "当前特征未生效。";
+  if (input.faceCount <= 0) return translateStudio("drawing.export.noMesh", undefined, locale);
+  if (input.diagnosticsStatus === "error") return translateStudio("drawing.export.featureFailed", undefined, locale);
   return null;
 }

@@ -1,3 +1,5 @@
+import type { SupportedLocale } from "../../../../../packages/workbench-shared/src/i18n/index.ts";
+import { translateStudio } from "../../core/i18n/catalog.ts";
 import type {
   AiConfigStatus,
   AiLlmConfig,
@@ -44,11 +46,11 @@ export interface AiProviderPreset {
   readonly keyPlaceholder: string;
 }
 
-export const AI_PROVIDER_PRESETS: readonly AiProviderPreset[] = [
+const PROVIDER_PRESETS: readonly AiProviderPreset[] = [
   {
     id: "openai",
     label: "OpenAI",
-    description: "GPT-4o / o3 等官方 OpenAI 接口",
+    description: "ai.preset.openai.description",
     provider: "openai",
     defaultBaseUrl: "https://api.openai.com/v1",
     defaultModel: "gpt-4o-mini",
@@ -59,7 +61,7 @@ export const AI_PROVIDER_PRESETS: readonly AiProviderPreset[] = [
   {
     id: "gemini",
     label: "Google Gemini",
-    description: "Gemini 2.5 Flash / Pro 原生多模态接口",
+    description: "ai.preset.gemini.description",
     provider: "gemini",
     defaultBaseUrl: "",
     defaultModel: "gemini-2.5-flash",
@@ -70,7 +72,7 @@ export const AI_PROVIDER_PRESETS: readonly AiProviderPreset[] = [
   {
     id: "deepseek",
     label: "DeepSeek",
-    description: "DeepSeek Chat / Reasoner (OpenAI 兼容)",
+    description: "ai.preset.deepseek.description",
     provider: "openai",
     defaultBaseUrl: "https://api.deepseek.com/v1",
     defaultModel: "deepseek-chat",
@@ -81,7 +83,7 @@ export const AI_PROVIDER_PRESETS: readonly AiProviderPreset[] = [
   {
     id: "openrouter",
     label: "OpenRouter",
-    description: "聚合多家旗舰模型的 OpenAI 兼容网关",
+    description: "ai.preset.openrouter.description",
     provider: "openai",
     defaultBaseUrl: "https://openrouter.ai/api/v1",
     defaultModel: "anthropic/claude-sonnet-4",
@@ -91,41 +93,58 @@ export const AI_PROVIDER_PRESETS: readonly AiProviderPreset[] = [
   },
   {
     id: "ollama",
-    label: "本地 Ollama / vLLM",
-    description: "本机或局域网部署的开源模型（通常无需 Key）",
+    label: "ai.preset.ollama.label",
+    description: "ai.preset.ollama.description",
     provider: "openai",
     defaultBaseUrl: "http://127.0.0.1:11434/v1",
     defaultModel: "qwen2.5-coder:14b",
     suggestedModels: ["qwen2.5-coder:14b", "qwen2.5-coder:32b", "deepseek-r1:14b"],
     requiresApiKey: false,
-    keyPlaceholder: "本地模型通常可留空",
+    keyPlaceholder: "ai.preset.ollama.keyPlaceholder",
   },
   {
     id: "custom",
-    label: "自定义 OpenAI 兼容",
-    description: "企业内部代理、私有网关或其他兼容端点",
+    label: "ai.preset.custom.label",
+    description: "ai.preset.custom.description",
     provider: "openai",
     defaultBaseUrl: "",
     defaultModel: "",
     suggestedModels: [],
     requiresApiKey: true,
-    keyPlaceholder: "输入代理 API Key 或留空使用环境变量",
+    keyPlaceholder: "ai.preset.custom.keyPlaceholder",
   },
   {
     id: "template",
-    label: "离线模板引擎",
-    description: "不调用外部大模型，纯本地参数化模板生成",
+    label: "ai.preset.template.label",
+    description: "ai.preset.template.description",
     provider: "template",
     defaultBaseUrl: "",
     defaultModel: "",
     suggestedModels: [],
     requiresApiKey: false,
-    keyPlaceholder: "离线模式无需密钥",
+    keyPlaceholder: "ai.preset.template.keyPlaceholder",
   },
 ];
 
-export function getPresetById(id: AiPresetId): AiProviderPreset {
-  return AI_PROVIDER_PRESETS.find((item) => item.id === id) ?? AI_PROVIDER_PRESETS[0];
+function localizePreset(preset: AiProviderPreset, locale?: SupportedLocale): AiProviderPreset {
+  return {
+    ...preset,
+    label: preset.label.startsWith("ai.") ? translateStudio(preset.label, undefined, locale) : preset.label,
+    description: translateStudio(preset.description, undefined, locale),
+    keyPlaceholder: preset.keyPlaceholder.startsWith("ai.")
+      ? translateStudio(preset.keyPlaceholder, undefined, locale)
+      : preset.keyPlaceholder,
+  };
+}
+
+export function getAiProviderPresets(locale?: SupportedLocale): readonly AiProviderPreset[] {
+  return PROVIDER_PRESETS.map((preset) => localizePreset(preset, locale));
+}
+
+export const AI_PROVIDER_PRESETS = getAiProviderPresets("zh-CN");
+
+export function getPresetById(id: AiPresetId, locale?: SupportedLocale): AiProviderPreset {
+  return localizePreset(PROVIDER_PRESETS.find((item) => item.id === id) ?? PROVIDER_PRESETS[0], locale);
 }
 
 export function maskApiKey(apiKey: string): string {
@@ -219,8 +238,12 @@ export interface LocalAiProfilesState {
   readonly profiles: readonly AiProfile[];
 }
 
-export function createProfileFromPreset(presetId: AiPresetId, existingNames: readonly string[] = []): AiProfile {
-  const preset = getPresetById(presetId);
+export function createProfileFromPreset(
+  presetId: AiPresetId,
+  existingNames: readonly string[] = [],
+  locale?: SupportedLocale,
+): AiProfile {
+  const preset = getPresetById(presetId, locale);
   let candidateName = preset.label;
   let suffix = 2;
   while (existingNames.includes(candidateName)) {
@@ -241,7 +264,7 @@ export function createProfileFromPreset(presetId: AiPresetId, existingNames: rea
   };
 }
 
-function normalizeStoredProfile(raw: unknown): AiProfile | null {
+function normalizeStoredProfile(raw: unknown, locale?: SupportedLocale): AiProfile | null {
   if (!raw || typeof raw !== "object") return null;
   const obj = raw as Record<string, unknown>;
   const id = typeof obj.id === "string" && obj.id.trim() ? obj.id.trim() : "";
@@ -254,7 +277,7 @@ function normalizeStoredProfile(raw: unknown): AiProfile | null {
     typeof obj.apiKeyMask === "string" && obj.apiKeyMask ? obj.apiKeyMask : maskApiKey(localApiKey);
   return {
     id,
-    name: typeof obj.name === "string" && obj.name.trim() ? obj.name.trim() : getPresetById(preset).label,
+    name: typeof obj.name === "string" && obj.name.trim() ? obj.name.trim() : getPresetById(preset, locale).label,
     preset,
     provider,
     model: typeof obj.model === "string" ? obj.model.trim() : "",
@@ -268,7 +291,10 @@ function normalizeStoredProfile(raw: unknown): AiProfile | null {
   };
 }
 
-export function loadLocalAiProfiles(storage?: Pick<Storage, "getItem"> | null): LocalAiProfilesState {
+export function loadLocalAiProfiles(
+  storage?: Pick<Storage, "getItem"> | null,
+  locale?: SupportedLocale,
+): LocalAiProfilesState {
   const target = storage ?? (typeof window !== "undefined" ? window.localStorage : null);
   if (!target) return { activeProfileId: null, profiles: [] };
   try {
@@ -276,7 +302,7 @@ export function loadLocalAiProfiles(storage?: Pick<Storage, "getItem"> | null): 
     if (raw) {
       const parsed = JSON.parse(raw) as Partial<LocalAiProfilesState>;
       const profiles = Array.isArray(parsed.profiles)
-        ? parsed.profiles.map(normalizeStoredProfile).filter((p): p is AiProfile => p !== null)
+        ? parsed.profiles.map((profile) => normalizeStoredProfile(profile, locale)).filter((p): p is AiProfile => p !== null)
         : [];
       const activeProfileId =
         typeof parsed.activeProfileId === "string" && profiles.some((p) => p.id === parsed.activeProfileId)
@@ -299,7 +325,7 @@ export function loadLocalAiProfiles(storage?: Pick<Storage, "getItem"> | null): 
                 : "openai";
       const migrated: AiProfile = {
         id: "prof_migrated_v1",
-        name: `${getPresetById(presetId).label} (已迁移)`,
+        name: translateStudio("ai.config.migratedName", { name: getPresetById(presetId, locale).label }, locale),
         preset: presetId,
         provider: legacy.provider === "auto" ? (legacy.apiKey.startsWith("AIza") ? "gemini" : "openai") : legacy.provider,
         model: legacy.model,
@@ -323,6 +349,7 @@ export function saveLocalAiProfiles(
   state: { readonly activeProfileId: string | null; readonly profiles: readonly AiProfileDraftInput[] },
   existing: readonly AiProfile[] = [],
   storage?: Pick<Storage, "setItem"> | null,
+  locale?: SupportedLocale,
 ): LocalAiProfilesState {
   const existingById = new Map(existing.map((p) => [p.id, p]));
   const nextProfiles: AiProfile[] = state.profiles.map((item) => {
@@ -334,7 +361,7 @@ export function saveLocalAiProfiles(
         : (prev?.localApiKey ?? "");
     return {
       id: item.id,
-      name: item.name.trim() || getPresetById(item.preset).label,
+      name: item.name.trim() || getPresetById(item.preset, locale).label,
       preset: item.preset,
       provider: item.provider,
       model: item.model.trim(),
@@ -395,14 +422,15 @@ export function resolveActiveAiStatus(
   activeProfile: AiProfile | null,
   envStatus: AiConfigStatus | null | undefined,
   storageKind: "server-file" | "browser-local",
+  locale?: SupportedLocale,
 ): ResolvedAiStatus {
   if (activeProfile) {
     if (activeProfile.provider === "template") {
       return {
         ready: false,
         tone: "warn",
-        label: "已停用离线模板 · 请配置真实 LLM",
-        sourceLabel: "需配置真实 LLM",
+        label: translateStudio("ai.config.templateDisabled", undefined, locale),
+        sourceLabel: translateStudio("ai.config.needsLlm", undefined, locale),
       };
     }
     const modelLabel =
@@ -421,7 +449,7 @@ export function resolveActiveAiStatus(
         ready: true,
         tone: "ok",
         label: `${activeProfile.name} · ${modelLabel}`,
-        sourceLabel: storageKind === "server-file" ? "本机安全保存" : "浏览器本地保存",
+        sourceLabel: storageKind === "server-file" ? translateStudio("ai.config.savedLocally", undefined, locale) : translateStudio("ai.config.savedInBrowser", undefined, locale),
       };
     }
     if (isLocal) {
@@ -429,7 +457,7 @@ export function resolveActiveAiStatus(
         ready: true,
         tone: "ok",
         label: `${activeProfile.name} · ${modelLabel}`,
-        sourceLabel: "本地端点",
+        sourceLabel: translateStudio("ai.config.localEndpoint", undefined, locale),
       };
     }
     if (hasEnvFallback) {
@@ -437,14 +465,14 @@ export function resolveActiveAiStatus(
         ready: true,
         tone: "ok",
         label: `${activeProfile.name} · ${modelLabel}`,
-        sourceLabel: "服务端环境变量",
+        sourceLabel: translateStudio("ai.config.serverEnvironment", undefined, locale),
       };
     }
     return {
       ready: false,
       tone: "warn",
-      label: `${activeProfile.name} · 未配置密钥`,
-      sourceLabel: "需填写 API Key",
+      label: translateStudio("ai.config.profileNoKey", { name: activeProfile.name }, locale),
+      sourceLabel: translateStudio("ai.config.needsApiKey", undefined, locale),
     };
   }
 
@@ -456,16 +484,16 @@ export function resolveActiveAiStatus(
     return {
       ready: true,
       tone: "ok",
-      label: `环境变量 · ${model}`,
-      sourceLabel: "服务端环境变量",
+      label: translateStudio("ai.config.environmentModel", { model }, locale),
+      sourceLabel: translateStudio("ai.config.serverEnvironment", undefined, locale),
     };
   }
 
   return {
     ready: false,
     tone: "muted",
-    label: "未配置 LLM 模型",
-    sourceLabel: "点击配置 API",
+    label: translateStudio("ai.config.noModel", undefined, locale),
+    sourceLabel: translateStudio("ai.config.configureApi", undefined, locale),
   };
 }
 

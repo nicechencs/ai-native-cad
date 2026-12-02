@@ -108,12 +108,7 @@ struct RepairJsonOutput<'a> {
 }
 
 fn diag_error(code: &str, message: impl Into<String>) -> Diagnostic {
-    Diagnostic {
-        code: code.into(),
-        severity: Severity::Error,
-        message: message.into(),
-        span: Span::default(),
-    }
+    Diagnostic::new(code, Severity::Error, message, Span::default())
 }
 
 pub(crate) fn run(args: RepairArgs, kernel: &dyn GeometryKernel) -> ExitCode {

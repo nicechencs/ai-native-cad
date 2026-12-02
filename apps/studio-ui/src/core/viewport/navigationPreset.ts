@@ -3,7 +3,10 @@
  * semantics, and 8-way NX-style Radial Menu gesture geometry.
  */
 
+import { translateStudio } from "../i18n/catalog.ts";
 import { normalizeCommandCategoryId } from "../commands/commandRegistry.ts";
+
+type NavigationLocale = NonNullable<Parameters<typeof translateStudio>[2]>;
 
 export type NavigationPresetId = "nx-creo" | "solidworks" | "web-trackpad";
 
@@ -20,47 +23,55 @@ export interface NavigationPresetMeta {
   readonly idleHint: string;
 }
 
-export const NAVIGATION_PRESETS: readonly NavigationPresetMeta[] = [
-  {
-    id: "nx-creo",
-    label: "NX / Creo 标准",
-    shortLabel: "NX/Creo",
-    description: "鼠标中键旋转模型，Shift+中键平移，左键点选或框选，滚轮缩放",
-    orbitHint: "按住中键拖动",
-    panHint: "Shift + 中键拖动",
-    zoomHint: "滚动滚轮",
-    selectHint: "左键点击 / 拖动框选",
-    confirmHint: "空白处单击中键",
-    idleHint: "就绪 · 点击模型选中面或边，拖动旋转视角",
-  },
-  {
-    id: "solidworks",
-    label: "SolidWorks 习惯",
-    shortLabel: "SW",
-    description: "鼠标中键旋转模型，Ctrl+中键平移，左键点选或框选，滚轮缩放",
-    orbitHint: "按住中键拖动",
-    panHint: "Ctrl + 中键拖动",
-    zoomHint: "滚动滚轮",
-    selectHint: "左键点击 / 拖动框选",
-    confirmHint: "Enter / 确定按钮",
-    idleHint: "就绪 · 点击模型选中面或边，拖动旋转视角",
-  },
-  {
-    id: "web-trackpad",
-    label: "触控板 / 简易鼠标",
-    shortLabel: "触控板/简易",
-    description: "左键拖动即可旋转模型，Shift+左键或中键平移，适合笔记本触控板与普通鼠标",
-    orbitHint: "按住左键拖动",
-    panHint: "Shift + 左键 / 中键",
-    zoomHint: "滚轮 / 双指捏合",
-    selectHint: "左键点击 / Alt+左键框选",
-    confirmHint: "Enter / 确定按钮",
-    idleHint: "就绪 · 点击模型选中面或边，左键拖动旋转视角",
-  },
-] as const;
+export function getNavigationPresets(locale?: NavigationLocale): readonly NavigationPresetMeta[] {
+  return [
+    {
+      id: "nx-creo",
+      label: translateStudio("drawing.viewport.navigation.nxCreo.label", undefined, locale),
+      shortLabel: translateStudio("drawing.viewport.navigation.nxCreo.shortLabel", undefined, locale),
+      description: translateStudio("drawing.viewport.navigation.nxCreo.description", undefined, locale),
+      orbitHint: translateStudio("drawing.viewport.navigation.middleOrbit", undefined, locale),
+      panHint: translateStudio("drawing.viewport.navigation.nxCreo.panHint", undefined, locale),
+      zoomHint: translateStudio("drawing.viewport.navigation.wheelZoom", undefined, locale),
+      selectHint: translateStudio("drawing.viewport.navigation.leftSelect", undefined, locale),
+      confirmHint: translateStudio("drawing.viewport.navigation.nxCreo.confirmHint", undefined, locale),
+      idleHint: translateStudio("drawing.viewport.navigation.mouseIdle", undefined, locale),
+    },
+    {
+      id: "solidworks",
+      label: translateStudio("drawing.viewport.navigation.solidworks.label", undefined, locale),
+      shortLabel: translateStudio("drawing.viewport.navigation.solidworks.shortLabel", undefined, locale),
+      description: translateStudio("drawing.viewport.navigation.solidworks.description", undefined, locale),
+      orbitHint: translateStudio("drawing.viewport.navigation.middleOrbit", undefined, locale),
+      panHint: translateStudio("drawing.viewport.navigation.solidworks.panHint", undefined, locale),
+      zoomHint: translateStudio("drawing.viewport.navigation.wheelZoom", undefined, locale),
+      selectHint: translateStudio("drawing.viewport.navigation.leftSelect", undefined, locale),
+      confirmHint: translateStudio("drawing.viewport.navigation.confirmButton", undefined, locale),
+      idleHint: translateStudio("drawing.viewport.navigation.mouseIdle", undefined, locale),
+    },
+    {
+      id: "web-trackpad",
+      label: translateStudio("drawing.viewport.navigation.webTrackpad.label", undefined, locale),
+      shortLabel: translateStudio("drawing.viewport.navigation.webTrackpad.shortLabel", undefined, locale),
+      description: translateStudio("drawing.viewport.navigation.webTrackpad.description", undefined, locale),
+      orbitHint: translateStudio("drawing.viewport.navigation.webTrackpad.orbitHint", undefined, locale),
+      panHint: translateStudio("drawing.viewport.navigation.webTrackpad.panHint", undefined, locale),
+      zoomHint: translateStudio("drawing.viewport.navigation.webTrackpad.zoomHint", undefined, locale),
+      selectHint: translateStudio("drawing.viewport.navigation.webTrackpad.selectHint", undefined, locale),
+      confirmHint: translateStudio("drawing.viewport.navigation.confirmButton", undefined, locale),
+      idleHint: translateStudio("drawing.viewport.navigation.webTrackpad.idleHint", undefined, locale),
+    },
+  ];
+}
 
-export function getNavigationPresetMeta(id: NavigationPresetId): NavigationPresetMeta {
-  return NAVIGATION_PRESETS.find((item) => item.id === id) ?? NAVIGATION_PRESETS[0];
+export const NAVIGATION_PRESETS = getNavigationPresets();
+
+export function getNavigationPresetMeta(
+  id: NavigationPresetId,
+  locale?: NavigationLocale,
+): NavigationPresetMeta {
+  const presets = getNavigationPresets(locale);
+  return presets.find((item) => item.id === id) ?? presets[0];
 }
 
 export type PointerDragAction = "orbit" | "pan" | "zoom" | "box-select" | "radial-gesture" | "none";
@@ -145,32 +156,36 @@ export interface SelectionIntentMeta {
   readonly description: string;
 }
 
-export const SELECTION_INTENT_OPTIONS: readonly SelectionIntentMeta[] = [
-  {
-    id: "single",
-    label: "单个选中",
-    shortLabel: "单选",
-    description: "只选中鼠标点到的那一个面或边",
-  },
-  {
-    id: "tangent",
-    label: "连续相切边/面",
-    shortLabel: "切线链",
-    description: "自动连选光滑相接的一串边或面（适合做圆角或倒角）",
-  },
-  {
-    id: "feature",
-    label: "同一操作生成的面/边",
-    shortLabel: "特征组",
-    description: "自动选中同一个建模步骤生成的所有面或边",
-  },
-  {
-    id: "loop",
-    label: "整圈边界边",
-    shortLabel: "边界环",
-    description: "自动选中同一平面边缘围成一圈的所有边",
-  },
-] as const;
+export function getSelectionIntentOptions(locale?: NavigationLocale): readonly SelectionIntentMeta[] {
+  return [
+    {
+      id: "single",
+      label: translateStudio("drawing.viewport.intent.single.label", undefined, locale),
+      shortLabel: translateStudio("drawing.viewport.intent.single.shortLabel", undefined, locale),
+      description: translateStudio("drawing.viewport.intent.single.description", undefined, locale),
+    },
+    {
+      id: "tangent",
+      label: translateStudio("drawing.viewport.intent.tangent.label", undefined, locale),
+      shortLabel: translateStudio("drawing.viewport.intent.tangent.shortLabel", undefined, locale),
+      description: translateStudio("drawing.viewport.intent.tangent.description", undefined, locale),
+    },
+    {
+      id: "feature",
+      label: translateStudio("drawing.viewport.intent.feature.label", undefined, locale),
+      shortLabel: translateStudio("drawing.viewport.intent.feature.shortLabel", undefined, locale),
+      description: translateStudio("drawing.viewport.intent.feature.description", undefined, locale),
+    },
+    {
+      id: "loop",
+      label: translateStudio("drawing.viewport.intent.loop.label", undefined, locale),
+      shortLabel: translateStudio("drawing.viewport.intent.loop.shortLabel", undefined, locale),
+      description: translateStudio("drawing.viewport.intent.loop.description", undefined, locale),
+    },
+  ];
+}
+
+export const SELECTION_INTENT_OPTIONS = getSelectionIntentOptions();
 
 export type RadialDirection = "N" | "NE" | "E" | "SE" | "S" | "SW" | "W" | "NW";
 
@@ -184,16 +199,69 @@ export interface RadialMenuSlot {
 }
 
 /** 8-way NX-style radial gesture menu slots (clockwise from North = -90 deg). */
-export const RADIAL_MENU_SLOTS: readonly RadialMenuSlot[] = [
-  { direction: "N", angleDeg: -90, commandId: "view.fit", label: "适应窗口", icon: "fitView" },
-  { direction: "NE", angleDeg: -45, commandId: "view.preset.iso", label: "等轴测", icon: "viewIso" },
-  { direction: "E", angleDeg: 0, commandId: "display.cycleStyle", label: "着色/透视", icon: "translucent" },
-  { direction: "SE", angleDeg: 45, commandId: "display.isolate", label: "孤立选中", icon: "isolate" },
-  { direction: "S", angleDeg: 90, commandId: "view.toggleSectionCut", label: "实时剖切", icon: "sectionCut" },
-  { direction: "SW", angleDeg: 135, commandId: "ai.inlinePrompt", label: "AI 改选区", icon: "sparkles", accent: "ai" },
-  { direction: "W", angleDeg: 180, commandId: "view.normalTo", label: "正视选中面", icon: "normalTo" },
-  { direction: "NW", angleDeg: -135, commandId: "display.hideSelected", label: "隐藏选中", icon: "eyeOff" },
-] as const;
+export function getRadialMenuSlots(locale?: NavigationLocale): readonly RadialMenuSlot[] {
+  return [
+    {
+      direction: "N",
+      angleDeg: -90,
+      commandId: "view.fit",
+      label: translateStudio("drawing.viewport.radial.fit", undefined, locale),
+      icon: "fitView",
+    },
+    {
+      direction: "NE",
+      angleDeg: -45,
+      commandId: "view.preset.iso",
+      label: translateStudio("drawing.viewport.preset.iso.shortLabel", undefined, locale),
+      icon: "viewIso",
+    },
+    {
+      direction: "E",
+      angleDeg: 0,
+      commandId: "display.cycleStyle",
+      label: translateStudio("drawing.viewport.radial.cycleStyle", undefined, locale),
+      icon: "translucent",
+    },
+    {
+      direction: "SE",
+      angleDeg: 45,
+      commandId: "display.isolate",
+      label: translateStudio("drawing.viewport.radial.isolate", undefined, locale),
+      icon: "isolate",
+    },
+    {
+      direction: "S",
+      angleDeg: 90,
+      commandId: "view.toggleSectionCut",
+      label: translateStudio("drawing.viewport.radial.section", undefined, locale),
+      icon: "sectionCut",
+    },
+    {
+      direction: "SW",
+      angleDeg: 135,
+      commandId: "ai.inlinePrompt",
+      label: translateStudio("drawing.viewport.radial.aiSelection", undefined, locale),
+      icon: "sparkles",
+      accent: "ai",
+    },
+    {
+      direction: "W",
+      angleDeg: 180,
+      commandId: "view.normalTo",
+      label: translateStudio("drawing.viewport.radial.normalTo", undefined, locale),
+      icon: "normalTo",
+    },
+    {
+      direction: "NW",
+      angleDeg: -135,
+      commandId: "display.hideSelected",
+      label: translateStudio("drawing.viewport.radial.hide", undefined, locale),
+      icon: "eyeOff",
+    },
+  ];
+}
+
+export const RADIAL_MENU_SLOTS = getRadialMenuSlots();
 
 export type RadialMenuOverrides = Readonly<Partial<Record<RadialDirection, string>>>;
 
@@ -220,11 +288,13 @@ export function normalizeRadialMenuOverrides(raw: unknown): RadialMenuOverrides 
 export function resolveRadialMenuSlots(
   overrides: RadialMenuOverrides,
   commands: readonly RadialMenuCommand[],
+  locale?: NavigationLocale,
 ): readonly RadialMenuSlot[] {
+  const slots = getRadialMenuSlots(locale);
   const normalized = normalizeRadialMenuOverrides(overrides);
-  if (!Object.keys(normalized).length) return RADIAL_MENU_SLOTS;
+  if (!Object.keys(normalized).length) return slots;
   const commandsById = new Map(commands.map((command) => [command.id, command]));
-  return RADIAL_MENU_SLOTS.map((slot) => {
+  return slots.map((slot) => {
     const id = normalized[slot.direction];
     if (!id || id === slot.commandId) return slot;
     const command = commandsById.get(id);

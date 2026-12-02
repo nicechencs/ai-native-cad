@@ -15,7 +15,10 @@ param(
     [switch]$SkipPythonDeps,
     [switch]$RequirePythonDeps,
     [switch]$NoZip,
-    [switch]$DryRun
+    [switch]$DryRun,
+    [switch]$WithPdfFonts,
+    [switch]$WithoutPdfFonts,
+    [string]$PdfFontsDir = ""
 )
 
 $ErrorActionPreference = "Stop"
@@ -29,6 +32,9 @@ if ($WithOcct -and $WithoutOcct) {
 }
 if ($WithPython -and $WithoutPython) {
     throw "Pass only one of -WithPython or -WithoutPython."
+}
+if ($WithPdfFonts -and $WithoutPdfFonts) {
+    throw "Pass only one of -WithPdfFonts or -WithoutPdfFonts."
 }
 if ($SkipPythonDeps -and $RequirePythonDeps) {
     throw "Pass only one of -SkipPythonDeps or -RequirePythonDeps."
@@ -181,20 +187,30 @@ function Get-PdfRequirements {
     }
     $OriginalOutputEncoding = [Console]::OutputEncoding
     $StageScript = Join-Path $BaseRoot "scripts/stage-tauri-bundle.py"
+    $LastErr = ""
     try {
         [Console]::OutputEncoding = New-Object System.Text.UTF8Encoding $false
         foreach ($PyExe in $Candidates) {
             $PrevEap = $ErrorActionPreference
             $ErrorActionPreference = "Continue"
             try {
-                $Requirements = @(& $PyExe -X utf8 $StageScript --print-pdf-requirements 2>$null)
+                $RawOut = @(& $PyExe -X utf8 $StageScript --print-pdf-requirements 2>&1)
                 $ExitCode = $LASTEXITCODE
             } finally {
                 $ErrorActionPreference = $PrevEap
             }
-            if ($ExitCode -eq 0 -and $Requirements.Count -gt 0) {
-                return $Requirements
+            $StdOut = @($RawOut | Where-Object { $_ -isnot [System.Management.Automation.ErrorRecord] } | ForEach-Object { $_.ToString() } | Where-Object { $_.Trim() -ne "" })
+            $StdErr = @($RawOut | Where-Object { $_ -is [System.Management.Automation.ErrorRecord] } | ForEach-Object { $_.ToString() })
+            if ($ExitCode -eq 0 -and $StdOut.Count -gt 0) {
+                return $StdOut
             }
+            $ErrText = ($StdErr -join "`n").Trim()
+            if ($ErrText) {
+                $LastErr = $ErrText
+            }
+        }
+        if ($LastErr) {
+            throw "Failed to read the [pdf] packaging requirements from stage-tauri-bundle.py.`n$LastErr"
         }
         throw "Failed to read the [pdf] packaging requirements from stage-tauri-bundle.py."
     } finally {
@@ -235,6 +251,22 @@ if (-not $WithoutPython) {
         $ResolvedPythonDir = $DefaultPythonDir
     } elseif ($WithPython -and -not $DryRun) {
         throw "Standalone Python runtime not found under $DefaultPythonDir. Run scripts/fetch-python-standalone.py --platform windows-x64 or pass -PythonRuntimeDir."
+    }
+}
+
+$ResolvedPdfFontsDir = $null
+if (-not $WithoutPdfFonts) {
+    $FontPath = if ($PdfFontsDir) {
+        Resolve-CleanEnvPath -RawPath $PdfFontsDir -BaseRoot $RepoRoot
+    } else {
+        Join-Path $RepoRoot "runtime/pdf-fonts"
+    }
+    $HasFontFiles = (Test-Path -LiteralPath $FontPath -PathType Container) -and
+        [bool](Get-ChildItem -LiteralPath $FontPath -Filter "*.ttf" -File | Select-Object -First 1)
+    if ($HasFontFiles -or ($DryRun -and ($WithPdfFonts -or $PdfFontsDir))) {
+        $ResolvedPdfFontsDir = $FontPath
+    } elseif ($WithPdfFonts -or $PdfFontsDir) {
+        throw "No valid .ttf PDF font pack found. Run scripts/fetch-pdf-fonts.py or pass -PdfFontsDir."
     }
 }
 
@@ -285,11 +317,24 @@ if ($DryRun) {
     }
     $Steps += "Stage packages/python-sdk/src/aicad into $BundlePath\packages\python-sdk\src\aicad"
     $Steps += "Stage schemas/materials.json into $BundlePath\schemas\materials.json"
+    $Steps += "Stage locales/ into $BundlePath\locales"
     if (Test-Path -LiteralPath (Join-Path $RepoRoot "skills/aicad-engineering") -PathType Container) {
         $Steps += "Stage skills/aicad-engineering/ into $BundlePath\skills\aicad-engineering"
     }
+    if ((Test-Path -LiteralPath (Join-Path $RepoRoot "LICENSE") -PathType Leaf) -or
+        (Test-Path -LiteralPath (Join-Path $RepoRoot "CHANGELOG.md") -PathType Leaf) -or
+        (Test-Path -LiteralPath (Join-Path $RepoRoot "THIRD_PARTY_NOTICES.md") -PathType Leaf)) {
+        $Steps += "Stage LICENSE, CHANGELOG.md, and THIRD_PARTY_NOTICES.md into $BundlePath"
+    }
+    if ((Test-Path -LiteralPath (Join-Path $RepoRoot "examples/aicad-projects/01_mounting_plate.aicad") -PathType Container) -or
+        (Test-Path -LiteralPath (Join-Path $RepoRoot "examples/mvp-tier1-plates/01_mounting_plate.kcl") -PathType Leaf)) {
+        $Steps += "Stage starter examples into $BundlePath\examples"
+    }
     if (-not $WithoutPython -and ($WithPython -or $ResolvedPythonDir)) {
         $Steps += "Stage standalone Python runtime into $BundlePath\python"
+    }
+    if ($ResolvedPdfFontsDir) {
+        $Steps += "Stage PDF fonts into $BundlePath\fonts"
     }
     $Steps += "Write start-web-workbench.cmd, README-PORTABLE.txt, BUILD-MANIFEST.json and SHA256SUMS.txt"
     if ($ArchivePath) {
@@ -306,6 +351,8 @@ if ($DryRun) {
         archive = $ArchivePath
         binaries = @($BinarySources | ForEach-Object { Split-Path -Leaf $_ })
         bundledPython = (-not $WithoutPython -and [bool]($WithPython -or $ResolvedPythonDir))
+        bundledPdfFonts = [bool]$ResolvedPdfFontsDir
+        bundledLocales = (Test-Path -LiteralPath (Join-Path $RepoRoot "locales/manifest.json") -PathType Leaf)
         steps = $Steps
     } | ConvertTo-Json -Depth 4
     return
@@ -508,6 +555,29 @@ try {
         [System.IO.Directory]::CreateDirectory($SchemasDestDir) | Out-Null
         Copy-Item -LiteralPath $MaterialsSrc -Destination (Join-Path $SchemasDestDir "materials.json") -Force
 
+        $LocalesSrcDir = Join-Path $RepoRoot "locales"
+        $LocalesManifestSrc = Join-Path $LocalesSrcDir "manifest.json"
+        if (-not (Test-Path -LiteralPath $LocalesManifestSrc -PathType Leaf)) {
+            throw "Locales manifest not found at $LocalesManifestSrc"
+        }
+        $LocalesDestDir = Join-Path $StageDir "locales"
+        [System.IO.Directory]::CreateDirectory($LocalesDestDir) | Out-Null
+        Copy-Item -LiteralPath $LocalesManifestSrc -Destination (Join-Path $LocalesDestDir "manifest.json") -Force
+        $LocalesTerminologySrc = Join-Path $LocalesSrcDir "terminology.json"
+        if (Test-Path -LiteralPath $LocalesTerminologySrc -PathType Leaf) {
+            Copy-Item -LiteralPath $LocalesTerminologySrc -Destination (Join-Path $LocalesDestDir "terminology.json") -Force
+        }
+        foreach ($LocaleSubDir in @(Get-ChildItem -LiteralPath $LocalesSrcDir -Directory | Sort-Object -Property Name)) {
+            $JsonFiles = @(Get-ChildItem -LiteralPath $LocaleSubDir.FullName -Filter "*.json" -File | Sort-Object -Property Name)
+            if ($JsonFiles.Count -gt 0) {
+                $TargetLocaleSubDir = Join-Path $LocalesDestDir $LocaleSubDir.Name
+                [System.IO.Directory]::CreateDirectory($TargetLocaleSubDir) | Out-Null
+                foreach ($JsonFile in $JsonFiles) {
+                    Copy-Item -LiteralPath $JsonFile.FullName -Destination (Join-Path $TargetLocaleSubDir $JsonFile.Name) -Force
+                }
+            }
+        }
+
         $PublicDocsDir = Join-Path $RepoRoot "docs/public"
         $FallbackDocsDir = Join-Path $RepoRoot "docs"
         if (Test-Path -LiteralPath $PublicDocsDir -PathType Container) {
@@ -519,6 +589,47 @@ try {
         $SkillsDir = Join-Path $RepoRoot "skills/aicad-engineering"
         if (Test-Path -LiteralPath $SkillsDir -PathType Container) {
             Copy-FilteredTree -SourceDir $SkillsDir -DestDir (Join-Path $StageDir "skills/aicad-engineering") -ExcludeNames @("__pycache__", ".DS_Store", "*.pyc", "*.pyo")
+        }
+
+        foreach ($LegalName in @("LICENSE", "CHANGELOG.md", "THIRD_PARTY_NOTICES.md")) {
+            $LegalSrc = Join-Path $RepoRoot $LegalName
+            if (Test-Path -LiteralPath $LegalSrc -PathType Leaf) {
+                Copy-Item -LiteralPath $LegalSrc -Destination (Join-Path $StageDir $LegalName) -Force
+            }
+        }
+
+        foreach ($ExampleRel in @(
+            "examples/aicad-projects/01_mounting_plate.aicad",
+            "examples/aicad-projects/02_flanged_collar.aicad",
+            "examples/aicad-projects/README.md",
+            "examples/mvp-tier1-plates/01_mounting_plate.kcl",
+            "examples/mvp-tier1-plates/02_circular_flange.kcl"
+        )) {
+            $ExampleSrc = Join-Path $RepoRoot $ExampleRel
+            $ExampleDst = Join-Path $StageDir $ExampleRel
+            if (Test-Path -LiteralPath $ExampleSrc -PathType Container) {
+                Copy-FilteredTree -SourceDir $ExampleSrc -DestDir $ExampleDst -ExcludeNames @("__pycache__", ".DS_Store", "*.pyc", "*.pyo")
+            } elseif (Test-Path -LiteralPath $ExampleSrc -PathType Leaf) {
+                [System.IO.Directory]::CreateDirectory((Split-Path -Parent $ExampleDst)) | Out-Null
+                Copy-Item -LiteralPath $ExampleSrc -Destination $ExampleDst -Force
+            }
+        }
+
+        if ($ResolvedPdfFontsDir) {
+            $FontPython = $env:CAD_AGENT_PYTHON
+            if (-not $FontPython) {
+                $FontPython = Get-HostPythonCandidates | Select-Object -First 1
+            }
+            if (-not $FontPython) {
+                $FontPython = (Get-Command py -CommandType Application -ErrorAction SilentlyContinue).Source
+            }
+            if (-not $FontPython) {
+                throw "Python 3.11+ is required to stage PDF fonts."
+            }
+            & $FontPython -I -X utf8 scripts/fetch-pdf-fonts.py --out-dir $ResolvedPdfFontsDir --stage-to (Join-Path $StageDir "fonts")
+            if ($LASTEXITCODE -ne 0) {
+                throw "Failed to stage the PDF font pack."
+            }
         }
 
         $ResolvedDepsDir = $null
@@ -629,9 +740,14 @@ try {
             "This bundle includes services/cad-agent for the desktop AI assistant. The workbench locates it next to the executable."
             "Documentation is included under docs/ (see docs/zh/getting-started.md and docs/zh/workbench-guide.md)."
             "External AI (MCP) guide and skill templates are under docs/zh/agent-and-mcp-guide.md and skills/aicad-engineering/SKILL.md."
+            "Starter examples are under examples/ (if bundled), alongside LICENSE, THIRD_PARTY_NOTICES.md, and CHANGELOG.md."
         )
         if ($ResolvedPythonDir) {
             $PortableReadme += "A standalone Python 3.12 runtime is bundled under python/ (python/python.exe)."
+        }
+        $PortableReadme += "Localization catalogs are bundled under locales/."
+        if ($ResolvedPdfFontsDir) {
+            $PortableReadme += "Static PDF fonts and OFL-1.1 license notices are bundled under fonts/."
         }
         $PortableReadme += "Use SHA256SUMS.txt to verify the packaged binaries."
         $Launcher = @'
@@ -648,12 +764,27 @@ pause
             version = $Version
             profile = $Profile
             timestamp = [DateTime]::UtcNow.ToString("o")
+            bundledPdfFonts = [bool]$ResolvedPdfFontsDir
+            bundledLocales = $true
             binaries = $Binaries
         } | ConvertTo-Json -Depth 4
         [System.IO.File]::WriteAllText((Join-Path $StageDir "start-web-workbench.cmd"), ($Launcher -replace '\r?\n', "`r`n") + "`r`n")
         [System.IO.File]::WriteAllLines((Join-Path $StageDir "README-PORTABLE.txt"), [string[]]$PortableReadme)
         [System.IO.File]::WriteAllText((Join-Path $StageDir "BUILD-MANIFEST.json"), $Manifest + "`n")
         $Checksums = @($Binaries | ForEach-Object { "$($_.sha256)  $($_.name)" })
+        foreach ($SubDir in @("fonts", "locales")) {
+            $SubRoot = Join-Path $StageDir $SubDir
+            if (Test-Path -LiteralPath $SubRoot -PathType Container) {
+                $SubFiles = @(Get-ChildItem -LiteralPath $SubRoot -Recurse -File | ForEach-Object {
+                    $RelPath = $_.FullName.Substring($StageDir.Length).TrimStart('\', '/').Replace('\', '/')
+                    [PSCustomObject]@{ FullName = $_.FullName; RelPath = $RelPath }
+                } | Sort-Object -Property RelPath)
+                foreach ($SubFile in $SubFiles) {
+                    $SubHash = Get-PackageSha256 -LiteralPath $SubFile.FullName
+                    $Checksums += "$SubHash  $($SubFile.RelPath)"
+                }
+            }
+        }
         [System.IO.File]::WriteAllLines((Join-Path $StageDir "SHA256SUMS.txt"), [string[]]$Checksums)
 
         if ($ArchivePath) {

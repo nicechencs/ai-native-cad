@@ -1,7 +1,10 @@
 import { memo, useEffect, useMemo, useRef, useState } from "react";
 import type { ChangeEvent, ClipboardEvent } from "react";
+import { SUPPORTED_LOCALES } from "../../../../../packages/workbench-shared/src/i18n/index.ts";
+import { loadBundledCatalog } from "../../core/i18n/catalog.ts";
+import { useI18n } from "../../core/i18n/i18nContext.tsx";
 import { MATERIAL_PRESETS } from "../../data/demoWorkbenchState.ts";
-import { loadWorkbenchUiPrefs, updateWorkbenchUiPrefs } from "../../core/layout/workbenchPrefsStore.ts";
+import { DEFAULT_WORKBENCH_UI_PREFS, loadWorkbenchUiPrefs, updateWorkbenchUiPrefs } from "../../core/layout/workbenchPrefsStore.ts";
 import type { NavigationPresetId } from "../../core/viewport/navigationPreset.ts";
 import type {
   AiConfigStatus,
@@ -25,13 +28,19 @@ import {
   saveAiConfig,
 } from "./aiConfigStore.ts";
 import {
-  AI_QUICK_EDIT_CHIPS,
-  AI_STARTER_PROMPTS,
+  getAiQuickEditChips,
+  getAiStarterPrompts,
   type AiThreadItem,
 } from "./aiDiff.ts";
 import { buildPointAndPromptPayload } from "./pointAndPrompt.ts";
 import { AiPipelineCard } from "./AiPipelineCard.tsx";
 import { AiSettingsModal } from "./AiSettingsModal.tsx";
+
+const DEFAULT_PROMPT_KEY = "ai.ai.defaultPrompt";
+const defaultPrompts = new Set([
+  DEFAULT_WORKBENCH_UI_PREFS.aiPrompt,
+  ...SUPPORTED_LOCALES.map((locale) => loadBundledCatalog()[locale]?.[DEFAULT_PROMPT_KEY]),
+]);
 
 export interface AiAssistantPanelProps {
   readonly mode: AiGenerateMode;
@@ -105,11 +114,15 @@ export const AiAssistantPanel = memo(function AiAssistantPanel({
   navigationPreset,
   onChangeNavigationPreset,
 }: AiAssistantPanelProps) {
+  const { t, resolvedLocale } = useI18n();
   const [initialUiPrefs] = useState(loadWorkbenchUiPrefs);
   const [quickStartBannerDismissed, setQuickStartBannerDismissed] = useState(
     Boolean(initialUiPrefs.quickStartBannerDismissed),
   );
-  const [prompt, setPromptState] = useState(initialUiPrefs.aiPrompt);
+  const [customPrompt, setPromptState] = useState<string | null>(() =>
+    defaultPrompts.has(initialUiPrefs.aiPrompt) ? null : initialUiPrefs.aiPrompt,
+  );
+  const prompt = customPrompt ?? t(DEFAULT_PROMPT_KEY);
   const [method, setMethodState] = useState(() => loadAiConfig().method);
   const [localMaterialId, setLocalMaterialId] = useState(() => loadAiConfig().material);
   const [settingsOpen, setSettingsOpen] = useState(false);
@@ -131,11 +144,11 @@ export const AiAssistantPanel = memo(function AiAssistantPanel({
     "application/pdf",
   ]);
   const MANUFACTURING_METHOD_OPTIONS = [
-    { value: "CNC_3AXIS_MILLING", label: "CNC 3轴" },
-    { value: "CNC_5AXIS_MILLING", label: "CNC 5轴" },
-    { value: "ADDITIVE_SLM", label: "金属 3D 打印" },
-    { value: "SHEET_METAL_BENDING", label: "钣金折弯" },
-    { value: "INJECTION_MOLDING", label: "注塑成型" },
+    { value: "CNC_3AXIS_MILLING", label: t("ai.manufacturing.cnc3") },
+    { value: "CNC_5AXIS_MILLING", label: t("ai.manufacturing.cnc5") },
+    { value: "ADDITIVE_SLM", label: t("ai.manufacturing.slm") },
+    { value: "SHEET_METAL_BENDING", label: t("ai.manufacturing.bending") },
+    { value: "INJECTION_MOLDING", label: t("ai.manufacturing.injection") },
   ] as const;
   const formatManufacturingMethod = (value: string) =>
     MANUFACTURING_METHOD_OPTIONS.find((opt) => opt.value === value)?.label ?? value;
@@ -151,10 +164,10 @@ export const AiAssistantPanel = memo(function AiAssistantPanel({
           : rawMime
     ) as AiReferenceImageAttachment["mimeType"];
     if (!ALLOWED_MIMES.has(mimeType)) {
-      throw new Error(`不支持的参考文件格式：${file.name || rawMime}（仅支持 PNG / JPEG / WebP / PDF）`);
+      throw new Error(t("ai.attachment.formatUnsupported", { file: file.name || rawMime }));
     }
     if (file.size <= 0 || file.size > MAX_ATTACHMENT_BYTES) {
-      throw new Error(`参考文件 ${file.name || ""} 大小需在 1B–10MB 之间`);
+      throw new Error(t("ai.attachment.sizeInvalid", { file: file.name }));
     }
     const dataUrl = await new Promise<string>((resolve, reject) => {
       const reader = new FileReader();
@@ -162,10 +175,10 @@ export const AiAssistantPanel = memo(function AiAssistantPanel({
         if (typeof reader.result === "string") {
           resolve(reader.result);
         } else {
-          reject(new Error("无法读取参考文件"));
+          reject(new Error(t("ai.attachment.readFailed")));
         }
       };
-      reader.onerror = () => reject(reader.error ?? new Error("无法读取参考文件"));
+      reader.onerror = () => reject(reader.error ?? new Error(t("ai.attachment.readFailed")));
       reader.readAsDataURL(file);
     });
     const commaIdx = dataUrl.indexOf(",");
@@ -187,7 +200,7 @@ export const AiAssistantPanel = memo(function AiAssistantPanel({
     setAttachmentError(null);
     const remaining = MAX_ATTACHMENTS - attachments.length;
     if (remaining <= 0) {
-      setAttachmentError(`最多支持附加 ${MAX_ATTACHMENTS} 张参考图`);
+      setAttachmentError(t("ai.attachment.limit", { count: MAX_ATTACHMENTS }));
       return;
     }
     const batch = files.slice(0, remaining);
@@ -201,7 +214,7 @@ export const AiAssistantPanel = memo(function AiAssistantPanel({
       }
     }
     if (files.length > remaining) {
-      setAttachmentError(`最多支持 ${MAX_ATTACHMENTS} 张参考图，超出部分已忽略`);
+      setAttachmentError(t("ai.attachment.limitExceeded", { count: MAX_ATTACHMENTS }));
     }
     setAttachments((prev) => [...prev, ...loaded]);
   };
@@ -272,8 +285,8 @@ export const AiAssistantPanel = memo(function AiAssistantPanel({
   );
 
   const aiStatus = useMemo(
-    () => resolveActiveAiStatus(activeProfile, configStatus, storageKind),
-    [activeProfile, configStatus, storageKind],
+    () => resolveActiveAiStatus(activeProfile, configStatus, storageKind, resolvedLocale),
+    [activeProfile, configStatus, storageKind, resolvedLocale],
   );
 
   const pointAndPrompt = useMemo(
@@ -291,9 +304,9 @@ export const AiAssistantPanel = memo(function AiAssistantPanel({
     if (!attachSelection) return undefined;
     const parts: string[] = [];
     if (pointAndPrompt.selectedTopoRefs.length > 0) parts.push(`TopoRef ${pointAndPrompt.selectedTopoRefs.join(", ")}`);
-    if (pointAndPrompt.selectedNodeIds.length > 0) parts.push(`节点 ${pointAndPrompt.selectedNodeIds.join(", ")}`);
+    if (pointAndPrompt.selectedNodeIds.length > 0) parts.push(t("ai.panel.nodeSelection", { ids: pointAndPrompt.selectedNodeIds.join(", ") }));
     return parts.length > 0 ? parts.join(" · ") : undefined;
-  }, [attachSelection, pointAndPrompt.selectedNodeIds, pointAndPrompt.selectedTopoRefs]);
+  }, [attachSelection, pointAndPrompt.selectedNodeIds, pointAndPrompt.selectedTopoRefs, t]);
 
   const handleSubmit = (overridePrompt?: string, overrideMode?: AiGenerateMode) => {
     const rawPrompt = (overridePrompt ?? prompt).trim();
@@ -317,7 +330,7 @@ export const AiAssistantPanel = memo(function AiAssistantPanel({
       : undefined;
     const fullContextLabel = [
       selectionContextLabel,
-      hasImages ? `参考图 ×${attachments.length}` : undefined,
+      hasImages ? t("ai.attachment.count", { count: attachments.length }) : undefined,
     ]
       .filter(Boolean)
       .join(" · ") || undefined;
@@ -356,10 +369,10 @@ export const AiAssistantPanel = memo(function AiAssistantPanel({
       window.removeEventListener("aicad:open-ai-settings", openSettings);
       window.removeEventListener("aicad:retry-last-ai", retryLast);
     };
-  }, [thread, generating, materialId, method, mode, attachSelection, selectedTarget, selectedTopoRefs, selectedNodeIds, activeProfile, storageKind]);
+  }, [thread, generating, materialId, method, mode, attachSelection, selectedTarget, selectedTopoRefs, selectedNodeIds, activeProfile, storageKind, t]);
 
   return (
-    <section className="ai-copilot-shell" aria-label="AI 建模助手">
+    <section className="ai-copilot-shell" aria-label={t("ai.panel.assistantTitle")}>
       {/* Top compact header bar */}
       <header className="ai-copilot-header">
         <div className="ai-model-switcher">
@@ -378,7 +391,7 @@ export const AiAssistantPanel = memo(function AiAssistantPanel({
               }
               void onSelectProfile?.(val === "__env__" ? null : val);
             }}
-            aria-label="切换当前 AI 模型方案"
+            aria-label={t("ai.panel.modelSwitcher")}
           >
             {profiles.length > 0 ? (
               profiles.map((prof) => (
@@ -390,8 +403,8 @@ export const AiAssistantPanel = memo(function AiAssistantPanel({
             ) : (
               <option value="__env__">{aiStatus.label}</option>
             )}
-            <option value="__env__">环境变量 / 离线默认</option>
-            <option value="__open_settings__">+ 管理与新建模型配置…</option>
+            <option value="__env__">{t("ai.panel.envDefault")}</option>
+            <option value="__open_settings__">{t("ai.panel.manageModels")}</option>
           </select>
         </div>
 
@@ -401,10 +414,10 @@ export const AiAssistantPanel = memo(function AiAssistantPanel({
               type="button"
               className="studio-btn studio-btn-sm ai-quickstart-header-btn"
               onClick={onOpenQuickStart}
-              title="打开新手快速上手向导"
+              title={t("ai.panel.openQuickStart")}
             >
               <CadIcon name="sparkles" size={12} />
-              <span>快速上手</span>
+              <span>{t("ai.panel.quickStart")}</span>
             </button>
           )}
           {thread.length > 0 && onClearThread && (
@@ -412,8 +425,8 @@ export const AiAssistantPanel = memo(function AiAssistantPanel({
               type="button"
               className="icon-ghost-btn"
               onClick={onClearThread}
-              title="清空对话记录"
-              aria-label="清空对话记录"
+              title={t("ai.panel.clearThread")}
+              aria-label={t("ai.panel.clearThread")}
             >
               <CadIcon name="trash" size={14} />
             </button>
@@ -422,8 +435,8 @@ export const AiAssistantPanel = memo(function AiAssistantPanel({
             type="button"
             className="icon-ghost-btn ai-settings-trigger"
             onClick={() => setSettingsOpen(true)}
-            title="AI 模型与 API Key 配置"
-            aria-label="AI 模型与 API Key 配置"
+            title={t("ai.panel.modelSettings")}
+            aria-label={t("ai.panel.modelSettings")}
           >
             <CadIcon name="settings" size={15} />
           </button>
@@ -435,30 +448,30 @@ export const AiAssistantPanel = memo(function AiAssistantPanel({
         <div className="ai-config-nudge">
           <span className="ai-config-nudge-text">
             {activeProfile && activeProfile.provider !== "template"
-              ? `「${activeProfile.name}」尚未配置 API Key`
-              : "尚未配置真实 LLM 模型或 API Key，请配置后使用 AI 建模与增量修改"}
+              ? t("ai.panel.profileNeedsKey", { name: activeProfile.name })
+              : t("ai.panel.missingModel")}
           </span>
           <button
             type="button"
             className="studio-btn studio-btn-sm ai-banner-action-btn"
             onClick={() => setSettingsOpen(true)}
           >
-            配置密钥
+            {t("ai.action.configureKey")}
           </button>
         </div>
       )}
 
       {/* Main conversation & pipeline stream */}
-      <div className="ai-thread-scroll" role="log" aria-live="polite" aria-label="AI 建模对话流">
+      <div className="ai-thread-scroll" role="log" aria-live="polite" aria-label={t("ai.panel.conversation")}>
         {!quickStartBannerDismissed && thread.length === 0 && (
-          <div className="ai-quickstart-banner" role="region" aria-label="新手快速上手">
+          <div className="ai-quickstart-banner" role="region" aria-label={t("ai.panel.quickStartRegion")}>
             <div className="ai-quickstart-banner-head">
-              <strong>新手快速配置</strong>
+              <strong>{t("ai.panel.quickSetup")}</strong>
               <button
                 type="button"
                 className="icon-ghost-btn ai-quickstart-dismiss"
-                aria-label="关闭快速上手提示"
-                title="不再显示此提示"
+                aria-label={t("ai.panel.dismissQuickStart")}
+                title={t("ai.panel.hideTip")}
                 onClick={() => {
                   setQuickStartBannerDismissed(true);
                   updateWorkbenchUiPrefs({ quickStartBannerDismissed: true });
@@ -474,7 +487,7 @@ export const AiAssistantPanel = memo(function AiAssistantPanel({
                   className="ai-quick-chip"
                   onClick={() => onChangeNavigationPreset("web-trackpad")}
                 >
-                  左键旋转(新手)
+                  {t("ai.panel.leftDragRotation")}
                 </button>
               )}
               {!aiStatus.ready && (
@@ -483,7 +496,7 @@ export const AiAssistantPanel = memo(function AiAssistantPanel({
                   className="ai-quick-chip"
                   onClick={() => setSettingsOpen(true)}
                 >
-                  配置 API Key
+                  {t("ai.panel.configureApiKey")}
                 </button>
               )}
               {onOpenMcpSetup && (
@@ -492,7 +505,7 @@ export const AiAssistantPanel = memo(function AiAssistantPanel({
                   className="ai-quick-chip"
                   onClick={onOpenMcpSetup}
                 >
-                  接入外部 AI (MCP)
+                  {t("ai.panel.connectMcp")}
                 </button>
               )}
               {onOpenQuickStart && (
@@ -501,7 +514,7 @@ export const AiAssistantPanel = memo(function AiAssistantPanel({
                   className="ai-quick-chip is-primary"
                   onClick={onOpenQuickStart}
                 >
-                  完整向导
+                  {t("ai.panel.fullGuide")}
                 </button>
               )}
             </div>
@@ -514,16 +527,16 @@ export const AiAssistantPanel = memo(function AiAssistantPanel({
                 <CadIcon name="sparkles" size={18} />
               </div>
               <div>
-                <h3 className="ai-empty-title">AI 建模助手</h3>
+                <h3 className="ai-empty-title">{t("ai.panel.assistantTitle")}</h3>
                 <p className="ai-empty-desc">
-                  用自然语言描述想要的零件，或在画面中点选面/边后直接告诉 AI 要怎么改，生成后会自动检查尺寸与闭合性。
+                  {t("ai.panel.emptyDescription")}
                 </p>
               </div>
             </div>
 
             <div className="ai-starter-list">
-              <span className="ai-starter-heading">快速示例</span>
-              {AI_STARTER_PROMPTS.map((starter) => (
+              <span className="ai-starter-heading">{t("ai.panel.examples")}</span>
+              {getAiStarterPrompts(resolvedLocale).map((starter) => (
                 <button
                   key={starter.id}
                   type="button"
@@ -555,7 +568,7 @@ export const AiAssistantPanel = memo(function AiAssistantPanel({
                   <div className="ai-user-bubble">
                     <div className="ai-user-bubble-meta">
                       <span className="ai-mode-pill">
-                        {item.mode === "edit" ? "增量修改" : "新建零件"}
+                        {item.mode === "edit" ? t("ai.panel.editMode") : t("ai.panel.generateMode")}
                       </span>
                       {item.contextLabel && (
                         <span className="ai-context-badge">{item.contextLabel}</span>
@@ -588,32 +601,32 @@ export const AiAssistantPanel = memo(function AiAssistantPanel({
         {(selectedTarget || selectedNodeIds.length > 0 || mode === "edit") && (
           <div className="ai-composer-chips">
             {selectedNodeIds.length > 0 && !selectedTarget ? (
-              <span className="ai-context-chip is-active">节点 {selectedNodeIds.join(", ")}</span>
+              <span className="ai-context-chip is-active">{t("ai.panel.nodeSelection", { ids: selectedNodeIds.join(", ") })}</span>
             ) : null}
             {selectedTarget && (
               <button
                 type="button"
                 className={`ai-context-chip${attachSelection ? " is-active" : ""}`}
                 onClick={() => setAttachSelection((v) => !v)}
-                title={attachSelection ? "点击取消附带此 3D 选区" : "点击将此 3D 选区作为 AI 上下文"}
+                title={attachSelection ? t("ai.panel.detachSelection") : t("ai.panel.attachSelection")}
               >
                 <CadIcon name={selectedTarget.kind === "face" ? "filterFace" : "filterEdge"} size={12} />
                 <span>
                   {selectedTarget.kind === "face"
-                    ? `面 ${selectedTarget.face.face_id}`
-                    : `边 ${selectedTarget.edge.edge_id}`}
+                    ? t("ai.panel.face", { id: selectedTarget.face.face_id })
+                    : t("ai.panel.edge", { id: selectedTarget.edge.edge_id })}
                 </span>
                 <span className="ai-chip-toggle">{attachSelection ? "×" : "+"}</span>
               </button>
             )}
             {mode === "edit" &&
-              AI_QUICK_EDIT_CHIPS.map((chip) => (
+              getAiQuickEditChips(resolvedLocale).map((chip) => (
                 <button
-                  key={chip.label}
+                  key={chip.id}
                   type="button"
                   className="ai-quick-chip"
                   disabled={generating}
-                  onClick={() => setPrompt(prompt.trim() ? `${prompt.trim()}；${chip.text}` : chip.text)}
+                  onClick={() => setPrompt(prompt.trim() ? t("ai.panel.joinPrompts", { prompt: prompt.trim(), edit: chip.text }) : chip.text)}
                 >
                   {chip.label}
                 </button>
@@ -631,17 +644,17 @@ export const AiAssistantPanel = memo(function AiAssistantPanel({
                   ) : (
                     <img
                       src={att.previewUrl}
-                      alt={att.name || "参考图"}
+                      alt={att.name || t("ai.attachment.image")}
                       className="ai-attachment-thumb"
                     />
                   )}
                   <span className="ai-attachment-name">
-                    {att.name || "参考图"}
+                    {att.name || t("ai.attachment.image")}
                   </span>
                   <button
                     type="button"
                     className="ai-attachment-remove"
-                    aria-label={`移除参考图 ${att.name || ""}`}
+                    aria-label={t("ai.attachment.remove", { name: att.name })}
                     onClick={() => setAttachments((prev) => prev.filter((item) => item.id !== att.id))}
                   >
                     ×
@@ -660,7 +673,7 @@ export const AiAssistantPanel = memo(function AiAssistantPanel({
             multiple
             hidden
             onChange={handleFileInputChange}
-            aria-label="选择参考图或工程图纸 PDF"
+            aria-label={t("ai.attachment.select")}
           />
           <textarea
             className="ai-composer-textarea"
@@ -676,28 +689,28 @@ export const AiAssistantPanel = memo(function AiAssistantPanel({
             }}
             placeholder={
               mode === "edit"
-                ? "告诉 AI 想怎么改，如：把 4 个孔改成 M5 沉头孔… (Ctrl+Enter)"
-                : "描述想新建的零件形状、尺寸与材料… (Ctrl+Enter)"
+                ? t("ai.panel.editPlaceholder")
+                : t("ai.panel.generatePlaceholder")
             }
-            aria-label="AI 自然语言设计需求"
+            aria-label={t("ai.panel.promptLabel")}
           />
 
           <div className="ai-composer-toolbar ai-composer-meta-row">
             <div className="ai-composer-controls">
-              <div className="ai-mode-switch" role="group" aria-label="AI 工作模式">
+              <div className="ai-mode-switch" role="group" aria-label={t("ai.panel.modeLabel")}>
                 <button
                   type="button"
                   className={`ai-mode-btn${mode === "generate" ? " is-active" : ""}`}
                   onClick={() => onSelectMode("generate")}
                 >
-                  新建
+                  {t("ai.panel.generateShort")}
                 </button>
                 <button
                   type="button"
                   className={`ai-mode-btn${mode === "edit" ? " is-active" : ""}`}
                   onClick={() => onSelectMode("edit")}
                 >
-                  修改
+                  {t("ai.panel.editShort")}
                 </button>
               </div>
 
@@ -705,8 +718,8 @@ export const AiAssistantPanel = memo(function AiAssistantPanel({
                 className="ai-compact-select"
                 value={materialId}
                 onChange={(e) => handleMaterialChange(e.target.value)}
-                aria-label="AI 生成材料"
-                title="工程材料"
+                aria-label={t("ai.panel.materialLabel")}
+                title={t("ai.panel.material")}
               >
                 {MATERIAL_PRESETS.map((mat) => (
                   <option key={mat.id} value={mat.id}>
@@ -719,8 +732,8 @@ export const AiAssistantPanel = memo(function AiAssistantPanel({
                 className="ai-compact-select"
                 value={method}
                 onChange={(e) => handleMethodChange(e.target.value)}
-                aria-label="AI 生成工艺"
-                title="制造工艺"
+                aria-label={t("ai.panel.methodLabel")}
+                title={t("ai.panel.method")}
               >
                 {MANUFACTURING_METHOD_OPTIONS.map((opt) => (
                   <option key={opt.value} value={opt.value}>
@@ -737,9 +750,9 @@ export const AiAssistantPanel = memo(function AiAssistantPanel({
               className="studio-btn studio-btn-sm ai-attach-btn"
               disabled={generating || attachments.length >= MAX_ATTACHMENTS}
               onClick={() => imageInputRef.current?.click()}
-              title="上传参考图或 2D PDF 工程图（PNG/JPEG/WebP/PDF，图片支持 Ctrl+V 粘贴）"
+              title={t("ai.attachment.upload")}
             >
-              <span>图纸/参考 {attachments.length > 0 ? `${attachments.length}/${MAX_ATTACHMENTS}` : "+"}</span>
+              <span>{t("ai.attachment.toolbar", { count: attachments.length > 0 ? `${attachments.length}/${MAX_ATTACHMENTS}` : "+" })}</span>
             </button>
 
             <div className="ai-composer-submit">
@@ -750,7 +763,7 @@ export const AiAssistantPanel = memo(function AiAssistantPanel({
                   onClick={onCancel}
                 >
                   <CadIcon name="close" size={13} />
-                  <span>停止</span>
+                  <span>{t("ai.ai.panel.stop")}</span>
                 </button>
               ) : (
                 <button
@@ -758,10 +771,10 @@ export const AiAssistantPanel = memo(function AiAssistantPanel({
                   className="studio-btn studio-btn-sm studio-btn-ai ai-send-btn"
                   disabled={generating || (!prompt.trim() && attachments.length === 0)}
                   onClick={() => handleSubmit()}
-                  title="发送 (Ctrl+Enter)"
+                  title={t("ai.panel.sendShortcut")}
                 >
                   <CadIcon name="sparkles" size={13} />
-                  <span>{mode === "edit" ? "应用修改" : "生成零件"}</span>
+                  <span>{mode === "edit" ? t("ai.ai.panel.applyChanges") : t("ai.panel.generate")}</span>
                 </button>
               )}
             </div>

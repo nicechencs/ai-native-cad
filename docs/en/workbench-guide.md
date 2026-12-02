@@ -11,12 +11,13 @@ The Studio Workbench (Web and Desktop) follows the layout conventions of **Sieme
 - **Title Bar & File Menu**:
   - Left `File` menu centers on `.aicad` projects (**New Part / New Assembly / Open Project / Save Project**), with flyouts for `Import`, `Export`, `Materials & Check`, and `Settings`.
   - Center displays the document kind (`Part` / `Assembly`) and global command search (`Ctrl + K`).
-  - Right holds layout presets, the Settings gear menu (`Settings → Privacy & Diagnostics…`, `Updates & About…`), Light/Dark theme toggle (`Ctrl + Shift + T`, defaulting to **Light theme**), and desktop window controls. In Desktop builds, **Updates & About…** automatically suppresses public update checks (`Suppressed by privacy mode` / `已受隐私模式抑制`) whenever `airgapped`, `intranet-relay`, or `AICAD_OFFLINE=1` is active.
+  - Right holds layout presets, the Settings gear menu (`Settings → Privacy & Diagnostics…`, `Updates & About…`), Light/Dark theme toggle (`Ctrl + Shift + T`, defaulting to **Light theme**), and desktop window controls. In Desktop builds installed via formal installers (`setup.exe` / `.dmg` / `.AppImage`), Studio checks signed updates automatically on startup and via **Updates & About…** (portable `.zip` / `.tar.gz` bundles do not auto-update); whenever `airgapped`, `intranet-relay`, or `AICAD_OFFLINE=1` is active, update checks are suppressed (`Suppressed by privacy mode` / `已受隐私模式抑制`).
+  - Press `Ctrl + ,` and open **Settings → Appearance & Fonts → Language & Regional Format** to change the interface language, decimal display, default drawing standard, or PDF font mode. Decimal display defaults to `12.5`. German can show `12,5` when regional format is selected. [Languages, Drawing Standards & PDF Fonts](i18n-and-drawing-standards.md)
 - **Ribbon & Selection Bar**:
   - **7 permanent tabs** (`Model`, `Assembly`, `Inspect`, `Export & Draw`, `View`, `Code & Tools`, `AI Assistant`) plus **2 contextual tabs** that appear when needed (`Sketch` and `2D Drawing`).
   - Below the Ribbon sits the selection bar with entity filters (`Alt + 1..4`), selection intent (`Tangent Chain` / `Boundary Loop` / `Feature Group`), step prompts, inline AI edit (`Alt + A`), and pending review indicators.
 - **Left Navigator**:
-  - Shows 3 tabs by default: **Model Tree** (datum planes, inline-editable parameters, feature history with reorder & "Insert Here" rollback bar, collapsible faces/edges), **Diagnostics & Design Contract**, and the **`.kcl` Code Editor**.
+  - Shows 3 tabs by default: **Model Tree** (datum planes, inline-editable parameters, feature history with reorder & "Insert Here" rollback bar, collapsible faces/edges), **Diagnostics** (including the design contract), and the **`.kcl` Code Editor**.
   - For assemblies, a **Virtual Assembly Tree** tab appears automatically (supporting search by `name` and `part_number`, bidirectional 3D viewport selection sync, explode linkage, and `placeholder_envelope` badges).
   - On narrow screens (`< 1280px`), the left and right panels collapse mutually to keep the 3D canvas roomy.
 - **Center 3D / 2D Viewport**:
@@ -26,6 +27,13 @@ The Studio Workbench (Web and Desktop) follows the layout conventions of **Sieme
   - Collapsed to a slim icon strip by default (keeping at least 78% of the window for the 3D canvas). Expand on demand for the **AI Assistant** or **Properties Inspector** (parameters, provenance Explain, mass/materials, and 5-tier verification).
   - Exports live in `File → Export`, the `Export & Draw` Ribbon tab, `Ctrl + K`, and the **Export Deliverables** modal (supporting STEP AP242, IGES, 3MF, URDF, OpenUSD `.usda`, DXF, SVG, and PDF).
 - **Desktop Single-Instance Open & Display Guard**: Supports `.aicad` file associations, `--open <project.aicad>`, and `cad-cli open <project.aicad>` routing into the active window (prompting before discarding unsaved edits). Launching the Desktop GUI in headless or isolated Windows WindowStations stops with `R017_NON_INTERACTIVE_DISPLAY` unless `--allow-non-interactive` or `AICAD_ALLOW_NON_INTERACTIVE_GUI=1` is set.
+
+### Drawing, export and diagnostics controls
+
+- In **2D Drawing**, select **Drawing standard** before choosing **Generate dimensions**. Choose **GB/T**, **DIN/ISO**, **JIS**, **ASME**, or **Use language default**.
+- Set **PDF font mode** in **Settings → Appearance & Fonts** in both Web and Desktop Studio. In the **Desktop app** (Tauri runtime), the **Export Deliverables** modal also exposes the PDF export button and per-export **PDF font mode** override updating the same preference, while Web Studio exports PDFs directly from the **2D Drawing** panel. The modes are **Embed glyph subset** (`embed_subset`, default), **Reference fonts only** (`reference_only`), and **Convert text to paths** (`outline_paths`). [PDF font modes](i18n-and-drawing-standards.md#pdf-fonts-and-export-modes)
+- In the left **Diagnostics** panel, supported messages follow the interface language and keep their codes. Older diagnostics can show the original message.
+- To check whether long translations fit, open Web Studio with `/?pseudo=1` and inspect the expanded labels in menus, panels, and dialogs at a narrow window width.
 
 ---
 

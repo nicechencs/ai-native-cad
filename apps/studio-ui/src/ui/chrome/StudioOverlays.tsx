@@ -3,10 +3,13 @@ import { createPortal } from "react-dom";
 import { useModalFocusTrap, type UseModalFocusTrapOptions } from "../../hooks/useModalFocusTrap.ts";
 import { handleConfirmBackdropMouseDown } from "./confirmDialogPolicy.ts";
 import { recordConfirmObserve } from "./confirmDialogObserve.ts";
-import { COMMAND_LINE_SUGGESTIONS } from "../../core/commands/commandLineParser.ts";
+import { useI18n } from "../../core/i18n/i18nContext.tsx";
 import type { CommandDefinition } from "../../core/commands/commandRegistry.ts";
 import { NAVIGATION_PRESETS, RADIAL_MENU_SLOTS, type RadialMenuSlot } from "../../core/viewport/navigationPreset.ts";
 import { CadIcon, type CadIconName } from "../icons/CadIcons.tsx";
+import { getLocalizedCommandLineSuggestions, getNavigationPresetMessageId } from "./CommandStatusBar.tsx";
+
+export { getNavigationPresetMessageId };
 
 export interface StudioModalFocusOptions extends UseModalFocusTrapOptions {
   readonly onEscape?: () => void;
@@ -275,8 +278,8 @@ export function ConfirmDialog({
   open,
   title,
   description,
-  confirmLabel = "确认",
-  cancelLabel = "取消",
+  confirmLabel,
+  cancelLabel,
   onConfirm,
   onCancel,
 }: {
@@ -288,6 +291,7 @@ export function ConfirmDialog({
   readonly onConfirm: () => void;
   readonly onCancel: () => void;
 }) {
+  const { t } = useI18n();
   const dialogRef = useRef<HTMLDivElement>(null);
   const openedAtRef = useRef(0);
   const titleRef = useRef(title);
@@ -366,17 +370,17 @@ export function ConfirmDialog({
       <div className="confirm-dialog">
         <div className="modal-header">
           <strong>{title}</strong>
-          <button type="button" className="icon-ghost-btn" onClick={handleCancelClick} aria-label="关闭">
+          <button type="button" className="icon-ghost-btn" onClick={handleCancelClick} aria-label={t("common.close")}>
             <CadIcon name="close" size={14} />
           </button>
         </div>
         <p className="confirm-description">{description}</p>
         <div className="confirm-actions">
           <button type="button" className="studio-btn" onClick={handleCancelClick}>
-            {cancelLabel}
+            {cancelLabel ?? t("common.cancel")}
           </button>
           <button type="button" className="studio-btn studio-btn-primary" onClick={handleConfirmClick}>
-            {confirmLabel}
+            {confirmLabel ?? t("workbench.confirm.confirm")}
           </button>
         </div>
       </div>
@@ -396,6 +400,7 @@ export function ShortcutsModal({
   readonly radialMenuSlots?: readonly RadialMenuSlot[];
   readonly onClose: () => void;
 }) {
+  const { t } = useI18n();
   const dialogRef = useRef<HTMLDivElement>(null);
   useStudioModalFocus({ open, dialogRef, onEscape: onClose });
 
@@ -410,7 +415,7 @@ export function ShortcutsModal({
       className="modal-backdrop"
       role="dialog"
       aria-modal="true"
-      aria-label="快捷键与命令行速查"
+      aria-label={t("workbench.shortcuts.title")}
       onMouseDown={(event) => {
         if (event.target === event.currentTarget) onClose();
       }}
@@ -419,37 +424,46 @@ export function ShortcutsModal({
         <div className="modal-header">
           <div className="modal-header-title">
             <CadIcon name="keyboard" size={16} />
-            <strong>快捷键与命令行速查</strong>
+            <strong>{t("workbench.shortcuts.title")}</strong>
           </div>
-          <button type="button" className="icon-ghost-btn" onClick={onClose} aria-label="关闭">
+          <button type="button" className="icon-ghost-btn" onClick={onClose} aria-label={t("common.close")}>
             <CadIcon name="close" size={15} />
           </button>
         </div>
         <div className="shortcuts-grid">
           <section className="shortcuts-section">
-            <h4>鼠标操作方式（可在右下角切换）</h4>
+            <h4>{t("workbench.shortcuts.mouse")}</h4>
             <div className="shortcuts-list">
-              {NAVIGATION_PRESETS.map((preset) => (
-                <div key={preset.id} className="shortcut-row shortcut-row-stacked">
-                  <strong>
-                    {preset.label}
-                    {preset.id === "nx-creo" ? " · 默认" : ""}
-                  </strong>
-                  <span className="shortcut-desc">
-                    旋转: {preset.orbitHint} · 平移: {preset.panHint} · 缩放: {preset.zoomHint} · 确认: {preset.confirmHint}
-                  </span>
-                </div>
-              ))}
+              {NAVIGATION_PRESETS.map((preset) => {
+                const key = `workbench.navigation.preset.${getNavigationPresetMessageId(preset.id)}`;
+                const label = t(`${key}.label`);
+                return (
+                  <div key={preset.id} className="shortcut-row shortcut-row-stacked">
+                    <strong>{preset.id === "nx-creo" ? t("workbench.shortcuts.defaultPreset", { label }) : label}</strong>
+                    <span className="shortcut-desc">
+                      {t("workbench.shortcuts.gestures", {
+                        orbit: t(`${key}.orbit`), pan: t(`${key}.pan`), zoom: t(`${key}.zoom`), confirm: t(`${key}.confirm`),
+                      })}
+                    </span>
+                  </div>
+                );
+              })}
               <div className="shortcut-row shortcut-row-stacked">
-                <strong>按住右键划动快捷手势</strong>
+                <strong>{t("workbench.shortcuts.radial")}</strong>
                 <span className="shortcut-desc">
-                  {radialMenuSlots.map((slot) => `${slot.direction}:${slot.label}`).join(" · ")}
+                  {radialMenuSlots.map((slot) => {
+                    const isDefault = RADIAL_MENU_SLOTS.some((item) =>
+                      item.direction === slot.direction && item.commandId === slot.commandId,
+                    );
+                    const label = isDefault ? t(`workbench.navigation.radial.${slot.direction}`) : slot.label;
+                    return t("workbench.shortcuts.radialSlot", { direction: slot.direction, label });
+                  }).join(" · ")}
                 </span>
               </div>
             </div>
-            <h4 style={{ marginTop: 14 }}>底部命令行快捷语法</h4>
+            <h4 style={{ marginTop: 14 }}>{t("workbench.shortcuts.commandLine")}</h4>
             <div className="shortcuts-list">
-              {COMMAND_LINE_SUGGESTIONS.map((item) => (
+              {getLocalizedCommandLineSuggestions(t).map((item) => (
                 <div key={item.syntax} className="shortcut-row">
                   <code>{item.syntax}</code>
                   <span className="shortcut-desc">{item.description}</span>
@@ -458,7 +472,7 @@ export function ShortcutsModal({
             </div>
           </section>
           <section className="shortcuts-section">
-            <h4>键盘快捷键</h4>
+            <h4>{t("workbench.shortcuts.keyboard")}</h4>
             <div className="shortcuts-list">
               {withShortcuts.map((cmd) => (
                 <div key={cmd.id} className="shortcut-row">

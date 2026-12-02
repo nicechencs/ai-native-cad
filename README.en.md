@@ -96,6 +96,7 @@ Browse the full bilingual index at [docs/README.md](docs/README.md):
 | :--- | :--- | :--- |
 | [Getting Started & Build Guide](docs/en/getting-started.md) | [快速开始与构建指南](docs/zh/getting-started.md) | Prerequisites, Pure Rust vs OCCT builds, Web/Desktop launch, local packaging |
 | [Studio Workbench Guide](docs/en/workbench-guide.md) | [Studio 工作台使用指南](docs/zh/workbench-guide.md) | Layout, mouse presets, Feature Dashboard, AI edits, import/export |
+| [Languages, Drawing Standards & PDF Fonts](docs/en/i18n-and-drawing-standards.md) | [多语言、制图标准与 PDF 字体](docs/zh/i18n-and-drawing-standards.md) | 4-language UI & number formats, GB/T / DIN/ISO / JIS / ASME standards, and PDF font modes |
 | [`.aicad` Container & Graph IR](docs/en/aicad-container-and-ir.md) | [`.aicad` 混合容器与特征图](docs/zh/aicad-container-and-ir.md) | Storage modes, feature graph, caching, and `project` CLI workflows |
 | [CAD-DSL (`.kcl`) Reference](docs/en/cad-dsl-reference.md) | [CAD-DSL (`.kcl`) 语言参考](docs/zh/cad-dsl-reference.md) | Unit-safe syntax, 2D constraints, 3D features, sheet metal, selectors |
 | [`cad-cli` Reference](docs/en/cli-reference.md) | [`cad-cli` 命令行参考](docs/zh/cli-reference.md) | All 19 subcommands, `project` workflows, `doctor`/`telemetry`, env vars, and exit codes |
@@ -118,6 +119,8 @@ ai-native-cad/
 │   └── workbench-shared/   # Shared TypeScript scene/IR types & binary decoder for Web and Desktop
 ├── services/cad-agent/     # Built-in Python semantic planning & branch exploration service
 ├── skills/aicad-engineering/ # Ready-to-use MCP templates & playbook for Claude Code, Codex, Cursor, Grok
+├── locales/                # Locale manifest, terminology catalog, and 8-namespace translations (en / zh-CN / ja / de)
+├── assets/fonts/           # Bundled OFL-1.1 static TrueType PDF font pack manifest (manifest.json)
 ├── schemas/                # Cross-language JSON Schemas & single-source-of-truth catalogs (materials.json, contracts-ssot.json)
 ├── examples/               # Sample models (.kcl parts/assemblies, import fixtures, .aicad projects, Python scripts)
 ├── docs/                   # Bilingual documentation (docs/en/ and docs/zh/)

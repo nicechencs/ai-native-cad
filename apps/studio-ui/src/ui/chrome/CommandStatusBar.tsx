@@ -1,12 +1,81 @@
 import { memo, useEffect, useMemo, useRef, useState } from "react";
 import { COMMAND_LINE_SUGGESTIONS } from "../../core/commands/commandLineParser.ts";
+import { isImeComposingEvent } from "../../core/commands/commandRegistry.ts";
+import { useI18n } from "../../core/i18n/i18nContext.tsx";
 import { loadWorkbenchUiPrefs, updateWorkbenchUiPrefs } from "../../core/layout/workbenchPrefsStore.ts";
 import {
   getNavigationPresetMeta,
-  NAVIGATION_PRESETS,
+  getNavigationPresets,
   type NavigationPresetId,
 } from "../../core/viewport/navigationPreset.ts";
 import { CadIcon } from "../icons/CadIcons.tsx";
+
+// Keyed by the original syntax so command examples can be reordered without changing their translations.
+const HINT_IDS: Readonly<Partial<Record<string, string>>> = {
+  sketch: "sketch",
+  "ext 20": "extrude",
+  sweep: "sweep",
+  loft: "loft",
+  "datum point": "datumPoint",
+  "datum frame": "datumFrame",
+  "datum plane": "datumPlane",
+  curve_3d: "curve3d",
+  transform: "transform",
+  "hole 8": "hole",
+  "cbore 10": "counterbore",
+  "fillet 2": "fillet",
+  "chamfer 1.5": "chamfer",
+  "shell 2.5": "shell",
+  "iso / top / front / right": "standardViews",
+  "section z 0.5": "section",
+  "nav nx / sw / web": "navigation",
+  regen: "regenerate",
+  "export step / dxf / svg": "exportModel",
+  "export iges / urdf / usda": "exportDeliverables",
+  settings: "settings",
+  "/ai 加 4 个 M4 螺纹孔": "aiEdit",
+  "/ai new 铝合金传感器支架": "aiGenerate",
+};
+
+const NAVIGATION_PRESET_MESSAGE_IDS = {
+  "nx-creo": "nxCreo",
+  solidworks: "solidworks",
+  "web-trackpad": "webTrackpad",
+} satisfies Record<NavigationPresetId, string>;
+
+const UNREAD_BADGE_LIMIT = 9;
+
+export function getNavigationPresetMessageId(id: NavigationPresetId) {
+  return NAVIGATION_PRESET_MESSAGE_IDS[id];
+}
+
+// The caller still supplies legacy display labels; preserve any custom runtime name.
+export function getRuntimeBadgeLabel(label: string, t: ReturnType<typeof useI18n>["t"]): string {
+  switch (label) {
+    case "离线演示": return t("workbench.runtime.demo");
+    case "离线 STEP": return t("workbench.runtime.offlineStep");
+    case "本地编译服务": return t("workbench.runtime.localService");
+    default: return label;
+  }
+}
+
+export function getLocalizedCommandLineSuggestions(t: ReturnType<typeof useI18n>["t"]) {
+  return COMMAND_LINE_SUGGESTIONS.map(({ syntax, description }) => {
+    const id = HINT_IDS[syntax];
+    // Keep executable tokens literal and translate only the natural-language AI prompts.
+    const localizedSyntax = id === "aiEdit"
+      ? `/ai ${t("workbench.commandStatus.hint.aiEdit.prompt")}`
+      : id === "aiGenerate"
+        ? `/ai new ${t("workbench.commandStatus.hint.aiGenerate.prompt")}`
+        : syntax;
+    return {
+      syntax: localizedSyntax,
+      description: id ? t(`workbench.commandStatus.hint.${id}.description`) : description,
+      sourceSyntax: syntax,
+      sourceDescription: description,
+    };
+  });
+}
 
 export interface CommandStatusBarProps {
   readonly viewportTab: "3d" | "drawing";
@@ -61,6 +130,7 @@ export const CommandStatusBar = memo(function CommandStatusBar({
   onChangeNavigationPreset,
   onRegenerate,
 }: CommandStatusBarProps) {
+  const { t, formatNumber, resolvedLocale } = useI18n();
   const [value, setValue] = useState("");
   const [history, setHistory] = useState<readonly string[]>(() => loadWorkbenchUiPrefs().commandHistory);
   const [historyCursor, setHistoryCursor] = useState(-1);
@@ -79,23 +149,26 @@ export const CommandStatusBar = memo(function CommandStatusBar({
     };
   }, []);
 
+  const suggestions = useMemo(() => getLocalizedCommandLineSuggestions(t), [t]);
+
   const filteredHints = useMemo(() => {
     const query = value.trim().toLowerCase();
-    if (!query) return COMMAND_LINE_SUGGESTIONS.slice(0, 8);
-    const prefixMatches: typeof COMMAND_LINE_SUGGESTIONS[number][] = [];
-    const containsMatches: typeof COMMAND_LINE_SUGGESTIONS[number][] = [];
-    for (const item of COMMAND_LINE_SUGGESTIONS) {
-      const syntaxLower = item.syntax.toLowerCase();
-      const descLower = item.description.toLowerCase();
-      const tokens = syntaxLower.split(/\s*\/\s*|\s+/);
-      if (syntaxLower.startsWith(query) || tokens.some((token) => token.startsWith(query))) {
+    if (!query) return suggestions.slice(0, 8);
+    const prefixMatches: typeof suggestions[number][] = [];
+    const containsMatches: typeof suggestions[number][] = [];
+    for (const item of suggestions) {
+      const syntaxes = [item.sourceSyntax.toLowerCase(), item.syntax.toLowerCase()];
+      if (syntaxes.some((syntax) => syntax.startsWith(query)
+        || syntax.split(/\s*\/\s*|\s+/).some((token) => token.startsWith(query)))) {
         prefixMatches.push(item);
-      } else if (syntaxLower.includes(query) || descLower.includes(query)) {
+      } else if (syntaxes.some((syntax) => syntax.includes(query))
+        || item.sourceDescription.toLowerCase().includes(query)
+        || item.description.toLowerCase().includes(query)) {
         containsMatches.push(item);
       }
     }
     return [...prefixMatches, ...containsMatches].slice(0, 8);
-  }, [value]);
+  }, [suggestions, value]);
 
   const handleSheetTabKeyDown = (event: React.KeyboardEvent<HTMLButtonElement>) => {
     let nextTab: "3d" | "drawing" | null = null;
@@ -114,7 +187,7 @@ export const CommandStatusBar = memo(function CommandStatusBar({
 
   useEffect(() => {
     const handleGlobalKeyDown = (event: KeyboardEvent) => {
-      if (event.key !== "/" || event.ctrlKey || event.metaKey || event.altKey) return;
+      if (isImeComposingEvent(event) || event.key !== "/" || event.ctrlKey || event.metaKey || event.altKey) return;
       const target = event.target;
       if (
         target instanceof HTMLElement &&
@@ -147,12 +220,12 @@ export const CommandStatusBar = memo(function CommandStatusBar({
     setShowHints(false);
   };
 
-  const navMeta = getNavigationPresetMeta(navigationPreset);
+  const navPresetMessageId = getNavigationPresetMessageId(getNavigationPresetMeta(navigationPreset).id);
 
   return (
-    <footer className="studio-statusbar" aria-label="命令与状态栏">
+    <footer className="studio-statusbar" aria-label={t("workbench.commandStatus.barLabel")}>
       <div className="statusbar-left">
-        <div className="statusbar-sheet-tabs" role="tablist" aria-label="视口视图切换">
+        <div className="statusbar-sheet-tabs" role="tablist" aria-label={t("workbench.commandStatus.viewportTabsLabel")}>
           <button
             ref={tab3dRef}
             type="button"
@@ -160,12 +233,12 @@ export const CommandStatusBar = memo(function CommandStatusBar({
             aria-selected={viewportTab === "3d"}
             tabIndex={viewportTab === "3d" ? 0 : -1}
             className={`statusbar-sheet-tab${viewportTab === "3d" ? " is-active" : ""}`}
-            title="切换到三维模型视图"
+            title={t("workbench.commandStatus.modelTabTooltip")}
             onClick={() => onSelectViewportTab("3d")}
             onKeyDown={handleSheetTabKeyDown}
           >
             <CadIcon name="view3d" size={12} />
-            <span>三维模型</span>
+            <span>{t("workbench.commandStatus.modelTab")}</span>
           </button>
           <button
             ref={tabDrawingRef}
@@ -174,12 +247,12 @@ export const CommandStatusBar = memo(function CommandStatusBar({
             aria-selected={viewportTab === "drawing"}
             tabIndex={viewportTab === "drawing" ? 0 : -1}
             className={`statusbar-sheet-tab${viewportTab === "drawing" ? " is-active" : ""}`}
-            title="切换到 2D 关联工程图视图"
+            title={t("workbench.commandStatus.drawingTabTooltip")}
             onClick={() => onSelectViewportTab("drawing")}
             onKeyDown={handleSheetTabKeyDown}
           >
             <CadIcon name="drawing2d" size={12} />
-            <span>2D 工程图</span>
+            <span>{t("workbench.commandStatus.drawingTab")}</span>
           </button>
         </div>
 
@@ -191,8 +264,8 @@ export const CommandStatusBar = memo(function CommandStatusBar({
           ref={inputRef}
           type="text"
           className="cmdline-input"
-          aria-label="交互式命令行"
-          placeholder="输入快捷命令或 /ai 指令（按 / 聚焦）…"
+          aria-label={t("workbench.commandStatus.inputLabel")}
+          placeholder={t("workbench.commandStatus.placeholder")}
           value={value}
           onFocus={() => {
             if (blurTimerRef.current !== null) {
@@ -216,6 +289,13 @@ export const CommandStatusBar = memo(function CommandStatusBar({
             setShowHints(true);
           }}
           onKeyDown={(event) => {
+            if (isImeComposingEvent({
+              isComposing: event.nativeEvent.isComposing,
+              key: event.key,
+              keyCode: event.keyCode,
+            })) {
+              return;
+            }
             if (event.key === "ArrowUp" && history.length > 0) {
               event.preventDefault();
               const nextCursor = Math.min(history.length - 1, historyCursor + 1);
@@ -239,13 +319,15 @@ export const CommandStatusBar = memo(function CommandStatusBar({
           }}
         />
         {showHints && filteredHints.length > 0 && (
-          <div className="cmdline-hints-popover" role="region" aria-label="常用命令提示">
+          <div className="cmdline-hints-popover" role="region" aria-label={t("workbench.commandStatus.hintsLabel")}>
             <div className="cmdline-hints-title">
-              {value.trim() ? `匹配命令建议 (${filteredHints.length})` : "快捷命令语法（按 / 聚焦）"}
+              {value.trim()
+                ? t("workbench.commandStatus.matchingHints", { count: formatNumber(filteredHints.length) })
+                : t("workbench.commandStatus.hintsTitle")}
             </div>
             {filteredHints.map((item) => (
               <button
-                key={item.syntax}
+                key={item.sourceSyntax}
                 type="button"
                 className="cmdline-hint-row"
                 onMouseDown={(event) => {
@@ -269,7 +351,7 @@ export const CommandStatusBar = memo(function CommandStatusBar({
             type="button"
             className="status-mode-pill"
             onClick={onExitActiveMode}
-            title="点击或按 Esc 退出当前模式"
+            title={t("workbench.commandStatus.exitModeTooltip")}
           >
             <span>{activeModeLabel}</span>
             <CadIcon name="close" size={12} />
@@ -287,17 +369,23 @@ export const CommandStatusBar = memo(function CommandStatusBar({
                 : " is-ok";
           const openChecks = Boolean((!statusOk || preview) && onOpenDiagnostics);
           const statusTitle = !statusOk
-            ? "点击查看编译与几何错误详情"
+            ? t("workbench.commandStatus.errorsTooltip")
             : preview
-              ? kernelFallbackReason || "当前为快速预览模式，导出精确工程文件请连接桌面内核"
-              : `${runtimeBadge ? `${runtimeBadge} · ` : ""}点击重新生成并检查模型 (Ctrl+G)`;
+              ? kernelFallbackReason || t("workbench.commandStatus.previewTooltip")
+              : runtimeBadge
+                ? t("workbench.commandStatus.regenerateWithRuntimeTooltip", { runtime: getRuntimeBadgeLabel(runtimeBadge, t) })
+                : t("workbench.commandStatus.regenerateTooltip");
           const statusLabel = compiling
-            ? "更新中…"
+            ? t("workbench.commandStatus.compiling")
             : !statusOk
-              ? `${errorCount} 项错误`
+              ? t("workbench.commandStatus.errorCount", { count: formatNumber(errorCount) })
               : preview
-                ? "快速预览"
-                : `就绪${compileTimeMs !== undefined ? ` · ${compileTimeMs.toFixed(0)}ms` : ""}`;
+                ? t("workbench.commandStatus.preview")
+                : compileTimeMs !== undefined
+                  ? t("workbench.commandStatus.readyWithTime", {
+                    time: formatNumber(compileTimeMs, { maximumFractionDigits: 0 }),
+                  })
+                  : t("workbench.commandStatus.ready");
           return (
             <button
               type="button"
@@ -317,41 +405,48 @@ export const CommandStatusBar = memo(function CommandStatusBar({
             className={`status-pill${kernelAuthoritative !== false && watertight ? " is-ok-subtle" : " is-warn"}`}
             title={
               kernelAuthoritative === false
-                ? `预览网格已闭合，精确实体检查需使用桌面核心引擎${kernelBackend ? `（当前：${kernelBackend}）` : ""}`
+                ? kernelBackend
+                  ? t("workbench.commandStatus.closedPreviewWithBackendTooltip", { backend: kernelBackend })
+                  : t("workbench.commandStatus.closedPreviewTooltip")
                 : watertight
-                  ? "模型表面完全闭合（无开放破边，可正常导出 3D 打印或加工文件）"
-                  : `存在 ${openEdgeCount ?? "未知"} 条未闭合的开放边`
+                  ? t("workbench.commandStatus.closedModelTooltip")
+                  : openEdgeCount == null
+                    ? t("workbench.commandStatus.openEdgesUnknownTooltip")
+                    : t("workbench.commandStatus.openEdgesTooltip", { count: formatNumber(openEdgeCount) })
             }
           >
-            {kernelAuthoritative === false
-              ? watertight
-                ? "预览已闭合"
-                : `开放边 ${openEdgeCount ?? "!"}`
-              : watertight
-                ? "模型闭合 ✔"
-                : `开放边 ${openEdgeCount ?? "!"}`}
+            {watertight
+              ? t(kernelAuthoritative === false ? "workbench.commandStatus.closedPreview" : "workbench.commandStatus.closedModel")
+              : openEdgeCount == null
+                ? t("workbench.commandStatus.openEdgesUnknown")
+                : t("workbench.commandStatus.openEdges", { count: formatNumber(openEdgeCount) })}
           </span>
         )}
 
-        <span className="status-metric tabular-nums" title="当前拓扑统计">
-          {faceCount} 面 · {edgeCount} 边
+        <span className="status-metric tabular-nums" title={t("workbench.commandStatus.topologyTooltip")}>
+          {t("workbench.commandStatus.topology", { faces: formatNumber(faceCount), edges: formatNumber(edgeCount) })}
         </span>
 
-        <span className="status-unit" title="当前工程长度单位">
+        <span className="status-unit" title={t("workbench.commandStatus.unitsTooltip")}>
           {units}
         </span>
 
-        <label className="status-nav-select-wrap" title={`鼠标导航方案：${navMeta.description}`}>
+        <label
+          className="status-nav-select-wrap"
+          title={t("workbench.commandStatus.navigationTooltip", {
+            description: t(`workbench.navigation.preset.${navPresetMessageId}.description`),
+          })}
+        >
           <CadIcon name="mouse" size={12} />
           <select
             className="status-nav-select"
-            aria-label="鼠标导航预设"
+            aria-label={t("workbench.commandStatus.navigationLabel")}
             value={navigationPreset}
             onChange={(event) => onChangeNavigationPreset(event.target.value as NavigationPresetId)}
           >
-            {NAVIGATION_PRESETS.map((preset) => (
+            {getNavigationPresets(resolvedLocale).map((preset) => (
               <option key={preset.id} value={preset.id}>
-                {preset.shortLabel}
+                {t(`workbench.navigation.preset.${getNavigationPresetMessageId(preset.id)}.shortLabel`)}
               </option>
             ))}
           </select>
@@ -361,12 +456,16 @@ export const CommandStatusBar = memo(function CommandStatusBar({
           type="button"
           className={`status-bell-btn${unreadNotifications > 0 ? " has-unread" : ""}`}
           onClick={onToggleNotifications}
-          aria-label="打开通知与操作日志"
-          title="通知中心与事件日志"
+          aria-label={t("workbench.notifications.openLabel")}
+          title={t("workbench.notifications.drawerLabel")}
         >
           <CadIcon name="bell" size={14} />
           {unreadNotifications > 0 && (
-            <span className="bell-badge">{unreadNotifications > 9 ? "9+" : unreadNotifications}</span>
+            <span className="bell-badge">
+              {unreadNotifications > UNREAD_BADGE_LIMIT
+                ? t("workbench.notifications.unreadOverflow", { limit: formatNumber(UNREAD_BADGE_LIMIT) })
+                : formatNumber(unreadNotifications)}
+            </span>
           )}
         </button>
       </div>

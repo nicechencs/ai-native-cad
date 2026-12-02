@@ -6,6 +6,16 @@ import {
   type PendingOpenProject,
   type RenderProjectDrawingSheetResult,
 } from "../../../desktop/src/ipcBridge.ts";
+import {
+  parseEngineeringNumber,
+  resolveDrawingStandardForLocale,
+  type DecimalSeparatorMode,
+  type DrawingStandardId,
+  type SupportedLocale,
+} from "../../../../packages/workbench-shared/src/i18n/index.ts";
+import { loadWorkbenchUiPrefs, type PersistedPdfFontMode } from "../core/layout/workbenchPrefsStore.ts";
+import { getActiveStudioLocale, translateStudio as t } from "../core/i18n/catalog.ts";
+import { formatCompilerDiagnostic } from "../core/i18n/diagnosticFormat.ts";
 import { MATERIAL_PRESETS } from "../data/demoWorkbenchState.ts";
 import {
   applyDimensionLockToDrawingJson,
@@ -64,6 +74,20 @@ import { selectDisplayedSolid, type SolidSelection } from "./displayedSolid.ts";
 import { quickFeatureNotice } from "./quickFeatureOutcome.ts";
 import { sourceUndoAction, WORKBENCH_FILE, type ApplySourceUpdate, type WorkbenchNotify } from "./workbenchSource.ts";
 
+
+type WorkbenchSourceUpdateOptions = NonNullable<Parameters<ApplySourceUpdate>[1]> & {
+  readonly intent?: "edit" | "reset" | "profile-import";
+};
+
+type ApplyWorkbenchSourceUpdate = (
+  source: string,
+  options?: WorkbenchSourceUpdateOptions,
+) => ReturnType<ApplySourceUpdate>;
+
+export function localizedSourceUndoAction(revision: number | undefined) {
+  const action = sourceUndoAction(revision);
+  return action && { ...action, label: t("commands.action.edit.undo.title") };
+}
 
 export type DesktopOpenDecision = "save" | "discard" | "cancel";
 
@@ -253,7 +277,10 @@ export function reportExportErrorTelemetry(input: {
   readonly onTelemetry?: Pick<DocumentTelemetryCallbacks, "onInterop">;
 }): boolean {
   const cancelledByUser =
-    (input.err instanceof Error && input.err.message === EXPORT_CANCELLED_MESSAGE) ||
+    (input.err instanceof Error && (
+      input.err.message === EXPORT_CANCELLED_MESSAGE ||
+      input.err.message === t("common.workbenchAction.exportCancelled")
+    )) ||
     (input.aborted && !isExportDiscardError(input.err));
   if (cancelledByUser) {
     input.onTelemetry?.onInterop?.({
@@ -493,7 +520,16 @@ export function useWorkbenchDocument(
   activeProjectPath: string | null = null,
   onDocumentKindLoaded?: (kind: "part" | "assembly") => void,
   onTelemetry?: DocumentTelemetryCallbacks,
+  drawingPreferences?: {
+    readonly locale: SupportedLocale;
+    readonly drawingStandard: Exclude<DrawingStandardId, "auto">;
+    readonly pdfFontMode: PersistedPdfFontMode;
+    readonly decimalSeparator?: DecimalSeparatorMode;
+  },
 ) {
+  const { locale, drawingStandard, pdfFontMode, decimalSeparator } = drawingPreferences ?? {};
+  const activeLocale = locale ?? getActiveStudioLocale();
+  const activeDecimalSeparator = decimalSeparator ?? loadWorkbenchUiPrefs().decimalSeparator;
   const session = useEngineeringSession();
   const {
     kclSource,
@@ -660,7 +696,7 @@ export function useWorkbenchDocument(
         runId: meta?.runId,
       };
       cancelActiveExports();
-      dispatchSemanticCommand({ op: "open_preview", preview: nextPreview }, `预览 ${nextPreview.previewBranch}`);
+      dispatchSemanticCommand({ op: "open_preview", preview: nextPreview }, t("common.workbenchDocument.openPreview", { branch: nextPreview.previewBranch }));
       sourceRevisionRef.current = getStore().state.revision;
     },
     [cancelActiveExports, dispatchSemanticCommand, getStore],
@@ -779,10 +815,10 @@ export function useWorkbenchDocument(
     });
   }, [backend, registerExportCanceller]);
 
-  const applySourceUpdate = useCallback<ApplySourceUpdate>(
+  const applySourceUpdate = useCallback<ApplyWorkbenchSourceUpdate>(
     (nextSource, options) => {
       const current = getStore().state;
-      const isReset = options?.summary === "重置演示模型";
+      const isReset = options?.intent === "reset";
       if (!isReset && !options?.replaceDocument && nextSource === current.kclSource) return undefined;
       if (isReset) {
         documentEpochRef.current += 1;
@@ -791,7 +827,11 @@ export function useWorkbenchDocument(
       }
 
       const recordHistory = options?.recordHistory !== false;
-      const summary = options?.summary ?? "编辑 KCL 源码";
+      const summary = options?.summary ?? t(
+        isReset ? "commands.action.file.resetDemo.title"
+          : options?.intent === "profile-import" ? "common.workbenchAction.importProfile"
+            : "common.workbenchAction.editSource",
+      );
       const committed = isReset
         ? dispatchSemanticCommand({ op: "reset_document" }, summary)
         : options?.replaceDocument
@@ -813,8 +853,8 @@ export function useWorkbenchDocument(
         setAutoDraftSheetState(null);
       } else if (
         options?.replaceDocument &&
-        options?.summary !== "编辑 KCL 源码" &&
-        options?.summary !== "导入 2D 型材截面"
+        options.intent !== "edit" &&
+        options.intent !== "profile-import"
       ) {
         clearDrawingDiffBundle();
         setAutoDraftSheetState(null);
@@ -865,7 +905,7 @@ export function useWorkbenchDocument(
 
   const handleVerify = useCallback(async () => {
     if (!backend.verify) {
-      notify({ level: "warning", title: "当前后端不支持五层验证", source: "验证" });
+      notify({ level: "warning", title: t("common.workbenchDocument.verifyUnsupported"), source: t("common.workbenchAction.verify") });
       return;
     }
     if (verificationRequest.current) return;
@@ -889,16 +929,16 @@ export function useWorkbenchDocument(
       dispatchSemanticCommand({ op: "set_verification_report", report, graph });
       notify({
         level: report.overall_status === "FAIL" ? "warning" : "info",
-        title: `五层验证：${report.overall_status}`,
-        source: "验证",
+        title: t("common.workbenchDocument.verifyStatus", { status: report.overall_status }),
+        source: t("common.workbenchAction.verify"),
       });
     } catch (error) {
       if (!isCurrent()) return;
       notify({
         level: "error",
-        title: "无法运行五层验证",
+        title: t("common.workbenchDocument.verifyFailed"),
         detail: error instanceof Error ? error.message : String(error),
-        source: "验证",
+        source: t("common.workbenchAction.verify"),
       });
     } finally {
       if (verificationRequest.current === request) verificationRequest.current = null;
@@ -1006,23 +1046,24 @@ export function useWorkbenchDocument(
     if (transportError) {
       notify({
         level: "error",
-        title: "工作台传输失败",
+        title: t("common.workbenchDocument.transportFailed"),
         detail: transportError.message,
-        source: "编译",
+        source: t("common.workbenchDocument.compileSource"),
         traceId: transportError.traceId,
       });
       return;
     }
+    const firstError = model?.diagnostics.diagnostics.find((item) => item.severity === "error");
     notify({
       level: "error",
-      title: "编译未通过",
-      detail: model?.diagnostics.diagnostics.find((item) => item.severity === "error")?.message,
-      source: "编译",
+      title: t("common.workbenchDocument.compileFailed"),
+      detail: firstError ? formatCompilerDiagnostic(firstError, activeLocale) : undefined,
+      source: t("common.workbenchDocument.compileSource"),
       traceId,
       persistent: false,
-      action: { label: "查看诊断", commandId: "panel.openChecks" },
+      action: { label: t("common.workbenchDocument.viewDiagnostics"), commandId: "panel.openChecks" },
     });
-  }, [model, notify, transportError]);
+  }, [activeLocale, model, notify, transportError]);
 
   const isAssembly = useMemo(() => {
     const { kind, components } = evaluated.sceneMesh;
@@ -1059,8 +1100,8 @@ export function useWorkbenchDocument(
     notify({
       level: notice.level,
       title: notice.title,
-      source: notice.source,
-      action: sourceUndoAction(pending.revision),
+      source: t("common.workbenchAction.quickModeling"),
+      action: localizedSourceUndoAction(pending.revision),
     });
   }, [currentCompile, liveModel, notify, revision]);
   const errorCount = evaluated.diagnostics.diagnostics.filter((d) => d.severity === "error").length;
@@ -1088,7 +1129,7 @@ export function useWorkbenchDocument(
             branchRevision: currentPreview.branchRevision,
             mainRevision: currentPreview.mainRevision,
           });
-          if (!result.ok) throw new Error("预览分支未合入。");
+          if (!result.ok) throw new Error(t("common.workbenchDocument.previewNotMerged"));
           if (documentEpochRef.current !== startEpoch) return;
           const container = containerHeadRef.current;
           if (result.revision !== undefined && (!container || container.path === targetProject)) {
@@ -1120,12 +1161,12 @@ export function useWorkbenchDocument(
 
         const committedRevision = dispatchSemanticCommand(
           { op: "commit_preview" },
-          `确认合入预览 ${currentPreview.previewBranch}`,
+          t("common.workbenchDocument.mergePreview", { branch: currentPreview.previewBranch }),
         );
         if (remoteKcl && remoteKcl.trim() && remoteKcl !== getStore().state.kclSource) {
           dispatchSemanticCommand(
             { op: "load_kcl_document", source: remoteKcl, recordHistory: false },
-            `同步合入后 KCL ${currentPreview.previewBranch}`,
+            t("common.workbenchDocument.syncMergedKcl", { branch: currentPreview.previewBranch }),
           );
         }
         const nextRevision = getStore().state.revision;
@@ -1144,19 +1185,19 @@ export function useWorkbenchDocument(
         onTelemetry?.onPreviewDecision?.("accept");
         notify({
           level: "success",
-          title: `已确认合入预览 ${currentPreview.previewBranch}`,
+          title: t("common.workbenchDocument.previewMerged", { branch: currentPreview.previewBranch }),
           detail: currentPreview.planSummary,
-          source: "AI",
-          action: sourceUndoAction(committedRevision),
+          source: t("workbench.layout.preset.ai.shortLabel"),
+          action: localizedSourceUndoAction(committedRevision),
         });
       } catch (err) {
         const message = err instanceof Error ? err.message : String(err);
         const traceId = traceIdFrom(err);
         notify({
           level: "error",
-          title: "确认合入预览失败",
+          title: t("common.workbenchDocument.previewMergeFailed"),
           detail: message,
-          source: "AI",
+          source: t("workbench.layout.preset.ai.shortLabel"),
           ...(traceId ? { traceId } : {}),
         });
       } finally {
@@ -1202,23 +1243,23 @@ export function useWorkbenchDocument(
       cancelActiveExports();
       pendingPreviewMetaRef.current = null;
       clearDrawingDiffBundle();
-      dispatchSemanticCommand({ op: "discard_preview" }, `放弃预览 ${currentPreview.previewBranch}`);
+      dispatchSemanticCommand({ op: "discard_preview" }, t("common.workbenchDocument.discardPreview", { branch: currentPreview.previewBranch }));
       sourceRevisionRef.current = getStore().state.revision;
       onTelemetry?.onPreviewDecision?.("discard");
       notify({
         level: "info",
-        title: `已放弃预览 ${currentPreview.previewBranch}`,
-        detail: "已保留原分支与当前工程模型。",
-        source: "AI",
+        title: t("common.workbenchDocument.previewDiscarded", { branch: currentPreview.previewBranch }),
+        detail: t("common.workbenchDocument.previewDiscardedDetail"),
+        source: t("workbench.layout.preset.ai.shortLabel"),
       });
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
       const traceId = traceIdFrom(err);
       notify({
         level: "error",
-        title: "放弃预览失败",
+        title: t("common.workbenchDocument.previewDiscardFailed"),
         detail: message,
-        source: "AI",
+        source: t("workbench.layout.preset.ai.shortLabel"),
         ...(traceId ? { traceId } : {}),
       });
     } finally {
@@ -1277,7 +1318,7 @@ export function useWorkbenchDocument(
                 activeDocumentIdRef.current = result.documentId;
               }
               applySourceUpdate(result.source, {
-                summary: "撤销建模历史", recordHistory: false, replaceDocument: true, graph: result.graph,
+                summary: t("common.workbenchDocument.undoModelHistory"), recordHistory: false, replaceDocument: true, graph: result.graph,
               });
               savedGraphRef.current = getStore().state.graphIr;
               setSavedSource(result.source);
@@ -1291,11 +1332,11 @@ export function useWorkbenchDocument(
           if (!applied) {
             return;
           }
-          notify({ level: "info", title: "已撤销建模历史", detail: undone.projectPath, source: "编辑" });
+          notify({ level: "info", title: t("common.workbenchDocument.modelHistoryUndone"), detail: undone.projectPath, source: t("commands.category.edit") });
         } catch (error) {
           if (documentEpochRef.current !== startEpoch) return;
           const detail = error instanceof Error ? error.message : String(error);
-          notify({ level: "error", title: "撤销建模历史失败", detail, source: "编辑" });
+          notify({ level: "error", title: t("common.workbenchDocument.undoHistoryFailed"), detail, source: t("commands.category.edit") });
         } finally {
           containerUndoInFlight.current = false;
         }
@@ -1311,7 +1352,7 @@ export function useWorkbenchDocument(
     sourceRevisionRef.current = getStore().state.revision;
     setPreview(undefined);
     onTelemetry?.onUndo?.();
-    notify({ level: "info", title: `已撤销：${entry.summary}`, source: "编辑" });
+    notify({ level: "info", title: t("common.workbenchDocument.undone", { summary: entry.summary }), source: t("commands.category.edit") });
   }, [applySourceUpdate, backend, baselineHeadSeq, cancelInFlightDocumentOps, containerHistory, documentProjectPath, getStore, hasUnsavedEdits, markDrawingDiffStale, notify, onTelemetry, setContainerHistory, undo]);
 
   const handleRedo = useCallback(() => {
@@ -1323,7 +1364,7 @@ export function useWorkbenchDocument(
     cancelInFlightDocumentOps();
     sourceRevisionRef.current = getStore().state.revision;
     setPreview(undefined);
-    notify({ level: "info", title: `已重做：${entry.summary}`, source: "编辑" });
+    notify({ level: "info", title: t("common.workbenchDocument.redone", { summary: entry.summary }), source: t("commands.category.edit") });
   }, [cancelInFlightDocumentOps, getStore, markDrawingDiffStale, notify, redo]);
 
   const handleCommitKclSource = useCallback(
@@ -1333,8 +1374,8 @@ export function useWorkbenchDocument(
       notify({
         level: "success",
         title: summary,
-        source: "双向写回",
-        action: sourceUndoAction(undoRevision),
+        source: t("common.workbenchDocument.writeBack"),
+        action: localizedSourceUndoAction(undoRevision),
       });
     },
     [revision, applySourceUpdate, notify],
@@ -1346,7 +1387,7 @@ export function useWorkbenchDocument(
       const selection = selectedTarget;
       const isCurrent = () =>
         sourceRevisionRef.current === revision && selectedTargetRef.current === selection;
-      const staleMessage = "孔壁拖拽已失效，模型或选择已变化，请重新选择孔壁。";
+      const staleMessage = t("common.workbenchDocument.holeDragStale");
       if (
         !isCurrent() ||
         scene !== evaluated.sceneMesh ||
@@ -1355,7 +1396,7 @@ export function useWorkbenchDocument(
         selection.face.face_id !== handle.face_id ||
         !scene.faces.includes(selection.face)
       ) {
-        notify({ level: "warning", title: staleMessage, source: "孔壁直编" });
+        notify({ level: "warning", title: staleMessage, source: t("common.workbenchDocument.holeEdit") });
         return;
       }
 
@@ -1364,7 +1405,7 @@ export function useWorkbenchDocument(
         command = holeRadiusCommand(handle.face_id, handle.radius_mm, deltaMm);
       } catch (err) {
         const message = err instanceof SessionCommandError ? err.message : err instanceof Error ? err.message : String(err);
-        notify({ level: "error", title: "孔半径修改失败，源码保持原样", detail: message, source: "孔壁直编" });
+        notify({ level: "error", title: t("common.workbenchDocument.holeEditFailed"), detail: message, source: t("common.workbenchDocument.holeEdit") });
         return;
       }
       if (!command) return;
@@ -1380,21 +1421,23 @@ export function useWorkbenchDocument(
         );
         if (abort.signal.aborted) return;
         if (!isCurrent()) {
-          notify({ level: "warning", title: staleMessage, source: "孔壁直编" });
+          notify({ level: "warning", title: staleMessage, source: t("common.workbenchDocument.holeEdit") });
           return;
         }
         const hasCompiledGeometry =
           Boolean(compiledModel.compactScene && compiledModel.compactScene.instances.length > 0) ||
           compiledModel.sceneMesh.faces.length > 0;
         if (compiledModel.diagnostics.status !== "ok" || !hasCompiledGeometry) {
+          const firstError = compiledModel.diagnostics.diagnostics.find((item) => item.severity === "error");
           throw new Error(
-            compiledModel.diagnostics.diagnostics.find((item) => item.severity === "error")
-              ?.message ?? "编译未返回有效模型。",
+            firstError
+              ? formatCompilerDiagnostic(firstError, activeLocale)
+              : t("common.workbenchDocument.noValidCompile"),
           );
         }
         holeOffsetRequest.current = null;
         const radius = Number((handle.radius_mm + deltaMm).toPrecision(6));
-        const summary = `孔半径调整为 ${radius} mm`;
+        const summary = t("common.workbenchDocument.holeRadiusChange", { radius });
         const undoRevision = dispatchSemanticCommand(command, summary);
         if (undoRevision !== undefined) {
           markDrawingDiffStale();
@@ -1405,9 +1448,9 @@ export function useWorkbenchDocument(
         }
         notify({
           level: "success",
-          title: `孔半径已更新为 ${radius} mm`,
-          source: "孔壁直编",
-          action: sourceUndoAction(undoRevision),
+          title: t("common.workbenchDocument.holeRadiusUpdated", { radius }),
+          source: t("common.workbenchDocument.holeEdit"),
+          action: localizedSourceUndoAction(undoRevision),
         });
       } catch (err) {
         if (!abort.signal.aborted) {
@@ -1415,9 +1458,9 @@ export function useWorkbenchDocument(
           const traceId = traceIdFrom(err);
           notify({
             level: "error",
-            title: "孔半径修改失败，源码保持原样",
+            title: t("common.workbenchDocument.holeEditFailed"),
             detail: isCurrent() ? message : staleMessage,
-            source: "孔壁直编",
+            source: t("common.workbenchDocument.holeEdit"),
             ...(traceId ? { traceId } : {}),
           });
         }
@@ -1426,7 +1469,7 @@ export function useWorkbenchDocument(
         if (holeOffsetRequest.current === abort) holeOffsetRequest.current = null;
       }
     },
-    [backend, dispatchSemanticCommand, evaluated.sceneMesh, getStore, markDrawingDiffStale, notify, onTelemetry, revision, selectedTarget, selectedTargetRef],
+    [activeLocale, backend, dispatchSemanticCommand, evaluated.sceneMesh, getStore, markDrawingDiffStale, notify, onTelemetry, revision, selectedTarget, selectedTargetRef],
   );
 
   const handleApplyQuickFeature = useCallback(
@@ -1442,9 +1485,9 @@ export function useWorkbenchDocument(
       if (!applyGate.ok) {
         notify({
           level: "warning",
-          title: "无法应用该特征",
+          title: t("common.workbenchAction.featureUnavailable"),
           detail: applyGate.reason,
-          source: "快速建模",
+          source: t("common.workbenchAction.quickModeling"),
         });
         return;
       }
@@ -1452,13 +1495,17 @@ export function useWorkbenchDocument(
       if (!targetId) {
         notify({
           level: "warning",
-          title: "无法应用该特征",
+          title: t("common.workbenchAction.featureUnavailable"),
           detail: MISSING_TARGET_REASON,
-          source: "快速建模",
+          source: t("common.workbenchAction.quickModeling"),
         });
         return;
       }
-      const parsedSize = explicitSizeMm ?? Number.parseFloat(quickParamInput);
+      const parsedSize = explicitSizeMm ?? (parseEngineeringNumber(quickParamInput, {
+        locale: activeLocale,
+        decimalSeparator: activeDecimalSeparator,
+        allowUnitSuffix: true,
+      }) ?? Number.NaN);
       const { nextSource, summary } = applyFaceQuickFeatureToKcl(
         kclSource,
         targetId,
@@ -1468,9 +1515,9 @@ export function useWorkbenchDocument(
       if (nextSource === kclSource) {
         notify({
           level: "warning",
-          title: "无法应用该特征",
+          title: t("common.workbenchAction.featureUnavailable"),
           detail: MISSING_TARGET_REASON,
-          source: "快速建模",
+          source: t("common.workbenchAction.quickModeling"),
         });
         return;
       }
@@ -1480,6 +1527,8 @@ export function useWorkbenchDocument(
       }
     },
     [
+      activeDecimalSeparator,
+      activeLocale,
       applySourceUpdate,
       compilePending,
       compiling,
@@ -1498,15 +1547,15 @@ export function useWorkbenchDocument(
   const handleExportCommand = useCallback(
     async (kind: ExportKind, options?: { allowNonAuthoritativePreview?: boolean }) => {
       if (!canExport || !model) {
-        notify({ level: "warning", title: "当前模型不可导出", detail: "请先确保 KCL 编译通过且包含有效几何。", source: "导出" });
+        notify({ level: "warning", title: t("common.workbenchDocument.cannotExport"), detail: t("common.workbenchDocument.cannotExportDetail"), source: t("commands.command.export") });
         return;
       }
       if (showingLastAccepted) {
         notify({
           level: "warning",
-          title: "当前显示的是上一次有效模型",
-          detail: "当前源码尚未通过编译，请先修复编译错误后再导出。",
-          source: "导出",
+          title: t("common.workbenchDocument.lastGoodModel"),
+          detail: t("common.workbenchDocument.lastGoodModelDetail"),
+          source: t("commands.command.export"),
         });
         return;
       }
@@ -1533,7 +1582,10 @@ export function useWorkbenchDocument(
           { fileName: documentFileName, source: compileSource },
           model,
           abort.signal,
-          { allowNonAuthoritativePreview: options?.allowNonAuthoritativePreview },
+          {
+            allowNonAuthoritativePreview: options?.allowNonAuthoritativePreview,
+            ...(kind === "pdf" ? { drawingStandard, locale, pdfFontMode } : {}),
+          },
         );
         if (
           (abort.signal.aborted && backend.kind !== "tauri") ||
@@ -1552,9 +1604,9 @@ export function useWorkbenchDocument(
           triggerDownload(output.download.filename, output.download.content, output.download.mimeType);
         }
         setExportState({ revision, backend, message: output.message });
-        notify({ level: "success", title: output.message, source: "导出" });
+        notify({ level: "success", title: output.message, source: t("commands.command.export") });
       } catch (err) {
-        reportExportErrorTelemetry({
+        const cancelled = reportExportErrorTelemetry({
           err,
           aborted: abort.signal.aborted,
           format: kind,
@@ -1562,14 +1614,20 @@ export function useWorkbenchDocument(
           onTelemetry,
         });
         if (abort.signal.aborted && !isExportDiscardError(err)) return;
+        if (cancelled) {
+          const message = t("common.workbenchAction.exportCancelled");
+          setExportState({ revision, backend, message });
+          notify({ level: "info", title: message, source: t("commands.command.export") });
+          return;
+        }
         const message = err instanceof Error ? err.message : String(err);
         const traceId = traceIdFrom(err) ?? model.traceId;
         setExportState({ revision, backend, message });
         notify({
           level: "error",
-          title: `导出 ${kind.toUpperCase()} 失败`,
+          title: t("common.workbenchDocument.exportFailed", { format: kind.toUpperCase() }),
           detail: message,
-          source: "导出",
+          source: t("commands.command.export"),
           ...(traceId ? { traceId } : {}),
         });
       } finally {
@@ -1577,7 +1635,7 @@ export function useWorkbenchDocument(
         setExporting(undefined);
       }
     },
-    [backend, canExport, compileKey, compileSource, documentFileName, model, notify, onTelemetry, revision, showingLastAccepted],
+    [backend, canExport, compileKey, compileSource, documentFileName, drawingStandard, locale, model, notify, onTelemetry, pdfFontMode, revision, showingLastAccepted],
   );
 
   const studioExportRef = useRef(handleExportCommand);
@@ -1590,9 +1648,9 @@ export function useWorkbenchDocument(
       if (!targetProjectPath) {
         notify({
           level: "warning",
-          title: "当前未打开 .aicad 工程",
-          detail: "请先打开或保存 .aicad 工程后再渲染已存 GB/T 图纸。",
-          source: "工程图",
+          title: t("common.workbenchDocument.projectNotOpen"),
+          detail: t("common.workbenchDocument.projectBeforeDrawing"),
+          source: t("workbench.tab.drawing"),
         });
         return;
       }
@@ -1607,7 +1665,7 @@ export function useWorkbenchDocument(
         if (backend.kind === "tauri" && isTauriRuntime()) {
           const client = createDesktopIpcClient();
           if (typeof client.renderProjectDrawingSheet !== "function") {
-            throw new Error("当前桌面端不支持 render_project_drawing_sheet IPC");
+            throw new Error(t("common.workbenchDocument.renderIpcUnsupported"));
           }
           const result = await client.renderProjectDrawingSheet(
             { projectPath: targetProjectPath, sheetId },
@@ -1630,7 +1688,7 @@ export function useWorkbenchDocument(
             const errMsg =
               (payload && typeof payload.error === "string" && payload.error) ||
               (payload && typeof payload.message === "string" && payload.message) ||
-              `渲染 GB/T 图纸失败 (HTTP ${response.status})`;
+              t("common.workbenchDocument.renderDrawingHttpError", { status: response.status });
             throw new Error(errMsg);
           }
           const meta =
@@ -1659,16 +1717,16 @@ export function useWorkbenchDocument(
         });
         notify({
           level: "success",
-          title: `已渲染 GB/T 图纸 ${sheet.sheetId}`,
-          source: "工程图",
+          title: t("common.workbenchDocument.drawingRendered", { id: sheet.sheetId }),
+          source: t("workbench.tab.drawing"),
         });
       } catch (err) {
         if (abort.signal.aborted) return;
         notify({
           level: "error",
-          title: "渲染已存 GB/T 图纸失败",
+          title: t("common.workbenchDocument.renderSavedDrawingFailed"),
           detail: err instanceof Error ? err.message : String(err),
-          source: "工程图",
+          source: t("workbench.tab.drawing"),
         });
       } finally {
         if (renderSavedSheetRequest.current === abort) {
@@ -1681,7 +1739,8 @@ export function useWorkbenchDocument(
   );
 
   const runAutoDraftOrRefresh = useCallback(
-    async (options: {
+    async ({ drawingStandard: override, ...options }: {
+      readonly drawingStandard?: DrawingStandardId;
       readonly dimLevel?: AutoDimDetailLevel;
       readonly autoSection?: boolean;
       readonly flatPatternMode?: FlatPatternDrawingMode;
@@ -1697,58 +1756,23 @@ export function useWorkbenchDocument(
       const expectedCompileKey = compileKey;
       const isRefresh = Boolean(options.existingDrawingJson?.trim());
       try {
-        let sheet: AssociativeDrawingSheetData;
-        const traceId = createTraceId();
-        if (backend.kind === "tauri" && isTauriRuntime()) {
-          const client = createDesktopIpcClient();
-          if (typeof client.autoDraftDrawingSheet !== "function") {
-            throw new Error("当前桌面端不支持 auto_draft_drawing_sheet IPC");
-          }
-          const result = await client.autoDraftDrawingSheet(
-            {
-              source: compileSource,
-              fileName: documentFileName,
-              ...(options.dimLevel ? { dimLevel: options.dimLevel } : {}),
-              ...(options.autoSection !== undefined ? { autoSection: options.autoSection } : {}),
-              ...(options.flatPatternMode ? { flatPatternMode: options.flatPatternMode } : {}),
-              ...(options.assemblyBalloons !== undefined ? { assemblyBalloons: options.assemblyBalloons } : {}),
-              ...(options.existingDrawingJson ? { existingDrawingJson: options.existingDrawingJson } : {}),
-              traceId,
-            },
-            abort.signal,
-          );
-          sheet = sheetDataFromRenderedPayload(result.sheet_id || "auto_sheet", result);
-        } else {
-          const response = await fetch("/api/drawing/auto-draft", {
-            method: "POST",
-            headers: {
-              "Content-Type": "application/json",
-              "x-trace-id": traceId,
-            },
-            body: JSON.stringify({
-              source: compileSource,
-              fileName: documentFileName,
-              ...(options.dimLevel ? { dimLevel: options.dimLevel } : {}),
-              ...(options.autoSection !== undefined ? { autoSection: options.autoSection } : {}),
-              ...(options.flatPatternMode ? { flatPatternMode: options.flatPatternMode } : {}),
-              ...(options.assemblyBalloons !== undefined ? { assemblyBalloons: options.assemblyBalloons } : {}),
-              ...(options.existingDrawingJson ? { existingDrawingJson: options.existingDrawingJson } : {}),
-            }),
-            signal: abort.signal,
-          });
-          const payload = (await response.json().catch(() => null)) as Record<string, unknown> | null;
-          if (!response.ok || !payload || typeof payload.svg !== "string") {
-            const errMsg =
-              (payload && typeof payload.error === "string" && payload.error) ||
-              (payload && typeof payload.message === "string" && payload.message) ||
-              `${isRefresh ? "刷新关联标注" : "自动标注生成"}失败 (HTTP ${response.status})`;
-            throw new Error(errMsg);
-          }
-          sheet = sheetDataFromRenderedPayload(
-            typeof payload.sheet_id === "string" ? payload.sheet_id : "auto_sheet",
-            payload as Parameters<typeof sheetDataFromRenderedPayload>[1],
-          );
+        if (!backend.autoDraftDrawingSheet) {
+          throw new Error(t("common.workbenchDocument.autoDraftIpcUnsupported"));
         }
+        const selectedStandard = override ?? drawingStandard;
+        const effectiveStandard = selectedStandard && locale
+          ? resolveDrawingStandardForLocale(selectedStandard, locale)
+          : selectedStandard;
+        const result = await backend.autoDraftDrawingSheet({
+          ...options,
+          source: compileSource,
+          fileName: documentFileName,
+          traceId: createTraceId(),
+          drawingStandard: isRefresh || effectiveStandard === "auto" ? undefined : effectiveStandard,
+          locale: isRefresh ? undefined : locale,
+          pdfFontMode,
+        }, abort.signal);
+        const sheet = sheetDataFromRenderedPayload(result.sheet_id || "auto_sheet", result);
         if (
           abort.signal.aborted ||
           documentEpochRef.current !== expectedEpoch ||
@@ -1767,16 +1791,16 @@ export function useWorkbenchDocument(
         const total = sheet.dimensions.length;
         notify({
           level: "success",
-          title: isRefresh ? `已刷新关联工程图（${total} 项标注）` : `已自动生成工程图与 ${total} 项标注`,
-          source: "工程图",
+          title: isRefresh ? t("common.workbenchDocument.drawingRefreshed", { count: total }) : t("common.workbenchDocument.drawingGenerated", { count: total }),
+          source: t("workbench.tab.drawing"),
         });
       } catch (err) {
         if (abort.signal.aborted) return;
         notify({
           level: "error",
-          title: isRefresh ? "刷新关联标注失败" : "自动标注生成失败",
+          title: isRefresh ? t("common.workbenchDocument.refreshAnnotationsFailed") : t("common.workbenchDocument.autoAnnotationsFailed"),
           detail: err instanceof Error ? err.message : String(err),
-          source: "工程图",
+          source: t("workbench.tab.drawing"),
         });
       } finally {
         if (autoDraftRequest.current === abort) {
@@ -1785,22 +1809,17 @@ export function useWorkbenchDocument(
         }
       }
     },
-    [backend.kind, compileKey, compileSource, documentFileName, notify, revision],
+    [backend, compileKey, compileSource, documentFileName, drawingStandard, locale, notify, pdfFontMode, revision],
   );
 
   const handleAutoDraftDrawing = useCallback(
     (options: {
       readonly dimLevel: AutoDimDetailLevel;
       readonly autoSection: boolean;
+      readonly drawingStandard?: DrawingStandardId;
       readonly flatPatternMode?: FlatPatternDrawingMode;
       readonly assemblyBalloons?: boolean;
-    }) =>
-      runAutoDraftOrRefresh({
-        dimLevel: options.dimLevel,
-        autoSection: options.autoSection,
-        ...(options.flatPatternMode ? { flatPatternMode: options.flatPatternMode } : {}),
-        ...(options.assemblyBalloons !== undefined ? { assemblyBalloons: options.assemblyBalloons } : {}),
-      }),
+    }) => runAutoDraftOrRefresh(options),
     [runAutoDraftOrRefresh],
   );
 
@@ -1817,9 +1836,9 @@ export function useWorkbenchDocument(
       if (!updatedJson) {
         notify({
           level: "warning",
-          title: "该尺寸不支持锁定状态切换",
-          detail: `尺寸 ${dimensionId} 缺少 3D 拓扑关联绑定。`,
-          source: "工程图",
+          title: t("common.workbenchDocument.dimensionLockUnsupported"),
+          detail: t("common.workbenchDocument.dimensionMissingTopology", { id: dimensionId }),
+          source: t("workbench.tab.drawing"),
         });
         return;
       }
@@ -1845,14 +1864,14 @@ export function useWorkbenchDocument(
     sourceFileRead.current = read;
     const startedAt = Date.now();
     try {
-      if (!/\.kcl$/i.test(file.name)) throw new Error("请选择 .kcl 源码文件。");
+      if (!/\.kcl$/i.test(file.name)) throw new Error(t("common.workbenchDocument.chooseKcl"));
       const source = new TextDecoder("utf-8", { fatal: true }).decode(await file.arrayBuffer());
       if (read.signal.aborted) return;
       if (documentProjectPath && backend.liveAttach) {
         await backend.liveAttach.closeDocument(documentProjectPath);
         if (read.signal.aborted) return;
       }
-      const summary = `载入 ${file.name}`;
+      const summary = t("common.workbenchDocument.loadFile", { name: file.name });
       documentEpochRef.current += 1;
       activeDocumentIdRef.current = null;
       latestSaveRequestIdRef.current = null;
@@ -1872,11 +1891,11 @@ export function useWorkbenchDocument(
         durationMs: Date.now() - startedAt,
         cancelled: false,
       });
-      notify({ level: "success", title: summary, source: "文件" });
+      notify({ level: "success", title: summary, source: t("workbench.ribbon.file") });
     } catch (error) {
       if (read.signal.aborted) return;
-      const detail = error instanceof TypeError ? "请使用 UTF-8 编码的 KCL 文件。" : error instanceof Error ? error.message : String(error);
-      notify({ level: "error", title: "载入 KCL 源码失败", detail, source: "文件" });
+      const detail = error instanceof TypeError ? t("common.workbenchDocument.kclEncoding") : error instanceof Error ? error.message : String(error);
+      notify({ level: "error", title: t("common.workbenchDocument.kclLoadFailed"), detail, source: t("workbench.ribbon.file") });
     } finally {
       if (sourceFileRead.current === read) sourceFileRead.current = null;
     }
@@ -1914,7 +1933,7 @@ export function useWorkbenchDocument(
     if (opened.documentKind) {
       onDocumentKindLoaded?.(opened.documentKind);
     }
-    applySourceUpdate(opened.source, { summary: `打开 ${fileName}`, replaceDocument: true, graph: opened.graph });
+    applySourceUpdate(opened.source, { summary: t("common.workbenchDocument.openFile", { name: fileName }), replaceDocument: true, graph: opened.graph });
     savedGraphRef.current = getStore().state.graphIr;
     if (opened.documentKind !== "assembly") {
       onSourceLoaded("source");
@@ -1926,9 +1945,9 @@ export function useWorkbenchDocument(
       cancelled: false,
     });
     const detail = options.extraNoticeDetail
-      ? `${opened.projectPath}（${options.extraNoticeDetail}）`
+      ? t("common.project.noticeWithDetail", { title: opened.projectPath, detail: options.extraNoticeDetail })
       : opened.projectPath;
-    notify({ level: "success", title: `已打开 ${fileName}`, detail, source: "文件" });
+    notify({ level: "success", title: t("common.workbenchDocument.fileOpened", { name: fileName }), detail, source: t("workbench.ribbon.file") });
   }, [applySourceUpdate, cancelInFlightDocumentOps, clearDrawingDiffBundle, getStore, notify, onDocumentKindLoaded, onSourceLoaded, onTelemetry, setActiveProjectPath, setContainerHistory]);
 
   const handleLoadAicadFile = useCallback(async (
@@ -1940,9 +1959,9 @@ export function useWorkbenchDocument(
     sourceFileRead.current = read;
     const startedAt = Date.now();
     try {
-      if (!isAicadFileName(file.name)) throw new Error("请选择 .aicad 工程文件。");
+      if (!isAicadFileName(file.name)) throw new Error(t("common.workbenchDocument.chooseAicad"));
       if (typeof backend.importAicadDocument !== "function") {
-        throw new Error("打开 .aicad 工程需要桌面应用或本地编译服务。");
+        throw new Error(t("common.workbenchDocument.openRequiresService"));
       }
       const bytes = await file.arrayBuffer();
       if (read.signal.aborted) return false;
@@ -1957,7 +1976,7 @@ export function useWorkbenchDocument(
     } catch (error) {
       if (read.signal.aborted) return false;
       const detail = error instanceof Error ? error.message : String(error);
-      notify({ level: "error", title: "打开 .aicad 工程失败", detail, source: "文件" });
+      notify({ level: "error", title: t("common.workbenchDocument.openFailed"), detail, source: t("workbench.ribbon.file") });
       return false;
     } finally {
       if (sourceFileRead.current === read) sourceFileRead.current = null;
@@ -1974,7 +1993,7 @@ export function useWorkbenchDocument(
     const startedAt = Date.now();
     try {
       if (typeof backend.importDroppedAicadDocument !== "function") {
-        throw new Error("拖入打开 .aicad 工程需要桌面应用。");
+        throw new Error(t("common.workbenchDocument.openDropRequiresDesktop"));
       }
       const opened = await backend.importDroppedAicadDocument(dropId);
       if (read.signal.aborted) return false;
@@ -1987,7 +2006,7 @@ export function useWorkbenchDocument(
     } catch (error) {
       if (read.signal.aborted) return false;
       const detail = error instanceof Error ? error.message : String(error);
-      notify({ level: "error", title: "打开 .aicad 工程失败", detail, source: "文件" });
+      notify({ level: "error", title: t("common.workbenchDocument.openFailed"), detail, source: t("workbench.ribbon.file") });
       return false;
     } finally {
       if (sourceFileRead.current === read) sourceFileRead.current = null;
@@ -1999,9 +2018,9 @@ export function useWorkbenchDocument(
     if (typeof saveAicadDocument !== "function") {
       notify({
         level: "error",
-        title: "保存 .aicad 工程失败",
-        detail: "保存 .aicad 工程需要桌面应用或本地服务；离线预览可在「文件 → 导出文件」中导出 .kcl 脚本。",
-        source: "文件",
+        title: t("common.workbenchDocument.saveFailed"),
+        detail: t("common.workbenchDocument.saveRequiresService"),
+        source: t("workbench.ribbon.file"),
       });
       return Promise.resolve(null);
     }
@@ -2084,9 +2103,9 @@ export function useWorkbenchDocument(
           });
           notify({
             level: "info",
-            title: `已保存 ${fileName}（保留当前未保存编辑）`,
+            title: t("common.workbenchDocument.savedWithEdits", { name: fileName }),
             detail: saved.projectPath,
-            source: "文件",
+            source: t("workbench.ribbon.file"),
           });
           return saved.projectPath;
         }
@@ -2096,12 +2115,12 @@ export function useWorkbenchDocument(
           if (saved.graph !== undefined) {
             dispatchSemanticCommand(
               { op: "load_kcl_document", source: nextSavedSource, graph: saved.graph, recordHistory: false },
-              `保存同步 ${fileName}`,
+              t("common.workbenchDocument.saveSync", { name: fileName }),
             );
           } else {
             dispatchSemanticCommand(
               { op: "sync_kcl_view", source: nextSavedSource, recordHistory: false },
-              `保存同步 ${fileName}`,
+              t("common.workbenchDocument.saveSync", { name: fileName }),
             );
           }
           sourceRevisionRef.current = getStore().state.revision;
@@ -2117,9 +2136,9 @@ export function useWorkbenchDocument(
         });
         notify({
           level: "success",
-          title: `已保存 ${fileName}`,
+          title: t("common.workbenchDocument.fileSaved", { name: fileName }),
           detail: saved.projectPath,
-          source: "文件",
+          source: t("workbench.ribbon.file"),
         });
         return saved.projectPath;
       } catch (error) {
@@ -2132,9 +2151,9 @@ export function useWorkbenchDocument(
         const rawDetail = error instanceof Error ? error.message : String(error);
         const isOffline = error instanceof WorkbenchUnavailableError || /404|Not found/i.test(rawDetail);
         const detail = isOffline
-          ? "未连接本地服务（pnpm dev:server），无法生成 .aicad 容器；离线预览可在「文件 → 导出文件」中导出 .kcl 脚本。"
+          ? t("common.workbenchDocument.saveOffline")
           : rawDetail;
-        notify({ level: "error", title: "保存 .aicad 工程失败", detail, source: "文件" });
+        notify({ level: "error", title: t("common.workbenchDocument.saveFailed"), detail, source: t("workbench.ribbon.file") });
         return null;
       }
     };
@@ -2157,7 +2176,7 @@ export function useWorkbenchDocument(
 
   const desktopOpenRef = useRef<(pending: PendingOpenProject, signal: AbortSignal) => Promise<void>>(async () => {});
   desktopOpenRef.current = async (pending, signal) => {
-    if (!backend.openAicadDocument) throw new Error("当前桌面版本不支持通过路径打开工程。");
+    if (!backend.openAicadDocument) throw new Error(t("common.workbenchDocument.openPathUnsupported"));
     if (pending.path === documentProjectPath) return;
     const epoch = documentEpochRef.current;
     const isSameDocument = () => documentEpochRef.current === epoch;
@@ -2183,7 +2202,7 @@ export function useWorkbenchDocument(
       const opened = await backend.openAicadDocument({ projectPath: pending.path });
       if (signal.aborted || read.signal.aborted || !isSameDocument()) return;
       if (getStore().state.revision !== startRevision) {
-        notify({ level: "warning", title: "工程打开已取消：当前文档又有编辑", source: "文件" });
+        notify({ level: "warning", title: t("common.workbenchDocument.openCancelled"), source: t("workbench.ribbon.file") });
         return;
       }
       applyOpenedAicadDocument(opened, { fallbackFileName: fileName, startedAt });
@@ -2198,7 +2217,7 @@ export function useWorkbenchDocument(
   useEffect(() => {
     if (backend.kind !== "tauri" || !isTauriRuntime()) return;
     return subscribeDesktopProjectOpens(createDesktopIpcClient(), (pending, signal) => desktopOpenRef.current(pending, signal), () => {
-      desktopOpenErrorRef.current({ level: "error", title: "打开桌面 .aicad 工程失败", source: "文件" });
+      desktopOpenErrorRef.current({ level: "error", title: t("common.workbenchDocument.openDesktopFailed"), source: t("workbench.ribbon.file") });
     });
   }, [backend]);
 
@@ -2257,7 +2276,7 @@ export function useWorkbenchDocument(
           await backend.liveAttach.closeDocument(documentProjectPath);
         }
       } catch (error) {
-        notify({ level: "error", title: "无法断开 Live Attach", detail: String(error), source: "文件" });
+        notify({ level: "error", title: t("common.workbenchDocument.liveDisconnectFailed"), detail: String(error), source: t("workbench.ribbon.file") });
         return false;
       }
       documentEpochRef.current += 1;

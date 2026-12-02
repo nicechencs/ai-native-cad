@@ -1,3 +1,6 @@
+import { LOCALE_MANIFEST_META, normalizeBcp47Locale } from "../../../../../packages/workbench-shared/src/i18n/index.ts";
+import { translateStudio } from "../i18n/catalog.ts";
+
 /**
  * Offline-safe UI and monospace font preset resolution, CSS sanitization,
  * and display scale preferences for AI-Native CAD Studio.
@@ -57,13 +60,40 @@ const LATIN_UI_FONT_STACKS: LocalizedUiFontStacks = {
   "mono-tech": DEFAULT_MONO_FONT_STACK,
 };
 
+const MANIFEST_FONT_HINTS = new Map<string, readonly string[]>(
+  LOCALE_MANIFEST_META.map((entry) => [entry.code, entry.fontStackHint]),
+);
+
+function buildLatinStackWithHints(hints: readonly string[] | undefined, baseStack: string): string {
+  if (!hints || hints.length === 0) return baseStack;
+  const quoted = hints
+    .filter((font) => font !== "sans-serif" && font !== "serif" && font !== "monospace")
+    .filter((font) => !baseStack.includes(`"${font}"`))
+    .map((font) => `"${font}"`);
+  return quoted.length > 0 ? `${quoted.join(", ")}, ${baseStack}` : baseStack;
+}
+
 function resolveLocalizedUiFontStacks(locale?: string): LocalizedUiFontStacks | undefined {
-  switch (locale?.split("-")[0].toLowerCase()) {
-    case "ja": return JAPANESE_UI_FONT_STACKS;
-    case "de":
-    case "en": return LATIN_UI_FONT_STACKS;
-    default: return undefined;
+  if (!locale) return undefined;
+  const normalized = normalizeBcp47Locale(locale);
+  const hints = normalized ? MANIFEST_FONT_HINTS.get(normalized) : undefined;
+  const primary = (normalized ?? locale).split(/[-_]/)[0].toLowerCase();
+
+  if (hints?.some((font) => font.includes("Noto Sans SC")) || primary === "zh") {
+    return undefined;
   }
+  if (hints?.some((font) => font.includes("Noto Sans JP")) || primary === "ja") {
+    return JAPANESE_UI_FONT_STACKS;
+  }
+  if (!hints) {
+    return LATIN_UI_FONT_STACKS;
+  }
+  return {
+    system: buildLatinStackWithHints(hints, LATIN_UI_FONT_STACKS.system),
+    humanist: buildLatinStackWithHints(hints, LATIN_UI_FONT_STACKS.humanist),
+    classic: LATIN_UI_FONT_STACKS.classic,
+    "mono-tech": LATIN_UI_FONT_STACKS["mono-tech"],
+  };
 }
 
 export function resolveDefaultUiFontStack(locale?: string): string {
@@ -73,26 +103,26 @@ export function resolveDefaultUiFontStack(locale?: string): string {
 export const UI_FONT_PRESETS: readonly FontPresetMeta<Exclude<UiFontPresetId, "custom">>[] = [
   {
     id: "system",
-    label: "系统现代无衬线",
-    description: "优先鸿蒙 / 小米 / 苹方 / 微软雅黑，中文与数字最清晰",
+    get label() { return translateStudio("workbench.settings.appearance.fonts.ui.system.label"); },
+    get description() { return translateStudio("workbench.settings.appearance.fonts.ui.system.description"); },
     stack: DEFAULT_UI_FONT_STACK,
   },
   {
     id: "humanist",
-    label: "柔和黑体",
-    description: "优先思源黑体 / 普惠体 / 苹方，长文阅读更舒展",
+    get label() { return translateStudio("workbench.settings.appearance.fonts.ui.humanist.label"); },
+    get description() { return translateStudio("workbench.settings.appearance.fonts.ui.humanist.description"); },
     stack: '"Source Han Sans SC", "Noto Sans SC", "Alibaba PuHuiTi 3.0", "PingFang SC", "Microsoft YaHei UI", sans-serif',
   },
   {
     id: "classic",
-    label: "经典锐利雅黑",
-    description: "Windows 经典 Segoe UI + 微软雅黑，高对比边缘锐利",
+    get label() { return translateStudio("workbench.settings.appearance.fonts.ui.classic.label"); },
+    get description() { return translateStudio("workbench.settings.appearance.fonts.ui.classic.description"); },
     stack: '"Segoe UI", "Microsoft YaHei UI", "Microsoft YaHei", sans-serif',
   },
   {
     id: "mono-tech",
-    label: "工程等宽风",
-    description: "使用等宽与更纱黑体风格，数值与参数对齐直观",
+    get label() { return translateStudio("workbench.settings.appearance.fonts.ui.monoTech.label"); },
+    get description() { return translateStudio("workbench.settings.appearance.fonts.ui.monoTech.description"); },
     stack: '"JetBrains Mono", "Cascadia Code", "Sarasa Gothic SC", "Microsoft YaHei UI", monospace',
   },
 ] as const;
@@ -100,23 +130,23 @@ export const UI_FONT_PRESETS: readonly FontPresetMeta<Exclude<UiFontPresetId, "c
 export const MONO_FONT_PRESETS: readonly FontPresetMeta<Exclude<MonoFontPresetId, "custom">>[] = [
   {
     id: "modern",
-    label: "现代工程等宽",
-    description: "JetBrains Mono / Cascadia Code / Consolas",
+    get label() { return translateStudio("workbench.settings.appearance.fonts.mono.modern.label"); },
+    get description() { return translateStudio("workbench.settings.appearance.fonts.mono.modern.description"); },
     stack: DEFAULT_MONO_FONT_STACK,
   },
   {
     id: "classic",
-    label: "系统经典等宽",
-    description: "系统默认等宽 / Consolas / Courier New",
+    get label() { return translateStudio("workbench.settings.appearance.fonts.mono.classic.label"); },
+    get description() { return translateStudio("workbench.settings.appearance.fonts.mono.classic.description"); },
     stack: 'ui-monospace, Consolas, "Courier New", monospace',
   },
 ] as const;
 
 export const FONT_SCALE_OPTIONS: readonly FontScaleMeta[] = [
-  { id: "compact", label: "紧凑", description: "更小字号，适合高密度参数界面", factor: 0.92 },
-  { id: "standard", label: "标准", description: "默认平衡字号 (13px 基准)", factor: 1.0 },
-  { id: "comfortable", label: "舒适", description: "略微放大，减轻长时间看图疲劳", factor: 1.08 },
-  { id: "large", label: "大字", description: "高可读性大字体，适合高分屏", factor: 1.16 },
+  { id: "compact", get label() { return translateStudio("workbench.settings.appearance.fonts.scale.compact.label"); }, get description() { return translateStudio("workbench.settings.appearance.fonts.scale.compact.description"); }, factor: 0.92 },
+  { id: "standard", get label() { return translateStudio("workbench.settings.appearance.fonts.scale.standard.label"); }, get description() { return translateStudio("workbench.settings.appearance.fonts.scale.standard.description", { size: 13 }); }, factor: 1.0 },
+  { id: "comfortable", get label() { return translateStudio("workbench.settings.appearance.fonts.scale.comfortable.label"); }, get description() { return translateStudio("workbench.settings.appearance.fonts.scale.comfortable.description"); }, factor: 1.08 },
+  { id: "large", get label() { return translateStudio("workbench.settings.appearance.fonts.scale.large.label"); }, get description() { return translateStudio("workbench.settings.appearance.fonts.scale.large.description"); }, factor: 1.16 },
 ] as const;
 
 export const DEFAULT_FONT_PREFS: FontPrefs = {

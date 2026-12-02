@@ -1,6 +1,6 @@
 use cad_syntax::Span;
 use serde::{Deserialize, Serialize};
-use std::fmt;
+use std::{collections::BTreeMap, fmt};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -16,6 +16,45 @@ pub struct Diagnostic {
     pub severity: Severity,
     pub message: String,
     pub span: Span,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message_key: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub message_args: BTreeMap<String, String>,
+}
+
+impl Diagnostic {
+    pub fn new(
+        code: impl Into<String>,
+        severity: Severity,
+        message: impl Into<String>,
+        span: Span,
+    ) -> Self {
+        Self {
+            code: code.into(),
+            severity,
+            message: message.into(),
+            span,
+            message_key: None,
+            message_args: BTreeMap::new(),
+        }
+    }
+
+    pub fn with_message_key(mut self, key: impl Into<String>) -> Self {
+        self.message_key = Some(key.into());
+        self
+    }
+
+    pub fn with_message_arg(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
+        self.message_args.insert(name.into(), value.into());
+        self
+    }
+
+    /// Use the canonical message as the detail for a category-level template.
+    pub fn with_message_detail(self, key: impl Into<String>) -> Self {
+        let detail = self.message.clone();
+        self.with_message_key(key)
+            .with_message_arg("detail", detail)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

@@ -12,17 +12,20 @@ use cad_topo::CoordAxis;
 
 use super::extract::format_clean_mm;
 use super::layout::{
-    STANDARD_SCALES, ViewMargins, compute_sheet_regions, format_scale_label, table_rect,
+    ViewMargins, available_view_area, choose_view_scale, pack_views_with_margins,
+    stacked_table_anchor,
 };
 use super::obstacle::{CpuGridObstacleField, ObstacleField2D, ObstacleKind, Point2, Rect2};
 use crate::drawing_sheet::{
     DimDrawKind, ExplicitDimensionSpec, FlatPatternViewSpec, GbtDrawingDocument,
-    flat_pattern_to_paper, sheet_size, text_width, views::ProjectedViewContext,
+    flat_pattern_to_paper,
+    tables::{drawing_label, fill_drawing_template},
+    text_width,
+    views::ProjectedViewContext,
 };
 
 const TEXT_SIZE_MM: f64 = 3.5;
 const TEXT_HEIGHT_MM: f64 = 4.6;
-const VIEW_CLEARANCE_MM: f64 = 6.0;
 const CALLOUT_ANGLES_DEG: [f64; 12] = [
     45.0, 135.0, 315.0, 225.0, 30.0, 60.0, 120.0, 150.0, 330.0, 300.0, 210.0, 240.0,
 ];
@@ -64,44 +67,45 @@ pub(crate) fn number_bends(pattern: &FlatPattern2D) -> Vec<NumberedBend> {
 }
 
 /// Build a summary technical note describing blank dimensions, thickness, and K-factor.
-pub(crate) fn build_sheet_metal_note(pattern: &FlatPattern2D) -> String {
-    format!(
-        "钣金展开：料厚 T={} mm，默认内R={} mm，K={:.2}，展开下料 {}×{} mm，面积 {:.1} mm²",
-        format_clean_mm(pattern.thickness_mm),
-        format_clean_mm(pattern.default_bend_radius_mm),
-        pattern.k_factor,
-        format_clean_mm(pattern.flat_width_mm),
-        format_clean_mm(pattern.flat_height_mm),
-        pattern.flat_area_mm2,
+pub(crate) fn build_sheet_metal_note(pattern: &FlatPattern2D, locale: Option<&str>) -> String {
+    let template = drawing_label(
+        locale,
+        "drawing.bend.summaryNote",
+        "钣金展开：料厚 T={thickness} mm，默认内R={radius} mm，K={kFactor}，展开下料 {width}×{height} mm，面积 {area} mm²",
+    );
+    fill_drawing_template(
+        template,
+        &[
+            ("thickness", &format_clean_mm(pattern.thickness_mm)),
+            ("radius", &format_clean_mm(pattern.default_bend_radius_mm)),
+            ("kFactor", &format!("{:.2}", pattern.k_factor)),
+            ("width", &format_clean_mm(pattern.flat_width_mm)),
+            ("height", &format_clean_mm(pattern.flat_height_mm)),
+            ("area", &format!("{:.1}", pattern.flat_area_mm2)),
+        ],
     )
 }
 
-/// Build a GB/T bend process table anchored directly above the title block (`180 mm` wide).
+fn flat_pattern_label(doc: &GbtDrawingDocument, scale_label: &str) -> String {
+    let template = drawing_label(
+        doc.effective_locale(),
+        "drawing.bend.flatPatternLabel",
+        "展开图 {scale}",
+    );
+    fill_drawing_template(template, &[("scale", &format!("({scale_label})"))])
+}
+
+/// Build a bend table in the title-block column.
 pub(crate) fn build_bend_table(
     numbered: &[NumberedBend],
     doc: &GbtDrawingDocument,
+    locale: Option<&str>,
 ) -> Option<DrawingTable> {
     if numbered.is_empty() {
         return None;
     }
-    let (page_w, page_h) = sheet_size(&doc.sheet.base.paper_size);
-    let inset = if doc.gbt_frame {
-        if page_w.max(page_h) > 420.0 {
-            10.0
-        } else {
-            5.0
-        }
-    } else {
-        5.0
-    };
-    let (origin_x, base_y, width_scale) = if let Some(tb) = &doc.gbt_title_block {
-        let tb_origin = tb
-            .origin_mm
-            .unwrap_or([page_w - inset - tb.width_mm, inset]);
-        (tb_origin[0], tb_origin[1] + tb.height_mm, tb.width_mm / 180.0)
-    } else {
-        (page_w - inset - 180.0, inset, 1.0)
-    };
+    let (origin_x, base_y, width) = stacked_table_anchor(doc);
+    let width_scale = width / 180.0;
 
     // Total nominal width = 180 mm, matching `GbtStandardTitleBlock`.
     let col_widths: Vec<f64> = [16.0, 20.0, 22.0, 22.0, 20.0, 24.0, 24.0, 32.0]
@@ -115,27 +119,36 @@ pub(crate) fn build_bend_table(
     }
 
     let mut cells = Vec::with_capacity((numbered.len() + 1) * 8);
-    let headers = ["编号", "方向", "角度", "内R", "K因子", "余量BA", "扣除BD", "特征"];
-    for (c, text) in headers.into_iter().enumerate() {
+    let headers = [
+        ("drawing.bend.id", "编号"),
+        ("drawing.bend.direction", "方向"),
+        ("drawing.bend.angle", "角度"),
+        ("drawing.bend.innerRadius", "内R"),
+        ("drawing.bend.kFactor", "K因子"),
+        ("drawing.bend.allowance", "余量BA"),
+        ("drawing.bend.deduction", "扣除BD"),
+        ("drawing.bend.feature", "特征"),
+    ];
+    for (c, (key, legacy)) in headers.into_iter().enumerate() {
         cells.push(DrawingTableCell {
             row: 0,
             column: c,
-            text: text.to_owned(),
+            text: drawing_label(locale, key, legacy).to_owned(),
             row_span: 1,
             column_span: 1,
         });
     }
     for (idx, item) in numbered.iter().enumerate() {
         let r = idx + 1;
-        let dir = match (item.bend.is_curl, item.bend.bend_side) {
-            (true, SheetMetalBendSide::Up) => "卷边上",
-            (true, SheetMetalBendSide::Down) => "卷边下",
-            (false, SheetMetalBendSide::Up) => "上折 ↑",
-            (false, SheetMetalBendSide::Down) => "下折 ↓",
+        let (key, legacy) = match (item.bend.is_curl, item.bend.bend_side) {
+            (true, SheetMetalBendSide::Up) => ("drawing.bend.hemUp", "卷边上"),
+            (true, SheetMetalBendSide::Down) => ("drawing.bend.hemDown", "卷边下"),
+            (false, SheetMetalBendSide::Up) => ("drawing.bend.up", "上折 ↑"),
+            (false, SheetMetalBendSide::Down) => ("drawing.bend.down", "下折 ↓"),
         };
         let row_values = [
             item.tag.clone(),
-            dir.to_owned(),
+            drawing_label(locale, key, legacy).to_owned(),
             format!("{:.1}°", item.bend.angle_deg),
             format!("R{}", format_clean_mm(item.bend.inner_radius_mm)),
             format!("{:.2}", item.bend.k_factor),
@@ -203,23 +216,9 @@ pub(crate) fn pack_flat_only_view(
     policy: &AutoDimPolicy,
     requested_scale: Option<f64>,
 ) -> Result<(f64, String, FlatPatternViewSpec), String> {
-    let (usable, title_rect, notes_rect) = compute_sheet_regions(doc);
-    let tables_top = doc
-        .sheet
-        .tables
-        .iter()
-        .map(table_rect)
-        .map(|r| r.max[1])
-        .fold(usable.min[1], f64::max);
-    let bottom_floor = title_rect
-        .map_or(usable.min[1], |r| r.max[1] + 4.0)
-        .max(notes_rect.map_or(usable.min[1], |r| r.max[1] + 4.0))
-        .max(tables_top + 4.0);
-
-    let avail_x0 = usable.min[0] + 4.0;
-    let avail_x1 = usable.max[0] - 4.0;
-    let avail_y0 = bottom_floor;
-    let avail_y1 = usable.max[1] - 12.0;
+    let area = available_view_area(doc, 0.0);
+    let [avail_x0, avail_y0] = area.min;
+    let [avail_x1, avail_y1] = area.max;
     let avail_w = avail_x1 - avail_x0;
     let avail_h = avail_y1 - avail_y0;
     if avail_w <= 20.0 || avail_h <= 20.0 {
@@ -237,19 +236,24 @@ pub(crate) fn pack_flat_only_view(
     let max_fit_scale = (net_w / fp_w).min(net_h / fp_h);
     let relaxed_max = ((avail_w - 16.0).max(1.0) / fp_w).min((avail_h - 16.0).max(1.0) / fp_h);
 
-    let (scale, scale_label) = choose_scale(
+    let (scale, scale_label) = choose_view_scale(
         requested_scale,
         max_fit_scale,
         relaxed_max,
         &doc.sheet.base.paper_size,
     )?;
 
-    let center_x = avail_x0 + m.left + (avail_w - m.left - m.right) * 0.5;
-    let center_y = avail_y0 + m.bottom + (avail_h - m.bottom - m.top) * 0.5;
+    let center = |lo: f64, span: f64, before: f64, after: f64, model_span: f64| {
+        let half_view = 0.5 * model_span * scale;
+        (lo + 0.5 * (span + before - after)).clamp(lo + half_view, lo + span - half_view)
+    };
     let spec = FlatPatternViewSpec {
         view_id: "flat_pattern".into(),
-        label: format!("展开图 ({scale_label})"),
-        placement_mm: [center_x, center_y],
+        label: flat_pattern_label(doc, &scale_label),
+        placement_mm: [
+            center(avail_x0, avail_w, m.left, m.right, fp_w),
+            center(avail_y0, avail_h, m.bottom, m.top, fp_h),
+        ],
         scale,
         pattern: pattern.clone(),
     };
@@ -259,8 +263,7 @@ pub(crate) fn pack_flat_only_view(
     Ok((scale, scale_label, spec))
 }
 
-/// Pack 3D folded orthographic views (`front`, `top`, `right`) together with
-/// `flat_pattern` occupying the bottom-left quadrant (in place of `iso`).
+/// Pack the folded orthographic views with the flat pattern in the companion cell.
 pub(crate) fn pack_combined_views_with_flat_pattern(
     doc: &mut GbtDrawingDocument,
     contexts: &mut [ProjectedViewContext],
@@ -268,127 +271,29 @@ pub(crate) fn pack_combined_views_with_flat_pattern(
     pattern: &FlatPattern2D,
     policy: &AutoDimPolicy,
     requested_scale: Option<f64>,
+    extra_table_height: f64,
 ) -> Result<(f64, String, FlatPatternViewSpec), String> {
-    let idx_front = contexts.iter().position(|v| v.view_id == "front");
-    let idx_top = contexts.iter().position(|v| v.view_id == "top");
-    let idx_right = contexts.iter().position(|v| v.view_id == "right");
-    let (Some(i_f), Some(i_t), Some(i_r)) = (idx_front, idx_top, idx_right) else {
-        return pack_flat_only_view(doc, pattern, policy, requested_scale);
-    };
-
-    let (usable, title_rect, notes_rect) = compute_sheet_regions(doc);
-    let tables_top = doc
-        .sheet
-        .tables
-        .iter()
-        .map(table_rect)
-        .map(|r| r.max[1])
-        .fold(usable.min[1], f64::max);
-    let bottom_floor = title_rect
-        .map_or(usable.min[1], |r| r.max[1] + 4.0)
-        .max(notes_rect.map_or(usable.min[1], |r| r.max[1] + 4.0))
-        .max(tables_top + 4.0);
-
-    let avail_x0 = usable.min[0] + 4.0;
-    let avail_x1 = usable.max[0] - 4.0;
-    let avail_y0 = bottom_floor;
-    let avail_y1 = usable.max[1] - 12.0;
-    let avail_w = avail_x1 - avail_x0;
-    let avail_h = avail_y1 - avail_y0;
-    if avail_w <= 20.0 || avail_h <= 20.0 {
-        return Err(format!(
-            "folded views and flat pattern do not fit on {}; use a larger paper size",
-            doc.sheet.base.paper_size
-        ));
-    }
-
-    let model_span = |i: usize| -> (f64, f64) {
-        let w = (contexts[i].projected_max[0] - contexts[i].projected_min[0]).max(1.0e-3);
-        let h = (contexts[i].projected_max[1] - contexts[i].projected_min[1]).max(1.0e-3);
-        (w, h)
-    };
-    let (fw, fh) = model_span(i_f);
-    let (tw, th) = model_span(i_t);
-    let (rw, rh) = model_span(i_r);
-    let fp_w = pattern.flat_width_mm.max(1.0e-3);
-    let fp_h = pattern.flat_height_mm.max(1.0e-3);
-
-    let mf = margins[i_f];
-    let mt = margins[i_t];
-    let mr = margins[i_r];
-    let mfp = estimate_flat_pattern_margins(pattern, policy);
-
-    let col_gap_x = (mr.right + mf.left).max(mfp.right + mt.left) + VIEW_CLEARANCE_MM;
-    let left_pad = mr.left.max(mfp.left);
-    let right_pad = mf.right.max(mt.right);
-    let row_gap_y = (mf.bottom + mt.top).max(mr.bottom + mfp.top) + VIEW_CLEARANCE_MM;
-    let top_pad = mf.top.max(mr.top);
-    let bot_pad = mt.bottom.max(mfp.bottom);
-
-    let net_w = (avail_w - left_pad - col_gap_x - right_pad).max(1.0);
-    let net_h = (avail_h - top_pad - row_gap_y - bot_pad).max(1.0);
-
-    let col_left_model = rw.max(fp_w);
-    let col_right_model = fw.max(tw);
-    let row_top_model = fh.max(rh);
-    let row_bot_model = th.max(fp_h);
-
-    let max_fit_scale = (net_w / (col_left_model + col_right_model))
-        .min(net_h / (row_top_model + row_bot_model));
-    let relaxed_max = ((avail_w - 24.0).max(1.0) / (col_left_model + col_right_model))
-        .min((avail_h - 20.0).max(1.0) / (row_top_model + row_bot_model));
-
-    let (scale, scale_label) = choose_scale(
+    let flat_size = [
+        pattern.flat_width_mm.max(1.0e-3),
+        pattern.flat_height_mm.max(1.0e-3),
+    ];
+    let flat_margins = estimate_flat_pattern_margins(pattern, policy);
+    let packed = pack_views_with_margins(
+        doc,
+        contexts,
+        margins,
         requested_scale,
-        max_fit_scale,
-        relaxed_max,
-        &doc.sheet.base.paper_size,
+        extra_table_height,
+        Some((flat_size, flat_margins)),
     )?;
-
-    let left_col_w = col_left_model * scale;
-    let right_col_w = col_right_model * scale;
-    let top_row_h = row_top_model * scale;
-    let bot_row_h = row_bot_model * scale;
-
-    let used_w = left_pad + left_col_w + col_gap_x + right_col_w + right_pad;
-    let used_h = bot_pad + bot_row_h + row_gap_y + top_row_h + top_pad;
-    let slack_x = (avail_w - used_w).max(0.0);
-    let slack_y = (avail_h - used_h).max(0.0);
-
-    let x_left = avail_x0 + slack_x * 0.35 + left_pad + left_col_w * 0.5;
-    let x_right =
-        (avail_x0 + slack_x * 0.35 + left_pad + left_col_w + col_gap_x + right_col_w * 0.5)
-            .min(avail_x1 - right_pad - right_col_w * 0.5);
-    let y_bot = avail_y0 + slack_y * 0.35 + bot_pad + bot_row_h * 0.5;
-    let y_top = (avail_y0 + slack_y * 0.35 + bot_pad + bot_row_h + row_gap_y + top_row_h * 0.5)
-        .min(avail_y1 - top_pad - top_row_h * 0.5);
-
-    for (vid, pos) in [
-        ("front", [x_right, y_top]),
-        ("top", [x_right, y_bot]),
-        ("right", [x_left, y_top]),
-    ] {
-        if let Some(view) = doc.sheet.base.views.iter_mut().find(|v| v.view_id == vid) {
-            view.placement_mm = pos;
-            view.scale = scale;
-        }
-        if let Some(ctx) = contexts.iter_mut().find(|c| c.view_id == vid) {
-            ctx.placement_mm = pos;
-            ctx.scale = scale;
-        }
-    }
-    if let Some(tb) = &mut doc.gbt_title_block {
-        tb.scale = scale_label.clone();
-    }
-
     let spec = FlatPatternViewSpec {
         view_id: "flat_pattern".into(),
-        label: format!("展开图 ({scale_label})"),
-        placement_mm: [x_left, y_bot],
-        scale,
+        label: flat_pattern_label(doc, &packed.scale_label),
+        placement_mm: packed.companion_position_mm,
+        scale: packed.scale,
         pattern: pattern.clone(),
     };
-    Ok((scale, scale_label, spec))
+    Ok((packed.scale, packed.scale_label, spec))
 }
 
 /// Lay out blank envelope dimensions, baseline bend-line datum coordinates,
@@ -398,6 +303,7 @@ pub(crate) fn layout_flat_pattern_dimensions(
     spec: &FlatPatternViewSpec,
     numbered_bends: &[NumberedBend],
     policy: &AutoDimPolicy,
+    locale: Option<&str>,
     field: &mut CpuGridObstacleField,
     placed_text_rects: &mut Vec<Rect2>,
     usable_rect: Rect2,
@@ -708,6 +614,7 @@ pub(crate) fn layout_flat_pattern_dimensions(
     }
 
     // 3. Per-bend leader callouts (`B1 ↑90° R2` / `B2 ↓90° R2` / `B3 卷边 ↑180°`).
+    let curl_label = drawing_label(locale, "drawing.bend.curl", "卷边");
     for item in numbered_bends {
         let b = &item.bend;
         let mid_model = [
@@ -721,8 +628,9 @@ pub(crate) fn layout_flat_pattern_dimensions(
         };
         let label = if b.is_curl {
             format!(
-                "{} 卷边 {}{}° R{}",
+                "{} {} {}{}° R{}",
                 item.tag,
+                curl_label,
                 dir_sym,
                 format_clean_mm(b.angle_deg),
                 format_clean_mm(b.inner_radius_mm)
@@ -885,36 +793,6 @@ pub(crate) fn layout_flat_pattern_dimensions(
     }
 
     out
-}
-
-fn choose_scale(
-    requested_scale: Option<f64>,
-    max_fit_scale: f64,
-    relaxed_max: f64,
-    paper_size: &str,
-) -> Result<(f64, String), String> {
-    if let Some(req) = requested_scale {
-        if !req.is_finite() || req <= 0.0 || req > relaxed_max {
-            return Err(format!(
-                "--scale must be finite, positive and fit on {paper_size} (maximum {relaxed_max:.4})"
-            ));
-        }
-        Ok((req, format_scale_label(req)))
-    } else if let Some((s, lbl)) = STANDARD_SCALES
-        .into_iter()
-        .find(|(s, _)| *s <= max_fit_scale)
-    {
-        Ok((s, lbl.to_owned()))
-    } else if let Some((s, lbl)) = STANDARD_SCALES
-        .into_iter()
-        .find(|(s, _)| *s <= relaxed_max)
-    {
-        Ok((s, lbl.to_owned()))
-    } else {
-        Err(format!(
-            "no standard scale fits flat pattern on {paper_size}; use larger paper or specify --scale"
-        ))
-    }
 }
 
 fn dist_from_center(pt: Point2, pat: &FlatPattern2D) -> f64 {

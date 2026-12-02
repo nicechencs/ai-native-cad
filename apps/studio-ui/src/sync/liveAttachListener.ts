@@ -5,6 +5,7 @@
  * calls `cad_branch_control` with `action: "request_review"`. In a browser tab
  * there is no Tauri runtime, so subscribing does nothing.
  */
+import { translateStudio } from "../core/i18n/catalog.ts";
 import {
   emptyVerificationReport,
   type ChangePreviewInput,
@@ -100,8 +101,8 @@ export function changePreviewFromPendingReview(review: LiveAttachPendingReview):
   const diff = review.diff;
   const base = diff.base || "main";
   const defaultSummary = review.live_sync === true
-    ? `外部 AI 实时同步预览 ${review.branch}（修订 ${review.revision}）`
-    : `相对 ${base} 审阅 ${review.branch}（修订 ${review.revision}）`;
+    ? translateStudio("workbench.liveAttach.previewSyncSummary", { branch: review.branch, revision: review.revision })
+    : translateStudio("workbench.liveAttach.reviewSummary", { base, branch: review.branch, revision: review.revision });
   return {
     previewBranch: review.branch,
     ...(review.branch_revision !== undefined ? { branchRevision: review.branch_revision } : {}),
@@ -248,9 +249,12 @@ function parameterDiffsOf(diff: LiveAttachBranchDiff): ParameterDiff[] {
   };
 
   const ordered: ParameterDiff[] = [
-    ...diff.added_parameters.map((name) => resolveEntry(name, "（无）", "新增")),
-    ...diff.removed_parameters.map((name) => resolveEntry(name, "存在", "删除")),
-    ...diff.changed_parameters.map((name) => resolveEntry(name, "（原值未提供）", "（已变更）")),
+    ...diff.added_parameters.map((name) =>
+      resolveEntry(name, translateStudio("ai.preview.valueAbsent"), translateStudio("ai.preview.parameterAdded"))),
+    ...diff.removed_parameters.map((name) =>
+      resolveEntry(name, translateStudio("ai.preview.parameterExists"), translateStudio("ai.preview.parameterRemoved"))),
+    ...diff.changed_parameters.map((name) =>
+      resolveEntry(name, translateStudio("workbench.liveAttach.previousValueMissing"), translateStudio("workbench.liveAttach.valueChanged"))),
   ];
   for (const remaining of byName.values()) {
     ordered.push(remaining);
@@ -260,9 +264,9 @@ function parameterDiffsOf(diff: LiveAttachBranchDiff): ParameterDiff[] {
 
 function featureDiffsOf(diff: LiveAttachBranchDiff): FeatureDiff[] {
   return [
-    ...diff.added_nodes.map((nodeId) => ({ nodeId, change: "added" as const, summary: "预览分支新增" })),
-    ...diff.removed_nodes.map((nodeId) => ({ nodeId, change: "removed" as const, summary: "预览分支删除" })),
-    ...diff.changed_nodes.map((nodeId) => ({ nodeId, change: "modified" as const, summary: "预览分支修改" })),
+    ...diff.added_nodes.map((nodeId) => ({ nodeId, change: "added" as const, summary: translateStudio("ai.preview.branchAdded") })),
+    ...diff.removed_nodes.map((nodeId) => ({ nodeId, change: "removed" as const, summary: translateStudio("ai.preview.branchRemoved") })),
+    ...diff.changed_nodes.map((nodeId) => ({ nodeId, change: "modified" as const, summary: translateStudio("ai.preview.branchModified") })),
   ];
 }
 

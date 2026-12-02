@@ -18,7 +18,8 @@ use cad_ir::{
 pub use cad_ir::PmiOperation;
 use cad_syntax::{Span, TokenKind, tokenize};
 
-use crate::{BridgeError, parse_any_kcl_to_graph};
+use crate::BridgeError;
+use crate::lower_dsl::parse_any_kcl_to_graph_with_diagnostic;
 
 /// Environment variable selecting the unified evaluation mode (`auto` | `graph`).
 pub const EVAL_ENGINE_ENV: &str = "CAD_EVAL_ENGINE";
@@ -115,6 +116,9 @@ pub struct GraphReadinessReport {
     pub flavor: KclSourceFlavor,
     pub graph: Option<CanonicalGraph>,
     pub bridge_error: Option<BridgeError>,
+    /// Preserved structured diagnostic (with original HIR `message_key`, `message_args`,
+    /// and byte span) when lowering failed.
+    pub bridge_diagnostic: Option<Diagnostic>,
     /// Deterministic list of reasons why `GraphEvaluator` cannot yet evaluate
     /// this source with full legacy parity. Empty when graph-ready.
     pub fallback_reasons: Vec<String>,
@@ -154,13 +158,15 @@ pub fn detect_source_flavor(source: &str) -> KclSourceFlavor {
 /// without dropping legacy semantics.
 pub fn inspect_graph_eval_readiness(source: &str) -> GraphReadinessReport {
     let flavor = detect_source_flavor(source);
-    match parse_any_kcl_to_graph(source) {
-        Err(err) => {
+    match parse_any_kcl_to_graph_with_diagnostic(source) {
+        Err((err, diag)) => {
             let reason = format!("bridge_lower_failed: {err}");
+            let bridge_diagnostic = Some(diag.unwrap_or_else(|| bridge_error_diagnostic(&err)));
             GraphReadinessReport {
                 flavor,
                 graph: None,
                 bridge_error: Some(err),
+                bridge_diagnostic,
                 fallback_reasons: vec![reason],
             }
         }
@@ -172,6 +178,7 @@ pub fn inspect_graph_eval_readiness(source: &str) -> GraphReadinessReport {
                     flavor,
                     graph: Some(graph),
                     bridge_error: None,
+                    bridge_diagnostic: None,
                     fallback_reasons: Vec::new(),
                 };
             }
@@ -180,6 +187,7 @@ pub fn inspect_graph_eval_readiness(source: &str) -> GraphReadinessReport {
                 flavor,
                 graph: Some(graph),
                 bridge_error: None,
+                bridge_diagnostic: None,
                 fallback_reasons,
             }
         }
@@ -336,27 +344,34 @@ pub fn bridge_error_diagnostic(err: &BridgeError) -> Diagnostic {
         }
         _ => ("E002_SYNTAX_ERROR".to_owned(), message.clone()),
     };
-    Diagnostic {
-        code,
-        severity: Severity::Error,
-        message: detail,
-        span: Span {
-            start_line: *line,
-            start_col: *column,
-            end_line: *line,
-            end_col: *column,
-            start_byte: 0,
-            end_byte: 0,
-        },
+    let span = Span {
+        start_line: *line,
+        start_col: *column,
+        end_line: *line,
+        end_col: *column,
+        start_byte: 0,
+        end_byte: 0,
+    };
+    let diagnostic = Diagnostic::new(code, Severity::Error, detail, span);
+    if diagnostic.code == "E_UNDEFINED_SYMBOL"
+        && let Some(name) = diagnostic
+            .message
+            .strip_prefix("undefined symbol `")
+            .and_then(|rest| rest.strip_suffix('`'))
+            .map(str::to_owned)
+    {
+        return diagnostic
+            .with_message_key("diag.e101.undefined_identifier")
+            .with_message_arg("name", name);
+    }
+    if let Some(key) = cad_hir::checker::default_message_key_for_code(&diagnostic.code) {
+        diagnostic.with_message_detail(key)
+    } else {
+        diagnostic
     }
 }
 
 /// Build a structured [`cad_hir::Diagnostic`] with a default source span.
 pub fn diagnostic_error(code: impl Into<String>, message: impl Into<String>) -> Diagnostic {
-    Diagnostic {
-        code: code.into(),
-        severity: Severity::Error,
-        message: message.into(),
-        span: Span::default(),
-    }
+    Diagnostic::new(code, Severity::Error, message, Span::default())
 }

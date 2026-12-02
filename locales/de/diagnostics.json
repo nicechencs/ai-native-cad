@@ -2,5 +2,19 @@
   "diag.e102.unit_mismatch": "Nicht kompatible Einheiten: {expectedUnit} erwartet, {actualUnit} erhalten.",
   "diag.e404.node_not_found": "Knoten {nodeId} wurde nicht gefunden.",
   "diag.e400.invalid_command": "Der Befehl {command} ist ungültig: {reason}.",
-  "diag.e422.validation_failed": "Die Modellprüfung ist fehlgeschlagen: {reason}."
+  "diag.e422.validation_failed": "Die Modellprüfung ist fehlgeschlagen: {reason}.",
+  "diag.e002.syntax_error": "Syntaxfehler: {detail}",
+  "diag.e101.undefined_identifier": "Nicht definierter Bezeichner: {name}",
+  "diag.e102.dimensional_mismatch": "Nicht kompatible physikalische Dimensionen: {detail}",
+  "diag.e103.type_mismatch": "Typkonflikt: {expected} erwartet, {actual} erhalten.",
+  "diag.e104.argument_error": "Ungültiges Argument: {detail}",
+  "diag.e105.division_by_zero": "Division durch null.",
+  "diag.e110.tier_violation": "Anforderung der Synchronisationsstufe {tier} verletzt: {detail}",
+  "diag.e120.constraint_error": "Fehler bei einer geometrischen Zwangsbedingung: {detail}",
+  "diag.e201.boolean_failed": "Boolesche Operation fehlgeschlagen: {detail}",
+  "diag.e202.kernel_error": "Fehler im Geometriekern: {detail}",
+  "diag.e203.import_failed": "Geometrieimport fehlgeschlagen: {detail}",
+  "diag.e204.mesh_failed": "Netzverarbeitung fehlgeschlagen: {detail}",
+  "diag.e301.internal_error": "Interner Fehler: {detail}",
+  "diag.fallback.with_code": "[{code}] {message}"
 }

@@ -1,3 +1,5 @@
+import { useLayoutEffect, useRef, useState } from "react";
+import { useI18n } from "../../core/i18n/i18nContext.tsx";
 import type { SelectionTarget } from "../../types/scene.ts";
 import { CadIcon, type CadIconName } from "../../ui/icons/CadIcons.tsx";
 
@@ -27,38 +29,65 @@ export function MiniToolbar({
   onExecute,
   onDismiss,
 }: MiniToolbarProps) {
+  const { t } = useI18n();
+  const toolbarRef = useRef<HTMLDivElement>(null);
+  const posX = position?.x ?? 12;
+  const fallbackMaxX = typeof window !== "undefined" ? Math.max(12, window.innerWidth - 420) : posX;
+  const initialX = Math.max(12, Math.min(posX, fallbackMaxX));
+  const [clampedX, setClampedX] = useState(initialX);
+
+  useLayoutEffect(() => {
+    if (!target || !position) return;
+    const el = toolbarRef.current;
+    if (!el) {
+      setClampedX(initialX);
+      return;
+    }
+    const containerWidth = el.offsetParent instanceof HTMLElement
+      ? el.offsetParent.clientWidth
+      : typeof window !== "undefined"
+        ? window.innerWidth
+        : 0;
+    if (containerWidth <= 0) {
+      setClampedX(initialX);
+      return;
+    }
+    const maxLeft = Math.max(12, containerWidth - el.offsetWidth - 12);
+    setClampedX(Math.max(12, Math.min(position.x, maxLeft)));
+  }, [initialX, position, selectedCount, target]);
+
   if (!target || !position) return null;
 
   const actions: readonly MiniAction[] = target.kind === "face"
     ? [
-        { commandId: "model.sketch", label: "草图", icon: "sketch" },
-        { commandId: "model.throughHole", label: "打孔", icon: "throughHole" },
-        { commandId: "model.directEdit", label: "偏移面", icon: "directEdit" },
-        { commandId: "view.normalTo", label: "正视", icon: "normalTo" },
-        { commandId: "display.hideSelected", label: "隐藏", icon: "eyeOff" },
-        { commandId: "ai.inlinePrompt", label: "AI 修改", icon: "sparkles", accent: "ai" },
+        { commandId: "model.sketch", label: t("drawing.viewport.mini.sketch"), icon: "sketch" },
+        { commandId: "model.throughHole", label: t("drawing.viewport.mini.hole"), icon: "throughHole" },
+        { commandId: "model.directEdit", label: t("drawing.viewport.mini.offsetFace"), icon: "directEdit" },
+        { commandId: "view.normalTo", label: t("drawing.viewport.mini.normalTo"), icon: "normalTo" },
+        { commandId: "display.hideSelected", label: t("drawing.viewport.mini.hide"), icon: "eyeOff" },
+        { commandId: "ai.inlinePrompt", label: t("drawing.viewport.mini.aiEdit"), icon: "sparkles", accent: "ai" },
       ]
     : [
-        { commandId: "model.filletEdges", label: "圆角", icon: "fillet" },
-        { commandId: "model.chamferEdges", label: "倒角", icon: "chamfer" },
-        { commandId: "inspect.measureCircle", label: "测距", icon: "measureCircle" },
-        { commandId: "source.focusSelection", label: "源码", icon: "code" },
-        { commandId: "ai.inlinePrompt", label: "AI 修改", icon: "sparkles", accent: "ai" },
+        { commandId: "model.filletEdges", label: t("drawing.viewport.mini.fillet"), icon: "fillet" },
+        { commandId: "model.chamferEdges", label: t("drawing.viewport.mini.chamfer"), icon: "chamfer" },
+        { commandId: "inspect.measureCircle", label: t("drawing.viewport.mini.measure"), icon: "measureCircle" },
+        { commandId: "source.focusSelection", label: t("drawing.viewport.mini.source"), icon: "code" },
+        { commandId: "ai.inlinePrompt", label: t("drawing.viewport.mini.aiEdit"), icon: "sparkles", accent: "ai" },
       ];
 
-  const clampedX = Math.max(12, position.x);
   const clampedY = Math.max(54, position.y - 44);
 
   return (
     <div
+      ref={toolbarRef}
       className="viewport-mini-toolbar"
       role="toolbar"
-      aria-label="光标快捷工具条 (Mini Toolbar)"
+      aria-label={t("drawing.viewport.mini.region")}
       style={{ left: clampedX, top: clampedY }}
       onPointerDown={(event) => event.stopPropagation()}
     >
       <span className="mini-tb-badge">
-        {target.kind === "face" ? "面" : "边"}
+        {t(`drawing.viewport.filter.${target.kind}.shortLabel`)}
         {selectedCount > 1 ? ` ×${selectedCount}` : ""}
       </span>
       {actions.map((action) => (

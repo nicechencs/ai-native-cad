@@ -27,20 +27,22 @@ use cad_ir::{
 use cad_kernel_occt::{GeometryKernel, SolidShape};
 use cad_topo::TopoSnapshot;
 
-use obstacle::ObstacleField2D;
-
 use crate::drawing_sheet::{
-    GbtDrawingDocument, GbtStandardTitleBlock, GeneralRoughnessCorner, ViewRenderOptions,
-    sheet_size, views::project_views_for_auto_dim,
+    DrawingStandard, GbtDrawingDocument, GbtStandardTitleBlock, GeneralRoughnessCorner,
+    ProjectionStandard, ViewRenderOptions, sheet_size, views::project_views_for_auto_dim,
 };
 
 pub use refresh::{RefreshReport, refresh_drawing_document};
 
-/// Parameters for generating a complete first-angle GB/T engineering drawing
-/// sheet with automatic view fitting and automatic dimensioning.
+/// Parameters for generating an engineering drawing with automatic view fitting and dimensions.
 #[derive(Debug, Clone)]
 pub struct AutoDraftOptions {
+    /// Empty selects the drawing standard's default paper size.
     pub paper_size: String,
+    pub standard: DrawingStandard,
+    /// Defaults to the selected drawing standard's projection.
+    pub projection: Option<ProjectionStandard>,
+    pub locale: Option<String>,
     pub requested_scale: Option<f64>,
     pub title: String,
     pub drawing_number: String,
@@ -53,7 +55,10 @@ pub struct AutoDraftOptions {
 impl Default for AutoDraftOptions {
     fn default() -> Self {
         Self {
-            paper_size: "A3".into(),
+            paper_size: String::new(),
+            standard: DrawingStandard::default(),
+            projection: None,
+            locale: None,
             requested_scale: None,
             title: String::new(),
             drawing_number: String::new(),
@@ -64,7 +69,7 @@ impl Default for AutoDraftOptions {
     }
 }
 
-/// Result of auto-drafting or auto-dimensioning a GB/T drawing document.
+/// Result of auto-drafting or auto-dimensioning a drawing document.
 #[derive(Debug, Clone)]
 pub struct AutoDraftOutput {
     pub document: GbtDrawingDocument,
@@ -73,7 +78,7 @@ pub struct AutoDraftOutput {
     pub report: AutoDimReport,
 }
 
-/// Build a full first-angle GB/T drawing sheet (Front, Top, Right, Isometric +
+/// Build a full engineering drawing sheet (Front, Top, Right, Isometric +
 /// optional automatic Section A-A) with coupled view spacing, automatic
 /// centerlines, projected 3D PMI overlays, and collision-free associative
 /// dimensions.
@@ -127,47 +132,78 @@ pub fn auto_draft_drawing_sheet_with_threads(
         effective_policy.detail_level = AutoDimDetailLevel::Envelope;
     }
 
-    let reqs = extract::extract_requirements(graph, solid, snapshot, pmi, &effective_policy);
+    let locale = options.standard.effective_locale(options.locale.as_deref());
+    let reqs = extract::extract_requirements(graph, solid, snapshot, pmi, &effective_policy, locale);
     if !flat_only && !reqs.bbox_mm.is_valid() {
         return Err("model has no valid solid bounding box for auto-drafting".into());
     }
 
-    let paper = options.paper_size.trim().to_ascii_uppercase();
-    let (page_w, page_h) = sheet_size(&paper);
-    let inset = if page_w.max(page_h) > 420.0 { 10.0 } else { 5.0 };
+    let paper = options.paper_size.trim();
+    let paper = if paper.is_empty() {
+        options.standard.default_paper_size()
+    } else {
+        paper
+    };
+    let (page_w, page_h) = sheet_size(paper);
+    let (left, _, _, bottom) = options.standard.frame_margins_mm(page_w, page_h);
+    let projection = options
+        .projection
+        .unwrap_or_else(|| options.standard.default_projection());
     let resolved_material = if !options.material.is_empty() {
         options.material.clone()
     } else {
         pmi.and_then(|d| d.material.clone()).unwrap_or_default()
     };
-    let title_block = GbtStandardTitleBlock {
+    let mut title_block = GbtStandardTitleBlock {
         part_name: options.title.clone(),
         drawing_number: options.drawing_number.clone(),
         material: resolved_material.clone(),
         ..GbtStandardTitleBlock::default()
     };
 
+    if let Some([width, height]) = options.standard.title_block_size() {
+        title_block.width_mm = width;
+        title_block.height_mm = height;
+    }
+
     let initial_views = if flat_only {
         Vec::new()
-    } else if combined_flat {
-        vec![
-            DrawingViewSpec::new("front", DrawingViewKind::Front, [page_w * 0.65, page_h * 0.72], 1.0),
-            DrawingViewSpec::new("top", DrawingViewKind::Top, [page_w * 0.65, page_h * 0.42], 1.0),
-            DrawingViewSpec::new("right", DrawingViewKind::Right, [page_w * 0.28, page_h * 0.72], 1.0),
-        ]
     } else {
-        vec![
-            DrawingViewSpec::new("front", DrawingViewKind::Front, [page_w * 0.65, page_h * 0.72], 1.0),
-            DrawingViewSpec::new("top", DrawingViewKind::Top, [page_w * 0.65, page_h * 0.42], 1.0),
-            DrawingViewSpec::new("right", DrawingViewKind::Right, [page_w * 0.28, page_h * 0.72], 1.0),
-            DrawingViewSpec::new("iso", DrawingViewKind::Isometric, [page_w * 0.28, page_h * 0.42], 1.0),
-        ]
+        let mut views = vec![
+            DrawingViewSpec::new(
+                "front",
+                DrawingViewKind::Front,
+                [page_w * 0.65, page_h * 0.72],
+                1.0,
+            ),
+            DrawingViewSpec::new(
+                "top",
+                DrawingViewKind::Top,
+                [page_w * 0.65, page_h * 0.42],
+                1.0,
+            ),
+            DrawingViewSpec::new(
+                "right",
+                DrawingViewKind::Right,
+                [page_w * 0.28, page_h * 0.72],
+                1.0,
+            ),
+        ];
+        if !combined_flat {
+            views.push(DrawingViewSpec::new(
+                "iso",
+                DrawingViewKind::Isometric,
+                [page_w * 0.28, page_h * 0.42],
+                1.0,
+            ));
+        }
+        views
     };
 
     let sheet = DrawingSheet {
         sheet_id: "sheet-1".into(),
         title: options.title.clone(),
-        paper_size: paper.clone(),
+        paper_size: paper.to_ascii_uppercase(),
         views: initial_views,
         dimensions: Vec::new(),
     };
@@ -180,18 +216,28 @@ pub fn auto_draft_drawing_sheet_with_threads(
         technical_notes: None,
         overlays: Vec::new(),
     });
+    doc.standard = options.standard;
+    doc.projection = projection;
+    doc.locale = options.locale.clone();
     let mut general_notes = reqs.general_notes.clone();
+    if doc.standard == DrawingStandard::Asme
+        && let Some(tolerance) = pmi
+            .and_then(|pmi| pmi.general_tolerance.as_deref())
+            .map(str::trim)
+        && !tolerance.is_empty()
+    {
+        title_block.tolerances_note = tolerance.to_owned();
+        // General tolerance is the first extracted note when present.
+        general_notes.remove(0);
+    }
     if let Some(pattern) = active_flat_pattern {
-        general_notes.push(sheet_metal::build_sheet_metal_note(pattern));
+        general_notes.push(sheet_metal::build_sheet_metal_note(pattern, locale));
     }
     if !general_notes.is_empty() {
-        let note_lines: usize = general_notes
-            .iter()
-            .map(|n| n.lines().count().max(1))
-            .sum();
-        let notes_top_y = inset + 8.0 + (note_lines as f64) * 5.0;
+        let note_lines: usize = general_notes.iter().map(|n| n.split('\n').count()).sum();
+        let notes_top_y = bottom + 8.0 + (note_lines as f64) * 5.0;
         doc.sheet.technical_notes = Some(TechnicalNotesBlock {
-            origin_mm: [30.0, notes_top_y.min(inset + title_block.height_mm)],
+            origin_mm: [left + 5.0, notes_top_y],
             heading: None,
             notes: general_notes,
         });
@@ -226,7 +272,7 @@ pub fn auto_draft_drawing_sheet_with_threads(
     let mut bend_table_row_count = 0usize;
     if active_flat_pattern.is_some()
         && options.policy.include_bend_table
-        && let Some(bend_table) = sheet_metal::build_bend_table(&numbered_bends, &doc)
+        && let Some(bend_table) = sheet_metal::build_bend_table(&numbered_bends, &doc, locale)
     {
         bend_table_row_count = numbered_bends.len();
         doc.sheet.tables.push(bend_table);
@@ -257,6 +303,7 @@ pub fn auto_draft_drawing_sheet_with_threads(
             &fp_spec,
             &numbered_bends,
             &options.policy,
+            locale,
             &mut field,
             &mut placed_text_rects,
             usable_rect,
@@ -345,28 +392,29 @@ pub fn auto_draft_drawing_sheet_with_threads(
 
     // Pass 2: Coupled scale + view placement optimization respecting alignment,
     // reserved dimension margins, BOM/bend tables, and optional flat pattern.
-    let (scale, scale_label, combined_fp_spec) = if combined_flat
-        && let Some(pattern) = active_flat_pattern
-    {
-        let (s, lbl, fp_spec) = sheet_metal::pack_combined_views_with_flat_pattern(
-            &mut doc,
-            &mut contexts,
-            &margins,
-            pattern,
-            &options.policy,
-            options.requested_scale,
-        )?;
-        (s, lbl, Some(fp_spec))
-    } else {
-        let (s, lbl) = layout::pack_first_angle_four_views(
-            &mut doc,
-            &mut contexts,
-            &margins,
-            options.requested_scale,
-            estimated_bom_height,
-        )?;
-        (s, lbl, None)
-    };
+    let (scale, scale_label, combined_fp_spec) =
+        if combined_flat && let Some(pattern) = active_flat_pattern {
+            let (s, lbl, fp_spec) = sheet_metal::pack_combined_views_with_flat_pattern(
+                &mut doc,
+                &mut contexts,
+                &margins,
+                pattern,
+                &options.policy,
+                options.requested_scale,
+                estimated_bom_height,
+            )?;
+            (s, lbl, Some(fp_spec))
+        } else {
+            let packed = layout::pack_views_with_margins(
+                &mut doc,
+                &mut contexts,
+                &margins,
+                options.requested_scale,
+                estimated_bom_height,
+                None,
+            )?;
+            (packed.scale, packed.scale_label, None)
+        };
 
     if let Some(suggestion) = &applied_section
         && let Some(marker) = section_advisor::build_section_marker(suggestion, &contexts)
@@ -375,7 +423,12 @@ pub fn auto_draft_drawing_sheet_with_threads(
     }
 
     // Run final collision-free 2D layout using the finalized view placements & scale.
-    let mut laid_out = layout::layout_sheet_dimensions(&doc, &contexts, &plan, &effective_policy);
+    let bom_rect = (estimated_bom_height > 0.0).then(|| {
+        let (x, y, width) = layout::stacked_table_anchor(&doc);
+        obstacle::Rect2::new([x, y], [x + width, y + estimated_bom_height])
+    });
+    let mut laid_out =
+        layout::layout_sheet_dimensions(&doc, &contexts, &plan, &effective_policy, bom_rect);
     let mut report = laid_out.report;
     report.bend_table_row_count = bend_table_row_count;
 
@@ -385,6 +438,7 @@ pub fn auto_draft_drawing_sheet_with_threads(
             &fp_spec,
             &numbered_bends,
             &options.policy,
+            locale,
             &mut laid_out.field,
             &mut laid_out.placed_text_rects,
             laid_out.usable_rect,
@@ -395,27 +449,8 @@ pub fn auto_draft_drawing_sheet_with_threads(
         report.bend_line_dim_count = fp_out.bend_line_dim_count;
     }
 
-    // Mode C: Assembly balloons + GB/T 10609.2 BOM table on the shared obstacle field.
+    // Mode C: Assembly balloons and BOM table on the shared obstacle field.
     if is_assembly {
-        // Reserve the estimated BOM region in blocked_rects before placing balloons.
-        if estimated_bom_height > 0.0
-            && let Some(tb) = &doc.gbt_title_block
-        {
-            let tb_origin = tb
-                .origin_mm
-                .unwrap_or([page_w - inset - tb.width_mm, inset]);
-            let bom_rect = obstacle::Rect2::new(
-                [tb_origin[0], tb_origin[1] + tb.height_mm],
-                [
-                    tb_origin[0] + tb.width_mm,
-                    tb_origin[1] + tb.height_mm + estimated_bom_height,
-                ],
-            );
-            laid_out
-                .field
-                .insert_rect(bom_rect.expand(1.5), obstacle::ObstacleKind::TitleBlock);
-            laid_out.blocked_rects.push(bom_rect);
-        }
         let asm_out = assembly::layout_assembly_balloons_and_bom(
             &doc,
             &contexts,
@@ -423,6 +458,7 @@ pub fn auto_draft_drawing_sheet_with_threads(
             graph,
             &resolved_material,
             options.policy.include_bom_table,
+            locale,
             max_threads,
             &mut laid_out.field,
             &mut laid_out.placed_text_rects,
@@ -474,11 +510,12 @@ pub fn auto_dimension_existing_document(
     kernel: &dyn GeometryKernel,
     policy: &AutoDimPolicy,
 ) -> Result<AutoDimReport, String> {
-    let reqs = extract::extract_requirements(graph, solid, snapshot, pmi, policy);
+    let locale = doc.effective_locale();
+    let reqs = extract::extract_requirements(graph, solid, snapshot, pmi, policy, locale);
     let contexts = project_views_for_auto_dim(doc, solid, kernel)
         .map_err(|e| format!("failed to project views for auto-dimensioning: {e}"))?;
     let plan = assign::assign_requirements_to_views(&contexts, &reqs, solid, policy);
-    let laid_out = layout::layout_sheet_dimensions(doc, &contexts, &plan, policy);
+    let laid_out = layout::layout_sheet_dimensions(doc, &contexts, &plan, policy, None);
 
     // Preserve manual/AI/locked dimensions while replacing unlocked auto dimensions.
     let preserved: Vec<_> = doc

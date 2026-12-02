@@ -1,4 +1,10 @@
-import type { CommandDefinition } from "../commands/commandRegistry.ts";
+import {
+  isAltGraphEvent,
+  isImeComposingEvent,
+  splitShortcutParts,
+  type CommandDefinition,
+  type ShortcutKeyboardEvent,
+} from "../commands/commandRegistry.ts";
 import {
   normalizeRadialMenuOverrides,
   type NavigationPresetId,
@@ -36,6 +42,7 @@ export type PersistedNotificationFilter = "all" | "info" | "success" | "warning"
 export type PersistedLocalePref = "system" | "en" | "zh-CN" | "ja" | "de";
 export type PersistedDecimalSeparator = "dot" | "locale";
 export type PersistedDrawingStandard = "auto" | "gbt" | "din_iso" | "jis" | "asme";
+export type PersistedPdfFontMode = "embed_subset" | "reference_only" | "outline_paths";
 
 export interface PersistedSectionCut {
   readonly enabled: boolean;
@@ -82,6 +89,7 @@ export interface WorkbenchUiPrefs extends Partial<WorkbenchControlPrefs> {
   readonly locale: PersistedLocalePref;
   readonly decimalSeparator: PersistedDecimalSeparator;
   readonly defaultDrawingStandard: PersistedDrawingStandard;
+  readonly pdfFontMode: PersistedPdfFontMode;
   readonly quickStartBannerDismissed?: boolean;
 }
 
@@ -120,6 +128,7 @@ export const DEFAULT_WORKBENCH_UI_PREFS: WorkbenchUiPrefs & WorkbenchControlPref
   locale: "zh-CN",
   decimalSeparator: "dot",
   defaultDrawingStandard: "auto",
+  pdfFontMode: "embed_subset",
   quickStartBannerDismissed: false,
 };
 
@@ -127,7 +136,9 @@ function oneOf<T extends string>(value: unknown, allowed: readonly T[], fallback
   return typeof value === "string" && (allowed as readonly string[]).includes(value) ? (value as T) : fallback;
 }
 
-type WorkbenchRegionalPrefs = Pick<WorkbenchUiPrefs, "locale" | "decimalSeparator" | "defaultDrawingStandard">;
+type WorkbenchRegionalPrefs = Pick<
+  WorkbenchUiPrefs, "locale" | "decimalSeparator" | "defaultDrawingStandard" | "pdfFontMode"
+>;
 
 function normalizeRegionalPrefs(prefs: Partial<WorkbenchRegionalPrefs>): WorkbenchRegionalPrefs {
   return {
@@ -137,6 +148,11 @@ function normalizeRegionalPrefs(prefs: Partial<WorkbenchRegionalPrefs>): Workben
       prefs.defaultDrawingStandard,
       ["auto", "gbt", "din_iso", "jis", "asme"],
       DEFAULT_WORKBENCH_UI_PREFS.defaultDrawingStandard,
+    ),
+    pdfFontMode: oneOf(
+      prefs.pdfFontMode,
+      ["embed_subset", "reference_only", "outline_paths"],
+      DEFAULT_WORKBENCH_UI_PREFS.pdfFontMode,
     ),
   };
 }
@@ -200,7 +216,7 @@ const SHORTCUT_KEYS = new Map<string, string>([
 /** Canonical single key or chord; malformed values return null. Tab and Enter stay available to the UI. */
 export function normalizeShortcut(raw: unknown): string | null {
   if (typeof raw !== "string" || raw.length > 64) return null;
-  const parts = raw.trim().split("+").map((part) => part.trim().toLowerCase());
+  const parts = splitShortcutParts(raw.toLowerCase());
   const token = parts.pop() ?? "";
   const key = SHORTCUT_KEYS.get(token) ?? (/^(?:[!-~]|f(?:[1-9]|1\d|2[0-4]))$/.test(token) ? token.toUpperCase() : null);
   if (!key) return null;
@@ -213,7 +229,10 @@ export function normalizeShortcut(raw: unknown): string | null {
   return [...SHORTCUT_MODIFIERS.filter((mod) => modifiers.has(mod)), key].join("+");
 }
 
-export function shortcutFromKeyboardEvent(event: Pick<KeyboardEvent, "key" | "ctrlKey" | "metaKey" | "shiftKey" | "altKey">): string | null {
+export { isAltGraphEvent, isImeComposingEvent };
+
+export function shortcutFromKeyboardEvent(event: ShortcutKeyboardEvent): string | null {
+  if (isImeComposingEvent(event) || isAltGraphEvent(event)) return null;
   const key = event.key === " " ? "Space" : event.key;
   return normalizeShortcut([
     ...(event.ctrlKey || event.metaKey ? ["Ctrl"] : []),
@@ -380,6 +399,8 @@ export function updateWorkbenchUiPrefs(
     ...normalizeControlPrefs(merged),
     ...normalizeRegionalPrefs(merged),
   };
+  // Keep the PDF mode implicit in legacy records until it is explicitly set.
+  if (!Object.hasOwn(merged, "pdfFontMode")) Object.defineProperty(next, "pdfFontMode", { enumerable: false });
   saveWorkbenchUiPrefs(next, storage);
   return next;
 }

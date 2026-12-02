@@ -172,9 +172,26 @@ _THREAD_RE = re.compile(
 _BAND_RE = re.compile(
     r"(?<![A-Za-z0-9])(H11|JS7|H6|H7|H8|H9|J7|g6|f7|h6|h7|js5|k5|m6|p6)(?![A-Za-z0-9])"
 )
-_NUMBER_RE = re.compile(r"(?<![A-Za-z0-9.])(\d+(?:\.\d+)?)(?:\s*mm)?(?![A-Za-z0-9.])", re.IGNORECASE)
-_CSINK_RE = re.compile(r"沉头|埋头|countersink|csink|iso\s*10642", re.IGNORECASE)
-_CBORE_RE = re.compile(r"锪平|counterbore|cbore|iso\s*4762", re.IGNORECASE)
+_NUMBER_RE = re.compile(
+    r"(?<![A-Za-z0-9.,])((?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?)(?:\s*mm)?(?![A-Za-z0-9.,])",
+    re.IGNORECASE,
+)
+_CSINK_RE = re.compile(
+    r"锥(?:形|面)?沉头(?:孔)?|锥(?:形|面)?沉孔|埋头(?:孔)?|countersink|csink|iso\s*10642",
+    re.IGNORECASE,
+)
+_CBORE_RE = re.compile(
+    r"(?<!锥)(?<!锥形)(?<!锥面)沉头(?:孔)?|(?:圆柱|柱形|平底)沉孔|锪平|counterbore|cbore|iso\s*4762",
+    re.IGNORECASE,
+)
+_SHORT_UPPER_CODE_RE = re.compile(r"^[A-Z]\d$")
+_COPPER_CONTEXT_RE = re.compile(r"铜|copper|kupfer|銅")
+_MECHANICAL_CONCEPTS = {
+    "gears": {"gear", "spur_gear", "helical_gear"},
+    "keyways": {"keyway"},
+    "springs": {"spring", "helical_spring"},
+}
+_DIGEST_CONCEPTS = {"counterbore", "countersink", "extrusion_profile"}.union(*_MECHANICAL_CONCEPTS.values())
 _MECHANICAL_GUIDANCE = (
     (
         re.compile(
@@ -342,20 +359,33 @@ def build_stdlib_digest(
     contract: Any | None = None,
     *,
     materials_path: str | Path | None = None,
+    locale: str | None = None,
 ) -> str:
     """Build a JSON digest of only the standards cited by ``text`` and ``contract``.
 
     The UTF-8 encoding is at most ``DIGEST_LIMIT_BYTES`` (1.5 KiB). Cited sizes
     that are not in the catalog are listed under ``absent_*`` with no dimensions.
     """
-    haystack = _haystack(text, contract)
+    # The digest can also be staged as a standalone module with the material table.
+    concepts: set[str] = set()
+    try:
+        from .i18n_lexicon import canonicalize_terminology, normalize_user_prompt
+    except ModuleNotFoundError as exc:
+        if exc.name != f"{__package__}.i18n_lexicon":
+            raise
+        haystack = _haystack(text, contract)
+    else:
+        normalized_text = normalize_user_prompt(text or "", locale)
+        haystack = unicodedata.normalize("NFKC", _haystack(normalized_text, contract))
+        lexicon = canonicalize_terminology(haystack, locale)
+        concepts = set(lexicon["concepts"]) & _DIGEST_CONCEPTS
     materials = load_material_records(materials_path)
     threads, absent_threads = _cited_threads(haystack)
     bearings = _cited_bearings(haystack)
     iso_rows = _cited_fits(haystack, contract, bearings)
     material_rows = _cited_materials(haystack, materials)
-    profile_rows = _cited_profiles(haystack)
-    standards = _cited_standards(haystack)
+    profile_rows = _cited_profiles(haystack, family_mentioned="extrusion_profile" in concepts)
+    standards = _cited_standards(haystack, concepts)
     payload: dict[str, Any] = {
         "source": "cad-stdlib+schemas/materials.json",
         "rule": "use these values verbatim; do not calculate missing sizes",
@@ -372,7 +402,10 @@ def build_stdlib_digest(
         payload["standards"] = standards
         if standards and not threads:
             payload["standards_note"] = "standard cited without a catalog thread size; diameters withheld"
-    mechanical = {key: guidance for pattern, key, guidance in _MECHANICAL_GUIDANCE if pattern.search(haystack)}
+    mechanical = {
+        key: guidance for pattern, key, guidance in _MECHANICAL_GUIDANCE
+        if pattern.search(haystack) or concepts & _MECHANICAL_CONCEPTS[key]
+    }
     payload.update(mechanical)
     if not any((threads, bearings, iso_rows, material_rows, profile_rows, absent_threads, mechanical)):
         payload["note"] = "no catalog citation in the request"
@@ -396,11 +429,11 @@ def _haystack(text: str, contract: Any | None) -> str:
     return "\n".join(parts)
 
 
-def _cited_standards(text: str) -> list[str]:
+def _cited_standards(text: str, concepts: set[str]) -> list[str]:
     found: list[str] = []
-    if _CBORE_RE.search(text):
+    if "counterbore" in concepts or _CBORE_RE.search(text):
         found.append("iso4762_counterbore")
-    if _CSINK_RE.search(text):
+    if "countersink" in concepts or _CSINK_RE.search(text):
         found.append("iso10642_countersink")
     return found
 
@@ -501,7 +534,7 @@ def _cited_fits(
                 }
             )
 
-    numbers = [(match.start(), match.end(), float(match.group(1))) for match in _NUMBER_RE.finditer(text)]
+    numbers = [(match.start(), match.end(), float(match.group(1).replace(",", ""))) for match in _NUMBER_RE.finditer(text)]
     for match in _BAND_RE.finditer(text):
         band = match.group(1)
         nominal = _nearest_nominal(numbers, match.start(), match.end())
@@ -514,7 +547,16 @@ def _cited_fits(
 
 
 def _cited_materials(text: str, materials: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    normalized = _normalize_material_text(text)
+    return [_material_payload(row) for row in match_material_records(text, materials, include_search_extras=True)]
+
+
+def match_material_records(
+    text: str, materials: list[dict[str, Any]], *, include_search_extras: bool = False,
+) -> list[dict[str, Any]]:
+    """Find catalog records by localized display name, grade, or alias."""
+    nfkc = " ".join(unicodedata.normalize("NFKC", text).split())
+    normalized = nfkc.casefold()
+    has_copper_context = _COPPER_CONTEXT_RE.search(normalized) is not None
     found: list[dict[str, Any]] = []
     seen: set[str] = set()
     for row in materials:
@@ -529,10 +571,23 @@ def _cited_materials(text: str, materials: list[dict[str, Any]]) -> list[dict[st
             values = row.get(key)
             if isinstance(values, Mapping):
                 tokens.extend(values.values())
-        tokens.extend(_MATERIAL_SEARCH_EXTRAS.get(material_id, ()))
-        if any(_token_in(normalized, token) for token in tokens if isinstance(token, str)):
+        if include_search_extras:
+            tokens.extend(_MATERIAL_SEARCH_EXTRAS.get(material_id, ()))
+        matched = False
+        for token in tokens:
+            if not isinstance(token, str):
+                continue
+            stripped = unicodedata.normalize("NFKC", token).strip()
+            if _SHORT_UPPER_CODE_RE.fullmatch(stripped) and not has_copper_context:
+                if _token_in(nfkc, stripped, case_sensitive=True):
+                    matched = True
+                    break
+            elif _token_in(normalized, token):
+                matched = True
+                break
+        if matched:
             seen.add(material_id)
-            found.append(_material_payload(row))
+            found.append(row)
     return found
 
 
@@ -642,7 +697,7 @@ def lookup_extrusion_profile(code: str) -> dict[str, Any]:
     raise StdlibDigestError(f"unknown extrusion profile {code.strip()!r}")
 
 
-def _cited_profiles(text: str) -> list[dict[str, Any]]:
+def _cited_profiles(text: str, *, family_mentioned: bool = False) -> list[dict[str, Any]]:
     hits: list[tuple[int, int, str, dict[str, Any]]] = []
     for row in _PROFILE_ROWS:
         code = row[0]
@@ -667,7 +722,7 @@ def _cited_profiles(text: str) -> list[dict[str, Any]]:
         if key not in seen_keys:
             seen_keys.add(key)
             chosen.append(spec)
-    if not chosen and _PROFILE_FAMILY_RE.search(text):
+    if not chosen and (family_mentioned or _PROFILE_FAMILY_RE.search(text)):
         chosen.append(lookup_extrusion_profile("2020"))
     return chosen
 
@@ -849,8 +904,8 @@ def _normalize_material_text(text: str) -> str:
     return " ".join(unicodedata.normalize("NFKC", text).casefold().split())
 
 
-def _token_in(haystack: str, token: str) -> bool:
-    needle = _normalize_material_text(token)
+def _token_in(haystack: str, token: str, *, case_sensitive: bool = False) -> bool:
+    needle = " ".join(unicodedata.normalize("NFKC", token).split()) if case_sensitive else _normalize_material_text(token)
     if not needle:
         return False
     start = 0

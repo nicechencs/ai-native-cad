@@ -1,3 +1,4 @@
+import { useI18n } from "../../core/i18n/i18nContext.tsx";
 /**
  * One page of a host-owned assembly tree.
  * Search, paging, and the ROI digest all go through `virtualTreeModel`, which calls `CadSessionTransport`.
@@ -53,6 +54,7 @@ export function VirtualAssemblyTreePanel({
   hlodLevel,
   onSelectHlodLevel,
 }: VirtualAssemblyTreePanelProps) {
+  const { t, formatNumber } = useI18n();
   const searchId = useId();
   const [state, setState] = useState(() => createInitialVirtualTreeState(sessionId, pageSize));
   const [draft, setDraft] = useState("");
@@ -250,19 +252,25 @@ export function VirtualAssemblyTreePanel({
     });
   };
 
-  const pageLabel = bounds.pageCount === 0
-    ? "第 0 / 0 页"
-    : `第 ${bounds.pageIndex + 1} / ${bounds.pageCount} 页`;
+  const formatCount = (count: number) => formatNumber(Number.isFinite(count) ? count : 0, {
+    decimalSeparator: "locale",
+    useGrouping: true,
+    maximumFractionDigits: 0,
+  });
+  const pageLabel = t("modeling.assembly.page", {
+    page: formatCount(bounds.pageCount === 0 ? 0 : bounds.pageIndex + 1),
+    pages: formatCount(bounds.pageCount),
+  });
   const countLabel = state.searchQuery
-    ? `${formatCount(state.totalCount)} 项匹配`
-    : `${formatCount(state.totalCount)} 个实例`;
+    ? t("modeling.assembly.matchCount", { count: formatCount(state.totalCount) })
+    : t("modeling.assembly.instanceCount", { count: formatCount(state.totalCount) });
 
   return (
-    <section className="panel-stack virtual-assembly-tree" aria-label="虚拟装配树" aria-busy={state.loading}>
+    <section className="panel-stack virtual-assembly-tree" aria-label={t("modeling.assembly.tree")} aria-busy={state.loading}>
       <div className="panel-card">
         <header className="panel-card-header" style={{ flexWrap: "wrap", gap: 6 }}>
-          <h2 className="panel-card-title" style={{ whiteSpace: "nowrap" }}>装配结构</h2>
-          <div role="group" aria-label="HLOD 精度层级" style={tierStyle}>
+          <h2 className="panel-card-title" style={{ whiteSpace: "nowrap" }}>{t("modeling.assembly.structure")}</h2>
+          <div role="group" aria-label={t("modeling.assembly.hlodLevels")} style={tierStyle}>
             {HLOD_LEVELS.map((level) => (
               <button
                 key={level}
@@ -302,24 +310,24 @@ export function VirtualAssemblyTreePanel({
             });
           }}
         >
-          <label htmlFor={searchId} style={labelStyle}>搜索装配实例</label>
+          <label htmlFor={searchId} style={labelStyle}>{t("modeling.assembly.search")}</label>
           <input
             id={searchId}
             className="text-input"
             type="search"
             value={draft}
-            placeholder="输入主机装配树中的实例名或件号…"
+            placeholder={t("modeling.assembly.searchPlaceholder")}
             onChange={(event) => setDraft(event.target.value)}
           />
         </form>
 
         {state.error ? <p role="alert" style={errorStyle}>{state.error}</p> : null}
-        {state.loading ? <p style={hintStyle}>正在加载分页…</p> : null}
+        {state.loading ? <p style={hintStyle}>{t("modeling.assembly.loadingPage")}</p> : null}
 
         {state.nodes.length === 0 && !state.loading ? (
-          <p style={emptyStyle}>{state.searchQuery ? "没有匹配的装配实例。" : "暂无装配实例。"}</p>
+          <p style={emptyStyle}>{state.searchQuery ? t("modeling.assembly.noMatches") : t("modeling.assembly.noInstances")}</p>
         ) : (
-          <ol role="list" aria-label="装配实例列表" style={listStyle}>
+          <ol role="list" aria-label={t("modeling.assembly.instanceList")} style={listStyle}>
             {visibleIndices.map((index) => {
               const node = state.nodes[index];
               const isSelected = node.instance_id === state.selectedInstanceId;
@@ -331,7 +339,7 @@ export function VirtualAssemblyTreePanel({
                     <button
                       type="button"
                       className="tool-btn is-compact"
-                      aria-label={`${expanded ? "折叠" : "展开"} ${label}`}
+                      aria-label={t(expanded ? "modeling.assembly.collapse" : "modeling.assembly.expand", { name: label })}
                       aria-expanded={expanded}
                       onClick={() => {
                         if (hierarchy.toggleNodeExpanded(index)) setHierarchyVersion((version) => version + 1);
@@ -353,13 +361,13 @@ export function VirtualAssemblyTreePanel({
                   >
                     <span style={nameStyle}>{label}</span>
                     <span style={opStyle}>{node.part_number || "—"}</span>
-                    {node.frozen_lightweight ? <span className="mini-badge is-ok">轻量化</span> : null}
+                    {node.frozen_lightweight ? <span className="mini-badge is-ok">{t("modeling.assembly.lightweight")}</span> : null}
                     {node.placeholder_envelope ? (
                       <span
                         className="status-pill is-warn"
-                        title={node.placeholder_note || "包络占位（未注尺寸按照三维数据执行）"}
+                        title={node.placeholder_note || t("modeling.assembly.envelopeHint")}
                       >
-                        包络占位
+                        {t("modeling.assembly.envelope")}
                       </span>
                     ) : null}
                     <span style={opStyle}>{formatBboxSize(node)}</span>
@@ -378,7 +386,7 @@ export function VirtualAssemblyTreePanel({
             disabled={!bounds.hasPrev || state.loading}
             onClick={() => showOffset(Math.max(0, state.offset - state.limit))}
           >
-            上一页
+            {t("modeling.assembly.previousPage")}
           </button>
           <span style={hintStyle}>{pageLabel}</span>
           <button
@@ -387,7 +395,7 @@ export function VirtualAssemblyTreePanel({
             disabled={!bounds.hasNext || state.loading}
             onClick={() => showOffset(state.offset + state.limit)}
           >
-            下一页
+            {t("modeling.assembly.nextPage")}
           </button>
           <span style={spacerStyle} />
           <button
@@ -396,16 +404,16 @@ export function VirtualAssemblyTreePanel({
             disabled={selected === null || state.loading}
             onClick={inspectSelection}
           >
-            检查 ROI 接口摘要
+            {t("modeling.assembly.inspectDigest")}
           </button>
         </div>
 
         {state.latestDigest ? (
-          <div aria-label="ROI 接口摘要" style={digestStyle}>
+          <div aria-label={t("modeling.assembly.digest")} style={digestStyle}>
             <span className="status-pill is-ok">
-              {formatCount(state.latestDigest.component_count)} 个组件
+              {t("modeling.assembly.componentCount", { count: formatCount(state.latestDigest.component_count) })}
             </span>
-            <span style={opStyle}>{compactSummary(state.latestDigest.summary_json)}</span>
+            <span style={opStyle}>{compactSummary(state.latestDigest.summary_json, t("modeling.assembly.noDigest"))}</span>
           </div>
         ) : null}
       </div>
@@ -436,14 +444,9 @@ function formatMillimetres(value: number): string {
   return Number.isInteger(rounded) ? String(rounded) : rounded.toFixed(1);
 }
 
-function formatCount(count: number): string {
-  if (!Number.isFinite(count)) return "0";
-  return new Intl.NumberFormat("en-US").format(count);
-}
-
-function compactSummary(summary: string): string {
+function compactSummary(summary: string, emptyLabel: string): string {
   const line = summary.replace(/\s+/g, " ").trim();
-  if (!line) return "No digest summary";
+  if (!line) return emptyLabel;
   if (line.length <= 96) return line;
   return `${line.slice(0, 93)}…`;
 }

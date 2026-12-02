@@ -6,6 +6,22 @@
 
 ---
 
+## 0. 下载安装包直接使用（无需编译环境）
+
+如果你只是想直接安装使用桌面工作台、命令行工具与内置 AI 助手，请前往 [GitHub Releases](https://github.com/nicechencs/ai-native-cad/releases) 下载对应平台的预构建产物（已内置 OCCT 7.9+ 动态库、独立 Python 3.12 运行时、可选 OFL-1.1 PDF 字体包 `fonts/`、本地化语言目录 `locales/`、`docs/`、`skills/aicad-engineering/`、`examples/` 示例工程，以及 `LICENSE` / `THIRD_PARTY_NOTICES.md` / `CHANGELOG.md`）：
+
+- **Windows（x64）**：
+  - **正式安装版（推荐，`AI-Native-CAD-Studio_<版本>_x64-setup.exe`）**：支持一键安装/卸载、`.aicad` 工程双击文件关联与签名自动更新（依赖 Windows 10/11 系统自带的 WebView2 运行时）。由于目前尚未购买商业微软 Authenticode 代码签名证书，首次安装或自动升级时如遇到 Windows SmartScreen 提示“Windows 已保护你的电脑 / 未知发布者”，点击 **“更多信息 → 仍要运行”** 即可继续（更新包本身通过内置 Ed25519 公钥做完整性防篡改校验）。
+  - **便携免安装版（`ai-native-cad-v<版本>-windows-x64.zip`）**：解压后双击 `ai-native-cad-desktop.exe` 或命令行运行 `cad-cli.exe` 即可使用，**不支持应用内自动更新**。
+- **macOS（Apple Silicon `aarch64`）**：
+  - 打开 `AI-Native-CAD-Studio_<版本>_aarch64.dmg` 并将应用拖入 `/Applications`（便携压缩包为 `ai-native-cad-v<版本>-macos-arm64.tar.gz`）。首次运行未公证应用如遇 Gatekeeper 拦截，可右键应用点击 **「打开」**，或在 **系统设置 → 隐私与安全性** 中点击 **「仍要打开」**；正式 `.app` 安装包支持通过签名 `.app.tar.gz` 自动更新。
+- **Linux（x64）**：
+  - 赋予 `AI-Native-CAD-Studio_<版本>_amd64.AppImage` 可执行权限后运行（`chmod +x AI-Native-CAD-Studio_*.AppImage && ./AI-Native-CAD-Studio_*.AppImage`）；若系统缺少 FUSE（如部分 Ubuntu/容器环境），请安装 `libfuse2` 或附加 `--appimage-extract-and-run` 运行。便携归档为 `ai-native-cad-v<版本>-linux-x64.tar.gz`。
+- **签名自动更新说明**：
+  - 通过正式安装包（`setup.exe` / `.dmg` / `.AppImage`）安装的桌面端在默认 `online` 模式下，启动时会自动向 `https://github.com/nicechencs/ai-native-cad/releases/latest/download/latest.json` 检查新版并通过内嵌 Ed25519 公钥校验 `.sig` 签名，也可随时在工作台右上角 **设置 → 软件更新与关于…** 手动检查或下载升级；当切换为 `airgapped`、`intranet-relay` 或设置 `AICAD_OFFLINE=1` 时会自动抑制公网更新检查。
+
+---
+
 ## 1. 环境准备
 
 | 工具 | 最低要求 | 用来做什么 |
@@ -166,12 +182,16 @@ pnpm build:desktop
 # （可选）下载独立 Python 3.12 运行时，让内置 AI 助手不依赖系统 Python
 python scripts/fetch-python-standalone.py
 
-# 使用打包脚本预览或生成便携压缩包（默认包含 OCCT；存在独立 Python 时也会自动打入）
+# （可选）下载并校验 OFL-1.1 静态 TrueType PDF 字体包（打包时会暂存至 bundle/fonts/）
+python scripts/fetch-pdf-fonts.py
+
+# 使用打包脚本预览或生成便携压缩包（默认包含 OCCT；存在独立 Python 与 PDF 字体包时也会自动打入）
 ./scripts/package-release.ps1 -DryRun
-./scripts/package-release.ps1 -WithoutOcct
+./scripts/package-release.ps1 -WithoutOcct -WithPdfFonts
+# 也支持 -WithoutPdfFonts 或 -PdfFontsDir <路径>
 ```
 
-Linux / macOS 下对应脚本为 `./scripts/package-release.sh`（支持 `--dry-run`、`--cli-only`、`--without-occt`、`--with-python`、`--without-python`）。
+Linux / macOS 下对应脚本为 `./scripts/package-release.sh`（支持 `--dry-run`、`--cli-only`、`--without-occt`、`--with-python`、`--without-python`、`--with-pdf-fonts`、`--without-pdf-fonts`、`--pdf-fonts-dir <路径>`）。
 
 > **离线与隐私环境变量熔断**：桌面端与网页服务 `dev-server.mjs` 均统一遵守 `AICAD_OFFLINE=1`（强制进入 `airgapped` 离线隔离模式）、`AICAD_TELEMETRY=0` 与 `DO_NOT_TRACK=1`，并将日志与遥测配置保存在用户级数据目录中（可通过 `AICAD_LOG_DIR` 与 `AICAD_TELEMETRY_DIR` 覆盖）。详见 [Studio 工作台使用指南](workbench-guide.md#6-隐私设置故障诊断与离线运行模式)。
 
@@ -200,4 +220,5 @@ python -m pip install -e packages/python-sdk -e services/cad-agent
 ## 下一步
 
 - 界面操作与快捷键：[Studio 工作台使用指南](workbench-guide.md)
+- 设置界面语言、制图标准与 PDF 字体：[多语言、制图标准与 PDF 字体](i18n-and-drawing-standards.md)
 - 连接外部 AI 助手或写 Python 脚本：[AI 生态、MCP 与 Python SDK 指南](agent-and-mcp-guide.md)

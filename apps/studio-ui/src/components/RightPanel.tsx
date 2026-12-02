@@ -1,6 +1,7 @@
 import { memo, useState } from "react";
 import { loadWorkbenchUiPrefs, updateWorkbenchUiPrefs } from "../core/layout/workbenchPrefsStore.ts";
-import { MATERIAL_PRESETS } from "../data/demoWorkbenchState.ts";
+import { useI18n } from "../core/i18n/i18nContext.tsx";
+import { MATERIAL_PRESETS, resolveMaterialDisplayName } from "../data/demoWorkbenchState.ts";
 import type {
   DesignContract,
   DiagnosticsReport,
@@ -18,17 +19,16 @@ import { FeaturePropertyInspector } from "../features/feature-tree/FeatureProper
 import { ExplainModelPanel } from "../features/feature-tree/ExplainModelPanel.tsx";
 import { ValidationPanel } from "../features/validation/ValidationPanel.tsx";
 import type { ValidationJumpTarget } from "../features/validation/validationPanelModel.ts";
-import { geometryAvailabilityBadge } from "../hooks/quickFeatureOutcome.ts";
 import { CadIcon } from "../ui/icons/CadIcons.tsx";
 import { WorkbenchTabPanel, WorkbenchTabs } from "./WorkbenchTabs.tsx";
 
 const RIGHT_TABS = [
-  { id: "properties", label: "属性检查" },
+  { id: "properties", labelKey: "common.rightPanel.properties" },
 ] as const;
 
 const PROPERTY_SUB_TABS = [
-  { id: "geometry", label: "选中与指标" },
-  { id: "material", label: "材料与工艺" },
+  { id: "geometry", labelKey: "common.rightPanel.geometry" },
+  { id: "material", labelKey: "common.rightPanel.material" },
 ] as const;
 
 type PropertySubTab = (typeof PROPERTY_SUB_TABS)[number]["id"];
@@ -90,6 +90,7 @@ export const RightPanel = memo(function RightPanel({
   onTagSelected,
   onJumpToViolation,
 }: RightPanelProps) {
+  const { t, resolvedLocale, formatNumber } = useI18n();
   const [propertySubTab, setPropertySubTab] = useState<PropertySubTab>(() => loadWorkbenchUiPrefs().propertySubTab);
   const selectPropertySubTab = (tab: PropertySubTab) => {
     setPropertySubTab(tab);
@@ -102,6 +103,15 @@ export const RightPanel = memo(function RightPanel({
     diagnosticsReport.metrics.face_count,
   );
   const metrics = diagnosticsReport.metrics;
+  const geometryBadgeKey = compilePending
+    ? "common.rightPanel.compiling"
+    : effectiveFaceCount <= 0
+      ? "common.rightPanel.noModel"
+      : diagnosticsReport.status === "error"
+        ? "common.rightPanel.featureInactive"
+        : metrics.kernel_authoritative === false
+          ? metrics.watertight ? "common.rightPanel.closedPreview" : "common.rightPanel.openPreview"
+          : metrics.watertight ? "common.rightPanel.watertight" : "common.rightPanel.notWatertight";
   const hasValidGeometry = effectiveFaceCount > 0 && metrics.volume_mm3 > 0;
   const volumeCm3 = metrics.volume_mm3 / 1000;
   const massGrams = massGramsFromVolume(metrics.volume_mm3, selectedMaterial.density_g_cm3);
@@ -114,12 +124,12 @@ export const RightPanel = memo(function RightPanel({
   const selectedGraphNode = graphIr && selectedNodeId ? graphIr.nodes[selectedNodeId] ?? null : null;
 
   return (
-    <div className={embedded ? "panel-embedded" : "panel panel-right workbench-side"} aria-label="属性检查">
+    <div className={embedded ? "panel-embedded" : "panel panel-right workbench-side"} aria-label={t("common.rightPanel.properties")}>
       {!embedded && (
         <WorkbenchTabs
           prefix="right"
-          label="属性检查"
-          tabs={RIGHT_TABS}
+          label={t("common.rightPanel.properties")}
+          tabs={RIGHT_TABS.map(({ id, labelKey }) => ({ id, label: t(labelKey) }))}
           active={activeTab ?? "properties"}
           onSelect={onSelectTab}
           className="workbench-side-tabs"
@@ -129,8 +139,8 @@ export const RightPanel = memo(function RightPanel({
       <WorkbenchTabPanel prefix="right" id="properties" active={activeTab === "properties"} className="workbench-side-tabpanel">
         <WorkbenchTabs
           prefix="right-props-sub"
-          label="属性子视图"
-          tabs={PROPERTY_SUB_TABS}
+          label={t("common.rightPanel.subViews")}
+          tabs={PROPERTY_SUB_TABS.map(({ id, labelKey }) => ({ id, label: t(labelKey) }))}
           active={propertySubTab}
           onSelect={selectPropertySubTab}
           className="panel-subtabs"
@@ -145,37 +155,37 @@ export const RightPanel = memo(function RightPanel({
         >
           {/* Context card 1: Selected 3D Topology Entity */}
           {selectedTarget && (
-            <section className="inspector-section inspector-context-card" aria-label="选中几何拓扑属性">
+            <section className="inspector-section inspector-context-card" aria-label={t("common.rightPanel.selectedTopology")}>
               <div className="card-header">
                 <span className="card-title">
-                  {selectedTarget.kind === "face" ? "选中实体面" : "选中拓扑边"}
+                  {selectedTarget.kind === "face" ? t("common.rightPanel.selectedFace") : t("common.rightPanel.selectedEdge")}
                 </span>
                 <span className="mini-badge">
-                  {selectedCount > 1 ? `共选中 ${selectedCount} 项` : selectedTarget.kind.toUpperCase()}
+                  {selectedCount > 1 ? t("common.rightPanel.selectedCount", { count: selectedCount }) : t(selectedTarget.kind === "face" ? "common.rightPanel.faceKind" : "common.rightPanel.edgeKind")}
                 </span>
               </div>
               <dl className="contract-grid compact">
                 <div>
-                  <dt>部位编号</dt>
+                  <dt>{t("common.rightPanel.entityId")}</dt>
                   <dd>
                     <code>{selectedTarget.kind === "face" ? selectedTarget.face.face_id : selectedTarget.edge.edge_id}</code>
                   </dd>
                 </div>
                 <div>
-                  <dt>几何形状</dt>
+                  <dt>{t("common.rightPanel.shape")}</dt>
                   <dd>{selectedTarget.kind === "face" ? selectedTarget.face.surface_type : selectedTarget.edge.curve_type}</dd>
                 </div>
                 <div>
-                  <dt>功能标记</dt>
+                  <dt>{t("common.rightPanel.tags")}</dt>
                   <dd>
                     {(selectedTarget.kind === "face"
                       ? selectedTarget.face.provenance_tags
                       : selectedTarget.edge.provenance_tags
-                    ).join(", ") || "无"}
+                    ).join(", ") || t("modeling.field.absent")}
                   </dd>
                 </div>
                 <div>
-                  <dt>代码行号</dt>
+                  <dt>{t("common.rightPanel.sourceLines")}</dt>
                   <dd>
                     L{selectedTarget.kind === "face"
                       ? `${selectedTarget.face.ast_span.start_line}..${selectedTarget.face.ast_span.end_line}`
@@ -187,13 +197,13 @@ export const RightPanel = memo(function RightPanel({
                 {onFocusSource && (
                   <button type="button" className="pill-btn" onClick={onFocusSource}>
                     <CadIcon name="code" size={12} />
-                    <span>查看对应代码 (F12)</span>
+                    <span>{t("common.rightPanel.focusSource")}</span>
                   </button>
                 )}
                 {onTagSelected && (
                   <button type="button" className="pill-btn" onClick={onTagSelected}>
                     <CadIcon name="tag" size={12} />
-                    <span>标记名称</span>
+                    <span>{t("common.rightPanel.tagSelection")}</span>
                   </button>
                 )}
               </div>
@@ -203,7 +213,7 @@ export const RightPanel = memo(function RightPanel({
           {/* Part-level mass & verification metrics — kept above the fold */}
           <section className="inspector-section">
             <div className="card-header">
-              <span className="card-title">零件质量与验证</span>
+              <span className="card-title">{t("common.rightPanel.massAndVerification")}</span>
               <span
                 className={`badge ${
                   compilePending || diagnosticsReport.status === "error" || !metrics.watertight
@@ -213,58 +223,59 @@ export const RightPanel = memo(function RightPanel({
                       : "badge-ok"
                 }`}
               >
-                {geometryAvailabilityBadge({
-                  pending: compilePending,
-                  faceCount: effectiveFaceCount,
-                  diagnosticsStatus: diagnosticsReport.status,
-                  watertight: metrics.watertight,
-                  kernelAuthoritative: metrics.kernel_authoritative,
-                })}
+                {t(geometryBadgeKey)}
               </span>
             </div>
 
             <div className="kpi-grid inspector-kpi-grid">
               <div className="kpi-box">
-                <span className="kpi-label">净体积</span>
+                <span className="kpi-label">{t("common.rightPanel.netVolume")}</span>
                 <strong className="kpi-value">
-                  {volumeCm3.toFixed(2)}
+                  {formatNumber(volumeCm3, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
                   <span className="kpi-unit"> cm³</span>
                 </strong>
-                <span className="kpi-sub tabular-nums">{metrics.volume_mm3.toFixed(0)} mm³</span>
+                <span className="kpi-sub tabular-nums">
+                  {formatNumber(metrics.volume_mm3, { maximumFractionDigits: 0 })} mm³
+                </span>
               </div>
               <div className="kpi-box">
-                <span className="kpi-label">估算质量</span>
+                <span className="kpi-label">{t("common.rightPanel.estimatedMass")}</span>
                 <strong className="kpi-value">
-                  {massGrams.toFixed(1)}
+                  {formatNumber(massGrams, { minimumFractionDigits: 1, maximumFractionDigits: 1 })}
                   <span className="kpi-unit"> g</span>
                 </strong>
-                <span className="kpi-sub tabular-nums">{(massGrams / 1000).toFixed(3)} kg</span>
+                <span className="kpi-sub tabular-nums">
+                  {formatNumber(massGrams / 1000, { minimumFractionDigits: 3, maximumFractionDigits: 3 })} kg
+                </span>
               </div>
               <div className="kpi-box">
-                <span className="kpi-label">预估单件加工</span>
+                <span className="kpi-label">{t("common.rightPanel.estimatedUnitCost")}</span>
                 <strong className="kpi-value">
-                  {hasValidGeometry ? `$${estimatedUnitCostUsd.toFixed(1)}` : "—"}
+                  {hasValidGeometry
+                    ? `$${formatNumber(estimatedUnitCostUsd, { minimumFractionDigits: 1, maximumFractionDigits: 1 })}`
+                    : "—"}
                 </strong>
                 <span className="kpi-sub">
                   {hasValidGeometry
                     ? (contract?.manufacturing_method ??
                       (verificationReport.overall_status !== "UNKNOWN"
                         ? verificationReport.overall_status
-                        : "默认工艺估算"))
-                    : "待生成有效实体"}
+                        : t("common.rightPanel.defaultEstimate")))
+                    : t("common.rightPanel.awaitingSolid")}
                 </span>
               </div>
               <div className="kpi-box">
-                <span className="kpi-label">表面与边线</span>
+                <span className="kpi-label">{t("common.rightPanel.surfacesAndEdges")}</span>
                 <strong className="kpi-value">
-                  {metrics.face_count}
-                  <span className="kpi-unit"> 面</span> / {metrics.edge_count}
-                  <span className="kpi-unit"> 边</span>
+                  {t("common.rightPanel.faceAndEdgeCounts", {
+                    faces: formatNumber(metrics.face_count),
+                    edges: formatNumber(metrics.edge_count),
+                  })}
                 </strong>
                 <span className="kpi-sub tabular-nums">
                   {typeof metrics.open_edge_count === "number"
-                    ? `未闭合边: ${metrics.open_edge_count}`
-                    : "表面结构正常"}
+                    ? t("common.rightPanel.openEdges", { count: formatNumber(metrics.open_edge_count) })
+                    : t("common.rightPanel.closedSurface")}
                 </span>
               </div>
             </div>
@@ -272,13 +283,12 @@ export const RightPanel = memo(function RightPanel({
             {envelope ? (
               <div className="envelope-meter">
                 <div className="envelope-meter-header">
-                  <span>
-                    允许空间占用率
-                    {envelope.isExceeded ? "（已超出范围）" : ""}
-                  </span>
+                  <span>{t(envelope.isExceeded ? "common.rightPanel.envelopeExceeded" : "common.rightPanel.envelopeUsage")}</span>
                   <span className="tabular-nums">
-                    {envelope.bboxSizeX.toFixed(1)} × {envelope.bboxSizeY.toFixed(1)} ×{" "}
-                    {envelope.bboxSizeZ.toFixed(1)} mm ({envelope.envelopeRatio}%)
+                    {formatNumber(envelope.bboxSizeX, { minimumFractionDigits: 1, maximumFractionDigits: 1 })} ×{" "}
+                    {formatNumber(envelope.bboxSizeY, { minimumFractionDigits: 1, maximumFractionDigits: 1 })} ×{" "}
+                    {formatNumber(envelope.bboxSizeZ, { minimumFractionDigits: 1, maximumFractionDigits: 1 })} mm (
+                    {formatNumber(envelope.envelopeRatio, { maximumFractionDigits: 1 })}%)
                   </span>
                 </div>
                 <div className="progress-track">
@@ -291,8 +301,8 @@ export const RightPanel = memo(function RightPanel({
             ) : (
               <div className="envelope-meter is-empty">
                 <div className="envelope-meter-header">
-                  <span>允许空间范围</span>
-                  <span className="muted-text">暂未设置设计要求</span>
+                  <span>{t("common.rightPanel.envelopeBounds")}</span>
+                  <span className="muted-text">{t("common.leftPanel.noContract")}</span>
                 </div>
               </div>
             )}
@@ -310,10 +320,10 @@ export const RightPanel = memo(function RightPanel({
               <details className="inspector-params-details">
                 <summary className="inspector-params-summary">
                   <span style={{ flex: 1, minWidth: 0 }}>
-                    特征属性与参数 · {selectedGraphNode.name || selectedGraphNode.id}
+                    {t("common.rightPanel.featureParameters", { name: selectedGraphNode.name || selectedGraphNode.id })}
                   </span>
                   <span className="mini-badge">
-                    {Object.keys(graphIr.parameters).length} 参数
+                    {t("common.rightPanel.parameterCount", { count: formatNumber(Object.keys(graphIr.parameters).length) })}
                   </span>
                 </summary>
                 <FeaturePropertyInspector
@@ -337,11 +347,13 @@ export const RightPanel = memo(function RightPanel({
         >
           <section className="inspector-section">
             <div className="card-header">
-              <span className="card-title">材料与工艺属性</span>
-              <span className="mini-badge">{contract?.interfaces.length ?? 0} 接口</span>
+              <span className="card-title">{t("common.rightPanel.materialProperties")}</span>
+              <span className="mini-badge">
+                {t("common.rightPanel.interfaceCount", { count: formatNumber(contract?.interfaces.length ?? 0) })}
+              </span>
             </div>
             <label className="field-label" htmlFor="material-select">
-              零件材料
+              {t("common.rightPanel.partMaterial")}
             </label>
             <select
               id="material-select"
@@ -356,51 +368,58 @@ export const RightPanel = memo(function RightPanel({
             >
               {MATERIAL_PRESETS.map((mat) => (
                 <option key={mat.id} value={mat.id}>
-                  {mat.id} — {mat.name}
+                  {mat.id} — {resolveMaterialDisplayName(mat, resolvedLocale)}
                 </option>
               ))}
             </select>
             <dl className="contract-grid compact">
               <div>
-                <dt>密度</dt>
-                <dd>{selectedMaterial.density_g_cm3} g/cm³</dd>
+                <dt>{t("modeling.material.density")}</dt>
+                <dd>{formatNumber(selectedMaterial.density_g_cm3)} g/cm³</dd>
               </div>
               <div>
-                <dt>屈服强度</dt>
-                <dd>{selectedMaterial.yield_strength_mpa} MPa</dd>
+                <dt>{t("common.rightPanel.yieldStrength")}</dt>
+                <dd>{formatNumber(selectedMaterial.yield_strength_mpa)} MPa</dd>
               </div>
               <div>
-                <dt>可加工性指数</dt>
-                <dd>{selectedMaterial.machinability_index} / 100</dd>
+                <dt>{t("common.rightPanel.machinability")}</dt>
+                <dd>{formatNumber(selectedMaterial.machinability_index)} / {formatNumber(100)}</dd>
               </div>
               <div>
-                <dt>轴向设计载荷</dt>
+                <dt>{t("common.rightPanel.axialLoad")}</dt>
                 <dd>
                   {(() => {
                     const contractLoad = contract?.loads[0];
                     if (contractLoad) {
-                      return `${contractLoad.magnitude} ${contractLoad.unit}`;
+                      const magnitude = typeof contractLoad.magnitude === "number"
+                        ? contractLoad.magnitude
+                        : contractLoad.vector
+                          ? Math.hypot(...contractLoad.vector)
+                          : null;
+                      if (magnitude !== null) {
+                        return `${formatNumber(magnitude)} ${contractLoad.unit ?? "N"}`;
+                      }
                     }
                     const paramLoad = graphIr?.parameters?.axial_load;
                     if (paramLoad?.value.type === "quantity") {
                       const unit = "unit" in paramLoad.value.value && paramLoad.value.value.unit
                         ? paramLoad.value.value.unit
                         : "N";
-                      return `${paramLoad.value.value.value} ${unit}`;
+                      return `${formatNumber(paramLoad.value.value.value)} ${unit}`;
                     }
                     if (paramLoad && (paramLoad.value.type === "int" || paramLoad.value.type === "scalar")) {
-                      return `${paramLoad.value.value} N`;
+                      return `${formatNumber(paramLoad.value.value)} N`;
                     }
-                    return "暂未设置";
+                    return t("common.rightPanel.unset");
                   })()}
                 </dd>
               </div>
               <div>
-                <dt>配合公差</dt>
+                <dt>{t("common.rightPanel.fitTolerance")}</dt>
                 <dd>
                   {contract
-                    ? contract.interfaces.map((item) => item.tolerance ?? item.interface_id).join(" · ") || "无"
-                    : "暂未设置设计要求"}
+                    ? contract.interfaces.map((item) => item.tolerance ?? item.interface_id).join(" · ") || t("modeling.field.absent")
+                    : t("common.leftPanel.noContract")}
                 </dd>
               </div>
             </dl>

@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
+import { useI18n } from "../core/i18n/i18nContext.tsx";
 import { getCameraOrientation, setCameraOrientationSnapshot } from "../features/viewport/cameraOrientationStore.ts";
 import type { ViewportCommands, ViewportTab } from "../components/CenterViewport.tsx";
 import type { WorkbenchUiPrefs } from "../core/layout/workbenchPrefsStore.ts";
@@ -34,6 +35,7 @@ import type { MeasurementMode } from "../utils/viewportMeasurement.ts";
 import type { WorkbenchNotify } from "./workbenchSource.ts";
 
 export function useWorkbenchViewport(initialUiPrefs: WorkbenchUiPrefs, notify: WorkbenchNotify) {
+  const { t } = useI18n();
   const [viewportTab, setViewportTab] = useState<ViewportTab>(initialUiPrefs.viewportTab);
   const [measurementMode, setMeasurementMode] = useState<MeasurementMode | null>(null);
   const [showKeepInBox, setShowKeepInBox] = useState(initialUiPrefs.showKeepInBox);
@@ -138,8 +140,13 @@ export function useWorkbenchViewport(initialUiPrefs: WorkbenchUiPrefs, notify: W
       }
       return next;
     });
-    notify({ level: "info", title: `已应用显示方案：${preset.name}`, source: "视图", showToast: false });
-  }, [notify]);
+    notify({
+      level: "info",
+      title: t("workbench.viewport.appliedPreset", { name: preset.name }),
+      source: t("workbench.viewport.notifySource"),
+      showToast: false,
+    });
+  }, [notify, t]);
 
   const handleToggleEntityHidden = useCallback((scope: "component" | "face", id: string) => {
     setDisplayState((prev) => toggleEntityHidden(prev, scope, id));
@@ -168,15 +175,25 @@ export function useWorkbenchViewport(initialUiPrefs: WorkbenchUiPrefs, notify: W
   const handleSaveDisplayState = useCallback((name: string) => {
     const captured = captureDisplayState(displayState, name);
     setSavedDisplayStates((prev) => [captured, ...prev].slice(0, 12));
-    notify({ level: "success", title: `已保存显示状态：${captured.name}`, source: "视图", showToast: false });
-  }, [displayState, notify]);
+    notify({
+      level: "success",
+      title: t("workbench.viewport.savedState", { name: captured.name }),
+      source: t("workbench.viewport.notifySource"),
+      showToast: false,
+    });
+  }, [displayState, notify, t]);
 
   const handleRestoreDisplayState = useCallback((saved: SavedDisplayState) => {
     setViewportTab("3d");
     setDisplayState(restoreDisplayState(saved));
     setShowKeepInBox(saved.categories.keepInBox);
-    notify({ level: "info", title: `已切换显示状态：${saved.name}`, source: "视图", showToast: false });
-  }, [notify]);
+    notify({
+      level: "info",
+      title: t("workbench.viewport.restoredState", { name: saved.name }),
+      source: t("workbench.viewport.notifySource"),
+      showToast: false,
+    });
+  }, [notify, t]);
 
   const handleDeleteDisplayState = useCallback((id: string) => {
     setSavedDisplayStates((prev) => prev.filter((item) => item.id !== id));

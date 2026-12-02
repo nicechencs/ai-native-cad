@@ -2,6 +2,8 @@
  * Display model and V2 payload parser for a candidate preview branch.
  * The card shows the plan, the parameter and feature diffs, the volume delta, and the five-layer gate.
  */
+import { formatDisplayNumber, SUPPORTED_LOCALES, type SupportedLocale } from "../../../../../packages/workbench-shared/src/i18n/index.ts";
+import { translateStudio } from "../../core/i18n/catalog.ts";
 import type {
   ChangePreview,
   ChangePreviewInput,
@@ -40,16 +42,19 @@ export interface V2ChangePreviewParseOptions {
   readonly fallbackProjectPath?: string | null;
 }
 
-export function buildChangePreviewView(preview: ChangePreview): ChangePreviewView {
-  const validation = buildValidationPanelModel(preview.verificationReport);
+export function buildChangePreviewView(preview: ChangePreview, locale?: SupportedLocale): ChangePreviewView {
+  const validation = buildValidationPanelModel(preview.verificationReport, locale);
+  const provider = preview.verificationReport.kernel_identity.provider.trim();
   return {
     previewBranch: preview.previewBranch,
     planSummary: preview.planSummary,
-    parameterLines: preview.parameterDiffs.map(formatParameterDiff),
-    featureLines: preview.featureDiffs.map(formatFeatureDiff),
-    volumeLabel: formatVolumeDelta(preview.volumeDeltaMm3),
+    parameterLines: preview.parameterDiffs.map((diff) => formatParameterDiff(diff, locale)),
+    featureLines: preview.featureDiffs.map((diff) => formatFeatureDiff(diff, locale)),
+    volumeLabel: formatVolumeDelta(preview.volumeDeltaMm3, locale),
     overall: validation.overall,
-    kernelLabel: validation.kernelLabel,
+    kernelLabel: !provider || provider === "none"
+      ? translateStudio("ai.preview.kernelDisconnected", undefined, locale)
+      : validation.kernelLabel,
     badges: validation.badges,
   };
 }
@@ -76,6 +81,7 @@ export function isHardFailedV2Preview(raw: unknown): boolean {
 export function parseV2ChangePreview(
   raw: unknown,
   options: V2ChangePreviewParseOptions,
+  locale?: SupportedLocale,
 ): ChangePreviewInput | null {
   if (!isRecord(raw)) return null;
   const previewBranch =
@@ -86,16 +92,16 @@ export function parseV2ChangePreview(
   const projectPath = readNonEmptyString(raw.project_path) ?? options.fallbackProjectPath ?? null;
   const candidateSource = options.candidateSource?.trim() ? options.candidateSource : undefined;
 
-  const verificationReport = parseVerificationReport(raw.verification, raw.verdict, raw.passed);
-  const { parameterDiffs, featureDiffs, volumeDeltaMm3 } = parseDiffRecord(raw.diff);
+  const verificationReport = parseVerificationReport(raw.verification, raw.verdict, raw.passed, locale);
+  const { parameterDiffs, featureDiffs, volumeDeltaMm3 } = parseDiffRecord(raw.diff, locale);
 
   const explanation = readNonEmptyString(raw.explanation);
   const promptSummary = readNonEmptyString(options.fallbackPrompt);
   const planSummary =
     explanation ??
     (promptSummary
-      ? `相对 ${baseBranch} 预览：${promptSummary}`
-      : `相对 ${baseBranch} 审阅候选分支 ${previewBranch}`);
+      ? translateStudio("ai.preview.planWithPrompt", { baseBranch, prompt: promptSummary }, locale)
+      : translateStudio("ai.preview.planWithoutPrompt", { baseBranch, previewBranch }, locale));
 
   const commands: WorkbenchSessionCommand[] = [];
   if (candidateSource) {
@@ -124,6 +130,7 @@ function parseVerificationReport(
   rawVerification: unknown,
   rawVerdict: unknown,
   rawPassed: unknown,
+  locale?: SupportedLocale,
 ): VerificationReport {
   if (isRecord(rawVerification)) {
     const rawKernel = isRecord(rawVerification.kernel_identity)
@@ -185,7 +192,7 @@ function parseVerificationReport(
         L3_manufacturability_physics: "PASS",
         L4_interop_roundtrip: "PASS",
       },
-      summary: "V2 预览校验通过",
+      summary: translateStudio("ai.preview.passed", undefined, locale),
     });
   }
   if (verdict === "FAIL") {
@@ -195,22 +202,22 @@ function parseVerificationReport(
           code: "V2_PREVIEW_FAIL",
           layer: "L1_geometry_topology",
           status: "FAIL",
-          message: "V2 候选分支未通过几何门禁校验",
+          message: translateStudio("ai.preview.geometryFailed", undefined, locale),
           evidence: {},
         },
       ],
       kernel_identity: { provider: "cad-runtime", version: "v2", authoritative: false },
-      summary: "V2 预览门禁未通过",
+      summary: translateStudio("ai.preview.failed", undefined, locale),
     });
   }
   return buildVerificationReport({
     checks: [],
     kernel_identity: { provider: "cad-runtime", version: "v2", authoritative: false },
-    summary: "V2 预览已完成（部分门禁为 UNKNOWN，请审阅后确认合入）",
+    summary: translateStudio("ai.preview.unknown", undefined, locale),
   });
 }
 
-function parseDiffRecord(rawDiff: unknown): {
+function parseDiffRecord(rawDiff: unknown, locale?: SupportedLocale): {
   readonly parameterDiffs: ParameterDiff[];
   readonly featureDiffs: FeatureDiff[];
   readonly volumeDeltaMm3: number;
@@ -227,19 +234,19 @@ function parseDiffRecord(rawDiff: unknown): {
       if (!name) continue;
       parameterDiffs.push({
         name,
-        before: String(entry.before ?? "（无）"),
-        after: String(entry.after ?? "（无）"),
+        before: String(entry.before ?? translateStudio("ai.preview.valueAbsent", undefined, locale)),
+        after: String(entry.after ?? translateStudio("ai.preview.valueAbsent", undefined, locale)),
       });
     }
   } else {
     for (const name of readStrings(rawDiff.added_parameters)) {
-      parameterDiffs.push({ name, before: "（无）", after: "新增" });
+      parameterDiffs.push({ name, before: translateStudio("ai.preview.valueAbsent", undefined, locale), after: translateStudio("ai.preview.parameterAdded", undefined, locale) });
     }
     for (const name of readStrings(rawDiff.removed_parameters)) {
-      parameterDiffs.push({ name, before: "存在", after: "删除" });
+      parameterDiffs.push({ name, before: translateStudio("ai.preview.parameterExists", undefined, locale), after: translateStudio("ai.preview.parameterRemoved", undefined, locale) });
     }
     for (const name of readStrings(rawDiff.changed_parameters)) {
-      parameterDiffs.push({ name, before: "旧值", after: "新值" });
+      parameterDiffs.push({ name, before: translateStudio("ai.preview.previousValue", undefined, locale), after: translateStudio("ai.preview.newValue", undefined, locale) });
     }
   }
 
@@ -263,18 +270,18 @@ function parseDiffRecord(rawDiff: unknown): {
       featureDiffs.push({
         nodeId,
         change,
-        summary: readNonEmptyString(entry.summary) ?? "预览分支变更",
+        summary: readNonEmptyString(entry.summary) ?? translateStudio("ai.preview.branchChanged", undefined, locale),
       });
     }
   } else {
     for (const nodeId of readStrings(rawDiff.added_nodes)) {
-      featureDiffs.push({ nodeId, change: "added", summary: "预览分支新增" });
+      featureDiffs.push({ nodeId, change: "added", summary: translateStudio("ai.preview.branchAdded", undefined, locale) });
     }
     for (const nodeId of readStrings(rawDiff.removed_nodes)) {
-      featureDiffs.push({ nodeId, change: "removed", summary: "预览分支删除" });
+      featureDiffs.push({ nodeId, change: "removed", summary: translateStudio("ai.preview.branchRemoved", undefined, locale) });
     }
     for (const nodeId of readStrings(rawDiff.changed_nodes)) {
-      featureDiffs.push({ nodeId, change: "modified", summary: "预览分支修改" });
+      featureDiffs.push({ nodeId, change: "modified", summary: translateStudio("ai.preview.branchModified", undefined, locale) });
     }
   }
 
@@ -315,17 +322,54 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
-function formatParameterDiff(diff: ParameterDiff): string {
-  return `${diff.name}: ${diff.before} → ${diff.after}`;
+const RETRANSLATABLE_PREVIEW_KEYS = [
+  "ai.preview.valueAbsent",
+  "ai.preview.parameterAdded",
+  "ai.preview.parameterExists",
+  "ai.preview.parameterRemoved",
+  "ai.preview.previousValue",
+  "ai.preview.newValue",
+  "ai.preview.branchChanged",
+  "ai.preview.branchAdded",
+  "ai.preview.branchRemoved",
+  "ai.preview.branchModified",
+  "workbench.liveAttach.previousValueMissing",
+  "workbench.liveAttach.valueChanged",
+] as const;
+
+const PREVIEW_TOKEN_TO_KEY = new Map<string, (typeof RETRANSLATABLE_PREVIEW_KEYS)[number]>();
+for (const key of RETRANSLATABLE_PREVIEW_KEYS) {
+  for (const loc of SUPPORTED_LOCALES) {
+    PREVIEW_TOKEN_TO_KEY.set(translateStudio(key, undefined, loc), key);
+  }
 }
 
-function formatFeatureDiff(diff: FeatureDiff): string {
-  return `${diff.nodeId} · ${diff.change} · ${diff.summary}`;
+function localizePreviewToken(value: string, locale?: SupportedLocale): string {
+  const key = PREVIEW_TOKEN_TO_KEY.get(value);
+  return key ? translateStudio(key, undefined, locale) : value;
 }
 
-export function formatVolumeDelta(value: number): string {
-  if (!Number.isFinite(value)) return "体积变化未知";
+function formatParameterDiff(diff: ParameterDiff, locale?: SupportedLocale): string {
+  return translateStudio("ai.preview.parameterLine", {
+    name: diff.name,
+    before: localizePreviewToken(diff.before, locale),
+    after: localizePreviewToken(diff.after, locale),
+  }, locale);
+}
+
+function formatFeatureDiff(diff: FeatureDiff, locale?: SupportedLocale): string {
+  const change = translateStudio(`ai.preview.featureChange.${diff.change}`, undefined, locale);
+  return translateStudio("ai.preview.featureLine", {
+    nodeId: diff.nodeId,
+    change,
+    summary: localizePreviewToken(diff.summary, locale),
+  }, locale);
+}
+
+export function formatVolumeDelta(value: number, locale?: SupportedLocale): string {
+  if (!Number.isFinite(value)) return translateStudio("ai.preview.volumeUnknown", undefined, locale);
   const sign = value > 0 ? "+" : "";
   const rounded = Math.round(value * 1000) / 1000;
-  return `${sign}${rounded} mm³`;
+  const formatted = formatDisplayNumber(rounded, { locale, decimalSeparator: "dot" });
+  return `${sign}${formatted} mm³`;
 }

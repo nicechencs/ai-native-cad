@@ -6,6 +6,22 @@ This guide walks you through building `cad-cli`, optionally enabling the high-pr
 
 ---
 
+## 0. Install Prebuilt Releases (No Build Tools Needed)
+
+If you want to launch the desktop workbench, `cad-cli`, and built-in AI assistant without compiling from source, download a release artifact from [GitHub Releases](https://github.com/nicechencs/ai-native-cad/releases) (each bundle includes OCCT 7.9+ shared libraries, a standalone Python 3.12 runtime, `fonts/` for the optional OFL-1.1 PDF font pack, `locales/` for interface translations, `docs/`, `skills/aicad-engineering/`, starter `examples/`, plus `LICENSE`, `THIRD_PARTY_NOTICES.md`, and `CHANGELOG.md`):
+
+- **Windows (x64)**:
+  - **Formal NSIS Installer (Recommended, `AI-Native-CAD-Studio_<version>_x64-setup.exe`)**: Provides standard install/uninstall, `.aicad` file associations, and signed automatic updates (uses the Windows 10/11 WebView2 runtime). Because a commercial Authenticode code-signing certificate is not yet attached, Windows SmartScreen may show *"Windows protected your PC / Unknown publisher"* on first launch or upgrade—click **More info → Run anyway** (auto-updater payloads are still verified cryptographically against the embedded Ed25519 public key).
+  - **Portable Archive (`ai-native-cad-v<version>-windows-x64.zip`)**: Extract and run `ai-native-cad-desktop.exe` or `cad-cli.exe` directly; **does not auto-update**.
+- **macOS (Apple Silicon `aarch64`)**:
+  - Open `AI-Native-CAD-Studio_<version>_aarch64.dmg` and drag the app to `/Applications` (portable archive: `ai-native-cad-v<version>-macos-arm64.tar.gz`). For an unnotarized build, control-click → **Open** or allow it under **System Settings → Privacy & Security → Open Anyway**. Formal `.app` installs support signed auto-updates via `.app.tar.gz`.
+- **Linux (x64)**:
+  - Make `AI-Native-CAD-Studio_<version>_amd64.AppImage` executable and run it (`chmod +x AI-Native-CAD-Studio_*.AppImage && ./AI-Native-CAD-Studio_*.AppImage`). If FUSE is missing, install `libfuse2` or run with `--appimage-extract-and-run`. Portable archive: `ai-native-cad-v<version>-linux-x64.tar.gz`.
+- **Signed Auto-Updates**:
+  - Formal installer builds check `https://github.com/nicechencs/ai-native-cad/releases/latest/download/latest.json` on startup when `online` and verify Ed25519 `.sig` signatures before installing. You can also check manually via **Settings → Updates & About…**. Update checks are automatically suppressed under `airgapped`, `intranet-relay`, or `AICAD_OFFLINE=1`.
+
+---
+
 ## 1. Prerequisites
 
 | Tool | Minimum Version | What It Is Used For |
@@ -166,12 +182,16 @@ pnpm build:desktop
 # (Optional) Bundle a standalone Python 3.12 runtime so the built-in AI assistant needs no system Python
 python scripts/fetch-python-standalone.py
 
-# Preview or build a portable archive (includes OCCT by default; auto-bundles standalone Python if staged)
+# (Optional) Download and verify the OFL-1.1 static TrueType PDF font pack (stages into bundle/fonts/)
+python scripts/fetch-pdf-fonts.py
+
+# Preview or build a portable archive (includes OCCT by default; auto-bundles standalone Python and PDF fonts if staged)
 ./scripts/package-release.ps1 -DryRun
-./scripts/package-release.ps1 -WithoutOcct
+./scripts/package-release.ps1 -WithoutOcct -WithPdfFonts
+# Also accepts -WithoutPdfFonts or -PdfFontsDir <path>
 ```
 
-On Linux and macOS, use `./scripts/package-release.sh` (`--dry-run`, `--cli-only`, `--without-occt`, `--with-python`, `--without-python`).
+On Linux and macOS, use `./scripts/package-release.sh` (`--dry-run`, `--cli-only`, `--without-occt`, `--with-python`, `--without-python`, `--with-pdf-fonts`, `--without-pdf-fonts`, `--pdf-fonts-dir <path>`).
 
 > **Offline & Privacy Environment Fuses**: Both the Desktop app and `dev-server.mjs` respect `AICAD_OFFLINE=1` (forces `airgapped` mode), `AICAD_TELEMETRY=0`, and `DO_NOT_TRACK=1`, and store logs and telemetry state under per-user app data directories (overridable via `AICAD_LOG_DIR` and `AICAD_TELEMETRY_DIR`). See [Studio Workbench Guide](workbench-guide.md#6-privacy-diagnostics--offline-run-modes).
 
@@ -200,4 +220,5 @@ python -m pip install -e packages/python-sdk -e services/cad-agent
 ## Next Steps
 
 - Learn the UI and shortcuts: [Studio Workbench Guide](workbench-guide.md)
+- Configure interface languages, drawing standards, and PDF fonts: [Languages, Drawing Standards & PDF Fonts](i18n-and-drawing-standards.md)
 - Connect external AI agents or script with Python: [AI Ecosystem, MCP & Python SDK Guide](agent-and-mcp-guide.md)

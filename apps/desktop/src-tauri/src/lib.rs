@@ -124,6 +124,14 @@ pub struct ExportRequest {
     pub views: Option<Vec<String>>,
     #[serde(default)]
     pub allow_non_authoritative_preview: Option<bool>,
+    #[serde(default, alias = "drawingStandard")]
+    pub drawing_standard: Option<String>,
+    #[serde(default, alias = "pdfFontMode")]
+    pub pdf_font_mode: Option<String>,
+    #[serde(default)]
+    pub locale: Option<String>,
+    #[serde(default, alias = "drawingJson")]
+    pub drawing_json: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, Deserialize)]
@@ -188,6 +196,8 @@ pub struct AnalyzeKclLspRequest {
     pub workspace_root: Option<String>,
     pub line: Option<u32>,
     pub col: Option<u32>,
+    #[serde(default)]
+    pub locale: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -215,6 +225,10 @@ pub struct RenderProjectDrawingSheetRequest {
     pub include_dxf: Option<bool>,
     #[serde(default, alias = "include_pdf")]
     pub include_pdf: Option<bool>,
+    #[serde(default, alias = "pdf_font_mode")]
+    pub pdf_font_mode: Option<String>,
+    #[serde(default)]
+    pub locale: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -252,6 +266,14 @@ pub struct AutoDraftDrawingSheetRequest {
     pub file_name: String,
     #[serde(default, alias = "paper_size")]
     pub paper_size: Option<String>,
+    #[serde(default, alias = "drawing_standard")]
+    pub drawing_standard: Option<String>,
+    #[serde(default)]
+    pub projection: Option<String>,
+    #[serde(default)]
+    pub locale: Option<String>,
+    #[serde(default, alias = "pdf_font_mode")]
+    pub pdf_font_mode: Option<String>,
     #[serde(default, alias = "dim_level")]
     pub dim_level: Option<cad_ir::AutoDimDetailLevel>,
     #[serde(default, alias = "dim_style")]
@@ -582,6 +604,11 @@ pub mod commands {
     };
     use cad_kernel_occt::{BBox3, CheckReport, GeometryKernel, SolidShape, StepExportPolicy};
     use cad_observe::tracing;
+    use cad_render::drawing_sheet::{
+        DrawingStandard, PdfFontMode, PdfRenderOptions, ProjectionStandard,
+        render_drawing_bundle_with_options, render_drawing_preview_with_kernel,
+        render_gbt_sheet_pdf_with_options,
+    };
     use cad_render::{
         CompactScene, DrawingOptions, EditHandle, HoleOffsetHandle, SceneMeshPayload,
         build_scene_mesh, encode_cms2_envelope, render_dxf, try_render_drawing_svg_with_kernel,
@@ -767,7 +794,9 @@ pub mod commands {
         }
 
         let mut diagnostics = Vec::new();
-        if let Some(err) = readiness.bridge_error.as_ref() {
+        if let Some(diag) = readiness.bridge_diagnostic.as_ref() {
+            diagnostics.push(diag.clone());
+        } else if let Some(err) = readiness.bridge_error.as_ref() {
             diagnostics.push(bridge_error_diagnostic(err));
         } else {
             diagnostics.push(diagnostic_error(
@@ -1653,8 +1682,10 @@ pub mod commands {
             if line == 0 || col == 0 {
                 return Err("LSP line and col must be positive 1-based integers".into());
             }
+            let locale = validate_locale_tag(request.locale.as_deref())?;
             let file = request.file_name.as_deref().unwrap_or("query.kcl");
-            let mut server = cad_lsp::LspServerState::new();
+            let mut server =
+                cad_lsp::LspServerState::new().with_locale(locale.as_deref().unwrap_or("en"));
             server.open_or_update(file, &request.source);
             let result = server
                 .query(
@@ -2616,7 +2647,8 @@ pub mod commands {
             kernel,
             &output.solid,
             &output.check_report,
-        )?;
+        )
+        .map_err(|err| cad_observe::sanitize_message(&err))?;
         let mut sheet = format!(
             "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"640\" height=\"{}\">\n",
             views.len() * 480
@@ -2677,7 +2709,8 @@ pub mod commands {
             let views = requested_drawing_views(request.views.as_deref())?;
             let (dxf_text, description) = match views.as_deref() {
                 None | Some([DrawingView::Top]) => (
-                    render_dxf(&eval_out.solid, &eval_out.check_report)?,
+                    render_dxf(&eval_out.solid, &eval_out.check_report)
+                        .map_err(|err| cad_observe::sanitize_message(&err))?,
                     "1:1 XY cut profile",
                 ),
                 Some(views) => {
@@ -2767,7 +2800,8 @@ pub mod commands {
                     &eval_out.solid,
                     &eval_out.check_report,
                     DrawingOptions::default(),
-                )?,
+                )
+                .map_err(|err| cad_observe::sanitize_message(&err))?,
                 Some(views) => render_selected_svg(workspace.kernel.as_ref(), &eval_out, views)?,
             };
             // Drawing render is not interruptible. Re-check immediately before
@@ -2860,6 +2894,45 @@ pub mod commands {
             .ok_or_else(|| "Invalid drawing PDF output path".into())
     }
 
+    fn parse_drawing_standard(value: Option<&str>) -> Result<DrawingStandard, String> {
+        match value {
+            Some(value) => DrawingStandard::parse_loose(value)
+                .ok_or_else(|| format!("Unknown drawing standard: {value}")),
+            None => Ok(DrawingStandard::default()),
+        }
+    }
+
+    pub(super) fn validate_locale_tag(locale: Option<&str>) -> Result<Option<String>, String> {
+        let Some(trimmed) = locale.map(str::trim).filter(|s| !s.is_empty()) else {
+            return Ok(None);
+        };
+        let valid = (2..=35).contains(&trimmed.len())
+            && trimmed
+                .bytes()
+                .next()
+                .is_some_and(|b| b.is_ascii_alphabetic())
+            && trimmed
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'));
+        if !valid {
+            return Err("Invalid 'locale'".to_string());
+        }
+        Ok(Some(trimmed.to_owned()))
+    }
+
+    fn drawing_pdf_options(
+        font_mode: Option<&str>,
+        locale: Option<String>,
+    ) -> Result<PdfRenderOptions, String> {
+        let font_mode = match font_mode.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(value) => PdfFontMode::parse_loose(value)
+                .ok_or_else(|| format!("Unknown PDF font mode: {value}"))?,
+            None => PdfFontMode::default(),
+        };
+        let locale = validate_locale_tag(locale.as_deref())?;
+        Ok(PdfRenderOptions { font_mode, locale })
+    }
+
     pub(super) fn export_drawing_pdf_in(
         request: ExportRequest,
         workspace: &DesktopWorkspace,
@@ -2882,19 +2955,61 @@ pub mod commands {
             }
             if !matches!(eval.solid.payload, cad_kernel_occt::KernelPayload::Occt(_)) {
                 // Native assemblies may carry constituent B-Reps in their CSG payload.
-                if views[0].project(kernel, &eval.solid)?.is_none() {
+                let probe_view = views.first().copied().unwrap_or(DrawingView::Front);
+                if probe_view.project(kernel, &eval.solid)?.is_none() {
                     return Err("Drawing PDF requires native B-Rep hidden-line removal".into());
                 }
             }
             guard.ensure_active()?;
-            let drawing = source_drawing_sheet(&eval, views, kernel)?;
-            let bytes = cad_render::drawing_sheet::render_gbt_sheet_pdf_with_kernel(
-                &drawing,
-                &eval.solid,
-                None,
-                kernel,
-            )
-            .map_err(|err| format!("Cannot render drawing PDF: {err}"))?;
+            let standard = parse_drawing_standard(request.drawing_standard.as_deref())?;
+            let pdf_options =
+                drawing_pdf_options(request.pdf_font_mode.as_deref(), request.locale.clone())?;
+            let (view_count, bytes) = if let Some(raw_drawing_json) = request
+                .drawing_json
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let doc: cad_render::drawing_sheet::GbtDrawingDocument =
+                    serde_json::from_str(raw_drawing_json).map_err(|err| {
+                        cad_observe::sanitize_message(&format!("Invalid drawing JSON: {err}"))
+                    })?;
+                let snapshot = cad_evaluator::snapshot_topology_from_solid(
+                    &cad_ir::NodeId::from(eval.part_name.as_str()),
+                    &eval.solid,
+                );
+                let count = doc.sheet.base.views.len();
+                let bytes = render_gbt_sheet_pdf_with_options(
+                    &doc,
+                    &eval.solid,
+                    Some(&snapshot),
+                    kernel,
+                    &pdf_options,
+                )
+                .map_err(|err| {
+                    cad_observe::sanitize_message(&format!("Cannot render drawing PDF: {err}"))
+                })?;
+                (count, bytes)
+            } else {
+                let drawing = source_drawing_sheet(
+                    &eval,
+                    views,
+                    kernel,
+                    standard,
+                    pdf_options.locale.clone(),
+                )?;
+                let bytes = render_gbt_sheet_pdf_with_options(
+                    &drawing,
+                    &eval.solid,
+                    None,
+                    kernel,
+                    &pdf_options,
+                )
+                .map_err(|err| {
+                    cad_observe::sanitize_message(&format!("Cannot render drawing PDF: {err}"))
+                })?;
+                (views.len(), bytes)
+            };
             before_drawing_pdf_commit();
             #[cfg(all(windows, debug_assertions, feature = "occt-ffi"))]
             hold_publication_for_e2e(
@@ -2916,7 +3031,7 @@ pub mod commands {
                 out_path: request.out_path,
                 bytes_written,
                 pmi_entity_count: 0,
-                message: format!("Exported {} exact HLR vector drawing view(s)", views.len()),
+                message: format!("Exported {view_count} exact HLR vector drawing view(s)"),
                 authoritative: Some(true),
                 kernel_backend: Some(eval.kernel_backend),
             })
@@ -2927,6 +3042,8 @@ pub mod commands {
         eval: &EvaluationOutput,
         views: &[DrawingView],
         kernel: &dyn cad_kernel_occt::GeometryKernel,
+        standard: DrawingStandard,
+        locale: Option<String>,
     ) -> Result<cad_render::drawing_sheet::GbtDrawingDocument, String> {
         use cad_ir::{AutoDimPolicy, DrawingSheet, DrawingSheetExt, DrawingViewKind, DrawingViewSpec};
         use cad_render::drawing_sheet::{
@@ -2946,13 +3063,10 @@ pub mod commands {
             && DrawingView::ALL.iter().all(|v| views.contains(v))
         {
             let options = AutoDraftOptions {
-                paper_size: "A3".into(),
-                requested_scale: None,
+                standard,
+                locale,
                 title: eval.part_name.clone(),
-                drawing_number: String::new(),
-                material: String::new(),
-                policy: AutoDimPolicy::default(),
-                flat_pattern: None,
+                ..AutoDraftOptions::default()
             };
             return auto_draft_drawing_sheet(
                 None,
@@ -2962,14 +3076,50 @@ pub mod commands {
                 kernel,
                 &options,
             )
-            .map(|output| output.document);
+            .map(|output| output.document)
+            .map_err(|err| cad_observe::sanitize_message(&err));
         }
+
+        let paper_size = standard.default_paper_size();
+        let (paper_w, paper_h) = match paper_size {
+            "ANSI-B" => (431.8, 279.4),
+            _ => (420.0, 297.0),
+        };
+        let (left, right, top, bottom) = standard.frame_margins_mm(paper_w, paper_h);
+        let title_block_h = match standard {
+            DrawingStandard::Gbt => 56.0,
+            DrawingStandard::DinIso => 54.0,
+            DrawingStandard::Jis => 55.0,
+            DrawingStandard::Asme => 50.8,
+        };
+        let x_min = left + 4.0;
+        let x_max = paper_w - right - 4.0;
+        let y_min = bottom + title_block_h + 6.0;
+        let y_max = paper_h - top - 12.0;
+        let col_w = (x_max - x_min - 16.0) * 0.5;
+        let row_h = (y_max - y_min - 16.0) * 0.5;
+        let x_left = x_min + col_w * 0.5;
+        let x_right = x_max - col_w * 0.5;
+        let y_bottom = y_min + row_h * 0.5;
+        let y_top = y_max - row_h * 0.5;
+        let x_center = (x_min + x_max) * 0.5;
+        let y_center = (y_min + y_max) * 0.5;
+        let cell_w = if views.len() == 1 {
+            (x_max - x_min - 24.0).max(20.0)
+        } else {
+            (col_w - 22.0).max(20.0)
+        };
+        let cell_h = if views.len() == 1 {
+            (y_max - y_min - 20.0).max(20.0)
+        } else {
+            (row_h - 18.0).max(20.0)
+        };
 
         let [width, depth, height] = std::array::from_fn(|axis| bbox.max[axis] - bbox.min[axis]);
         let iso_width = (width + depth) / 2.0_f64.sqrt();
         let iso_height = (width + depth + 2.0 * height) / 6.0_f64.sqrt();
-        let scale_limit =
-            (161.0 / width.max(depth).max(iso_width)).min(76.5 / depth.max(height).max(iso_height));
+        let scale_limit = (cell_w / width.max(depth).max(iso_width))
+            .min(cell_h / depth.max(height).max(iso_height));
         let (scale, scale_label) = [
             (2.0, "2:1"),
             (1.0, "1:1"),
@@ -2982,24 +3132,44 @@ pub mod commands {
         .map(|(scale, label)| (scale, label.to_owned()))
         .unwrap_or_else(|| (scale_limit, format!("1:{:.4}", 1.0 / scale_limit)));
         if !scale.is_finite() || scale <= 0.0 {
-            return Err("Model bounds do not fit on an A3 drawing sheet".into());
+            return Err(format!("Model bounds do not fit on a {paper_size} drawing sheet"));
         }
         let title = eval.part_name.clone();
+        let projection = standard.default_projection();
         let sheet_views = views
             .iter()
             .map(|view| {
-                // First-angle projection places the right view to the left of the front view.
-                let (kind, placement) = match view {
-                    DrawingView::Front => (DrawingViewKind::Front, [312.5, 220.75]),
-                    DrawingView::Top => (DrawingViewKind::Top, [312.5, 124.25]),
-                    DrawingView::Right => (DrawingViewKind::Right, [127.5, 220.75]),
-                    DrawingView::Iso => (DrawingViewKind::Isometric, [127.5, 124.25]),
+                let (kind, placement) = match (projection, view) {
+                    (ProjectionStandard::FirstAngle, DrawingView::Front) => {
+                        (DrawingViewKind::Front, [x_right, y_top])
+                    }
+                    (ProjectionStandard::FirstAngle, DrawingView::Top) => {
+                        (DrawingViewKind::Top, [x_right, y_bottom])
+                    }
+                    (ProjectionStandard::FirstAngle, DrawingView::Right) => {
+                        (DrawingViewKind::Right, [x_left, y_top])
+                    }
+                    (ProjectionStandard::FirstAngle, DrawingView::Iso) => {
+                        (DrawingViewKind::Isometric, [x_left, y_bottom])
+                    }
+                    (ProjectionStandard::ThirdAngle, DrawingView::Front) => {
+                        (DrawingViewKind::Front, [x_left, y_bottom])
+                    }
+                    (ProjectionStandard::ThirdAngle, DrawingView::Top) => {
+                        (DrawingViewKind::Top, [x_left, y_top])
+                    }
+                    (ProjectionStandard::ThirdAngle, DrawingView::Right) => {
+                        (DrawingViewKind::Right, [x_right, y_bottom])
+                    }
+                    (ProjectionStandard::ThirdAngle, DrawingView::Iso) => {
+                        (DrawingViewKind::Isometric, [x_right, y_top])
+                    }
                 };
                 DrawingViewSpec::new(
                     view.name().to_ascii_lowercase(),
                     kind,
                     if views.len() == 1 {
-                        [215.0, 169.0]
+                        [x_center, y_center]
                     } else {
                         placement
                     },
@@ -3011,7 +3181,7 @@ pub mod commands {
             base: DrawingSheet {
                 sheet_id: "sheet-1".into(),
                 title: title.clone(),
-                paper_size: "A3".into(),
+                paper_size: paper_size.into(),
                 views: sheet_views,
                 dimensions: Vec::new(),
             },
@@ -3022,6 +3192,9 @@ pub mod commands {
             technical_notes: None,
             overlays: Vec::new(),
         });
+        drawing.standard = standard;
+        drawing.projection = projection;
+        drawing.locale = locale;
         drawing.gbt_title_block = Some(GbtStandardTitleBlock {
             part_name: title,
             scale: scale_label,
@@ -3045,7 +3218,8 @@ pub mod commands {
             None,
             kernel,
             &AutoDimPolicy::default(),
-        )?;
+        )
+        .map_err(|err| cad_observe::sanitize_message(&err))?;
         Ok(drawing)
     }
 
@@ -3365,9 +3539,15 @@ pub mod commands {
                 views: None,
                 trace_id: Some(trace_id.to_owned()),
                 allow_non_authoritative_preview: Some(true),
+                drawing_standard: None,
+                pdf_font_mode: None,
+                locale: None,
+                drawing_json: None,
             };
+            let pdf_options =
+                drawing_pdf_options(request.pdf_font_mode.as_deref(), request.locale.clone())?;
             let eval_out = evaluate_require_ok(&export_req, workspace)?;
-            let kernel = cad_kernel_occt::default_brep_kernel();
+            let kernel = workspace.kernel.as_ref();
             let snapshot = cad_evaluator::snapshot_topology_from_solid(
                 &cad_ir::NodeId::from(eval_out.part_name.clone()),
                 &eval_out.solid,
@@ -3381,14 +3561,16 @@ pub mod commands {
                     .filter(|s| !s.is_empty())
                 {
                     let mut doc: cad_render::drawing_sheet::GbtDrawingDocument =
-                        serde_json::from_str(existing_raw)
-                            .map_err(|err| format!("Invalid drawing JSON: {err}"))?;
+                        serde_json::from_str(existing_raw).map_err(|err| {
+                            cad_observe::sanitize_message(&format!("Invalid drawing JSON: {err}"))
+                        })?;
                     let refresh = cad_render::refresh_drawing_document(
                         &mut doc,
                         &eval_out.solid,
                         &snapshot,
-                        kernel.as_ref(),
-                    )?;
+                        kernel,
+                    )
+                    .map_err(|err| cad_observe::sanitize_message(&err))?;
                     (doc, None, Some(refresh))
                 } else {
                     let mut policy = cad_ir::AutoDimPolicy::default();
@@ -3440,12 +3622,17 @@ pub mod commands {
                             None
                         }
                     };
+                    let projection = match request.projection.as_deref().map(str::trim) {
+                        None => None,
+                        Some("first_angle" | "first-angle") => Some(ProjectionStandard::FirstAngle),
+                        Some("third_angle" | "third-angle") => Some(ProjectionStandard::ThirdAngle),
+                        Some(value) => return Err(format!("Unknown drawing projection: {value}")),
+                    };
                     let opts = cad_render::AutoDraftOptions {
-                        paper_size: request
-                            .paper_size
-                            .clone()
-                            .filter(|s| !s.trim().is_empty())
-                            .unwrap_or_else(|| "A3".to_owned()),
+                        paper_size: request.paper_size.unwrap_or_default(),
+                        standard: parse_drawing_standard(request.drawing_standard.as_deref())?,
+                        projection,
+                        locale: pdf_options.locale,
                         title: eval_out.part_name.clone(),
                         policy,
                         flat_pattern,
@@ -3456,19 +3643,24 @@ pub mod commands {
                         &eval_out.solid,
                         Some(&snapshot),
                         None,
-                        kernel.as_ref(),
+                        kernel,
                         &opts,
-                    )?;
+                    )
+                    .map_err(|err| cad_observe::sanitize_message(&err))?;
                     (output.document, Some(output.report), None)
                 };
 
-            let bundle = cad_render::render_drawing_bundle_with_kernel(
+            let bundle = render_drawing_preview_with_kernel(
                 &doc,
                 &eval_out.solid,
                 Some(&snapshot),
-                kernel.as_ref(),
+                kernel,
             )
-            .map_err(|err| format!("cannot render auto-draft drawing sheet: {err}"))?;
+            .map_err(|err| {
+                cad_observe::sanitize_message(&format!(
+                    "cannot render auto-draft drawing sheet: {err}"
+                ))
+            })?;
             let drawing_json = serde_json::to_string(&doc)
                 .map_err(|err| format!("cannot serialize drawing JSON: {err}"))?;
             let views = collect_rendered_view_meta(&doc);
@@ -3624,13 +3816,24 @@ pub mod commands {
             }
             .unwrap_or_else(|| cad_evaluator::snapshot_topology_from_solid(primary_id, &eval.solid));
 
-            let bundle = cad_render::render_drawing_bundle_with_kernel(
-                &doc,
-                &eval.solid,
-                Some(&snapshot),
-                kernel,
-            )
-            .map_err(|err| format!("cannot render GB/T drawing sheet `{sheet_id}`: {err}"))?;
+            let pdf_options =
+                drawing_pdf_options(request.pdf_font_mode.as_deref(), request.locale.clone())?;
+            let bundle = if request.include_dxf == Some(true) || request.include_pdf == Some(true) {
+                render_drawing_bundle_with_options(
+                    &doc,
+                    &eval.solid,
+                    Some(&snapshot),
+                    kernel,
+                    &pdf_options,
+                )
+            } else {
+                render_drawing_preview_with_kernel(&doc, &eval.solid, Some(&snapshot), kernel)
+            }
+            .map_err(|err| {
+                cad_observe::sanitize_message(&format!(
+                    "cannot render GB/T drawing sheet `{sheet_id}`: {err}"
+                ))
+            })?;
 
             let views = collect_rendered_view_meta(&doc);
             let dimensions = collect_rendered_dimension_meta(&doc, &bundle, &views);
@@ -4151,7 +4354,21 @@ pub fn run() {
                 }
             }
             if let Ok(resource_dir) = app.path().resource_dir() {
-                ai_bridge::register_resource_dir(resource_dir);
+                ai_bridge::register_resource_dir(resource_dir.clone());
+                let fonts = crate::private_fs::strip_verbatim_prefix(&resource_dir).join("fonts");
+                #[cfg(debug_assertions)]
+                let font_dir = {
+                    let dev_fonts =
+                        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../runtime/pdf-fonts");
+                    if !fonts.is_dir() && dev_fonts.is_dir() {
+                        dev_fonts
+                    } else {
+                        fonts
+                    }
+                };
+                #[cfg(not(debug_assertions))]
+                let font_dir = fonts;
+                cad_render::drawing_sheet::register_bundled_font_dir(font_dir);
             }
             // A launcher can explicitly open a project; otherwise use private app storage.
             let root = match std::env::var_os("CAD_STUDIO_WORKSPACE_DIR").filter(|p| !p.is_empty())

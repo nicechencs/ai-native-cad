@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "cad-agent"
-version = "0.1.4"
+version = "0.1.5"
 description = "L4 Multi-Agent Orchestration and Self-Refinement Loop for AI-Native CAD"
 readme = "README.md"
 requires-python = ">=3.12"
@@ -36,6 +36,8 @@ cad-agent = "cad_agent.cli:main"
 [tool.setuptools.packages.find]
 where = ["src"]
 
+# Repository-level `locales/` and `schemas/materials.json` live outside `services/cad-agent/`
+# and are staged into release bundles by `scripts/package-release.*` / `stage-tauri-bundle.py`.
 [tool.setuptools.package-data]
 cad_agent = ["unsupported_features.json"]
 

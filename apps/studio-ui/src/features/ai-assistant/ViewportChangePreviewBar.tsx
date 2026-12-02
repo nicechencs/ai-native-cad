@@ -1,3 +1,4 @@
+import { useI18n } from "../../core/i18n/i18nContext.tsx";
 import { useState } from "react";
 import { useEngineeringSession } from "../../hooks/useEngineeringSession.ts";
 import { useLiveAttachPreviewReady } from "../../hooks/useLiveAttachPreview.ts";
@@ -27,28 +28,29 @@ export function ViewportChangePreviewBar({
   onCommit,
   onDiscard,
 }: ViewportChangePreviewBarProps) {
+  const { t, resolvedLocale } = useI18n();
   useLiveAttachPreviewReady();
   const session = useEngineeringSession();
   const [expanded, setExpanded] = useState(false);
 
   if (!session.preview) return null;
-  const view = buildChangePreviewView(session.preview);
+  const view = buildChangePreviewView(session.preview, resolvedLocale);
 
   return (
-    <section className="viewport-preview-banner" role="region" aria-label="视口 AI 候选分支审阅栏">
+    <section className="viewport-preview-banner" role="region" aria-label={t("ai.preview.viewportLabel")}>
       <div className="vpb-main-row">
         <span className="vpb-title">
           <CadIcon name="sparkles" size={14} />
-          <strong>AI 候选分支预览</strong>
+          <strong>{t("ai.preview.viewportTitle")}</strong>
           <span className="mini-badge">{view.previewBranch}</span>
           {showingCandidatePreview ? (
-            <span className="mini-badge is-ok">3D 实时预览</span>
+            <span className="mini-badge is-ok">{t("ai.preview.live3d")}</span>
           ) : canPreviewCandidate ? (
-            <span className="mini-badge">正在对比原模型</span>
+            <span className="mini-badge">{t("ai.preview.comparingOriginal")}</span>
           ) : null}
         </span>
         <span className="vpb-summary" title={view.planSummary}>{view.planSummary}</span>
-        <div className="vpb-gates" aria-label="L0-L4 预览门禁">
+        <div className="vpb-gates" aria-label={t("ai.preview.viewportGates")}>
           {view.badges.map((badge) => (
             <span
               key={badge.layer}
@@ -69,7 +71,7 @@ export function ViewportChangePreviewBar({
               onClick={onTogglePreviewDisplayMode}
             >
               <CadIcon name="eye" size={12} />
-              <span>{showingCandidatePreview ? "对比原模型" : "查看 AI 3D 预览"}</span>
+              <span>{showingCandidatePreview ? t("ai.preview.compareOriginal") : t("ai.preview.show3d")}</span>
             </button>
           )}
           <button
@@ -77,7 +79,7 @@ export function ViewportChangePreviewBar({
             className="fd-btn"
             onClick={() => setExpanded((cur) => !cur)}
           >
-            <span>{expanded ? "收起差异" : "查看差异"}</span>
+            <span>{expanded ? t("ai.preview.hideDiff") : t("ai.preview.showDiff")}</span>
             <CadIcon name="chevronDown" size={11} />
           </button>
           <button
@@ -87,7 +89,7 @@ export function ViewportChangePreviewBar({
             onClick={() => void onCommit()}
           >
             <CadIcon name="check" size={13} />
-            <span>{busy ? "合入中…" : "确认合入"}</span>
+            <span>{busy ? t("ai.preview.merging") : t("ai.preview.merge")}</span>
           </button>
           <button
             type="button"
@@ -96,7 +98,7 @@ export function ViewportChangePreviewBar({
             onClick={() => void onDiscard()}
           >
             <CadIcon name="close" size={13} />
-            <span>放弃回滚</span>
+            <span>{t("ai.preview.discard")}</span>
           </button>
         </div>
       </div>
@@ -104,9 +106,9 @@ export function ViewportChangePreviewBar({
       {expanded && (
         <div className="vpb-diff-drawer">
           <div className="vpb-diff-col">
-            <strong>参数差异 ({view.parameterLines.length})</strong>
+            <strong>{t("ai.preview.parameterCount", { count: view.parameterLines.length })}</strong>
             {view.parameterLines.length === 0 ? (
-              <span className="muted-text">无参数变更</span>
+              <span className="muted-text">{t("ai.preview.noParametersShort")}</span>
             ) : (
               <ul>
                 {view.parameterLines.map((line) => <li key={line}><code>{line}</code></li>)}
@@ -114,9 +116,9 @@ export function ViewportChangePreviewBar({
             )}
           </div>
           <div className="vpb-diff-col">
-            <strong>特征差异 ({view.featureLines.length})</strong>
+            <strong>{t("ai.preview.featureCount", { count: view.featureLines.length })}</strong>
             {view.featureLines.length === 0 ? (
-              <span className="muted-text">无特征变更</span>
+              <span className="muted-text">{t("ai.preview.noFeaturesShort")}</span>
             ) : (
               <ul>
                 {view.featureLines.map((line) => <li key={line}>{line}</li>)}

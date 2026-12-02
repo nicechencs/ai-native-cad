@@ -130,6 +130,11 @@ pub fn serve_stdio<R: BufRead, W: Write>(
                 Output::Message(response) => {
                     write_lsp_message(&mut writer, &response.to_string())?;
                 }
+                Output::Messages(responses) => {
+                    for response in responses {
+                        write_lsp_message(&mut writer, &response.to_string())?;
+                    }
+                }
                 Output::Silent => {}
                 Output::Exit => break,
             }

@@ -5,7 +5,8 @@
         "en": {
           "preferred": "Fillet",
           "aliases": [
-            "round",
+            "rounded corner",
+            "rounded edge",
             "edge rounding"
           ]
         },
@@ -101,7 +102,8 @@
         "zh-CN": {
           "preferred": "旋转成形",
           "aliases": [
-            "回转成形"
+            "回转成形",
+            "旋转"
           ]
         },
         "ja": {
@@ -114,7 +116,8 @@
           "preferred": "Rotation",
           "aliases": [
             "Drehkörper",
-            "Rotationskörper"
+            "Rotationskörper",
+            "Drehen"
           ]
         }
       }
@@ -142,7 +145,8 @@
         "de": {
           "preferred": "Pfadaustragung",
           "aliases": [
-            "Austragung entlang eines Pfads"
+            "Austragung entlang eines Pfads",
+            "Austragen"
           ]
         }
       }
@@ -171,7 +175,8 @@
           "preferred": "Profilaustragung",
           "aliases": [
             "Loft",
-            "Übergang zwischen Profilen"
+            "Übergang zwischen Profilen",
+            "Ausformen"
           ]
         }
       }
@@ -300,20 +305,28 @@
           "preferred": "圆柱沉孔",
           "aliases": [
             "柱形沉孔",
-            "平底沉孔"
+            "平底沉孔",
+            "沉头孔"
           ]
         },
         "ja": {
           "preferred": "円筒座ぐり",
           "aliases": [
             "平座ぐり",
-            "円筒ザグリ"
+            "円筒ザグリ",
+            "座ぐり",
+            "ざぐり",
+            "ざぐり穴",
+            "ザグリ"
           ]
         },
         "de": {
           "preferred": "Zylindersenkung",
           "aliases": [
-            "Flachsenkung"
+            "Flachsenkung",
+            "Senkung",
+            "Senkbohrung",
+            "Senkbohrungen"
           ]
         }
       }
@@ -329,20 +342,24 @@
         "zh-CN": {
           "preferred": "锥形沉孔",
           "aliases": [
-            "锥面沉孔"
+            "锥面沉孔",
+            "锥形沉头孔",
+            "埋头孔"
           ]
         },
         "ja": {
           "preferred": "皿座ぐり",
           "aliases": [
             "皿ざぐり",
-            "円すい座ぐり"
+            "円すい座ぐり",
+            "皿穴"
           ]
         },
         "de": {
           "preferred": "Kegelsenkung",
           "aliases": [
-            "Senkkopfbohrung"
+            "Senkkopfbohrung",
+            "Senkloch"
           ]
         }
       }
@@ -404,6 +421,34 @@
         }
       }
     },
+    "datum_point": {
+      "terms": {
+        "en": {
+          "preferred": "Datum point",
+          "aliases": [
+            "reference point"
+          ]
+        },
+        "zh-CN": {
+          "preferred": "基准点",
+          "aliases": [
+            "参考点"
+          ]
+        },
+        "ja": {
+          "preferred": "基準点",
+          "aliases": [
+            "参照点"
+          ]
+        },
+        "de": {
+          "preferred": "Bezugspunkt",
+          "aliases": [
+            "Referenzpunkt"
+          ]
+        }
+      }
+    },
     "datum_plane": {
       "terms": {
         "en": {
@@ -415,7 +460,8 @@
         "zh-CN": {
           "preferred": "基准平面",
           "aliases": [
-            "基准面"
+            "基准面",
+            "参考面"
           ]
         },
         "ja": {
@@ -438,7 +484,8 @@
           "preferred": "Datum coordinate system",
           "aliases": [
             "reference coordinate system",
-            "datum CSYS"
+            "datum CSYS",
+            "Datum frame"
           ]
         },
         "zh-CN": {
@@ -456,7 +503,8 @@
         "de": {
           "preferred": "Bezugskoordinatensystem",
           "aliases": [
-            "Referenzkoordinatensystem"
+            "Referenzkoordinatensystem",
+            "Bezugssystem"
           ]
         }
       }

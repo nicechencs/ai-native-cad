@@ -1,5 +1,8 @@
+import { translateStudio } from "../i18n/catalog.ts";
 import type { DecodedCompactScene } from "../../sync/cms2Decoder.ts";
 import type { FaceMesh, SceneMeshPayload, TopoEdge } from "../../types/scene.ts";
+
+type DisplayLocale = NonNullable<Parameters<typeof translateStudio>[2]>;
 
 /** L0: Global rendering style for 3D CAD geometry. */
 export type VisualStyle =
@@ -34,36 +37,40 @@ export interface SelectionFilterMeta {
   readonly shortcut: string;
 }
 
-export const SELECTION_FILTER_OPTIONS: readonly SelectionFilterMeta[] = [
-  {
-    id: "all",
-    label: "全部可选",
-    shortLabel: "全部",
-    description: "可点击选择面或边（靠近边线时优先选边）",
-    shortcut: "Alt+1",
-  },
-  {
-    id: "face",
-    label: "只选面",
-    shortLabel: "面",
-    description: "只选中平面或曲面，避免误点到边线",
-    shortcut: "Alt+2",
-  },
-  {
-    id: "edge",
-    label: "只选边",
-    shortLabel: "边",
-    description: "更容易点中棱边和圆弧边，适合倒圆角/倒角",
-    shortcut: "Alt+3",
-  },
-  {
-    id: "body",
-    label: "只选整个零件",
-    shortLabel: "体",
-    description: "点到任意位置都会选中整个零件或部件",
-    shortcut: "Alt+4",
-  },
-];
+export function getSelectionFilterOptions(locale: DisplayLocale = "zh-CN"): readonly SelectionFilterMeta[] {
+  return [
+    {
+      id: "all",
+      label: translateStudio("drawing.viewport.filter.all.label", undefined, locale),
+      shortLabel: translateStudio("drawing.viewport.filter.all.shortLabel", undefined, locale),
+      description: translateStudio("drawing.viewport.filter.all.description", undefined, locale),
+      shortcut: "Alt+1",
+    },
+    {
+      id: "face",
+      label: translateStudio("drawing.viewport.filter.face.label", undefined, locale),
+      shortLabel: translateStudio("drawing.viewport.filter.face.shortLabel", undefined, locale),
+      description: translateStudio("drawing.viewport.filter.face.description", undefined, locale),
+      shortcut: "Alt+2",
+    },
+    {
+      id: "edge",
+      label: translateStudio("drawing.viewport.filter.edge.label", undefined, locale),
+      shortLabel: translateStudio("drawing.viewport.filter.edge.shortLabel", undefined, locale),
+      description: translateStudio("drawing.viewport.filter.edge.description", undefined, locale),
+      shortcut: "Alt+3",
+    },
+    {
+      id: "body",
+      label: translateStudio("drawing.viewport.filter.body.label", undefined, locale),
+      shortLabel: translateStudio("drawing.viewport.filter.body.shortLabel", undefined, locale),
+      description: translateStudio("drawing.viewport.filter.body.description", undefined, locale),
+      shortcut: "Alt+4",
+    },
+  ];
+}
+
+export const SELECTION_FILTER_OPTIONS = getSelectionFilterOptions();
 
 export interface ViewPresetMeta {
   readonly id: ViewPreset;
@@ -72,16 +79,60 @@ export interface ViewPresetMeta {
   readonly shortcut?: string;
 }
 
-export const VIEW_PRESET_OPTIONS: readonly ViewPresetMeta[] = [
-  { id: "iso", label: "等轴测 (前右)", shortLabel: "等轴测", shortcut: "1" },
-  { id: "iso-back", label: "等轴测 (后左)", shortLabel: "后等轴", shortcut: "8" },
-  { id: "top", label: "俯视 (+Z)", shortLabel: "俯视", shortcut: "2" },
-  { id: "front", label: "主视 (-Y)", shortLabel: "主视", shortcut: "3" },
-  { id: "right", label: "右视 (+X)", shortLabel: "右视", shortcut: "4" },
-  { id: "left", label: "左视 (-X)", shortLabel: "左视", shortcut: "5" },
-  { id: "back", label: "后视 (+Y)", shortLabel: "后视", shortcut: "6" },
-  { id: "bottom", label: "仰视 (-Z)", shortLabel: "仰视", shortcut: "7" },
-];
+export function getViewPresetOptions(locale: DisplayLocale = "zh-CN"): readonly ViewPresetMeta[] {
+  return [
+    {
+      id: "iso",
+      label: translateStudio("drawing.viewport.preset.iso.label", undefined, locale),
+      shortLabel: translateStudio("drawing.viewport.preset.iso.shortLabel", undefined, locale),
+      shortcut: "1",
+    },
+    {
+      id: "iso-back",
+      label: translateStudio("drawing.viewport.preset.isoBack.label", undefined, locale),
+      shortLabel: translateStudio("drawing.viewport.preset.isoBack.shortLabel", undefined, locale),
+      shortcut: "8",
+    },
+    {
+      id: "top",
+      label: translateStudio("drawing.viewport.preset.top.label", undefined, locale),
+      shortLabel: translateStudio("drawing.viewport.preset.top.shortLabel", undefined, locale),
+      shortcut: "2",
+    },
+    {
+      id: "front",
+      label: translateStudio("drawing.viewport.preset.front.label", undefined, locale),
+      shortLabel: translateStudio("drawing.viewport.preset.front.shortLabel", undefined, locale),
+      shortcut: "3",
+    },
+    {
+      id: "right",
+      label: translateStudio("drawing.viewport.preset.right.label", undefined, locale),
+      shortLabel: translateStudio("drawing.viewport.preset.right.shortLabel", undefined, locale),
+      shortcut: "4",
+    },
+    {
+      id: "left",
+      label: translateStudio("drawing.viewport.preset.left.label", undefined, locale),
+      shortLabel: translateStudio("drawing.viewport.preset.left.shortLabel", undefined, locale),
+      shortcut: "5",
+    },
+    {
+      id: "back",
+      label: translateStudio("drawing.viewport.preset.back.label", undefined, locale),
+      shortLabel: translateStudio("drawing.viewport.preset.back.shortLabel", undefined, locale),
+      shortcut: "6",
+    },
+    {
+      id: "bottom",
+      label: translateStudio("drawing.viewport.preset.bottom.label", undefined, locale),
+      shortLabel: translateStudio("drawing.viewport.preset.bottom.shortLabel", undefined, locale),
+      shortcut: "7",
+    },
+  ];
+}
+
+export const VIEW_PRESET_OPTIONS = getViewPresetOptions();
 
 /** L1: Global master visibility switches by object category (Fusion / SW pattern). */
 export interface DisplayCategoryVisibility {
@@ -171,122 +222,170 @@ export interface ResolvedEdgeDisplay {
   readonly colorOverride?: string;
 }
 
-export const VISUAL_STYLE_OPTIONS: readonly {
+export function getVisualStyleOptions(locale: DisplayLocale = "zh-CN"): readonly {
   readonly id: VisualStyle;
   readonly label: string;
   readonly shortLabel: string;
   readonly description: string;
-}[] = [
-  {
-    id: "shaded-edges",
-    label: "带边着色",
-    shortLabel: "带边着色",
-    description: "实体着色并显示轮廓边线（推荐默认视图）",
-  },
-  {
-    id: "shaded",
-    label: "纯着色（无边线）",
-    shortLabel: "纯着色",
-    description: "隐藏边线，方便观察曲面光影和外观效果",
-  },
-  {
-    id: "translucent",
-    label: "半透明透视",
-    shortLabel: "半透明",
-    description: "模型呈半透明状态，便于查看内部孔洞和装配关系",
-  },
-  {
-    id: "wireframe",
-    label: "纯线框",
-    shortLabel: "线框",
-    description: "只显示边线轮廓，隐藏实体表面",
-  },
-  {
-    id: "hlr",
-    label: "工程线稿",
-    shortLabel: "工程线稿",
-    description: "隐藏背面被遮挡的线条，呈现干净的技术线稿效果",
-  },
-];
+}[] {
+  return [
+    {
+      id: "shaded-edges",
+      label: translateStudio("drawing.viewport.style.shadedEdges.label", undefined, locale),
+      shortLabel: translateStudio("drawing.viewport.style.shadedEdges.label", undefined, locale),
+      description: translateStudio("drawing.viewport.style.shadedEdges.description", undefined, locale),
+    },
+    {
+      id: "shaded",
+      label: translateStudio("drawing.viewport.style.shaded.label", undefined, locale),
+      shortLabel: translateStudio("drawing.viewport.style.shaded.shortLabel", undefined, locale),
+      description: translateStudio("drawing.viewport.style.shaded.description", undefined, locale),
+    },
+    {
+      id: "translucent",
+      label: translateStudio("drawing.viewport.style.translucent.label", undefined, locale),
+      shortLabel: translateStudio("drawing.viewport.style.translucent.shortLabel", undefined, locale),
+      description: translateStudio("drawing.viewport.style.translucent.description", undefined, locale),
+    },
+    {
+      id: "wireframe",
+      label: translateStudio("drawing.viewport.style.wireframe.label", undefined, locale),
+      shortLabel: translateStudio("drawing.viewport.style.wireframe.shortLabel", undefined, locale),
+      description: translateStudio("drawing.viewport.style.wireframe.description", undefined, locale),
+    },
+    {
+      id: "hlr",
+      label: translateStudio("drawing.viewport.style.hlr.label", undefined, locale),
+      shortLabel: translateStudio("drawing.viewport.style.hlr.label", undefined, locale),
+      description: translateStudio("drawing.viewport.style.hlr.description", undefined, locale),
+    },
+  ];
+}
 
-export const DISPLAY_CATEGORY_META: readonly {
+export const VISUAL_STYLE_OPTIONS = getVisualStyleOptions();
+
+export function getDisplayCategoryMeta(locale: DisplayLocale = "zh-CN"): readonly {
   readonly key: DisplayCategoryKey;
   readonly label: string;
   readonly description: string;
-}[] = [
-  { key: "faces", label: "实体表面", description: "显示或隐藏所有三维表面" },
-  { key: "edges", label: "轮廓边线", description: "显示或隐藏模型的棱边与轮廓线" },
-  { key: "grid", label: "参考网格", description: "显示或隐藏底部参考网格" },
-  { key: "axisTriad", label: "坐标轴指示", description: "显示或隐藏左下角 XYZ 方向标" },
-  { key: "keepInBox", label: "空间范围盒", description: "显示或隐藏允许尺寸的外框线" },
-  { key: "editHandles", label: "尺寸拖拽点", description: "显示或隐藏画面上的蓝/橙色尺寸调节手柄" },
-  { key: "sectionPlane", label: "剖切面框", description: "开启剖切时显示剖切平面边框" },
-  { key: "semanticHighlights", label: "关键面高亮", description: "高亮标记出来的配合面或重要孔壁" },
-  { key: "datums", label: "基准与曲线", description: "显示或隐藏基准点、坐标系、参考面及 3D 曲线" },
-];
+}[] {
+  return [
+    {
+      key: "faces",
+      label: translateStudio("drawing.viewport.category.faces.label", undefined, locale),
+      description: translateStudio("drawing.viewport.category.faces.description", undefined, locale),
+    },
+    {
+      key: "edges",
+      label: translateStudio("drawing.viewport.category.edges.label", undefined, locale),
+      description: translateStudio("drawing.viewport.category.edges.description", undefined, locale),
+    },
+    {
+      key: "grid",
+      label: translateStudio("drawing.viewport.category.grid.label", undefined, locale),
+      description: translateStudio("drawing.viewport.category.grid.description", undefined, locale),
+    },
+    {
+      key: "axisTriad",
+      label: translateStudio("drawing.viewport.category.axisTriad.label", undefined, locale),
+      description: translateStudio("drawing.viewport.category.axisTriad.description", undefined, locale),
+    },
+    {
+      key: "keepInBox",
+      label: translateStudio("drawing.viewport.category.keepInBox.label", undefined, locale),
+      description: translateStudio("drawing.viewport.category.keepInBox.description", undefined, locale),
+    },
+    {
+      key: "editHandles",
+      label: translateStudio("drawing.viewport.category.editHandles.label", undefined, locale),
+      description: translateStudio("drawing.viewport.category.editHandles.description", undefined, locale),
+    },
+    {
+      key: "sectionPlane",
+      label: translateStudio("drawing.viewport.category.sectionPlane.label", undefined, locale),
+      description: translateStudio("drawing.viewport.category.sectionPlane.description", undefined, locale),
+    },
+    {
+      key: "semanticHighlights",
+      label: translateStudio("drawing.viewport.category.semanticHighlights.label", undefined, locale),
+      description: translateStudio("drawing.viewport.category.semanticHighlights.description", undefined, locale),
+    },
+    {
+      key: "datums",
+      label: translateStudio("drawing.viewport.category.datums.label", undefined, locale),
+      description: translateStudio("drawing.viewport.category.datums.description", undefined, locale),
+    },
+  ];
+}
 
-export const BUILTIN_DISPLAY_PRESETS: readonly DisplayStatePreset[] = [
-  {
-    id: "engineering",
-    name: "标准建模视图",
-    visualStyle: "shaded-edges",
-    projection: "orthographic",
-    categories: {
-      faces: true,
-      edges: true,
-      grid: true,
-      axisTriad: true,
-      editHandles: true,
-      semanticHighlights: true,
-      datums: true,
+export const DISPLAY_CATEGORY_META = getDisplayCategoryMeta();
+
+export function getBuiltInDisplayPresets(locale: DisplayLocale = "zh-CN"): readonly DisplayStatePreset[] {
+  return [
+    {
+      id: "engineering",
+      name: translateStudio("drawing.viewport.displayPreset.engineering", undefined, locale),
+      visualStyle: "shaded-edges",
+      projection: "orthographic",
+      categories: {
+        faces: true,
+        edges: true,
+        grid: true,
+        axisTriad: true,
+        editHandles: true,
+        semanticHighlights: true,
+        datums: true,
+      },
     },
-  },
-  {
-    id: "presentation",
-    name: "纯净外观展示",
-    visualStyle: "shaded",
-    projection: "perspective",
-    categories: {
-      faces: true,
-      edges: false,
-      grid: false,
-      axisTriad: false,
-      keepInBox: false,
-      editHandles: false,
-      semanticHighlights: false,
-      datums: false,
+    {
+      id: "presentation",
+      name: translateStudio("drawing.viewport.displayPreset.presentation", undefined, locale),
+      visualStyle: "shaded",
+      projection: "perspective",
+      categories: {
+        faces: true,
+        edges: false,
+        grid: false,
+        axisTriad: false,
+        keepInBox: false,
+        editHandles: false,
+        semanticHighlights: false,
+        datums: false,
+      },
     },
-  },
-  {
-    id: "xray",
-    name: "内部结构透视",
-    visualStyle: "translucent",
-    projection: "orthographic",
-    categories: {
-      faces: true,
-      edges: true,
-      grid: true,
-      editHandles: false,
-      semanticHighlights: true,
-      datums: true,
+    {
+      id: "xray",
+      name: translateStudio("drawing.viewport.displayPreset.xray", undefined, locale),
+      visualStyle: "translucent",
+      projection: "orthographic",
+      categories: {
+        faces: true,
+        edges: true,
+        grid: true,
+        editHandles: false,
+        semanticHighlights: true,
+        datums: true,
+      },
     },
-  },
-  {
-    id: "technical",
-    name: "工程线稿视图",
-    visualStyle: "hlr",
-    projection: "orthographic",
-    categories: {
-      faces: true,
-      edges: true,
-      grid: false,
-      keepInBox: false,
-      editHandles: false,
-      semanticHighlights: false,
-      datums: false,
+    {
+      id: "technical",
+      name: translateStudio("drawing.viewport.displayPreset.technical", undefined, locale),
+      visualStyle: "hlr",
+      projection: "orthographic",
+      categories: {
+        faces: true,
+        edges: true,
+        grid: false,
+        keepInBox: false,
+        editHandles: false,
+        semanticHighlights: false,
+        datums: false,
+      },
     },
-  },
-];
+  ];
+}
+
+export const BUILTIN_DISPLAY_PRESETS = getBuiltInDisplayPresets();
 
 export const DEFAULT_DISPLAY_CATEGORIES: DisplayCategoryVisibility = {
   faces: true,
@@ -755,8 +854,9 @@ export function captureDisplayState(
   state: ViewportDisplayState,
   name: string,
   id?: string,
+  locale: DisplayLocale = "zh-CN",
 ): SavedDisplayState {
-  const trimmedName = name.trim() || "自定义显示状态";
+  const trimmedName = name.trim() || translateStudio("drawing.viewport.displayPreset.custom", undefined, locale);
   return {
     id: id ?? `ds_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
     name: trimmedName,

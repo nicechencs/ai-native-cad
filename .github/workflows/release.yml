@@ -131,6 +131,21 @@ jobs:
           PY_BIN=$(command -v python3 || command -v python)
           "$PY_BIN" scripts/fetch-python-standalone.py --platform "${{ matrix.target_name }}"
 
+      - name: Cache PDF font pack
+        id: pdf-fonts-cache
+        if: steps.opts.outputs.cli_only != 'true'
+        uses: actions/cache@v4
+        with:
+          path: runtime/pdf-fonts
+          key: pdf-fonts-${{ runner.os }}-${{ hashFiles('assets/fonts/manifest.json', 'scripts/fetch-pdf-fonts.py') }}
+
+      - name: Fetch PDF fonts
+        if: steps.opts.outputs.cli_only != 'true' && steps.pdf-fonts-cache.outputs.cache-hit != 'true'
+        shell: bash
+        run: |
+          PY_BIN=$(command -v python3 || command -v python)
+          "$PY_BIN" -X utf8 scripts/fetch-pdf-fonts.py
+
       - name: Set up micromamba for OCCT
         if: steps.opts.outputs.with_occt == 'true'
         uses: mamba-org/setup-micromamba@v2
@@ -209,9 +224,9 @@ jobs:
             $pkgArgs += "-WithoutOcct"
           }
           if ("${{ steps.opts.outputs.cli_only }}" -eq "true") {
-            $pkgArgs += @("-CliOnly", "-WithoutPython")
+            $pkgArgs += @("-CliOnly", "-WithoutPython", "-WithoutPdfFonts")
           } else {
-            $pkgArgs += "-WithPython"
+            $pkgArgs += @("-WithPython", "-WithPdfFonts")
           }
           powershell -NoProfile -ExecutionPolicy Bypass -File scripts/package-release.ps1 @pkgArgs
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -235,9 +250,9 @@ jobs:
             ARGS+=(--without-occt)
           fi
           if [[ "${{ steps.opts.outputs.cli_only }}" == "true" ]]; then
-            ARGS+=(--cli-only --without-python)
+            ARGS+=(--cli-only --without-python --without-pdf-fonts)
           else
-            ARGS+=(--with-python)
+            ARGS+=(--with-python --with-pdf-fonts)
           fi
           ./scripts/package-release.sh "${ARGS[@]}"
 
@@ -259,19 +274,27 @@ jobs:
           for name in (
               "BUILD-MANIFEST.json",
               "SHA256SUMS.txt",
+              "LICENSE",
+              "THIRD_PARTY_NOTICES.md",
+              "CHANGELOG.md",
+              "locales/manifest.json",
               "services/cad-agent/src/cad_agent/cli.py",
               "docs/zh/workbench-guide.md",
               "skills/aicad-engineering/SKILL.md",
+              "examples/mvp-tier1-plates/01_mounting_plate.kcl",
+              "examples/aicad-projects/01_mounting_plate.aicad/manifest.json",
           ):
               assert (bundle / name).is_file(), f"Missing staged {name}"
           if not cli_only:
               exe = ".exe" if os.name == "nt" else ""
               assert (bundle / f"ai-native-cad-desktop{exe}").is_file()
+          assert (bundle / "fonts").is_dir() == (not cli_only), "Unexpected portable PDF font packaging"
 
           args = [
               "--smoke-bundle", str(bundle),
               "--with-occt" if with_occt else "--without-occt",
               "--without-python" if cli_only else "--with-python",
+              "--without-pdf-fonts" if cli_only else "--with-pdf-fonts",
               "--smoke-kcl", "examples/mvp-tier1-plates/01_mounting_plate.kcl",
           ]
           if with_occt:
@@ -296,6 +319,7 @@ jobs:
             "--version", "${{ steps.opts.outputs.release_version }}",
             "--github-repo", "${{ github.repository }}",
             "--with-python",
+            "--with-pdf-fonts",
             "--skip-before-build"
           )
           $features = "custom-protocol"
@@ -368,6 +392,7 @@ jobs:
             --version "${{ steps.opts.outputs.release_version }}"
             --github-repo "${{ github.repository }}"
             --with-python
+            --with-pdf-fonts
             --skip-before-build
           )
           FEATURES="custom-protocol"
@@ -432,7 +457,9 @@ jobs:
           WITH_OCCT: ${{ steps.opts.outputs.with_occt }}
         run: |
           stage=apps/desktop/src-tauri/.bundle-stage
-          args=(--smoke-bundle "$stage/resources" --with-python)
+          args=(--smoke-bundle "$stage/resources" --with-python --with-pdf-fonts)
+          test -d "$stage/resources/fonts"
+          test -f "$stage/resources/locales/manifest.json"
           if [[ "$WITH_OCCT" == "true" ]]; then
             args+=(--with-occt)
             if [[ "$RUNNER_OS" == "Linux" ]]; then

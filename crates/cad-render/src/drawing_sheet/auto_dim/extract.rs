@@ -19,6 +19,8 @@ use cad_kernel_occt::{BBox3, BRepFace, SolidShape, SurfaceType};
 use cad_math::{add3, cross3, dot3, norm3, normalize3, scale3, sub3};
 use cad_topo::{CoordAxis, EntityKind, SurfaceClass, TopoEntityId, TopoRef, TopoSnapshot};
 
+use crate::drawing_sheet::tables::{drawing_label, fill_drawing_template};
+
 const COORD_MERGE_MM: f64 = 0.08;
 const RADIUS_MERGE_MM: f64 = 0.05;
 const AXIS_COS_TOL: f64 = 0.996; // ~5 degrees
@@ -210,6 +212,7 @@ pub(crate) fn extract_requirements(
     snapshot: Option<&TopoSnapshot>,
     pmi: Option<&PmiDocument>,
     policy: &AutoDimPolicy,
+    locale: Option<&str>,
 ) -> DimRequirementSet {
     let bbox_mm = compute_solid_bbox(solid);
     let datum_origin_mm = infer_datum_origin(bbox_mm, pmi);
@@ -222,7 +225,15 @@ pub(crate) fn extract_requirements(
     if let Some(pmi_doc) = pmi {
         if let Some(general_tol) = &pmi_doc.general_tolerance {
             if !general_tol.trim().is_empty() {
-                general_notes.push(format!("General tolerance: {}", general_tol.trim()));
+                let template = drawing_label(
+                    locale,
+                    "drawing.notes.generalTolerance",
+                    "General tolerance: {value}",
+                );
+                general_notes.push(fill_drawing_template(
+                    template,
+                    &[("value", general_tol.trim())],
+                ));
             }
         }
         for ann in &pmi_doc.annotations {
@@ -301,7 +312,7 @@ pub(crate) fn extract_requirements(
 
     // 6) Sheet-metal thickness note if present on CanonicalGraph.
     if let Some(g) = graph {
-        extract_sheet_metal_notes(g, &mut general_notes);
+        extract_sheet_metal_notes(g, &mut general_notes, locale);
     }
 
     // Deterministic priority + id ordering.
@@ -1932,7 +1943,11 @@ fn estimate_chamfer_leg(face: &BRepFace, normal: [f64; 3]) -> Option<f64> {
     (hyp.is_finite() && hyp > 0.1).then_some(hyp * std::f64::consts::FRAC_1_SQRT_2)
 }
 
-fn extract_sheet_metal_notes(graph: &CanonicalGraph, notes: &mut Vec<String>) {
+fn extract_sheet_metal_notes(
+    graph: &CanonicalGraph,
+    notes: &mut Vec<String>,
+    locale: Option<&str>,
+) {
     for node in graph.nodes.values() {
         if node.state == NodeState::Suppressed {
             continue;
@@ -1944,13 +1959,21 @@ fn extract_sheet_metal_notes(graph: &CanonicalGraph, notes: &mut Vec<String>) {
         }) = node.try_feature_spec()
         {
             if let Some(t) = resolve_dim_input_mm(graph, &thickness) {
-                let r_str = resolve_dim_input_mm(graph, &default_bend_radius)
-                    .map(|r| format!(", default bend R{}", format_clean_mm(round_mm(r))))
-                    .unwrap_or_default();
-                notes.push(format!(
-                    "Sheet thickness t = {} mm{r_str}",
-                    format_clean_mm(round_mm(t))
-                ));
+                let t_str = format_clean_mm(round_mm(t));
+                if let Some(r) = resolve_dim_input_mm(graph, &default_bend_radius) {
+                    let r_str = format_clean_mm(round_mm(r));
+                    let template = drawing_label(
+                        locale,
+                        "drawing.notes.sheetThickness",
+                        "Sheet thickness t = {thickness} mm, default bend R{radius}",
+                    );
+                    notes.push(fill_drawing_template(
+                        template,
+                        &[("thickness", &t_str), ("radius", &r_str)],
+                    ));
+                } else {
+                    notes.push(format!("Sheet thickness t = {t_str} mm"));
+                }
                 break;
             }
         }

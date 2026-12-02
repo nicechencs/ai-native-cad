@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
+import { useI18n } from "../../core/i18n/i18nContext.tsx";
 import { WorkbenchTabs } from "../../components/WorkbenchTabs.tsx";
 import { CadIcon, type CadIconName } from "../icons/CadIcons.tsx";
 
@@ -10,6 +11,31 @@ export interface DockTabItem<T extends string> {
   readonly accent?: "ai" | "error";
 }
 
+// Built-in workbench items use stable identifiers; caller-defined items retain their labels.
+const dockTabLabelKeys: Readonly<Partial<Record<string, string>>> = {
+  model: "workbench.panel.modelTree",
+  assembly: "workbench.dock.assemblyTree",
+  checks: "workbench.panel.diagnostics",
+  source: "workbench.dock.source",
+  ai: "workbench.dock.aiAssistant",
+  properties: "workbench.panel.properties",
+};
+
+function useDockItemText() {
+  const { t, formatNumber } = useI18n();
+  return {
+    t,
+    label(item: DockTabItem<string>) {
+      const key = Object.hasOwn(dockTabLabelKeys, item.id) ? dockTabLabelKeys[item.id] : undefined;
+      return key ? t(key) : item.label;
+    },
+    badge(item: DockTabItem<string>) {
+      if (typeof item.badge === "number") return formatNumber(item.badge);
+      return item.id === "ai" && item.badge === "预览" ? t("workbench.dock.preview") : item.badge;
+    },
+  };
+}
+
 export function ActivityBar<T extends string>({
   items,
   activeId,
@@ -17,7 +43,7 @@ export function ActivityBar<T extends string>({
   onSelect,
   side = "left",
   visualSide,
-  ariaLabel = "工作区模块导航",
+  ariaLabel,
   secondaryItems,
   activeSecondaryId,
   secondaryOpen = false,
@@ -37,11 +63,15 @@ export function ActivityBar<T extends string>({
   readonly onSelectSecondary?: (id: string) => void;
   readonly footerAction?: ReactNode;
 }) {
+  const text = useDockItemText();
   const effectiveSide = visualSide ?? side;
+  const railLabel = ariaLabel === "左侧资源导航栏" ? text.t("workbench.dock.leftRail")
+    : ariaLabel === "右侧工具轨" ? text.t("workbench.dock.rightRail")
+      : ariaLabel ?? text.t("workbench.dock.navigation");
   return (
     <aside
       className={`studio-activitybar${effectiveSide === "right" ? " studio-right-rail" : ""}`}
-      aria-label={ariaLabel}
+      aria-label={railLabel}
     >
       <div className="activity-primary-group">
         {items.map((item) => {
@@ -52,14 +82,14 @@ export function ActivityBar<T extends string>({
               type="button"
               className={`activity-btn${active ? " is-active" : ""}${item.accent === "ai" ? " is-ai" : ""}`}
               aria-pressed={active}
-              title={item.label}
+              title={text.label(item)}
               onClick={() => onSelect(item.id)}
             >
               <CadIcon name={item.icon} size={17} />
-              <span className="activity-label">{item.label}</span>
+              <span className="activity-label">{text.label(item)}</span>
               {item.badge !== undefined && item.badge !== 0 && (
                 <span className={`activity-badge${item.accent === "error" ? " is-error" : ""}`}>
-                  {item.badge}
+                  {text.badge(item)}
                 </span>
               )}
             </button>
@@ -70,7 +100,7 @@ export function ActivityBar<T extends string>({
       {secondaryItems && secondaryItems.length > 0 && onSelectSecondary && (
         <>
           <div className="activity-rail-divider" role="separator" aria-orientation="horizontal" />
-          <div className="activity-secondary-group" role="group" aria-label="AI 与属性检查">
+          <div className="activity-secondary-group" role="group" aria-label={text.t("workbench.dock.aiAndInspection")}>
             {secondaryItems.map((item) => {
               const active = secondaryOpen && activeSecondaryId === item.id;
               return (
@@ -79,14 +109,14 @@ export function ActivityBar<T extends string>({
                   type="button"
                   className={`activity-btn${active ? " is-active" : ""}${item.accent === "ai" ? " is-ai" : ""}`}
                   aria-pressed={active}
-                  title={item.label}
+                  title={text.label(item)}
                   onClick={() => onSelectSecondary(item.id)}
                 >
                   <CadIcon name={item.icon} size={17} />
-                  <span className="activity-label">{item.label}</span>
+                  <span className="activity-label">{text.label(item)}</span>
                   {item.badge !== undefined && item.badge !== 0 && (
                     <span className={`activity-badge${item.accent === "error" ? " is-error" : ""}`}>
-                      {item.badge}
+                      {text.badge(item)}
                     </span>
                   )}
                 </button>
@@ -136,6 +166,7 @@ export function DockPanel<T extends string>({
   readonly extraHeaderActions?: ReactNode;
   readonly children: ReactNode;
 }) {
+  const text = useDockItemText();
   const dockRef = useRef<HTMLElement | null>(null);
   const dragStartRef = useRef<{ readonly x: number; readonly width: number } | null>(null);
   const onCloseRef = useRef(onClose);
@@ -208,7 +239,7 @@ export function DockPanel<T extends string>({
       className={`studio-dock studio-dock-${effectiveSide}${!pinned ? " is-floating" : ""}`}
       hidden={!open}
       style={{ width, display: open ? undefined : "none" }}
-      aria-label={side === "left" ? "左侧停靠面板" : "AI 与属性停靠面板"}
+      aria-label={text.t(side === "left" ? "workbench.dock.leftPanel" : "workbench.dock.rightPanel")}
     >
       <div className="dock-header">
         {showTitleBar ? (
@@ -218,18 +249,18 @@ export function DockPanel<T extends string>({
               id={activeItem ? `${side}-tab-${activeItem.id}` : undefined}
               className="dock-title-text"
             >
-              {activeItem?.label ?? (side === "left" ? "项目导航" : "AI 助手与属性")}
+              {activeItem ? text.label(activeItem) : text.t(side === "left" ? "workbench.dock.projectNavigation" : "workbench.dock.aiAndProperties")}
             </span>
             {activeItem?.badge !== undefined && activeItem.badge !== 0 && (
               <span className={`dock-tab-badge${activeItem.accent === "error" ? " is-error" : ""}`}>
-                {activeItem.badge}
+                {text.badge(activeItem)}
               </span>
             )}
           </div>
         ) : (
           <WorkbenchTabs
             prefix={side}
-            label="AI 副驾与属性检查器"
+            label={text.t("workbench.dock.tabGroup")}
             tabs={tabs}
             active={activeTab}
             onSelect={onSelectTab}
@@ -238,10 +269,10 @@ export function DockPanel<T extends string>({
             renderTab={(tab) => (
               <>
                 <CadIcon name={tab.icon} size={14} />
-                <span>{tab.label}</span>
+                <span>{text.label(tab)}</span>
                 {tab.badge !== undefined && tab.badge !== 0 && (
                   <span className={`dock-tab-badge${tab.accent === "error" ? " is-error" : ""}`}>
-                    {tab.badge}
+                    {text.badge(tab)}
                   </span>
                 )}
               </>
@@ -255,8 +286,8 @@ export function DockPanel<T extends string>({
               type="button"
               className={`icon-ghost-btn${pinned ? " is-active" : ""}`}
               onClick={onTogglePin}
-              title={pinned ? "取消钉选（切换为悬浮自动隐藏模式）" : "钉选到主工作区"}
-              aria-label={pinned ? "取消钉选" : "钉选面板"}
+              title={text.t(pinned ? "workbench.dock.unpinTooltip" : "workbench.dock.pinTooltip")}
+              aria-label={text.t(pinned ? "workbench.dock.unpin" : "workbench.dock.pin")}
               aria-pressed={pinned}
             >
               <CadIcon name={pinned ? "pin" : "pinOff"} size={13} />
@@ -266,8 +297,8 @@ export function DockPanel<T extends string>({
             type="button"
             className="icon-ghost-btn"
             onClick={onClose}
-            title="收起面板"
-            aria-label="收起面板"
+            title={text.t("workbench.dock.collapse")}
+            aria-label={text.t("workbench.dock.collapse")}
           >
             <CadIcon name="close" size={14} />
           </button>
@@ -280,8 +311,8 @@ export function DockPanel<T extends string>({
         className={`dock-resizer dock-resizer-${effectiveSide}${resizing ? " is-resizing" : ""}`}
         role="separator"
         aria-orientation="vertical"
-        aria-label="调整面板宽度"
-        title="拖动调整宽度 · 双击重置默认宽度"
+        aria-label={text.t("workbench.dock.resize")}
+        title={text.t("workbench.dock.resizeTooltip")}
         onDoubleClick={() => onResize(resetWidth)}
         onPointerDown={handlePointerDown}
         onPointerMove={handlePointerMove}

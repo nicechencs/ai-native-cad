@@ -9,6 +9,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import * as zlib from "node:zlib";
+import { normalizeBcp47Locale } from "../../packages/workbench-shared/src/i18n/locale.ts";
 import {
   parameterFromDimension,
   projectParameterIntoKcl,
@@ -45,7 +46,23 @@ function currentTraceId() {
 }
 function withTraceEnv(env, file) {
   const traced = { ...(env ?? process.env), AICAD_TRACE_ID: currentTraceId() };
-  return isCadCliBinary(file) ? envForCadCli(traced, file) : traced;
+  if (isCadCliBinary(file)) {
+    if (!traced.CAD_PDF_FONT_DIR?.trim() && existsSync(REPO_PDF_FONT_DIR)) {
+      traced.CAD_PDF_FONT_DIR = REPO_PDF_FONT_DIR;
+    }
+    return envForCadCli(traced, file);
+  }
+  return traced;
+}
+
+function buildCliLocaleEnv(locale) {
+  const env = { ...process.env };
+  if (locale === undefined) {
+    delete env.AICAD_LOCALE;
+  } else {
+    env.AICAD_LOCALE = locale;
+  }
+  return env;
 }
 
 function logSubprocessFailure({ file, args, traceId, error, exitCode, stdout, signal, subjectPath, workspaceRoot }) {
@@ -101,6 +118,8 @@ async function execFileAsync(file, args, options = {}, logContext = {}, runner =
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const REPO_ROOT = path.resolve(__dirname, "..", "..");
+const REPO_PDF_FONT_DIR = path.join(REPO_ROOT, "runtime", "pdf-fonts");
+const SAFE_LOCALE_RE = /^[A-Za-z][A-Za-z0-9_-]{1,34}$/;
 
 const HOST = process.env.HOST || "127.0.0.1";
 const PORT = Number.parseInt(process.env.PORT || "5173", 10);
@@ -1078,7 +1097,7 @@ async function runCadCliBuild(fileName, source, workspaceRoot, componentId, prev
   }
 }
 
-async function runLspQuery(fileName, source, workspaceRoot, line, col) {
+async function runLspQuery(fileName, source, workspaceRoot, line, col, locale) {
   const cliBin = resolveCadCliBinary();
   if (cliBin) {
     const caps = await detectCliCapabilities(cliBin);
@@ -1094,6 +1113,7 @@ async function runLspQuery(fileName, source, workspaceRoot, line, col) {
         args.push("--json");
         const { stdout } = await execFileAsync(cliBin, args, {
           maxBuffer: 5 * 1024 * 1024,
+          env: buildCliLocaleEnv(locale),
         }).catch((err) => ({ stdout: err.stdout }));
         const parsed = JSON.parse(stdout || "null");
         if (Array.isArray(parsed?.completions)) {
@@ -1108,7 +1128,7 @@ async function runLspQuery(fileName, source, workspaceRoot, line, col) {
   }
   return {
     file: fileName || "query.kcl",
-    ...analyzeKclLspFallback(source, line ?? 1, col ?? 1),
+    ...analyzeKclLspFallback(source, line ?? 1, col ?? 1, normalizeBcp47Locale(locale) ?? undefined),
   };
 }
 
@@ -1263,7 +1283,7 @@ function parseProjectCliJson(stdout) {
   return parsed;
 }
 
-async function runProjectCli(args, json, { acceptVerificationFailure = false, signal } = {}) {
+async function runProjectCli(args, json, { acceptVerificationFailure = false, signal, locale } = {}) {
   const cliBin = resolveCadCliBinary();
   if (!cliBin) {
     throw httpError(503, CAD_CLI_NOT_FOUND);
@@ -1273,6 +1293,7 @@ async function runProjectCli(args, json, { acceptVerificationFailure = false, si
       timeout: 30_000,
       maxBuffer: 8 * 1024 * 1024,
       signal,
+      env: buildCliLocaleEnv(locale),
     });
     return json ? parseProjectCliJson(result.stdout) : textFromStdio(result.stdout);
   } catch (err) {
@@ -1855,17 +1876,79 @@ async function runProjectSaveAicad(workspaceRoot, body, cliRunner, { supportsPro
   });
 }
 
+const DRAWING_STANDARD_CLI_ARGS = new Map([
+  ["gbt", "gbt"],
+  ["gb/t", "gbt"],
+  ["din_iso", "din-iso"],
+  ["din-iso", "din-iso"],
+  ["din", "din-iso"],
+  ["iso", "din-iso"],
+  ["jis", "jis"],
+  ["asme", "asme"],
+  ["ansi", "asme"],
+]);
+
+const PROJECTION_CLI_ARGS = new Map([
+  ["first_angle", "first-angle"],
+  ["first-angle", "first-angle"],
+  ["third_angle", "third-angle"],
+  ["third-angle", "third-angle"],
+]);
+
+const PDF_FONT_MODE_CLI_ARGS = new Map([
+  ["embed_subset", "embed-subset"],
+  ["embed-subset", "embed-subset"],
+  ["reference_only", "reference-only"],
+  ["reference-only", "reference-only"],
+  ["outline_paths", "outline-paths"],
+  ["outline-paths", "outline-paths"],
+]);
+
+function parseOptionalDrawingLocale(rawLocale) {
+  if (rawLocale === undefined || rawLocale === null || rawLocale === "") return undefined;
+  if (typeof rawLocale !== "string" || !SAFE_LOCALE_RE.test(rawLocale)) {
+    throw httpError(400, "Expected 'locale' to match [A-Za-z][A-Za-z0-9_-]{1,34}");
+  }
+  return rawLocale;
+}
+
+function parseOptionalPdfFontMode(rawPdfFontMode) {
+  if (rawPdfFontMode === undefined) return undefined;
+  const normalized = typeof rawPdfFontMode === "string"
+    ? PDF_FONT_MODE_CLI_ARGS.get(rawPdfFontMode.trim().toLowerCase())
+    : undefined;
+  if (normalized === undefined) {
+    throw httpError(400, "Expected 'pdfFontMode' to be one of embed_subset, reference_only, or outline_paths");
+  }
+  return normalized;
+}
+
 async function runDrawingAutoDraft(root, body, cliRunner = runProjectCli) {
   const source = typeof body?.source === "string" ? body.source : "";
   if (!source.trim()) {
     throw httpError(400, "Expected non-empty 'source'");
   }
+  const { drawingStandard, projection, pdfFontMode, locale: rawLocale } = body;
+  const standardArg = typeof drawingStandard === "string"
+    ? DRAWING_STANDARD_CLI_ARGS.get(drawingStandard.trim().toLowerCase())
+    : undefined;
+  if (drawingStandard !== undefined && standardArg === undefined) {
+    throw httpError(400, "Expected 'drawingStandard' to be one of gbt, din_iso, jis, or asme");
+  }
+  const projectionArg = typeof projection === "string"
+    ? PROJECTION_CLI_ARGS.get(projection.trim().toLowerCase())
+    : undefined;
+  if (projection !== undefined && projectionArg === undefined) {
+    throw httpError(400, "Expected 'projection' to be first_angle or third_angle");
+  }
+  const pdfFontModeArg = parseOptionalPdfFontMode(pdfFontMode);
+  const locale = parseOptionalDrawingLocale(rawLocale);
+  const cliOptions = locale === undefined ? undefined : { locale };
   const fileName = typeof body?.fileName === "string" && body.fileName.trim()
     ? path.basename(body.fileName.trim()).replace(/[^a-zA-Z0-9._-]/g, "_")
     : "model.kcl";
-  const paperSize = typeof body?.paperSize === "string" && /^(A0|A1|A2|A3|A4)$/i.test(body.paperSize.trim())
-    ? body.paperSize.trim().toUpperCase()
-    : "A3";
+  const rawPaperSize = typeof body?.paperSize === "string" ? body.paperSize.trim().toUpperCase() : "";
+  const paperSize = /^(?:A[0-4]|ANSI-[A-E])$/.test(rawPaperSize) ? rawPaperSize : undefined;
   const dimLevel = typeof body?.dimLevel === "string" && /^(envelope|essential|full)$/i.test(body.dimLevel.trim())
     ? body.dimLevel.trim().toLowerCase()
     : "essential";
@@ -1904,15 +1987,17 @@ async function runDrawingAutoDraft(root, body, cliRunner = runProjectCli) {
       const refreshOut = await cliRunner([
         "drawing", "refresh", kclFile,
         "--drawing", drawingFile,
+        "--workspace-root", root,
         "--out", drawingFile,
         "--json",
-      ], true);
+      ], true, cliOptions);
       refreshReport = refreshOut?.refresh_report;
     } else {
       const draftArgs = [
         "drawing", "auto-draft", kclFile,
+        "--workspace-root", root,
         "--out", drawingFile,
-        "--paper", paperSize,
+        ...(paperSize !== undefined ? ["--paper", paperSize] : []),
         "--dim-level", dimLevel,
         "--dim-style", dimStyle,
         "--dim-report", reportFile,
@@ -1925,20 +2010,26 @@ async function runDrawingAutoDraft(root, body, cliRunner = runProjectCli) {
       if (!includeBendTable) draftArgs.push("--no-bend-table");
       if (!assemblyBalloons) draftArgs.push("--no-balloons");
       if (!includeBomTable) draftArgs.push("--no-bom");
-      const draftOut = await cliRunner(draftArgs, true);
+      if (standardArg !== undefined) draftArgs.push("--standard", standardArg);
+      if (projectionArg !== undefined) draftArgs.push("--projection", projectionArg);
+      if (pdfFontModeArg !== undefined) draftArgs.push("--pdf-font-mode", pdfFontModeArg);
+      if (locale !== undefined) draftArgs.push("--drawing-lang", locale);
+      const draftOut = await cliRunner(draftArgs, true, cliOptions);
       autoDimReport = draftOut?.auto_dim_report;
       if (!autoDimReport && existsSync(reportFile)) {
         autoDimReport = JSON.parse(await fs.readFile(reportFile, "utf8"));
       }
     }
 
-    await cliRunner([
+    const renderArgs = [
       "drawing", "render", kclFile,
       "--drawing", drawingFile,
       "--workspace-root", root,
       "--out-svg", svgFile,
       "--json",
-    ], true);
+    ];
+    if (locale !== undefined) renderArgs.push("--drawing-lang", locale);
+    await cliRunner(renderArgs, true, cliOptions);
 
     const svg = await fs.readFile(svgFile, "utf8");
     const drawingJson = await fs.readFile(drawingFile, "utf8");
@@ -1968,7 +2059,9 @@ async function runDrawingAutoDraft(root, body, cliRunner = runProjectCli) {
       status: "ok",
       sheet_id: typeof doc?.base?.sheet_id === "string" ? doc.base.sheet_id : "sheet-1",
       title: typeof doc?.base?.title === "string" && doc.base.title.trim() ? doc.base.title : fileName,
-      paper_size: typeof doc?.base?.paper_size === "string" ? doc.base.paper_size : paperSize,
+      paper_size: typeof doc?.base?.paper_size === "string"
+        ? doc.base.paper_size
+        : (paperSize ?? (standardArg === "asme" ? "ANSI-B" : "A3")),
       scale_label: scaleLabel,
       svg,
       drawing_json: drawingJson,
@@ -2129,6 +2222,8 @@ async function runProjectRenderDrawing(root, body, cliRunner = runProjectCli) {
 
   const includeDxf = body?.includeDxf === true;
   const includePdf = body?.includePdf === true;
+  const pdfFontMode = parseOptionalPdfFontMode(body?.pdfFontMode ?? body?.pdf_font_mode);
+  const locale = parseOptionalDrawingLocale(body?.locale ?? body?.drawingLang ?? body?.drawing_lang);
   const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "cad-studio-render-drawing-"));
   const svgOut = path.join(tmpDir, "sheet.svg");
   const dxfOut = path.join(tmpDir, "sheet.dxf");
@@ -2137,9 +2232,11 @@ async function runProjectRenderDrawing(root, body, cliRunner = runProjectCli) {
     const args = ["project", "render-drawing", absPath, "--sheet", sheetId, "--out-svg", svgOut];
     if (includeDxf) args.push("--out-dxf", dxfOut);
     if (includePdf) args.push("--out-pdf", pdfOut);
+    if (pdfFontMode !== undefined) args.push("--pdf-font-mode", pdfFontMode);
+    if (locale !== undefined) args.push("--drawing-lang", locale);
     args.push("--json");
 
-    const report = await cliRunner(args, true);
+    const report = await cliRunner(args, true, locale === undefined ? undefined : { locale });
     const svg = await fs.readFile(svgOut, "utf8").catch(() => (typeof report?.svg === "string" ? report.svg : ""));
     if (!svg.trim()) {
       throw httpError(422, "cad-cli project render-drawing did not produce SVG output");
@@ -2735,8 +2832,10 @@ export function createStudioServer(options = {}) {
           sendJson(res, 400, { error: "LSP line and col must be positive 1-based integers" });
           return;
         }
+        const locale = typeof body.locale === "string" && SAFE_LOCALE_RE.test(body.locale)
+          ? body.locale : undefined;
         const result = await runLspQuery(
-          typeof body.file === "string" ? body.file : "query.kcl", body.source, await workspaceRoot(), line, col,
+          typeof body.file === "string" ? body.file : "query.kcl", body.source, await workspaceRoot(), line, col, locale,
         );
         sendJson(res, 200, result);
         return;

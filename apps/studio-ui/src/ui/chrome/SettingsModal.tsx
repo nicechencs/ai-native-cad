@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useId, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import {
   formatDisplayNumber,
@@ -9,14 +9,18 @@ import {
   type LocalePreference,
   type SupportedLocale,
 } from "../../../../../packages/workbench-shared/src/i18n/index.ts";
-import type { CommandDefinition } from "../../core/commands/commandRegistry.ts";
+import { getCommandCategoryLabel, isImeComposingEvent, type CommandDefinition } from "../../core/commands/commandRegistry.ts";
+import { getStudioI18nEngine } from "../../core/i18n/catalog.ts";
 import { useI18n } from "../../core/i18n/i18nContext.tsx";
 import { useModalFocusTrap } from "../../hooks/useModalFocusTrap.ts";
 import {
   DEFAULT_WORKBENCH_UI_PREFS,
+  loadWorkbenchUiPrefs,
   normalizeShortcut,
   resolveShortcutOverrides,
   shortcutFromKeyboardEvent,
+  updateWorkbenchUiPrefs,
+  type PersistedPdfFontMode,
   type WorkbenchControlPrefs,
 } from "../../core/layout/workbenchPrefsStore.ts";
 import {
@@ -43,7 +47,7 @@ import {
   type NavigationPresetId,
   type SelectionIntentRule,
 } from "../../core/viewport/navigationPreset.ts";
-import type { DesktopUpdaterController } from "../../hooks/useDesktopUpdater.ts";
+import type { DesktopUpdaterController, DesktopUpdaterState } from "../../hooks/useDesktopUpdater.ts";
 import { McpSetupSection } from "../../features/ai-assistant/McpSetupSection.tsx";
 import {
   applySequencedPrivacyPatch,
@@ -59,6 +63,7 @@ import {
   type WorkbenchBackend,
 } from "../../sync/workbenchBackend.ts";
 import { CadIcon, type CadIconName } from "../icons/CadIcons.tsx";
+import { getNavigationPresetMessageId, getRuntimeBadgeLabel } from "./CommandStatusBar.tsx";
 
 export type SettingsTabId =
   | "appearance"
@@ -88,94 +93,159 @@ export interface SettingsMenuItemDef {
   readonly showUpdateBadge?: boolean;
 }
 
-export const SETTINGS_MENU_ITEMS: readonly SettingsMenuItemDef[] = [
+type SettingsTranslate = ReturnType<typeof useI18n>["t"];
+type SettingsFormatNumber = ReturnType<typeof useI18n>["formatNumber"];
+type SettingsMessage = {
+  readonly key: string;
+  readonly params?: Parameters<SettingsTranslate>[1];
+};
+
+const SETTINGS_MENU_DEFINITIONS = [
   {
+    id: "appearance",
     commandId: "prefs.openAppearance",
-    label: "外观与字体…",
-    description: "主题颜色、界面字体、代码字体与全局字号",
     icon: "typeFont",
     section: "primary",
   },
   {
+    id: "navigation",
     commandId: "prefs.openNavigation",
-    label: "鼠标与操控习惯…",
-    description: "切换 NX / SolidWorks / 触控板鼠标方案与连选规则",
     icon: "mouse",
     section: "primary",
   },
   {
+    id: "workspace",
     commandId: "prefs.openWorkspace",
-    label: "界面与面板布局…",
-    description: "工作区角色预设、左右停靠位置与工具栏默认展开",
     icon: "layout",
     section: "primary",
   },
   {
+    id: "ai",
     commandId: "prefs.openAiSettings",
-    label: "AI 模型与密钥配置…",
-    description: "配置模型厂商、API Key、视觉审查与参考样本",
     icon: "sparkles",
     section: "primary",
   },
   {
+    id: "advanced",
     commandId: "prefs.openAdvanced",
-    label: "高级与实验功能…",
-    description: "本机工具实时连接、SubD/TPMS 实验开关与偏好重置",
     icon: "settings",
     section: "advanced",
   },
   {
+    id: "privacy",
     commandId: "prefs.openPrivacy",
-    label: "隐私与诊断…",
-    description: "控制使用习惯统计、崩溃报告、离线/内网运行模式与诊断包导出",
     icon: "shieldCheck",
     section: "advanced",
   },
   {
+    id: "quickStart",
     commandId: "help.quickstart",
-    label: "新手快速上手向导…",
-    description: "3 步选择鼠标方案、内置 AI 副驾或接入外部 AI (MCP)",
     icon: "sparkles",
     section: "meta",
   },
   {
+    id: "shortcuts",
     commandId: "help.shortcuts",
-    label: "快捷键与命令指南",
-    description: "查看全部常用快捷键、右键手势与命令行语法",
     icon: "keyboard",
     section: "meta",
   },
   {
+    id: "about",
     commandId: "prefs.openAbout",
-    label: "软件更新与关于…",
-    description: "查看当前运行环境、版本号与自动更新",
     icon: "info",
     section: "meta",
     showUpdateBadge: true,
   },
-] as const;
+] as const satisfies readonly (Omit<SettingsMenuItemDef, "label" | "description"> & { readonly id: string })[];
+
+export function getSettingsMenuItems(t: SettingsTranslate): readonly SettingsMenuItemDef[] {
+  return SETTINGS_MENU_DEFINITIONS.map(({ id, ...item }) => ({
+    ...item,
+    label: t(`workbench.settings.menu.${id}.label`),
+    description: t(`workbench.settings.menu.${id}.description`),
+  }));
+}
+
+// Existing consumers keep the original Chinese labels, regardless of the active locale.
+export const SETTINGS_MENU_ITEMS = getSettingsMenuItems(getStudioI18nEngine("zh-CN", { pseudo: false }).t);
 
 interface SettingsNavItem {
   readonly id: SettingsTabId;
-  readonly label: string;
   readonly icon: CadIconName;
 }
 
 const SETTINGS_TABS: readonly SettingsNavItem[] = [
-  { id: "appearance", label: "外观与字体", icon: "typeFont" },
-  { id: "navigation", label: "鼠标与操控", icon: "mouse" },
-  { id: "workspace", label: "界面与布局", icon: "layout" },
-  { id: "ai", label: "AI 模型配置", icon: "sparkles" },
-  { id: "privacy", label: "隐私与诊断", icon: "shieldCheck" },
-  { id: "advanced", label: "高级与连接", icon: "settings" },
-  { id: "about", label: "关于与更新", icon: "info" },
+  { id: "appearance", icon: "typeFont" },
+  { id: "navigation", icon: "mouse" },
+  { id: "workspace", icon: "layout" },
+  { id: "ai", icon: "sparkles" },
+  { id: "privacy", icon: "shieldCheck" },
+  { id: "advanced", icon: "settings" },
+  { id: "about", icon: "info" },
 ] as const;
 
-function formatPrivacyBytes(bytes: number): string {
-  if (!Number.isFinite(bytes) || bytes <= 0) return "0 Bytes";
-  if (bytes >= 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
-  if (bytes >= 1024) return `${(bytes / 1024).toFixed(1)} KB`;
-  return `${Math.trunc(bytes)} Bytes`;
+function formatSettingsBytes(
+  bytes: number,
+  t: SettingsTranslate,
+  formatNumber: SettingsFormatNumber,
+  compact = false,
+): string {
+  const sizeInBytes = Number.isFinite(bytes) && bytes > 0 ? bytes : 0;
+  if (sizeInBytes < 1024) {
+    return t(compact ? "workbench.settings.units.bytesShort" : "workbench.settings.units.bytes", {
+      size: formatNumber(Math.trunc(sizeInBytes)),
+    });
+  }
+  const inMegabytes = sizeInBytes >= 1024 * 1024;
+  const digits = (inMegabytes ? 2 : 1) - Number(compact);
+  return t(inMegabytes ? "workbench.settings.units.megabytes" : "workbench.settings.units.kilobytes", {
+    size: formatNumber(sizeInBytes / (inMegabytes ? 1024 * 1024 : 1024), {
+      minimumFractionDigits: digits,
+      maximumFractionDigits: digits,
+    }),
+  });
+}
+
+function getUpdaterMessage(state: DesktopUpdaterState, i18n: ReturnType<typeof useI18n>): string {
+  const { t, formatNumber, resolvedLocale, pseudo } = i18n;
+  // Keep the controller's Chinese detail and pass through unstructured errors in any language.
+  if ((resolvedLocale === "zh-CN" && !pseudo) || state.status === "error") return state.message;
+
+  switch (state.status) {
+    case "unsupported":
+      return t("workbench.settings.updater.webMessage");
+    case "idle":
+      return state.currentVersion
+        ? t("workbench.settings.updater.enabledMessage", { version: state.currentVersion })
+        : t("workbench.settings.updater.checkPrompt");
+    case "checking":
+      return t("workbench.settings.updater.checkingMessage");
+    case "available":
+      return t("workbench.settings.updater.availableMessage", {
+        current: state.currentVersion, available: state.availableVersion ?? "",
+      });
+    case "up_to_date":
+      return t("workbench.settings.updater.upToDateMessage", { version: state.currentVersion });
+    case "unconfigured":
+      return t("workbench.settings.updater.unconfiguredMessage");
+    case "suppressed":
+      return t("workbench.settings.updater.suppressedMessage");
+    case "installed":
+      return t("workbench.settings.updater.installedMessage");
+    case "downloading": {
+      if (state.progressPercent === 100) return t("workbench.settings.updater.verifying");
+      if (!state.downloadedBytes) return t("workbench.settings.updater.startingDownload");
+      const downloaded = formatSettingsBytes(state.downloadedBytes, t, formatNumber, true);
+      const size = state.totalBytes
+        ? t("workbench.settings.updater.byteProgress", {
+          downloaded, total: formatSettingsBytes(state.totalBytes, t, formatNumber, true),
+        })
+        : downloaded;
+      return state.progressPercent === null
+        ? t("workbench.settings.updater.downloading", { size })
+        : t("workbench.settings.updater.downloadingPercent", { percent: formatNumber(state.progressPercent), size });
+    }
+  }
 }
 
 function triggerBase64ZipDownload(filename: string, base64: string): void {
@@ -219,6 +289,8 @@ function PrivacyDiagnosticsTab({
   onPrivacySettingsChanged,
   onFlushTelemetryNow,
 }: PrivacyDiagnosticsTabProps) {
+  const { t, formatNumber } = useI18n();
+  const formatBytes = (bytes: number) => formatSettingsBytes(bytes, t, formatNumber);
   const [privacyState, setPrivacyState] = useState<PrivacySettingsState | null>(null);
   const [logStats, setLogStats] = useState<LocalLogStats | null>(null);
   const [preview, setPreview] = useState<TelemetrySamplePreview | null>(null);
@@ -227,7 +299,7 @@ function PrivacyDiagnosticsTab({
   const [loading, setLoading] = useState(false);
   const [busyAction, setBusyAction] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
-  const [statusMsg, setStatusMsg] = useState<string | null>(null);
+  const [statusMsg, setStatusMsg] = useState<SettingsMessage | null>(null);
   const [bundleResult, setBundleResult] = useState<ExportBundleResult | null>(null);
   const [summaryResult, setSummaryResult] = useState<ExportSummaryResult | null>(null);
   const [clearResult, setClearResult] = useState<ClearLocalLogsResult | null>(null);
@@ -276,7 +348,7 @@ function PrivacyDiagnosticsTab({
     void loadAll(true);
   }, [backend]);
 
-  const applyPatch = async (patch: PrivacySettingsPatch, feedbackLabel: string) => {
+  const applyPatch = async (patch: PrivacySettingsPatch, feedback: SettingsMessage) => {
     if (!backend) return;
     await applySequencedPrivacyPatch(
       {
@@ -286,7 +358,7 @@ function PrivacyDiagnosticsTab({
         setOptimisticToggles,
         setBusyAction,
         setErrorMsg,
-        setStatusMsg,
+        setStatusMsg: (value) => setStatusMsg(value === null ? null : feedback),
         setPrivacyState,
         setDraftMode,
         setEndpointDraft,
@@ -295,7 +367,7 @@ function PrivacyDiagnosticsTab({
         setLogStats,
       },
       patch,
-      feedbackLabel,
+      feedback.key,
     );
   };
 
@@ -311,7 +383,7 @@ function PrivacyDiagnosticsTab({
       if (backend.previewTelemetrySample) {
         setPreview(await backend.previewTelemetrySample().catch(() => null));
       }
-      setStatusMsg("已重新生成匿名 install_id。");
+      setStatusMsg({ key: "workbench.settings.privacy.feedback.installIdReset" });
     } catch (error) {
       setErrorMsg(error instanceof Error ? error.message : String(error));
     } finally {
@@ -357,8 +429,12 @@ function PrivacyDiagnosticsTab({
       }
       setStatusMsg(
         res.output_path
-          ? `故障诊断包已导出至 ${res.output_path}（${res.file_count} 个文件）`
-          : `已生成故障诊断包 ${res.file_name}（${res.file_count} 个文件，${formatPrivacyBytes(res.total_bytes)}）`,
+          ? { key: "workbench.settings.privacy.feedback.bundleSaved", params: {
+            path: res.output_path, count: formatNumber(res.file_count),
+          } }
+          : { key: "workbench.settings.privacy.feedback.bundleGenerated", params: {
+            filename: res.file_name, count: formatNumber(res.file_count), size: formatBytes(res.total_bytes),
+          } },
       );
     } catch (error) {
       setErrorMsg(error instanceof Error ? error.message : String(error));
@@ -388,8 +464,12 @@ function PrivacyDiagnosticsTab({
       }
       setStatusMsg(
         res.output_path
-          ? `匿名使用习惯包已导出至 ${res.output_path}（共 ${res.sessions_total} 个会话）`
-          : `已生成匿名使用习惯反馈包（共 ${res.sessions_total} 个会话，${formatPrivacyBytes(res.total_bytes)}）`,
+          ? { key: "workbench.settings.privacy.feedback.summarySaved", params: {
+            path: res.output_path, count: formatNumber(res.sessions_total),
+          } }
+          : { key: "workbench.settings.privacy.feedback.summaryGenerated", params: {
+            count: formatNumber(res.sessions_total), size: formatBytes(res.total_bytes),
+          } },
       );
     } catch (error) {
       setErrorMsg(error instanceof Error ? error.message : String(error));
@@ -414,7 +494,9 @@ function PrivacyDiagnosticsTab({
         setPrivacyState(updated);
         onPrivacySettingsChanged?.(updated);
       }
-      setStatusMsg(`已清理本地日志：删除 ${res.removed_files} 个归档文件，释放 ${formatPrivacyBytes(res.reclaimed_bytes)}。`);
+      setStatusMsg({ key: "workbench.settings.privacy.feedback.logsCleared", params: {
+        count: formatNumber(res.removed_files), size: formatBytes(res.reclaimed_bytes),
+      } });
     } catch (error) {
       setErrorMsg(error instanceof Error ? error.message : String(error));
     } finally {
@@ -427,9 +509,9 @@ function PrivacyDiagnosticsTab({
       <div className="settings-section">
         <div className="settings-section-head">
           <div>
-            <h3>隐私、遥测与诊断</h3>
+            <h3>{t("workbench.settings.privacy.title")}</h3>
             <p className="backstage-desc">
-              当前处于纯静态预览后端，请连接桌面端或本地开发服务（pnpm dev:server）以管理隐私与诊断通道。
+              {t("workbench.settings.privacy.staticPreview")}
             </p>
           </div>
         </div>
@@ -448,9 +530,9 @@ function PrivacyDiagnosticsTab({
     <div className="settings-section">
       <div className="settings-section-head">
         <div>
-          <h3>隐私、遥测与诊断</h3>
+          <h3>{t("workbench.settings.privacy.title")}</h3>
           <p className="backstage-desc">
-            严格遵循 Opt-in 原则与双通道物理隔离：崩溃日志与匿名使用习惯完全解耦，默认不向任何公网地址发送数据。
+            {t("workbench.settings.privacy.description")}
           </p>
         </div>
       </div>
@@ -462,19 +544,19 @@ function PrivacyDiagnosticsTab({
       )}
       {statusMsg && (
         <p className="privacy-status-banner" role="status">
-          {statusMsg}
+          {t(statusMsg.key, statusMsg.params)}
         </p>
       )}
 
       <div className="backstage-font-card">
         <div className="backstage-preset-head">
-          <strong>数据采集独立开关</strong>
+          <strong>{t("workbench.settings.privacy.collectionTitle")}</strong>
           <span className={`mini-badge${effective?.env_disabled ? " badge-err" : effective?.network_allowed ? " is-ok" : ""}`}>
             {effective?.env_disabled
-              ? "环境变量已熔断"
+              ? t("workbench.settings.privacy.envDisabled")
               : effective?.network_allowed
-                ? "允许受控上报"
-                : "仅本地 / 已停用上报"}
+                ? t("workbench.settings.privacy.networkAllowed")
+                : t("workbench.settings.privacy.networkDisabled")}
           </span>
         </div>
 
@@ -486,14 +568,16 @@ function PrivacyDiagnosticsTab({
             onChange={(event) =>
               void applyPatch(
                 { usage_telemetry_enabled: event.currentTarget.checked },
-                event.currentTarget.checked ? "已开启匿名使用习惯统计。" : "已关闭匿名使用习惯统计。",
+                { key: event.currentTarget.checked
+                  ? "workbench.settings.privacy.feedback.usageEnabled"
+                  : "workbench.settings.privacy.feedback.usageDisabled" },
               )
             }
           />
           <div>
-            <strong>使用习惯统计（默认关闭）</strong>
+            <strong>{t("workbench.settings.privacy.usageLabel")}</strong>
             <span>
-              仅统计命令 ID、触发来源、偏好快照与 AI/导入导出聚合分桶，绝不采集源码、Prompt、文件名、路径或操作时间戳。
+              {t("workbench.settings.privacy.usageDescription")}
             </span>
           </div>
         </label>
@@ -506,14 +590,16 @@ function PrivacyDiagnosticsTab({
             onChange={(event) =>
               void applyPatch(
                 { crash_report_enabled: event.currentTarget.checked },
-                event.currentTarget.checked ? "已开启崩溃与错误诊断报告。" : "已关闭崩溃与错误诊断报告。",
+                { key: event.currentTarget.checked
+                  ? "workbench.settings.privacy.feedback.crashEnabled"
+                  : "workbench.settings.privacy.feedback.crashDisabled" },
               )
             }
           />
           <div>
-            <strong>崩溃与错误报告（默认关闭）</strong>
+            <strong>{t("workbench.settings.privacy.crashLabel")}</strong>
             <span>
-              记录前端异常、WebGPU 回退（R010）与脱敏崩溃摘要统计，绝不混入任何模型或使用习惯信息。
+              {t("workbench.settings.privacy.crashDescription")}
             </span>
           </div>
         </label>
@@ -526,14 +612,16 @@ function PrivacyDiagnosticsTab({
             onChange={(event) =>
               void applyPatch(
                 { local_usage_summary_enabled: event.currentTarget.checked },
-                event.currentTarget.checked ? "已开启本地纯明文使用摘要。" : "已关闭本地纯明文使用摘要。",
+                { key: event.currentTarget.checked
+                  ? "workbench.settings.privacy.feedback.summaryEnabled"
+                  : "workbench.settings.privacy.feedback.summaryDisabled" },
               )
             }
           />
           <div>
-            <strong>本地纯明文使用摘要（usage-summary.json）</strong>
+            <strong>{t("workbench.settings.privacy.summaryLabel")}</strong>
             <span>
-              仅在本地保存几 KB 人类可读聚合计数表，适合离线审阅与人工导出反馈，不会在联网后自动偷发。
+              {t("workbench.settings.privacy.summaryDescription")}
             </span>
           </div>
         </label>
@@ -541,26 +629,26 @@ function PrivacyDiagnosticsTab({
 
       <div className="backstage-font-card">
         <div className="backstage-preset-head">
-          <strong>运行模式与内网中继配置</strong>
+          <strong>{t("workbench.settings.privacy.runModeTitle")}</strong>
           <div className="mcp-status-pills">
             {effective && (
               <span className={`mini-badge${effective.mode === "airgapped" ? "" : " is-ok"}`}>
-                当前生效：{effective.mode}
+                {t("workbench.settings.privacy.currentMode", { mode: effective.mode })}
               </span>
             )}
             {effective?.offline_forced && (
-              <span className="mini-badge badge-err">AICAD_OFFLINE=1 强制离线</span>
+              <span className="mini-badge badge-err">{t("workbench.settings.privacy.offlineForced")}</span>
             )}
             {updater?.state.status === "suppressed" && (
-              <span className="mini-badge">自动更新已抑制</span>
+              <span className="mini-badge">{t("workbench.settings.privacy.updatesSuppressed")}</span>
             )}
           </div>
         </div>
 
         <label className="privacy-field-label">
-          <span>运行模式</span>
+          <span>{t("workbench.settings.privacy.runMode")}</span>
           <select
-            aria-label="运行模式"
+            aria-label={t("workbench.settings.privacy.runMode")}
             className="select-input"
             value={draftMode}
             disabled={loading || busyAction !== null}
@@ -568,24 +656,27 @@ function PrivacyDiagnosticsTab({
               const nextMode = event.currentTarget.value as TelemetryRunMode;
               setDraftMode(nextMode);
               if (nextMode !== "intranet-relay") {
-                void applyPatch({ run_mode: nextMode }, `运行模式已切换为 ${nextMode}。`);
+                void applyPatch({ run_mode: nextMode }, {
+                  key: "workbench.settings.privacy.feedback.modeChanged",
+                  params: { mode: nextMode },
+                });
               }
             }}
           >
-            <option value="online">online（在线 Opt-in · 连续 3 次失败熔断）</option>
-            <option value="intranet-relay">intranet-relay（企业内网中继 · 零公网请求）</option>
-            <option value="airgapped">airgapped（离线隔离 · 物理零网络 · 不建 Spool）</option>
+            <option value="online">{t("workbench.settings.privacy.mode.online", { failures: formatNumber(3) })}</option>
+            <option value="intranet-relay">{t("workbench.settings.privacy.mode.intranetRelay")}</option>
+            <option value="airgapped">{t("workbench.settings.privacy.mode.airgapped")}</option>
           </select>
         </label>
 
         {showEndpointInput && (
           <label className="privacy-field-label">
-            <span>{draftMode === "intranet-relay" ? "内网上报地址 (Endpoint)" : "OTLP 上报地址 (Endpoint，可选)"}</span>
+            <span>{draftMode === "intranet-relay" ? t("workbench.settings.privacy.endpointLabel") : t("workbench.settings.privacy.endpointOptionalLabel")}</span>
             <input
               type="url"
-              aria-label="内网上报地址 (Endpoint)"
+              aria-label={t("workbench.settings.privacy.endpointLabel")}
               className="text-input"
-              placeholder="https://telemetry.corp.internal/v1/metrics"
+              placeholder={t("workbench.settings.privacy.endpointPlaceholder")}
               value={endpointDraft}
               disabled={loading || busyAction !== null}
               onChange={(event) => setEndpointDraft(event.currentTarget.value)}
@@ -605,11 +696,11 @@ function PrivacyDiagnosticsTab({
                   run_mode: draftMode,
                   ...(trimmed ? { endpoint: trimmed } : { clear_endpoint: true }),
                 },
-                "隐私与运行模式设置已保存。",
+                { key: "workbench.settings.privacy.feedback.saved" },
               );
             }}
           >
-            保存并应用设置
+            {t("workbench.settings.privacy.save")}
           </button>
           <button
             type="button"
@@ -618,31 +709,36 @@ function PrivacyDiagnosticsTab({
             onClick={() => void loadAll(false)}
           >
             <CadIcon name="refresh" size={14} />
-            <span>刷新状态</span>
+            <span>{t("workbench.settings.privacy.refresh")}</span>
           </button>
         </div>
 
         {privacyState && (
           <dl className="contract-grid compact">
             <div>
-              <dt>匿名 install_id</dt>
+              <dt>{t("workbench.settings.privacy.installId")}</dt>
               <dd><code>{privacyState.settings.install_id}</code></dd>
             </div>
             <div>
-              <dt>熔断器与 Spool</dt>
+              <dt>{t("workbench.settings.privacy.breaker")}</dt>
               <dd>
-                {privacyState.breaker_state}（失败 {privacyState.breaker_consecutive_failures} 次） · Spool {privacyState.spool_file_count} 个 ({formatPrivacyBytes(privacyState.spool_total_bytes)})
+                {t("workbench.settings.privacy.breakerStats", {
+                  state: privacyState.breaker_state,
+                  failures: formatNumber(privacyState.breaker_consecutive_failures),
+                  count: formatNumber(privacyState.spool_file_count),
+                  size: formatBytes(privacyState.spool_total_bytes),
+                })}
               </dd>
             </div>
             {effective?.endpoint_source === "env" && effective.endpoint && (
               <div>
-                <dt>环境变量 Endpoint</dt>
+                <dt>{t("workbench.settings.privacy.environmentEndpoint")}</dt>
                 <dd><code>{effective.endpoint}</code></dd>
               </div>
             )}
             {effective?.block_reason && (
               <div>
-                <dt>拦截/抑制说明</dt>
+                <dt>{t("workbench.settings.privacy.blockReason")}</dt>
                 <dd>{effective.block_reason}</dd>
               </div>
             )}
@@ -656,14 +752,14 @@ function PrivacyDiagnosticsTab({
             disabled={loading || busyAction !== null}
             onClick={() => void handleResetInstallId()}
           >
-            重置匿名 install_id
+            {t("workbench.settings.privacy.resetInstallId")}
           </button>
         </div>
       </div>
 
-      <section className="backstage-font-card" role="region" aria-label="待发样本预览">
+      <section className="backstage-font-card" role="region" aria-label={t("workbench.settings.privacy.previewLabel")}>
         <div className="backstage-preset-head">
-          <strong>实时待发样本预览（已脱敏）</strong>
+          <strong>{t("workbench.settings.privacy.previewTitle")}</strong>
           <button
             type="button"
             className="pill-btn"
@@ -671,29 +767,29 @@ function PrivacyDiagnosticsTab({
             onClick={() => void handleRefreshPreview()}
           >
             <CadIcon name="refresh" size={13} />
-            <span>刷新待发样本预览</span>
+            <span>{t("workbench.settings.privacy.refreshPreview")}</span>
           </button>
         </div>
         <p className="backstage-desc" style={{ marginBottom: 0 }}>
-          发送前可完整审阅匿名 Rollup 载荷结构；若处于离线或关闭状态，此样本不会被发送。
+          {t("workbench.settings.privacy.previewDescription")}
         </p>
         <pre className="privacy-preview-code">
           <code>
             {preview
               ? JSON.stringify(preview.rollup_envelope, null, 2)
               : loading
-                ? "正在加载样本预览…"
-                : "暂无待发样本预览。"}
+                ? t("workbench.settings.privacy.previewLoading")
+                : t("workbench.settings.privacy.previewEmpty")}
           </code>
         </pre>
       </section>
 
       <div className="backstage-font-card">
         <div className="backstage-preset-head">
-          <strong>双通道独立导出（故障诊断包 vs 匿名使用习惯包）</strong>
+          <strong>{t("workbench.settings.privacy.exportsTitle")}</strong>
         </div>
         <p className="backstage-desc" style={{ marginBottom: 0 }}>
-          两个导出通道在存储与打包逻辑上物理隔离：故障诊断包仅包含脱敏日志、崩溃摘要与硬件/OCCT 体检；使用习惯包仅包含纯明文聚合计数与隐私审计声明。
+          {t("workbench.settings.privacy.exportsDescription")}
         </p>
         <div className="settings-inline-actions">
           <button
@@ -703,7 +799,7 @@ function PrivacyDiagnosticsTab({
             onClick={() => void handleExportBundle()}
           >
             <CadIcon name="export" size={14} />
-            <span>{busyAction === "bundle" ? "正在打包…" : "导出故障诊断包 (.zip)"}</span>
+            <span>{busyAction === "bundle" ? t("workbench.settings.privacy.packaging") : t("workbench.settings.privacy.exportBundle")}</span>
           </button>
           <button
             type="button"
@@ -712,17 +808,20 @@ function PrivacyDiagnosticsTab({
             onClick={() => void handleExportUsageSummary()}
           >
             <CadIcon name="export" size={14} />
-            <span>{busyAction === "summary" ? "正在打包…" : "导出匿名使用习惯包 (.zip)"}</span>
+            <span>{busyAction === "summary" ? t("workbench.settings.privacy.packaging") : t("workbench.settings.privacy.exportSummary")}</span>
           </button>
         </div>
         {bundleResult && (
           <>
             <p className="backstage-desc" style={{ marginBottom: 0 }}>
-              最近诊断包：{bundleResult.file_name} · {bundleResult.file_count} 个文件 · {formatPrivacyBytes(bundleResult.total_bytes)}
-              {bundleResult.output_path ? ` · ${bundleResult.output_path}` : ""}
+              {t("workbench.settings.privacy.latestBundle", {
+                filename: bundleResult.file_name,
+                count: formatNumber(bundleResult.file_count),
+                size: formatBytes(bundleResult.total_bytes),
+              })}{bundleResult.output_path ? ` · ${bundleResult.output_path}` : ""}
             </p>
             <details className="privacy-details">
-              <summary>查看故障诊断包文件清单与硬件/OCCT 体检预览</summary>
+              <summary>{t("workbench.settings.privacy.bundlePreview")}</summary>
               {bundleResult.files.length > 0 && (
                 <pre className="privacy-preview-code">
                   <code>{bundleResult.files.join("\n")}</code>
@@ -736,7 +835,7 @@ function PrivacyDiagnosticsTab({
         )}
         {summaryResult?.usage_summary_json && (
           <details className="privacy-details">
-            <summary>查看纯明文 usage-summary.json 与 README_PRIVACY.txt 预览</summary>
+            <summary>{t("workbench.settings.privacy.summaryPreview")}</summary>
             <pre className="privacy-preview-code">
               <code>{summaryResult.usage_summary_json}</code>
             </pre>
@@ -751,30 +850,41 @@ function PrivacyDiagnosticsTab({
 
       <div className="backstage-font-card">
         <div className="backstage-preset-head">
-          <strong>本地日志与缓存管理</strong>
+          <strong>{t("workbench.settings.privacy.logsTitle")}</strong>
           {logStats && (
             <span className="mini-badge">
-              {logStats.total_files} 个文件 · {formatPrivacyBytes(logStats.total_bytes)}
+              {t("workbench.settings.privacy.logTotals", {
+                count: formatNumber(logStats.total_files), size: formatBytes(logStats.total_bytes),
+              })}
             </span>
           )}
         </div>
         {logStats && (
           <dl className="contract-grid compact">
             <div>
-              <dt>脱敏日志目录</dt>
+              <dt>{t("workbench.settings.privacy.redactedLogDir")}</dt>
               <dd><code>{logStats.log_dir_sanitized}</code></dd>
             </div>
             <div>
-              <dt>日志分布 / 丢弃计数</dt>
+              <dt>{t("workbench.settings.privacy.logDistribution")}</dt>
               <dd>
-                本地日志 {logStats.log_file_count}（UI {logStats.ui_log_file_count}）· 崩溃 {logStats.crash_file_count} · 丢弃 {logStats.dropped_log_events} 条
+                {t("workbench.settings.privacy.logDistributionStats", {
+                  logs: formatNumber(logStats.log_file_count),
+                  ui: formatNumber(logStats.ui_log_file_count),
+                  crashes: formatNumber(logStats.crash_file_count),
+                  dropped: formatNumber(logStats.dropped_log_events),
+                })}
               </dd>
             </div>
           </dl>
         )}
         {clearResult && (
           <p className="backstage-desc" style={{ marginBottom: 0 }}>
-            清理结果：删除 {clearResult.removed_files} 个，截断 {clearResult.truncated_files} 个，释放 {formatPrivacyBytes(clearResult.reclaimed_bytes)}。
+            {t("workbench.settings.privacy.logsClearedDetails", {
+              removed: formatNumber(clearResult.removed_files),
+              truncated: formatNumber(clearResult.truncated_files),
+              size: formatBytes(clearResult.reclaimed_bytes),
+            })}
           </p>
         )}
         <div className="settings-inline-actions">
@@ -785,7 +895,7 @@ function PrivacyDiagnosticsTab({
             onClick={() => void handleClearLogs()}
           >
             <CadIcon name="trash" size={14} />
-            <span>{busyAction === "clear-logs" ? "清理中…" : "清理本地日志"}</span>
+            <span>{busyAction === "clear-logs" ? t("workbench.settings.privacy.clearingLogs") : t("workbench.settings.privacy.clearLogs")}</span>
           </button>
           <button
             type="button"
@@ -794,7 +904,7 @@ function PrivacyDiagnosticsTab({
             onClick={() => void loadAll(false)}
           >
             <CadIcon name="refresh" size={14} />
-            <span>刷新本地日志统计</span>
+            <span>{t("workbench.settings.privacy.refreshLogs")}</span>
           </button>
         </div>
       </div>
@@ -802,27 +912,7 @@ function PrivacyDiagnosticsTab({
   );
 }
 
-const DOCK_SIDE_OPTIONS: readonly {
-  readonly id: InspectorDockSide;
-  readonly label: string;
-  readonly description: string;
-}[] = [
-  {
-    id: "right",
-    label: "默认左右停靠",
-    description: "模型树在左侧，AI 助手与属性检查器在右侧",
-  },
-  {
-    id: "left",
-    label: "AI 与属性合并至左栏",
-    description: "所有导航与 AI/属性面板集中到左侧轨，右侧留空",
-  },
-  {
-    id: "swap",
-    label: "左右侧边栏互换",
-    description: "将模型树移到右侧，AI 与属性面板移到左侧",
-  },
-] as const;
+const DOCK_SIDE_OPTIONS = ["right", "left", "swap"] as const satisfies readonly InspectorDockSide[];
 
 interface LocalFontDataLike {
   readonly family?: string;
@@ -837,13 +927,10 @@ interface ControlPrefsEditorProps extends WorkbenchControlPrefs {
   readonly onChangeControlPrefs: (patch: Partial<WorkbenchControlPrefs>) => void;
 }
 
-const RADIAL_DIRECTION_LABELS = {
-  N: "上", NE: "右上", E: "右", SE: "右下", S: "下", SW: "左下", W: "左", NW: "左上",
-} as const;
-
 function ControlPrefsEditor({ defaultCommands, shortcutOverrides, radialMenuOverrides, onChangeControlPrefs }: ControlPrefsEditorProps) {
+  const { t, resolvedLocale } = useI18n();
   const [commandId, setCommandId] = useState("");
-  const [shortcutMessage, setShortcutMessage] = useState("");
+  const [shortcutMessage, setShortcutMessage] = useState<SettingsMessage | null>(null);
   const command = defaultCommands.find((item) => item.id === commandId) ?? defaultCommands[0];
   const activeOverrides = resolveShortcutOverrides(defaultCommands, shortcutOverrides);
   const currentShortcut = command
@@ -857,70 +944,85 @@ function ControlPrefsEditor({ defaultCommands, shortcutOverrides, radialMenuOver
     if (shortcut === undefined || shortcut === (command.shortcut ? normalizeShortcut(command.shortcut) : "")) {
       delete next[command.id];
       onChangeControlPrefs({ shortcutOverrides: next });
-      setShortcutMessage("已恢复此命令的默认快捷键。");
+      setShortcutMessage({ key: "workbench.settings.shortcuts.defaultRestored" });
       return;
     }
     next[command.id] = shortcut;
     const resolved = resolveShortcutOverrides(defaultCommands, next);
     if (!Object.hasOwn(resolved, command.id) || Object.keys(activeOverrides).some((id) => id !== command.id && !Object.hasOwn(resolved, id))) {
-      setShortcutMessage("此快捷键已分配给其他命令，请换一个组合。");
+      setShortcutMessage({ key: "workbench.settings.shortcuts.conflict" });
       return;
     }
     onChangeControlPrefs({ shortcutOverrides: next });
-    setShortcutMessage(shortcut ? `已设为 ${shortcut}。` : "已停用此命令的快捷键。");
+    setShortcutMessage(shortcut
+      ? { key: "workbench.settings.shortcuts.assigned", params: { shortcut } }
+      : { key: "workbench.settings.shortcuts.disabled" });
   };
 
   return (
     <>
-      <h4 className="backstage-sub-heading">自定义快捷键</h4>
-      <p className="backstage-desc">选择命令，再点击快捷键输入框并按下新按键。更改立即生效。</p>
+      <h4 className="backstage-sub-heading">{t("workbench.settings.shortcuts.title")}</h4>
+      <p className="backstage-desc">{t("workbench.settings.shortcuts.description")}</p>
       <div className="settings-inline-actions">
         <select
-          aria-label="要修改快捷键的命令"
+          aria-label={t("workbench.settings.shortcuts.commandLabel")}
           className="select-input"
           value={command?.id ?? ""}
           onChange={(event) => {
             setCommandId(event.target.value);
-            setShortcutMessage("");
+            setShortcutMessage(null);
           }}
         >
-          {defaultCommands.map((item) => <option key={item.id} value={item.id}>{item.category} · {item.title}</option>)}
+          {defaultCommands.map((item) => <option key={item.id} value={item.id}>{getCommandCategoryLabel(item.category, resolvedLocale)} · {item.title}</option>)}
         </select>
         <input
-          aria-label="录入新快捷键"
+          aria-label={t("workbench.settings.shortcuts.inputLabel")}
           className="text-input"
           readOnly
           disabled={!command}
-          placeholder="未设置"
+          placeholder={t("workbench.settings.shortcuts.unset")}
           value={currentShortcut}
           onKeyDown={(event) => {
             if (event.key === "Tab") return;
             event.preventDefault();
             event.stopPropagation();
-            if (event.repeat || event.nativeEvent.isComposing || event.getModifierState("AltGraph")) return;
+            if (
+              event.repeat
+              || isImeComposingEvent({
+                isComposing: event.nativeEvent.isComposing,
+                key: event.key,
+                keyCode: event.keyCode,
+              })
+              || event.getModifierState("AltGraph")
+            ) return;
             const shortcut = shortcutFromKeyboardEvent(event);
             if (shortcut) changeShortcut(shortcut);
-            else if (!["Control", "Meta", "Shift", "Alt"].includes(event.key)) setShortcutMessage("无法使用此按键，请换一个组合。");
+            else if (!["Control", "Meta", "Shift", "Alt"].includes(event.key)) setShortcutMessage({ key: "workbench.settings.shortcuts.invalid" });
           }}
         />
       </div>
-      <p className="backstage-desc">默认快捷键：{command?.shortcut ?? "无"}</p>
+      <p className="backstage-desc">{t("workbench.settings.shortcuts.default", {
+        shortcut: command?.shortcut ?? t("workbench.settings.shortcuts.none"),
+      })}</p>
       <div className="settings-inline-actions">
-        <button type="button" className="btn-secondary" disabled={!currentShortcut} onClick={() => changeShortcut("")}>停用此快捷键</button>
-        <button type="button" className="btn-secondary" disabled={!command || !Object.hasOwn(shortcutOverrides, command.id)} onClick={() => changeShortcut(undefined)}>恢复此快捷键</button>
+        <button type="button" className="btn-secondary" disabled={!currentShortcut} onClick={() => changeShortcut("")}>{t("workbench.settings.shortcuts.disable")}</button>
+        <button type="button" className="btn-secondary" disabled={!command || !Object.hasOwn(shortcutOverrides, command.id)} onClick={() => changeShortcut(undefined)}>{t("workbench.settings.shortcuts.restore")}</button>
         <button type="button" className="btn-secondary" disabled={!Object.keys(shortcutOverrides).length} onClick={() => {
           onChangeControlPrefs({ shortcutOverrides: {} });
-          setShortcutMessage("已恢复全部默认快捷键。");
-        }}>恢复全部快捷键</button>
+          setShortcutMessage({ key: "workbench.settings.shortcuts.allRestored" });
+        }}>{t("workbench.settings.shortcuts.restoreAll")}</button>
       </div>
-      <p role="status" className="backstage-desc">{shortcutMessage}</p>
+      <p role="status" className="backstage-desc">{shortcutMessage && t(shortcutMessage.key, shortcutMessage.params)}</p>
 
-      <h4 className="backstage-sub-heading">八向径向菜单</h4>
-      <p className="backstage-desc">按住鼠标右键划动，松开后执行该方向的命令。</p>
+      <h4 className="backstage-sub-heading">{t("workbench.settings.radial.title")}</h4>
+      <p className="backstage-desc">{t("workbench.settings.radial.description")}</p>
       <div className="backstage-font-preset-grid">
         {RADIAL_MENU_SLOTS.map((slot, index) => (
           <label key={slot.direction}>
-            {RADIAL_DIRECTION_LABELS[slot.direction]}（{slot.direction}）
+            {t("workbench.settings.radial.direction", {
+              label: t(`workbench.settings.radial.direction.${slot.direction}`),
+              direction: slot.direction,
+            })}
             <select
               className="select-input"
               value={radialSlots[index].commandId}
@@ -931,16 +1033,18 @@ function ControlPrefsEditor({ defaultCommands, shortcutOverrides, radialMenuOver
                 onChangeControlPrefs({ radialMenuOverrides: next });
               }}
             >
-              <option value={slot.commandId}>默认：{slot.label}</option>
+              <option value={slot.commandId}>{t("workbench.settings.radial.default", {
+                command: t(`workbench.navigation.radial.${slot.direction}`),
+              })}</option>
               {defaultCommands.filter((item) => item.id !== slot.commandId).map((item) => (
-                <option key={item.id} value={item.id}>{item.category} · {item.title}</option>
+                <option key={item.id} value={item.id}>{getCommandCategoryLabel(item.category, resolvedLocale)} · {item.title}</option>
               ))}
             </select>
           </label>
         ))}
       </div>
       <div className="settings-inline-actions">
-        <button type="button" className="btn-secondary" disabled={!Object.keys(radialMenuOverrides).length} onClick={() => onChangeControlPrefs({ radialMenuOverrides: {} })}>恢复默认径向菜单</button>
+        <button type="button" className="btn-secondary" disabled={!Object.keys(radialMenuOverrides).length} onClick={() => onChangeControlPrefs({ radialMenuOverrides: {} })}>{t("workbench.settings.radial.restore")}</button>
       </div>
     </>
   );
@@ -953,6 +1057,12 @@ const DRAWING_STANDARD_LABELS = {
   jis: "workbench.settings.language.drawingStandardJis",
   asme: "workbench.settings.language.drawingStandardAsme",
 } as const satisfies Record<DrawingStandardId, I18nMessageKey>;
+
+const PDF_FONT_MODE_LABELS = {
+  embed_subset: "workbench.settings.language.pdfFontModeEmbedSubset",
+  reference_only: "workbench.settings.language.pdfFontModeReferenceOnly",
+  outline_paths: "workbench.settings.language.pdfFontModeOutlinePaths",
+} as const satisfies Record<PersistedPdfFontMode, I18nMessageKey>;
 
 export interface SettingsModalProps extends Partial<ControlPrefsEditorProps> {
   readonly open: boolean;
@@ -967,6 +1077,9 @@ export interface SettingsModalProps extends Partial<ControlPrefsEditorProps> {
   readonly resolvedLocale?: SupportedLocale;
   readonly decimalSeparator?: DecimalSeparatorMode;
   readonly defaultDrawingStandard?: DrawingStandardId;
+  readonly pdfFontMode?: PersistedPdfFontMode;
+  readonly onChangePdfFontMode?: (mode: PersistedPdfFontMode) => void;
+  readonly onUpdatePrefs?: (patch: { readonly pdfFontMode: PersistedPdfFontMode }) => void;
   readonly onChangeLocalePreference?: (pref: LocalePreference) => void;
   readonly onChangeDecimalSeparator?: (mode: DecimalSeparatorMode) => void;
   readonly onChangeDefaultDrawingStandard?: (std: DrawingStandardId) => void;
@@ -1018,6 +1131,9 @@ export function SettingsModal({
   resolvedLocale,
   decimalSeparator,
   defaultDrawingStandard,
+  pdfFontMode,
+  onChangePdfFontMode,
+  onUpdatePrefs = updateWorkbenchUiPrefs,
   onChangeLocalePreference,
   onChangeDecimalSeparator,
   onChangeDefaultDrawingStandard,
@@ -1051,16 +1167,18 @@ export function SettingsModal({
   onMcpTelemetry,
 }: SettingsModalProps) {
   const i18n = useI18n();
-  const { t } = i18n;
+  const { t, formatNumber } = i18n;
   const activeLocale = resolvedLocale ?? i18n.resolvedLocale;
   const activeDecimalSeparator = decimalSeparator ?? i18n.decimalSeparator;
   const setLocalePreference = onChangeLocalePreference ?? i18n.setLocalePreference;
   const setDecimalSeparator = onChangeDecimalSeparator ?? i18n.setDecimalSeparator;
   const setDefaultDrawingStandard = onChangeDefaultDrawingStandard ?? i18n.setDefaultDrawingStandard;
   const [activeTab, setActiveTab] = useState<SettingsTabId>(initialTab);
+  const [storedPdfFontMode, setStoredPdfFontMode] = useState(() => loadWorkbenchUiPrefs().pdfFontMode);
+  const pdfFontModeHintId = useId();
   const [localFonts, setLocalFonts] = useState<readonly string[]>([]);
   const [loadingFonts, setLoadingFonts] = useState(false);
-  const [fontPickError, setFontPickError] = useState<string | null>(null);
+  const [fontPickError, setFontPickError] = useState(false);
   const dialogRef = useRef<HTMLDivElement>(null);
 
   useModalFocusTrap({ open: open && typeof document !== "undefined", dialogRef });
@@ -1073,6 +1191,10 @@ export function SettingsModal({
     if (!open) return;
     setActiveTab(initialTab);
   }, [initialTab, open]);
+
+  useEffect(() => {
+    if (open && pdfFontMode === undefined) setStoredPdfFontMode(loadWorkbenchUiPrefs().pdfFontMode);
+  }, [open, pdfFontMode]);
 
   useEffect(() => {
     if (!open) return;
@@ -1089,10 +1211,19 @@ export function SettingsModal({
 
   if (!open || typeof document === "undefined") return null;
 
+  const changePdfFontMode = (nextMode: PersistedPdfFontMode) => {
+    if (onChangePdfFontMode) {
+      onChangePdfFontMode(nextMode);
+    } else {
+      onUpdatePrefs({ pdfFontMode: nextMode });
+    }
+    setStoredPdfFontMode(nextMode);
+  };
+
   const handleLoadLocalFonts = async () => {
     if (!canQueryLocalFonts || loadingFonts) return;
     setLoadingFonts(true);
-    setFontPickError(null);
+    setFontPickError(false);
     try {
       const api = (window as unknown as WindowWithLocalFonts).queryLocalFonts;
       const items = api ? await api() : [];
@@ -1102,10 +1233,10 @@ export function SettingsModal({
             .map((item) => sanitizeFontFamilyName(item.family ?? ""))
             .filter((name) => name.length > 0),
         ),
-      ).sort((a, b) => a.localeCompare(b, "zh-CN"));
+      ).sort((a, b) => a.localeCompare(b, activeLocale));
       setLocalFonts(unique.slice(0, 120));
     } catch {
-      setFontPickError("未能读取本机字体列表，可直接手动输入字体名称。");
+      setFontPickError(true);
     } finally {
       setLoadingFonts(false);
     }
@@ -1125,17 +1256,17 @@ export function SettingsModal({
         className="settings-modal"
         role="dialog"
         aria-modal="true"
-        aria-label="设置中心"
+        aria-label={t("workbench.settings.dialog.title")}
       >
         <div className="modal-header">
           <div className="modal-header-title">
             <CadIcon name="settings" size={16} />
-            <h2>设置中心</h2>
+            <h2>{t("workbench.settings.dialog.title")}</h2>
           </div>
           <button
             type="button"
             className="icon-ghost-btn"
-            aria-label="关闭设置中心"
+            aria-label={t("workbench.settings.dialog.close")}
             onClick={onClose}
           >
             <CadIcon name="close" size={15} />
@@ -1143,7 +1274,7 @@ export function SettingsModal({
         </div>
 
         <div className="settings-modal-body">
-          <nav className="settings-sidebar" role="tablist" aria-label="设置分类" aria-orientation="vertical">
+          <nav className="settings-sidebar" role="tablist" aria-label={t("workbench.settings.dialog.categories")} aria-orientation="vertical">
             {SETTINGS_TABS.map((tab) => {
               const selected = activeTab === tab.id;
               const showBadge = tab.id === "about" && updater?.state.status === "available";
@@ -1157,26 +1288,26 @@ export function SettingsModal({
                   onClick={() => setActiveTab(tab.id)}
                 >
                   <CadIcon name={tab.icon} size={14} />
-                  <span>{tab.label}</span>
-                  {showBadge && <span className="mini-badge is-ok">有更新</span>}
+                  <span>{t(`workbench.settings.tabs.${tab.id}`)}</span>
+                  {showBadge && <span className="mini-badge is-ok">{t("workbench.settings.updater.availableBadge")}</span>}
                 </button>
               );
             })}
           </nav>
 
-          <div className="settings-content" role="tabpanel" aria-label={SETTINGS_TABS.find((t) => t.id === activeTab)?.label}>
+          <div className="settings-content" role="tabpanel" aria-label={t(`workbench.settings.tabs.${activeTab}`)}>
             {activeTab === "appearance" && (
               <div className="settings-section">
                 <div className="settings-section-head">
                   <div>
-                    <h3>界面主题与字体</h3>
+                    <h3>{t("workbench.settings.appearance.title")}</h3>
                     <p className="backstage-desc">
-                      选择浅色或深色工作台外观，自定义界面字体、代码字体与全局文字大小（自动保存在本地）。
+                      {t("workbench.settings.appearance.description")}
                     </p>
                   </div>
                 </div>
 
-                <div className="settings-theme-grid" role="group" aria-label="界面主题">
+                <div className="settings-theme-grid" role="group" aria-label={t("workbench.settings.appearance.theme.label")}>
                   <button
                     type="button"
                     className={`settings-theme-card${theme === "light" ? " is-active" : ""}`}
@@ -1185,8 +1316,8 @@ export function SettingsModal({
                   >
                     <CadIcon name="sun" size={15} />
                     <div>
-                      <strong>浅色蓝图主题</strong>
-                      <span>高对比工业工程蓝图风格（默认）</span>
+                      <strong>{t("workbench.settings.appearance.theme.light.label")}</strong>
+                      <span>{t("workbench.settings.appearance.theme.light.description")}</span>
                     </div>
                   </button>
                   <button
@@ -1197,8 +1328,8 @@ export function SettingsModal({
                   >
                     <CadIcon name="moon" size={15} />
                     <div>
-                      <strong>深色工业主题</strong>
-                      <span>暗色护眼画布，适合长时间建模与夜间使用</span>
+                      <strong>{t("workbench.settings.appearance.theme.dark.label")}</strong>
+                      <span>{t("workbench.settings.appearance.theme.dark.description")}</span>
                     </div>
                   </button>
                 </div>
@@ -1260,23 +1391,41 @@ export function SettingsModal({
                       ))}
                     </select>
                   </label>
+
+                  <div className="backstage-font-section">
+                    <label className="backstage-font-section">
+                      <span className="backstage-font-label">{t("workbench.settings.language.pdfFontModeLabel")}</span>
+                      <select
+                        className="text-input"
+                        value={pdfFontMode ?? storedPdfFontMode}
+                        aria-describedby={pdfFontModeHintId}
+                        onChange={(event) => changePdfFontMode(event.currentTarget.value as PersistedPdfFontMode)}
+                      >
+                        {Object.entries(PDF_FONT_MODE_LABELS).map(([mode, key]) => (
+                          <option key={mode} value={mode}>{t(key)}</option>
+                        ))}
+                      </select>
+                    </label>
+                    <p id={pdfFontModeHintId} className="backstage-desc">{t("workbench.settings.language.pdfFontModeHint")}</p>
+                  </div>
                 </section>
 
                 <div className="backstage-font-card">
                   <div className="backstage-preset-head">
-                    <strong>字体与显示大小</strong>
+                    <strong>{t("workbench.settings.appearance.fonts.title")}</strong>
                     {onResetFontPrefs && (
                       <button type="button" className="pill-btn" onClick={onResetFontPrefs}>
-                        恢复默认字体
+                        {t("workbench.settings.appearance.fonts.reset")}
                       </button>
                     )}
                   </div>
 
                   <div className="backstage-font-section">
-                    <span className="backstage-font-label">界面字体</span>
+                    <span className="backstage-font-label">{t("workbench.settings.appearance.fonts.uiLabel")}</span>
                     <div className="backstage-font-preset-grid">
                       {UI_FONT_PRESETS.map((preset) => {
                         const active = fontPrefs.uiFontPreset === preset.id;
+                        const messageId = preset.id === "mono-tech" ? "monoTech" : preset.id;
                         return (
                           <button
                             key={preset.id}
@@ -1285,8 +1434,8 @@ export function SettingsModal({
                             aria-pressed={active}
                             onClick={() => onChangeFontPrefs?.({ uiFontPreset: preset.id })}
                           >
-                            <strong>{preset.label}</strong>
-                            <span>{preset.description}</span>
+                            <strong>{t(`workbench.settings.appearance.fonts.ui.${messageId}.label`)}</strong>
+                            <span>{t(`workbench.settings.appearance.fonts.ui.${messageId}.description`)}</span>
                           </button>
                         );
                       })}
@@ -1296,8 +1445,8 @@ export function SettingsModal({
                         aria-pressed={fontPrefs.uiFontPreset === "custom"}
                         onClick={() => onChangeFontPrefs?.({ uiFontPreset: "custom" })}
                       >
-                        <strong>自定义本机字体</strong>
-                        <span>输入或选择电脑上已安装的字体名称</span>
+                        <strong>{t("workbench.settings.appearance.fonts.ui.custom.label")}</strong>
+                        <span>{t("workbench.settings.appearance.fonts.ui.custom.description")}</span>
                       </button>
                     </div>
 
@@ -1306,8 +1455,8 @@ export function SettingsModal({
                         <input
                           type="text"
                           className="text-input"
-                          aria-label="自定义界面字体名称"
-                          placeholder="输入本机字体名，如 PingFang SC / HarmonyOS Sans SC / Microsoft YaHei"
+                          aria-label={t("workbench.settings.appearance.fonts.ui.custom.inputLabel")}
+                          placeholder={t("workbench.settings.appearance.fonts.ui.custom.placeholder")}
                           value={fontPrefs.customUiFont}
                           onChange={(event) =>
                             onChangeFontPrefs?.({
@@ -1323,7 +1472,7 @@ export function SettingsModal({
                             disabled={loadingFonts}
                             onClick={() => void handleLoadLocalFonts()}
                           >
-                            {loadingFonts ? "读取中…" : "选择本机字体"}
+                            {loadingFonts ? t("workbench.settings.appearance.fonts.local.loading") : t("workbench.settings.appearance.fonts.local.choose")}
                           </button>
                         )}
                       </div>
@@ -1332,7 +1481,7 @@ export function SettingsModal({
                     {fontPrefs.uiFontPreset === "custom" && localFonts.length > 0 && (
                       <select
                         className="select-input"
-                        aria-label="从本机已安装字体选择"
+                        aria-label={t("workbench.settings.appearance.fonts.local.selectLabel")}
                         value={fontPrefs.customUiFont}
                         onChange={(event) =>
                           onChangeFontPrefs?.({
@@ -1341,7 +1490,9 @@ export function SettingsModal({
                           })
                         }
                       >
-                        <option value="">-- 请选择本机已安装字体 ({localFonts.length}) --</option>
+                        <option value="">{t("workbench.settings.appearance.fonts.local.selectOption", {
+                          count: formatNumber(localFonts.length),
+                        })}</option>
                         {localFonts.map((fontName) => (
                           <option key={fontName} value={fontName}>
                             {fontName}
@@ -1349,11 +1500,11 @@ export function SettingsModal({
                         ))}
                       </select>
                     )}
-                    {fontPickError && <span className="muted-text">{fontPickError}</span>}
+                    {fontPickError && <span className="muted-text">{t("workbench.settings.appearance.fonts.local.error")}</span>}
                   </div>
 
                   <div className="backstage-font-section">
-                    <span className="backstage-font-label">代码与尺寸数字字体</span>
+                    <span className="backstage-font-label">{t("workbench.settings.appearance.fonts.monoLabel")}</span>
                     <div className="backstage-font-inline-row">
                       {MONO_FONT_PRESETS.map((preset) => {
                         const active = fontPrefs.monoFontPreset === preset.id;
@@ -1363,10 +1514,10 @@ export function SettingsModal({
                             type="button"
                             className={`pill-btn${active ? " active" : ""}`}
                             aria-pressed={active}
-                            title={preset.description}
+                            title={t(`workbench.settings.appearance.fonts.mono.${preset.id}.description`)}
                             onClick={() => onChangeFontPrefs?.({ monoFontPreset: preset.id })}
                           >
-                            {preset.label}
+                            {t(`workbench.settings.appearance.fonts.mono.${preset.id}.label`)}
                           </button>
                         );
                       })}
@@ -1376,7 +1527,7 @@ export function SettingsModal({
                         aria-pressed={fontPrefs.monoFontPreset === "custom"}
                         onClick={() => onChangeFontPrefs?.({ monoFontPreset: "custom" })}
                       >
-                        自定义等宽字体
+                        {t("workbench.settings.appearance.fonts.mono.custom.label")}
                       </button>
                     </div>
 
@@ -1384,8 +1535,8 @@ export function SettingsModal({
                       <input
                         type="text"
                         className="text-input"
-                        aria-label="自定义等宽字体名称"
-                        placeholder="输入等宽字体名，如 JetBrains Mono / Sarasa Mono SC / Consolas"
+                        aria-label={t("workbench.settings.appearance.fonts.mono.custom.inputLabel")}
+                        placeholder={t("workbench.settings.appearance.fonts.mono.custom.placeholder")}
                         value={fontPrefs.customMonoFont}
                         onChange={(event) =>
                           onChangeFontPrefs?.({
@@ -1398,8 +1549,8 @@ export function SettingsModal({
                   </div>
 
                   <div className="backstage-font-section">
-                    <span className="backstage-font-label">文字显示大小</span>
-                    <div className="backstage-font-inline-row" role="group" aria-label="文字显示大小">
+                    <span className="backstage-font-label">{t("workbench.settings.appearance.fonts.scaleLabel")}</span>
+                    <div className="backstage-font-inline-row" role="group" aria-label={t("workbench.settings.appearance.fonts.scaleLabel")}>
                       {FONT_SCALE_OPTIONS.map((opt) => {
                         const active = fontPrefs.fontScale === opt.id;
                         return (
@@ -1408,10 +1559,11 @@ export function SettingsModal({
                             type="button"
                             className={`pill-btn${active ? " active" : ""}`}
                             aria-pressed={active}
-                            title={opt.description}
+                            title={t(`workbench.settings.appearance.fonts.scale.${opt.id}.description`,
+                              opt.id === "standard" ? { size: formatNumber(13) } : undefined)}
                             onClick={() => onChangeFontPrefs?.({ fontScale: opt.id })}
                           >
-                            {opt.label}
+                            {t(`workbench.settings.appearance.fonts.scale.${opt.id}.label`)}
                           </button>
                         );
                       })}
@@ -1422,10 +1574,17 @@ export function SettingsModal({
                     className="backstage-font-preview"
                     style={{ fontFamily: resolveUiFontFamily(fontPrefs, activeLocale) }}
                   >
-                    <span className="backstage-font-preview-title">实时效果预览</span>
-                    <div>法兰轴承座 · 孔径与倒角设置（中文、English 123）</div>
+                    <span className="backstage-font-preview-title">{t("workbench.settings.appearance.fonts.preview.title")}</span>
+                    <div>{t("workbench.settings.appearance.fonts.preview.text", { sample: formatNumber(123) })}</div>
                     <code style={{ fontFamily: resolveMonoFontFamily(fontPrefs) }}>
-                      Ø24.5 mm · R3.0 · 120 × 80 × 18 · flg_od = 110mm
+                      {t("workbench.settings.appearance.fonts.preview.dimensions", {
+                        diameter: formatNumber(24.5),
+                        radius: formatNumber(3, { minimumFractionDigits: 1 }),
+                        width: formatNumber(120),
+                        height: formatNumber(80),
+                        depth: formatNumber(18),
+                        outerDiameter: formatNumber(110),
+                      })}
                     </code>
                   </div>
                 </div>
@@ -1436,17 +1595,18 @@ export function SettingsModal({
               <div className="settings-section">
                 <div className="settings-section-head">
                   <div>
-                    <h3>鼠标操作习惯与连选规则</h3>
+                    <h3>{t("workbench.settings.navigation.title")}</h3>
                     <p className="backstage-desc">
-                      选择熟悉的 3D 鼠标键位映射与默认几何连选方式，底部状态栏也可随时快速切换。
+                      {t("workbench.settings.navigation.description")}
                     </p>
                   </div>
                 </div>
 
-                <h4 className="backstage-sub-heading" style={{ marginTop: 0 }}>鼠标导航预设</h4>
+                <h4 className="backstage-sub-heading" style={{ marginTop: 0 }}>{t("workbench.settings.navigation.presets")}</h4>
                 <div className="backstage-preset-list">
                   {NAVIGATION_PRESETS.map((preset) => {
                     const active = navigationPreset === preset.id;
+                    const key = `workbench.navigation.preset.${getNavigationPresetMessageId(preset.id)}`;
                     return (
                       <button
                         key={preset.id}
@@ -1456,22 +1616,22 @@ export function SettingsModal({
                         onClick={() => onChangeNavigationPreset(preset.id)}
                       >
                         <div className="backstage-preset-head">
-                          <strong>{preset.label}</strong>
-                          {active && <span className="mini-badge is-ok">当前使用</span>}
+                          <strong>{t(`${key}.label`)}</strong>
+                          {active && <span className="mini-badge is-ok">{t("workbench.settings.navigation.current")}</span>}
                         </div>
-                        <p>{preset.description}</p>
+                        <p>{t(`${key}.description`)}</p>
                         <div className="backstage-preset-hints">
-                          <span>旋转: {preset.orbitHint}</span>
-                          <span>平移: {preset.panHint}</span>
-                          <span>缩放: {preset.zoomHint}</span>
-                          <span>选中: {preset.selectHint}</span>
+                          <span>{t("workbench.settings.navigation.hint.orbit", { gesture: t(`${key}.orbit`) })}</span>
+                          <span>{t("workbench.settings.navigation.hint.pan", { gesture: t(`${key}.pan`) })}</span>
+                          <span>{t("workbench.settings.navigation.hint.zoom", { gesture: t(`${key}.zoom`) })}</span>
+                          <span>{t("workbench.settings.navigation.hint.select", { gesture: t(`${key}.select`) })}</span>
                         </div>
                       </button>
                     );
                   })}
                 </div>
 
-                <h4 className="backstage-sub-heading">默认几何连选意图</h4>
+                <h4 className="backstage-sub-heading">{t("workbench.settings.navigation.selectionTitle")}</h4>
                 <div className="backstage-font-preset-grid">
                   {SELECTION_INTENT_OPTIONS.map((opt) => {
                     const active = selectionIntent === opt.id;
@@ -1483,8 +1643,8 @@ export function SettingsModal({
                         aria-pressed={active}
                         onClick={() => onChangeSelectionIntent(opt.id)}
                       >
-                        <strong>{opt.label}</strong>
-                        <span>{opt.description}</span>
+                        <strong>{t(`workbench.settings.navigation.selection.${opt.id}.label`)}</strong>
+                        <span>{t(`workbench.settings.navigation.selection.${opt.id}.description`)}</span>
                       </button>
                     );
                   })}
@@ -1500,7 +1660,7 @@ export function SettingsModal({
                     }}
                   >
                     <CadIcon name="keyboard" size={14} />
-                    <span>查看快捷键与命令行速查 (?)</span>
+                    <span>{t("workbench.settings.navigation.shortcutGuide")}</span>
                   </button>
                 </div>
 
@@ -1519,14 +1679,14 @@ export function SettingsModal({
               <div className="settings-section">
                 <div className="settings-section-head">
                   <div>
-                    <h3>界面与面板布局</h3>
+                    <h3>{t("workbench.settings.workspace.title")}</h3>
                     <p className="backstage-desc">
-                      配置工作区角色预设、左右停靠位置与顶部功能区展开状态。
+                      {t("workbench.settings.workspace.description")}
                     </p>
                   </div>
                 </div>
 
-                <h4 className="backstage-sub-heading" style={{ marginTop: 0 }}>工作区角色预设</h4>
+                <h4 className="backstage-sub-heading" style={{ marginTop: 0 }}>{t("workbench.settings.workspace.presets")}</h4>
                 <div className="backstage-font-preset-grid">
                   {ROLE_PRESETS.map((role) => {
                     const active = activeRole === role.id;
@@ -1538,36 +1698,36 @@ export function SettingsModal({
                         aria-pressed={active}
                         onClick={() => onApplyPreset(role.id)}
                       >
-                        <strong>{role.label}</strong>
-                        <span>{role.description}</span>
+                        <strong>{t(`workbench.layout.preset.${role.id}.label`)}</strong>
+                        <span>{t(`workbench.layout.preset.${role.id}.description`)}</span>
                       </button>
                     );
                   })}
                 </div>
 
-                <h4 className="backstage-sub-heading">侧边面板停靠位置</h4>
+                <h4 className="backstage-sub-heading">{t("workbench.settings.workspace.dockTitle")}</h4>
                 <div className="settings-dock-grid">
-                  {DOCK_SIDE_OPTIONS.map((opt) => {
-                    const active = inspectorDockSide === opt.id;
+                  {DOCK_SIDE_OPTIONS.map((side) => {
+                    const active = inspectorDockSide === side;
                     return (
                       <button
-                        key={opt.id}
+                        key={side}
                         type="button"
                         className={`settings-dock-card${active ? " is-active" : ""}`}
                         aria-pressed={active}
-                        onClick={() => onChangeInspectorDockSide(opt.id)}
+                        onClick={() => onChangeInspectorDockSide(side)}
                       >
                         <div className="backstage-preset-head">
-                          <strong>{opt.label}</strong>
-                          {active && <span className="mini-badge is-ok">当前</span>}
+                          <strong>{t(`workbench.settings.workspace.dock.${side}.label`)}</strong>
+                          {active && <span className="mini-badge is-ok">{t("workbench.settings.workspace.current")}</span>}
                         </div>
-                        <span>{opt.description}</span>
+                        <span>{t(`workbench.settings.workspace.dock.${side}.description`)}</span>
                       </button>
                     );
                   })}
                 </div>
 
-                <h4 className="backstage-sub-heading">功能区显示</h4>
+                <h4 className="backstage-sub-heading">{t("workbench.settings.workspace.ribbonTitle")}</h4>
                 <label className="settings-toggle-row">
                   <input
                     type="checkbox"
@@ -1575,8 +1735,8 @@ export function SettingsModal({
                     onChange={(event) => onChangeRibbonExpanded(event.target.checked)}
                   />
                   <div>
-                    <strong>展开顶部功能区工具栏</strong>
-                    <span>关闭后仅保留功能区标签行，可双击标签行随时恢复展开</span>
+                    <strong>{t("workbench.settings.workspace.ribbonLabel")}</strong>
+                    <span>{t("workbench.settings.workspace.ribbonDescription")}</span>
                   </div>
                 </label>
               </div>
@@ -1586,27 +1746,27 @@ export function SettingsModal({
               <div className="settings-section">
                 <div className="settings-section-head">
                   <div>
-                    <h3>AI 建模模型与密钥</h3>
+                    <h3>{t("workbench.settings.ai.title")}</h3>
                     <p className="backstage-desc">
-                      管理 OpenAI 兼容端点、Google Gemini、DeepSeek 或本地 Ollama 模型配置与 API Key。
+                      {t("workbench.settings.ai.description")}
                     </p>
                   </div>
                 </div>
 
                 <div className="settings-ai-summary">
                   <div className="backstage-preset-head">
-                    <strong>当前激活方案：{aiSummary.activeName}</strong>
+                    <strong>{t("workbench.settings.ai.activeProfile", { name: aiSummary.activeName })}</strong>
                     <span className={`mini-badge${aiSummary.ready ? " is-ok" : ""}`}>
-                      {aiSummary.ready ? "已就绪" : "待配置"}
+                      {aiSummary.ready ? t("workbench.settings.ai.ready") : t("workbench.settings.ai.notConfigured")}
                     </span>
                   </div>
                   <dl className="contract-grid compact">
                     <div>
-                      <dt>模型 / 状态</dt>
+                      <dt>{t("workbench.settings.ai.modelStatus")}</dt>
                       <dd>{aiSummary.modelLabel}</dd>
                     </div>
                     <div>
-                      <dt>凭据存储位置</dt>
+                      <dt>{t("workbench.settings.ai.storage")}</dt>
                       <dd>{aiSummary.storageLabel}</dd>
                     </div>
                   </dl>
@@ -1620,7 +1780,7 @@ export function SettingsModal({
                       }}
                     >
                       <CadIcon name="sparkles" size={14} />
-                      <span>打开 AI 模型与密钥配置…</span>
+                      <span>{t("workbench.settings.ai.open")}</span>
                     </button>
                     <button
                       type="button"
@@ -1628,7 +1788,7 @@ export function SettingsModal({
                       onClick={() => setActiveTab("advanced")}
                     >
                       <CadIcon name="code" size={14} />
-                      <span>配置外部 AI (Claude Code / Cursor / Codex) →</span>
+                      <span>{t("workbench.settings.ai.external")}</span>
                     </button>
                   </div>
                 </div>
@@ -1648,9 +1808,9 @@ export function SettingsModal({
               <div className="settings-section">
                 <div className="settings-section-head">
                   <div>
-                    <h3>高级连接与实验功能</h3>
+                    <h3>{t("workbench.settings.advanced.title")}</h3>
                     <p className="backstage-desc">
-                      控制外部命令行 / Agent 实时同步、MCP 一键配置、实验性几何轨道以及界面偏好重置。
+                      {t("workbench.settings.advanced.description")}
                     </p>
                   </div>
                 </div>
@@ -1663,9 +1823,9 @@ export function SettingsModal({
 
                 <div className="backstage-font-card">
                   <div className="backstage-preset-head">
-                    <strong>实验性造型轨道</strong>
+                    <strong>{t("workbench.settings.advanced.experimentalTitle")}</strong>
                     <span className={`mini-badge${experimentalEnabled ? " is-ok" : ""}`}>
-                      {experimentalEnabled ? "已开启" : "默认关闭"}
+                      {experimentalEnabled ? t("workbench.settings.advanced.enabled") : t("workbench.settings.advanced.offByDefault")}
                     </span>
                   </div>
                   <label className="settings-toggle-row">
@@ -1675,27 +1835,30 @@ export function SettingsModal({
                       onChange={(event) => onChangeExperimentalEnabled(event.target.checked)}
                     />
                     <div>
-                      <strong>启用 SubD / TPMS / GPU Slang 实验功能</strong>
-                      <span>开启后会在「建模」功能区显示实验性造型命令入口（默认关闭以保持机械工程界面简洁）</span>
+                      <strong>{t("workbench.settings.advanced.experimentalLabel")}</strong>
+                      <span>{t("workbench.settings.advanced.experimentalDescription")}</span>
                     </div>
                   </label>
                 </div>
 
                 <div className="backstage-font-card">
                   <div className="backstage-preset-head">
-                    <strong>重置工作台界面偏好</strong>
+                    <strong>{t("workbench.settings.advanced.resetTitle")}</strong>
                   </div>
                   <p className="backstage-desc" style={{ marginBottom: 0 }}>
-                    将字体、缩放、鼠标预设、面板停靠和工具栏展开状态恢复为出厂默认（不会修改当前建模源码）。
+                    {t("workbench.settings.advanced.resetDescription")}
                   </p>
                   <div className="settings-inline-actions">
                     <button
                       type="button"
                       className="btn-secondary"
-                      onClick={onResetAllUiPrefs}
+                      onClick={() => {
+                        onResetAllUiPrefs();
+                        changePdfFontMode(DEFAULT_WORKBENCH_UI_PREFS.pdfFontMode);
+                      }}
                     >
                       <CadIcon name="refresh" size={14} />
-                      <span>恢复全部默认界面偏好</span>
+                      <span>{t("workbench.settings.advanced.reset")}</span>
                     </button>
                   </div>
                 </div>
@@ -1706,9 +1869,9 @@ export function SettingsModal({
               <div className="settings-section">
                 <div className="settings-section-head">
                   <div>
-                    <h3>软件版本、更新与帮助</h3>
+                    <h3>{t("workbench.settings.about.title")}</h3>
                     <p className="backstage-desc">
-                      查看当前几何内核与运行模式，检查桌面端签名更新或查阅快捷键指南。
+                      {t("workbench.settings.about.description")}
                     </p>
                   </div>
                 </div>
@@ -1716,10 +1879,10 @@ export function SettingsModal({
                 <div className="backstage-font-card">
                   <div className="backstage-preset-head">
                     <strong>AI-Native CAD Studio</strong>
-                    {runtimeBadge && <span className="mini-badge">{runtimeBadge}</span>}
+                    {runtimeBadge && <span className="mini-badge">{getRuntimeBadgeLabel(runtimeBadge, t)}</span>}
                   </div>
                   <p className="backstage-desc" style={{ marginBottom: 0 }}>
-                    参数化 KCL + OCCT 精确实体内核 + 多 Agent 协作工程工作台。
+                    {t("workbench.settings.about.productDescription")}
                   </p>
                   <div className="settings-inline-actions">
                     {onOpenQuickStart && (
@@ -1732,7 +1895,7 @@ export function SettingsModal({
                         }}
                       >
                         <CadIcon name="sparkles" size={14} />
-                        <span>新手快速上手向导…</span>
+                        <span>{t("workbench.settings.menu.quickStart.label")}</span>
                       </button>
                     )}
                     <button
@@ -1744,7 +1907,7 @@ export function SettingsModal({
                       }}
                     >
                       <CadIcon name="keyboard" size={14} />
-                      <span>快捷键与命令行速查 (?)</span>
+                      <span>{t("workbench.settings.about.shortcutGuide")}</span>
                     </button>
                   </div>
                 </div>
@@ -1752,7 +1915,7 @@ export function SettingsModal({
                 {updater && (
                   <div className="backstage-updater-card">
                     <div className="backstage-preset-head">
-                      <strong>软件版本与自动更新</strong>
+                      <strong>{t("workbench.settings.updater.title")}</strong>
                       <span
                         className={`mini-badge${
                           updater.state.status === "available" || updater.state.status === "installed"
@@ -1765,11 +1928,11 @@ export function SettingsModal({
                         {updater.state.supported
                           ? updater.state.currentVersion
                             ? `v${updater.state.currentVersion}`
-                            : "桌面端"
-                          : "网页预览模式"}
+                            : t("workbench.settings.updater.desktop")
+                          : t("workbench.settings.updater.web")}
                       </span>
                     </div>
-                    <p className="backstage-updater-msg">{updater.state.message}</p>
+                    <p className="backstage-updater-msg">{getUpdaterMessage(updater.state, i18n)}</p>
                     {updater.state.releaseNotes && updater.state.status === "available" && (
                       <pre className="backstage-updater-notes">{updater.state.releaseNotes}</pre>
                     )}
@@ -1795,10 +1958,10 @@ export function SettingsModal({
                         onClick={() => void updater.checkForUpdates()}
                       >
                         {updater.state.status === "checking"
-                          ? "正在检查更新…"
+                          ? t("workbench.settings.updater.checking")
                           : updater.state.status === "suppressed"
-                            ? "已受隐私模式抑制"
-                            : "检查更新"}
+                            ? t("workbench.settings.updater.suppressed")
+                            : t("workbench.settings.updater.check")}
                       </button>
                       {updater.state.status === "available" && (
                         <button
@@ -1807,7 +1970,7 @@ export function SettingsModal({
                           disabled={updater.state.busy}
                           onClick={() => void updater.installUpdate()}
                         >
-                          下载并安装 v{updater.state.availableVersion}
+                          {t("workbench.settings.updater.install", { version: updater.state.availableVersion ?? "" })}
                         </button>
                       )}
                     </div>

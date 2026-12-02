@@ -96,6 +96,7 @@ cargo run -p cad-cli -- doctor-agent --json
 | :--- | :--- | :--- |
 | [快速开始与构建指南](docs/zh/getting-started.md) | [Getting Started](docs/en/getting-started.md) | 环境安装、纯 Rust / OCCT 编译、启动工作台与本地打包 |
 | [Studio 工作台使用指南](docs/zh/workbench-guide.md) | [Workbench Guide](docs/en/workbench-guide.md) | 界面分区、鼠标操作、创建特征、用 AI 改图与导入导出 |
+| [多语言、制图标准与 PDF 字体](docs/zh/i18n-and-drawing-standards.md) | [Languages, Drawing Standards & PDF Fonts](docs/en/i18n-and-drawing-standards.md) | 4 语界面与数字格式、GB/T / DIN/ISO / JIS / ASME 标准及 PDF 字体模式 |
 | [`.aicad` 混合容器与特征图](docs/zh/aicad-container-and-ir.md) | [`.aicad` Container & IR](docs/en/aicad-container-and-ir.md) | 了解 `.aicad` 文件结构、特征图、缓存与命令行管理 |
 | [CAD-DSL (`.kcl`) 语言参考](docs/zh/cad-dsl-reference.md) | [CAD-DSL Reference](docs/en/cad-dsl-reference.md) | 学习 `.kcl` 语法、草图约束、3D 特征、钣金与选面规则 |
 | [`cad-cli` 命令行参考](docs/zh/cli-reference.md) | [CLI Reference](docs/en/cli-reference.md) | 查看全部 19 个顶层命令、`project` 子命令、诊断/遥测、环境变量与退出码 |
@@ -118,6 +119,8 @@ ai-native-cad/
 │   └── workbench-shared/   # Web 与桌面端共用的 TypeScript 类型与二进制解码器
 ├── services/cad-agent/     # 内置 Python 多智能体规划与分支探索服务
 ├── skills/aicad-engineering/ # 面向 Claude Code / Codex / Cursor / Grok 的 MCP 配置模板
+├── locales/                # 多语言清单、术语表与 8 命名空间翻译目录（en / zh-CN / ja / de）
+├── assets/fonts/           # 随包 OFL-1.1 静态 TrueType PDF 字体清单（manifest.json）
 ├── examples/               # 示例模型库（.kcl 零件/装配、外部导入样例、.aicad 工程、Python 示例）
 ├── schemas/                # 跨语言 JSON Schema 与标准材料库（materials.json / contracts-ssot.json）
 ├── docs/                   # 中英双语完整文档（docs/zh/ 与 docs/en/）

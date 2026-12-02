@@ -31,6 +31,7 @@ from .contracts import (
     ExternalInterfaceSummary,
     VerificationReport,
 )
+from .i18n_lexicon import format_agent_message, normalize_locale
 from .llm import LLMConfig, LLMConfigError, LLMRequestError, create_llm_client
 from .llm_semantic_planner import LLMSemanticPlanner
 from .multiview_orchestrator import MultiViewReconstructionOrchestrator
@@ -74,6 +75,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         type=str,
         default=None,
         help="Natural-language mechanical design prompt or incremental edit instruction",
+    )
+    parser.add_argument(
+        "--locale",
+        type=normalize_locale,
+        default=(os.environ.get("AICAD_LOCALE") or "").strip() or None,
+        help="Language for agent messages (en, zh-CN, ja, de). Defaults to AICAD_LOCALE.",
     )
     parser.add_argument(
         "--contract-json",
@@ -351,6 +358,20 @@ def _read_optional_text(path: Path | None) -> str | None:
 
 
 PROGRESS_STDERR_PREFIX = "CAD_AGENT_PROGRESS:"
+_PROGRESS_MESSAGE_KEYS = {
+    "runtime": "ai.progress.understanding",
+    "context": "ai.progress.understanding",
+    "spec_parsed": "ai.progress.understanding",
+    "planner": "ai.progress.planning",
+    "semantic_plan": "ai.progress.planning",
+    "iteration_start": "ai.progress.planning",
+    "prepare": "ai.progress.planning",
+    "code_generated": "ai.progress.executing",
+    "audit": "ai.progress.verifying",
+    "interference_check": "ai.progress.verifying",
+    "visual_review": "ai.progress.verifying",
+}
+
 
 _CLI_SECRET_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"sk-[A-Za-z0-9_\-]{8,}"),
@@ -358,6 +379,22 @@ _CLI_SECRET_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"(Bearer\s+)[A-Za-z0-9._\-]{8,}", re.IGNORECASE),
     re.compile(r"(api[_-]?key\s*[=:]\s*)[^\s,;\"']+", re.IGNORECASE),
 )
+
+
+def _display_error(error: str, locale: str | None) -> str:
+    fallback = f"Error: {error}"
+    if locale is None:
+        return fallback
+    return format_agent_message("ai.status.failed", locale, fallback=fallback, reason=error)
+
+
+def _display_status(passed: bool, status: Any, locale: str | None) -> str:
+    if locale is None:
+        return str(status)
+    if status == "UNKNOWN":
+        return format_agent_message("preview.unknown", locale, fallback=status)
+    key = "ai.status.completed" if passed else "ai.status.failed"
+    return format_agent_message(key, locale, fallback=str(status), reason=status)
 
 
 def _sanitize_error_message(message: str, secrets: Iterable[str | None]) -> str:
@@ -403,6 +440,19 @@ def _stderr_progress_callback(
     secrets = _progress_secrets(args, llm_client)
 
     def emit(event: dict[str, Any]) -> None:
+        if args.locale is not None and isinstance(event.get("message"), str):
+            stage = event.get("stage")
+            key = _PROGRESS_MESSAGE_KEYS.get(stage)
+            if stage == "compile_done":
+                key = "ai.progress.verifying" if event.get("passed") else "run.compilationFailed"
+            elif stage == "critic_done":
+                key = "ai.status.completed" if event.get("passed") else "run.validationFailed"
+            elif stage == "semantic_verified":
+                key = {
+                    "PASS": "preview.passed", "FAIL": "preview.failed", "UNKNOWN": "preview.unknown",
+                }.get(event.get("overall_status"))
+            if key is not None:
+                event = {**event, "message": format_agent_message(key, args.locale, fallback=event["message"])}
         safe_event = _sanitize_progress_value(event, secrets)
         line = (
             f"{PROGRESS_STDERR_PREFIX}"
@@ -459,7 +509,7 @@ def main(
         if getattr(args, "json", False):
             print(json.dumps(err_payload, indent=2, ensure_ascii=False))
         else:
-            print(f"[cad-agent] Error: {exc}", file=sys.stderr)
+            print(f"[cad-agent] {_display_error(str(exc), args.locale)}", file=sys.stderr)
         return 1
     if runtime_path == "semantic_v2":
         op = "cli.semantic_v2"
@@ -550,9 +600,10 @@ def _run_multiview(args: argparse.Namespace) -> int:
     if args.json:
         print(json.dumps(payload, indent=2, ensure_ascii=False))
     elif "error" in payload:
-        print(f"[cad-agent] Error: {payload['error']}", file=sys.stderr)
+        print(f"[cad-agent] {_display_error(payload['error'], args.locale)}", file=sys.stderr)
     else:
-        print(f"[cad-agent] multiview mode={payload['mode']} status={payload['overall_status']}")
+        status = _display_status(payload["passed"], payload["overall_status"], args.locale)
+        print(f"[cad-agent] multiview mode={payload['mode']} status={status}")
         if payload["audit"] is not None:
             for prompt in payload["audit"]["repair_prompts"]:
                 print(f"  - {prompt}", file=sys.stderr)
@@ -594,7 +645,7 @@ def _run_main(args: argparse.Namespace, op: str) -> int:
                 api_key=args.api_key,
             )
         )
-        spec_parser = SpecParserAgent(llm_client=llm_client)
+        spec_parser = SpecParserAgent(llm_client=llm_client, locale=args.locale)
         view_inspector = create_view_inspector(
             llm_client,
             enable_vlm=args.enable_vlm,
@@ -714,7 +765,7 @@ def _run_main(args: argparse.Namespace, op: str) -> int:
         if args.json:
             print(json.dumps(err_payload, indent=2, ensure_ascii=False))
         else:
-            print(f"[cad-agent] Error: {safe_error}", file=sys.stderr)
+            print(f"[cad-agent] {_display_error(safe_error, args.locale)}", file=sys.stderr)
         return 1
 
     observe.log(
@@ -758,7 +809,7 @@ def _run_main(args: argparse.Namespace, op: str) -> int:
     if args.json:
         print(json.dumps(payload, indent=2, ensure_ascii=False))
     else:
-        status_label = "PASSED" if result.passed else "FAILED"
+        status_label = _display_status(result.passed, "PASSED" if result.passed else "FAILED", args.locale)
         print(
             f"[cad-agent] {status_label} mode={args.mode} provider={llm_info['provider']} "
             f"part={result.contract.part_name} archetype={result.contract.part_archetype} "
@@ -818,7 +869,7 @@ def _resolve_v2_planner(
     provider = str(info.get("provider") or "")
     if client is None or not info.get("used_llm") or provider not in _V2_MODEL_PROVIDERS:
         raise LLMConfigError(_V2_KEY_REQUIRED)
-    return LLMSemanticPlanner(client, reference_images=reference_images), client, info
+    return LLMSemanticPlanner(client, reference_images=reference_images, user_locale=args.locale), client, info
 
 
 def _load_v2_contract(
@@ -839,6 +890,7 @@ def _load_v2_contract(
             raise LLMConfigError(_V2_KEY_REQUIRED)
         parser = SpecParserAgent(
             llm_client=None if args.provider == "deterministic" else llm_client,
+            locale=args.locale,
         )
         prompt_text = effective_prompt or (
             "Model the 3D CAD part or aluminum extrusion profile shown in the attached reference image(s)."
@@ -1190,7 +1242,7 @@ def _run_semantic_v2(
         if args.json:
             print(json.dumps(err_payload, indent=2, ensure_ascii=False))
         else:
-            print(f"[cad-agent] Error: {safe_error}", file=sys.stderr)
+            print(f"[cad-agent] {_display_error(safe_error, args.locale)}", file=sys.stderr)
         return 1
 
     if best_of_n_result is not None:
@@ -1230,7 +1282,9 @@ def _run_semantic_v2(
     if args.json:
         print(json.dumps(payload, indent=2, ensure_ascii=False))
     else:
-        status = payload.get("overall_status", payload.get("verdict"))
+        status = _display_status(
+            passed, payload.get("overall_status", payload.get("verdict")), args.locale,
+        )
         print(
             f"[cad-agent] semantic-v2 mode={payload['mode']} status={status} "
             f"passed={payload['passed']} branch={payload.get('branch')}"

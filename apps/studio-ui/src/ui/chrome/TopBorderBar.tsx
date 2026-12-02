@@ -1,3 +1,4 @@
+import { useI18n } from "../../core/i18n/i18nContext.tsx";
 import {
   SELECTION_FILTER_OPTIONS,
   type SelectionFilterMode,
@@ -57,10 +58,12 @@ export function TopBorderBar({
   previewBranch,
   onFocusPreview,
 }: TopBorderBarProps) {
+  const { t, formatNumber } = useI18n();
+  const selectionCount = t("workbench.topBorder.selectionCount", { count: formatNumber(selectedCount) });
   return (
-    <div className="studio-top-border-bar" role="region" aria-label="顶部边框选择栏与提示行">
+    <div className="studio-top-border-bar" role="region" aria-label={t("workbench.topBorder.region")}>
       <div className="tbb-left">
-        <div className="tbb-filter-group" role="group" aria-label="选择过滤器">
+        <div className="tbb-filter-group" role="group" aria-label={t("workbench.topBorder.filters")}>
           {SELECTION_FILTER_OPTIONS.map((opt) => {
             const active = selectionFilter === opt.id;
             return (
@@ -69,11 +72,15 @@ export function TopBorderBar({
                 type="button"
                 className={`tbb-filter-btn${active ? " is-active" : ""}`}
                 aria-pressed={active}
-                title={`${opt.label} (${opt.shortcut}) · ${opt.description}`}
+                title={t("workbench.topBorder.filterTooltip", {
+                  label: t(`workbench.topBorder.filter.${opt.id}.label`),
+                  shortcut: opt.shortcut,
+                  description: t(`workbench.topBorder.filter.${opt.id}.description`),
+                })}
                 onClick={() => onChangeSelectionFilter(opt.id)}
               >
                 <CadIcon name={filterIcon(opt.id)} size={12} />
-                <span>{opt.shortLabel}</span>
+                <span>{t(`workbench.topBorder.filter.${opt.id}.shortLabel`)}</span>
               </button>
             );
           })}
@@ -81,17 +88,17 @@ export function TopBorderBar({
 
         <div className="tbb-divider" aria-hidden="true" />
 
-        <label className="tbb-intent-wrap" title="选择点击后的自动连选范围（如单选、相切边或整圈边）">
-          <span className="tbb-intent-label">连选</span>
+        <label className="tbb-intent-wrap" title={t("workbench.topBorder.intentTooltip")}>
+          <span className="tbb-intent-label">{t("workbench.topBorder.intent")}</span>
           <select
             className="tbb-intent-select"
-            aria-label="选择意图规则"
+            aria-label={t("workbench.topBorder.intentAria")}
             value={selectionIntent}
             onChange={(event) => onChangeSelectionIntent(event.target.value as SelectionIntentRule)}
           >
             {SELECTION_INTENT_OPTIONS.map((opt) => (
-              <option key={opt.id} value={opt.id} title={opt.description}>
-                {opt.shortLabel}
+              <option key={opt.id} value={opt.id} title={t(`workbench.topBorder.rule.${opt.id}.description`)}>
+                {t(`workbench.topBorder.rule.${opt.id}.label`)}
               </option>
             ))}
           </select>
@@ -110,13 +117,15 @@ export function TopBorderBar({
         {selectedCount > 0 && (
           <div className="tbb-selection-pill">
             <span className="tbb-selection-count" title={selectionSummary ?? undefined}>
-              已选 {selectedCount} 项{selectionSummary ? ` · ${selectionSummary}` : ""}
+              {selectionSummary
+                ? t("workbench.topBorder.selectionSummary", { countLabel: selectionCount, summary: selectionSummary })
+                : selectionCount}
             </span>
             <button
               type="button"
               className="tbb-pill-clear"
-              title="清除选择 (Esc)"
-              aria-label="清除当前选区"
+              title={t("workbench.topBorder.clearTooltip")}
+              aria-label={t("workbench.topBorder.clear")}
               onClick={onClearSelection}
             >
               <CadIcon name="close" size={11} />
@@ -127,22 +136,22 @@ export function TopBorderBar({
         <button
           type="button"
           className={`tbb-ai-pill${selectedCount > 0 ? " is-context" : ""}`}
-          title="在画面上快速让 AI 修改模型（选中面或边时会自动带上选区） (Alt+A)"
+          title={t("workbench.topBorder.aiTooltip", { shortcut: "Alt+A" })}
           onClick={onTriggerInlineAi}
         >
           <CadIcon name="sparkles" size={12} />
-          <span>{selectedCount > 0 ? "AI 修改选区" : "AI 快捷修改"}</span>
+          <span>{t(selectedCount > 0 ? "workbench.topBorder.aiSelection" : "workbench.topBorder.aiQuickEdit")}</span>
         </button>
 
         {hasPreview && (
           <button
             type="button"
             className="tbb-preview-pill"
-            title="有待确认的 AI 修改效果，点击查看详情"
+            title={t("workbench.topBorder.previewTooltip")}
             onClick={onFocusPreview}
           >
             <CadIcon name="sparkles" size={12} />
-            <span>待确认修改: {previewBranch ?? "preview"}</span>
+            <span>{t("workbench.topBorder.preview", { branch: previewBranch ?? t("workbench.topBorder.previewFallback") })}</span>
           </button>
         )}
       </div>

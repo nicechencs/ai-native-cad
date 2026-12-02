@@ -1,6 +1,6 @@
 {
   "name": "ai-native-cad-workbench",
-  "version": "0.1.4",
+  "version": "0.1.5",
   "private": true,
   "license": "LGPL-2.1-or-later",
   "type": "module",

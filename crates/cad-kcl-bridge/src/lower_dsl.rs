@@ -6,7 +6,7 @@ mod sketch_spec;
 
 use std::collections::{BTreeMap, HashMap};
 
-use cad_hir::{DimType, IrAnnotation, IrExpr, IrPart, Severity, check_and_lower};
+use cad_hir::{Diagnostic, DimType, IrAnnotation, IrExpr, IrPart, Severity, check_and_lower};
 use cad_ir::{
     CanonicalGraph, IrNode, IrType, IrValue, NodeId, NodeKind, NodeState, OUTPUT_PORT,
     ParameterDef, UnitSystem, validate_graph,
@@ -22,12 +22,30 @@ type Inputs = BTreeMap<String, IrValue>;
 /// A graph stores parameter defaults, including nominal values and formulas
 /// for dependent expressions. Unnamed checks and mates stay in the graph.
 pub fn lower_dsl_to_graph(source: &str) -> Result<CanonicalGraph> {
+    lower_dsl_to_graph_with_diagnostic(source).map_err(|(err, _)| err)
+}
+
+pub(crate) fn lower_dsl_to_graph_with_diagnostic(
+    source: &str,
+) -> std::result::Result<CanonicalGraph, (BridgeError, Option<Diagnostic>)> {
     let parsed = cad_syntax::parse(source.trim_start_matches('\u{feff}'));
     if let Some(error) = parsed.lex_errors.first() {
-        return Err(at(error.span, &error.message));
+        return Err((
+            at(error.span, &error.message),
+            Some(
+                Diagnostic::new("E002_SYNTAX_ERROR", Severity::Error, &error.message, error.span)
+                    .with_message_detail("diag.e002.syntax_error"),
+            ),
+        ));
     }
     if let Some(error) = parsed.syntax_errors.first() {
-        return Err(at(error.span, &error.message));
+        return Err((
+            at(error.span, &error.message),
+            Some(
+                Diagnostic::new("E002_SYNTAX_ERROR", Severity::Error, &error.message, error.span)
+                    .with_message_detail("diag.e002.syntax_error"),
+            ),
+        ));
     }
     let checked = check_and_lower(&parsed.file);
     if let Some(error) = checked
@@ -35,9 +53,15 @@ pub fn lower_dsl_to_graph(source: &str) -> Result<CanonicalGraph> {
         .iter()
         .find(|d| d.severity == Severity::Error)
     {
-        return Err(at(error.span, format!("{}: {}", error.code, error.message)));
+        return Err((
+            at(error.span, format!("{}: {}", error.code, error.message)),
+            Some(error.clone()),
+        ));
     }
-    let module = checked.module;
+    lower_checked_module(checked.module).map_err(|err| (err, None))
+}
+
+fn lower_checked_module(module: cad_hir::IrModule) -> Result<CanonicalGraph> {
     if module.assemblies.len() > 1 {
         return Err(at(
             module.assemblies[1].span,
@@ -131,28 +155,43 @@ pub fn lower_dsl_to_graph(source: &str) -> Result<CanonicalGraph> {
 /// Parse `.kcl 2.0` if an `@ir_schema` header is present, or lower CAD-DSL v0.2.
 /// Detection uses tokens so comments, quoted strings and whitespace are harmless.
 pub fn parse_any_kcl_to_graph(source: &str) -> Result<CanonicalGraph> {
+    parse_any_kcl_to_graph_with_diagnostic(source).map_err(|(err, _)| err)
+}
+
+pub(crate) fn parse_any_kcl_to_graph_with_diagnostic(
+    source: &str,
+) -> std::result::Result<CanonicalGraph, (BridgeError, Option<Diagnostic>)> {
     use TokenKind::*;
     let source = source.trim_start_matches('\u{feff}');
     let (tokens, errors) = tokenize(source);
     if let Some(error) = errors.first() {
-        return Err(at(error.span, &error.message));
+        return Err((
+            at(error.span, &error.message),
+            Some(
+                Diagnostic::new("E002_SYNTAX_ERROR", Severity::Error, &error.message, error.span)
+                    .with_message_detail("diag.e002.syntax_error"),
+            ),
+        ));
     }
     let mut depth = 0usize;
     for pair in tokens.windows(2) {
         match &pair[0].kind {
             At if depth == 0 && matches!(&pair[1].kind, Ident(name) if name == "ir_schema") => {
-                return parse_kcl_to_graph(source);
+                return parse_kcl_to_graph(source).map_err(|err| (err, None));
             }
-            Part | Assembly if depth == 0 => return lower_dsl_to_graph(source),
+            Part | Assembly if depth == 0 => return lower_dsl_to_graph_with_diagnostic(source),
             LParen | LBrace | LBracket => depth += 1,
             RParen | RBrace | RBracket => depth = depth.saturating_sub(1),
             _ => {}
         }
     }
-    Err(BridgeError::at(
-        1,
-        1,
-        "expected `@ir_schema(...)`, `part`, or `assembly`",
+    Err((
+        BridgeError::at(
+            1,
+            1,
+            "expected `@ir_schema(...)`, `part`, or `assembly`",
+        ),
+        None,
     ))
 }
 

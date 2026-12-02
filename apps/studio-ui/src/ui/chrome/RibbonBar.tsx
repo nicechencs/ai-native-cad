@@ -14,10 +14,12 @@ import {
   type PersistedRibbonTab,
 } from "../../core/layout/workbenchPrefsStore.ts";
 import { WorkbenchTabPanel, WorkbenchTabs } from "../../components/WorkbenchTabs.tsx";
+import { useI18n } from "../../core/i18n/i18nContext.tsx";
 import { experimentalTracksEnabled } from "../../core/session/experimentalTracks.ts";
 import type { CommandSource } from "../../core/observe/telemetryCollector.ts";
 import { CadIcon, type CadIconName } from "../icons/CadIcons.tsx";
 import { CustomTitleBar } from "./CustomTitleBar.tsx";
+import { getExportDisabledReason } from "./FileBackstage.tsx";
 import type { LiveAttachControl } from "./SettingsModal.tsx";
 
 export type RibbonTabId = PersistedRibbonTab | "sketch" | "drawing";
@@ -28,15 +30,32 @@ export interface RibbonTabMeta {
   readonly contextual?: "sketch" | "drawing";
 }
 
-export const RIBBON_TABS: readonly RibbonTabMeta[] = [
-  { id: "model", label: "建模" },
-  { id: "assembly", label: "装配" },
-  { id: "analysis", label: "检查" },
-  { id: "annotate", label: "出图" },
-  { id: "view", label: "视图" },
-  { id: "tools", label: "代码与工具" },
-  { id: "ai", label: "AI 助手" },
-] as const;
+const RIBBON_TABS = ["model", "assembly", "analysis", "annotate", "view", "tools", "ai"] as const satisfies readonly PersistedRibbonTab[];
+
+type Translate = ReturnType<typeof useI18n>["t"];
+
+function getRibbonDisabledReason(commandId: string, context: CommandContext, t: Translate): string | undefined {
+  switch (commandId) {
+    case "panel.openAssembly":
+      return t("workbench.ribbon.disabled.assemblyTree");
+    case "view.toggleExplode":
+      return t("workbench.ribbon.disabled.multiPartAssembly");
+    case "display.isolate":
+      return t("workbench.ribbon.disabled.selectToIsolate");
+    case "display.toggleTranslucent":
+      return t("workbench.ribbon.disabled.selectToAdjustOpacity");
+    case "display.hideSelected":
+      return t("workbench.ribbon.disabled.selectToHide");
+    case "analysis.verify":
+      return t("workbench.ribbon.disabled.resolveAiPreview");
+    case "view.normalTo":
+      return t("workbench.ribbon.disabled.selectPlane");
+    case "dashboard.confirm":
+      return t(context.activeDashboardKind ? "workbench.ribbon.disabled.checkSketch" : "workbench.ribbon.disabled.noFeature");
+    default:
+      return getExportDisabledReason(commandId, context, t);
+  }
+}
 
 export interface RibbonBarProps {
   readonly commandMap: ReadonlyMap<string, CommandDefinition>;
@@ -85,14 +104,17 @@ function RibbonCommandButton({
   context,
   onExecute,
 }: RibbonCommandButtonProps) {
+  const { t, formatNumber } = useI18n();
   const cmd = commandMap.get(commandId);
   const enabled = cmd ? isCommandEnabled(cmd, context) : true;
   const active = cmd?.isActive?.(context) ?? false;
   const shortcut = cmd?.shortcut;
-  const desc = cmd?.description ? ` · ${cmd.description}` : "";
-  const tooltip = cmd
-    ? `${cmd.title}${shortcut ? ` (${shortcut})` : ""}${!enabled && cmd.disabledReason ? ` · ${cmd.disabledReason(context)}` : desc}`
-    : label;
+  const details = t(`workbench.ribbon.tooltip.${commandId}`, {
+    shortcut: shortcut ? ` (${shortcut})` : "",
+    ...(commandId === "view.rotateLeft" || commandId === "view.rotateRight" ? { angle: formatNumber(90) } : {}),
+  });
+  const reason = enabled ? undefined : getRibbonDisabledReason(commandId, context, t);
+  const tooltip = reason ? `${details} · ${reason}` : details;
   const ariaKeyShortcuts = shortcut ? shortcut.replace(/\bCtrl\b/gi, "Control") : undefined;
 
   const variantClass =
@@ -164,6 +186,9 @@ export function RibbonBar({
   sketchActive = false,
   drawingActive = false,
 }: RibbonBarProps) {
+  const { t, formatNumber } = useI18n();
+  const rightAngle = formatNumber(90);
+  const perspective = context.projection === "perspective";
   const [storedTab, setStoredTab] = useState<PersistedRibbonTab>(() => loadWorkbenchUiPrefs().ribbonTab);
   const [contextualTab, setContextualTab] = useState<"sketch" | "drawing" | null>(null);
   const [localExpanded, setLocalExpanded] = useState(() => loadWorkbenchUiPrefs().ribbonExpanded);
@@ -183,9 +208,9 @@ export function RibbonBar({
   }, [controlledExpanded, sketchActive, drawingActive]);
 
   const visibleTabs: readonly RibbonTabMeta[] = [
-    ...RIBBON_TABS,
-    ...(sketchActive ? [{ id: "sketch" as const, label: "草图绘制", contextual: "sketch" as const }] : []),
-    ...(drawingActive ? [{ id: "drawing" as const, label: "2D 工程图", contextual: "drawing" as const }] : []),
+    ...RIBBON_TABS.map((id) => ({ id, label: t(`workbench.ribbon.tab.${id}`) })),
+    ...(sketchActive ? [{ id: "sketch" as const, label: t("workbench.ribbon.tab.sketch"), contextual: "sketch" as const }] : []),
+    ...(drawingActive ? [{ id: "drawing" as const, label: t("workbench.ribbon.drawing2d"), contextual: "drawing" as const }] : []),
   ];
 
   const activeTab: RibbonTabId = contextualTab ?? storedTab;
@@ -277,16 +302,16 @@ export function RibbonBar({
             className={`ribbon-file-btn${fileMenuOpen ? " is-open" : ""}`}
             aria-haspopup="dialog"
             aria-expanded={fileMenuOpen}
-            title="打开文件菜单（新建、打开、保存、导出与偏好设置）"
+            title={t("workbench.ribbon.fileTooltip")}
             onClick={onOpenFileBackstage}
           >
             <CadIcon name="fileMenu" size={13} />
-            <span>文件</span>
+            <span>{t("workbench.ribbon.file")}</span>
           </button>
 
           <WorkbenchTabs
             prefix="ribbon"
-            label="功能区标签页"
+            label={t("workbench.ribbon.tabList")}
             tabs={visibleTabs}
             active={activeTab}
             onSelect={selectRibbonTab}
@@ -302,8 +327,8 @@ export function RibbonBar({
           className={`icon-ghost-btn ribbon-collapse-btn${expanded ? "" : " is-collapsed"}`}
           aria-controls="studio-ribbon-strip"
           aria-expanded={expanded}
-          title={expanded ? "收起工具栏" : "展开工具栏"}
-          aria-label={expanded ? "收起功能区" : "展开功能区"}
+          title={t(expanded ? "workbench.ribbon.collapseTooltip" : "workbench.ribbon.expandTooltip")}
+          aria-label={t(expanded ? "workbench.ribbon.collapse" : "workbench.ribbon.expand")}
           onClick={toggleExpanded}
         >
           <CadIcon name="chevronDown" size={14} />
@@ -316,253 +341,258 @@ export function RibbonBar({
       >
         {/* 1. 建模 (Model) */}
         <WorkbenchTabPanel prefix="ribbon" id="model" active={activeTab === "model"} className="ribbon-panel">
-          <RibbonGroup label="草图与基准">
-            {btn("model.sketch", "新建草图", "sketch", { variant: "primary" })}
+          <RibbonGroup label={t("workbench.ribbon.group.sketchDatum")}>
+            {btn("model.sketch", t("workbench.ribbon.button.sketch"), "sketch", { variant: "primary" })}
             <RibbonStack>
-              {btn("model.sketch.xy", "XY 平面", "datumPlane", { size: "compact" })}
-              {btn("model.sketch.xz", "XZ 平面", "datumPlane", { size: "compact" })}
+              {btn("model.sketch.xy", t("workbench.ribbon.button.xyPlane"), "datumPlane", { size: "compact" })}
+              {btn("model.sketch.xz", t("workbench.ribbon.button.xzPlane"), "datumPlane", { size: "compact" })}
             </RibbonStack>
-            {btn("model.importProfileImage", "导入截面", "assetImport")}
+            {btn("model.importProfileImage", t("workbench.ribbon.button.importProfile"), "assetImport")}
           </RibbonGroup>
 
-          <RibbonGroup label="基础造型">
-            {btn("model.extrude", "拉伸", "extrude")}
-            {btn("model.revolve", "旋转", "revolve")}
+          <RibbonGroup label={t("workbench.ribbon.group.solidFeatures")}>
+            {btn("model.extrude", t("workbench.ribbon.button.extrude"), "extrude")}
+            {btn("model.revolve", t("workbench.ribbon.button.revolve"), "revolve")}
             <RibbonStack>
-              {btn("model.sweep", "扫掠", "sweep", { size: "compact" })}
-              {btn("model.loft", "放样", "loft", { size: "compact" })}
+              {btn("model.sweep", t("workbench.ribbon.button.sweep"), "sweep", { size: "compact" })}
+              {btn("model.loft", t("workbench.ribbon.button.loft"), "loft", { size: "compact" })}
             </RibbonStack>
             <RibbonStack>
-              {btn("model.primitiveBox", "长方体", "boxPrimitive", { size: "compact" })}
-              {btn("model.primitiveCylinder", "圆柱体", "cylinderPrimitive", { size: "compact" })}
-            </RibbonStack>
-          </RibbonGroup>
-
-          <RibbonGroup label="基准与位置">
-            <RibbonStack>
-              {btn("model.datumPoint", "基准点", "datumPoint", { size: "compact" })}
-              {btn("model.datumFrame", "基准坐标系", "datumFrame", { size: "compact" })}
-            </RibbonStack>
-            <RibbonStack>
-              {btn("model.datumPlane", "参考面", "datumPlane", { size: "compact" })}
-              {btn("model.curve3d", "3D 曲线", "sweep", { size: "compact" })}
-            </RibbonStack>
-            {btn("model.transformSolid", "移动实体", "transformSolid")}
-          </RibbonGroup>
-
-          <RibbonGroup label="打孔与修饰">
-            {btn("model.throughHole", "通孔 / 标准孔", "throughHole")}
-            {btn("model.counterboreHole", "沉头孔", "counterbore")}
-            {btn("model.filletEdges", "圆角", "fillet")}
-            {btn("model.chamferEdges", "倒角", "chamfer")}
-            <RibbonStack>
-              {btn("model.shell", "抽壳", "shell", { size: "compact" })}
-              {btn("model.draft", "拔模", "draft", { size: "compact" })}
+              {btn("model.primitiveBox", t("workbench.ribbon.button.box"), "boxPrimitive", { size: "compact" })}
+              {btn("model.primitiveCylinder", t("workbench.ribbon.button.cylinder"), "cylinderPrimitive", { size: "compact" })}
             </RibbonStack>
           </RibbonGroup>
 
-          <RibbonGroup label="阵列与编辑">
-            {btn("model.pattern", "阵列", "pattern")}
+          <RibbonGroup label={t("workbench.ribbon.group.datumPosition")}>
             <RibbonStack>
-              {btn("model.mirror", "镜像", "mirror", { size: "compact" })}
-              {btn("model.boolean", "布尔运算", "booleanOp", { size: "compact" })}
+              {btn("model.datumPoint", t("workbench.ribbon.button.datumPoint"), "datumPoint", { size: "compact" })}
+              {btn("model.datumFrame", t("workbench.ribbon.button.datumFrame"), "datumFrame", { size: "compact" })}
             </RibbonStack>
             <RibbonStack>
-              {btn("model.directEdit", "调整面", "directEdit", { size: "compact" })}
-              {btn("model.regenerate", "重新生成", "refresh", { size: "compact" })}
+              {btn("model.datumPlane", t("workbench.ribbon.button.datumPlane"), "datumPlane", { size: "compact" })}
+              {btn("model.curve3d", t("workbench.ribbon.button.curve3d"), "sweep", { size: "compact" })}
+            </RibbonStack>
+            {btn("model.transformSolid", t("workbench.ribbon.button.moveSolid"), "transformSolid")}
+          </RibbonGroup>
+
+          <RibbonGroup label={t("workbench.ribbon.group.detailing")}>
+            {btn("model.throughHole", t("workbench.ribbon.button.hole"), "throughHole")}
+            {btn("model.counterboreHole", t("workbench.ribbon.button.counterbore"), "counterbore")}
+            {btn("model.filletEdges", t("workbench.ribbon.button.fillet"), "fillet")}
+            {btn("model.chamferEdges", t("workbench.ribbon.button.chamfer"), "chamfer")}
+            <RibbonStack>
+              {btn("model.shell", t("workbench.ribbon.button.shell"), "shell", { size: "compact" })}
+              {btn("model.draft", t("workbench.ribbon.button.draft"), "draft", { size: "compact" })}
+            </RibbonStack>
+          </RibbonGroup>
+
+          <RibbonGroup label={t("workbench.ribbon.group.patternEdit")}>
+            {btn("model.pattern", t("workbench.ribbon.button.pattern"), "pattern")}
+            <RibbonStack>
+              {btn("model.mirror", t("workbench.ribbon.button.mirror"), "mirror", { size: "compact" })}
+              {btn("model.boolean", t("workbench.ribbon.button.boolean"), "booleanOp", { size: "compact" })}
+            </RibbonStack>
+            <RibbonStack>
+              {btn("model.directEdit", t("workbench.ribbon.button.directEdit"), "directEdit", { size: "compact" })}
+              {btn("model.regenerate", t("workbench.ribbon.button.regenerate"), "refresh", { size: "compact" })}
             </RibbonStack>
           </RibbonGroup>
 
           {showExperimental ? (
-            <RibbonGroup label="实验功能">
-              {btn("experimental.subd", "SubD", "cube")}
-              {btn("experimental.tpms", "TPMS", "cube")}
-              {btn("experimental.gpuSlang", "GPU Slang", "cube")}
+            <RibbonGroup label={t("workbench.ribbon.group.experimental")}>
+              {btn("experimental.subd", t("workbench.ribbon.button.subd"), "cube")}
+              {btn("experimental.tpms", t("workbench.ribbon.button.tpms"), "cube")}
+              {btn("experimental.gpuSlang", t("workbench.ribbon.button.gpuSlang"), "cube")}
             </RibbonGroup>
           ) : null}
         </WorkbenchTabPanel>
 
         {/* 2. 装配 (Assembly) */}
         <WorkbenchTabPanel prefix="ribbon" id="assembly" active={activeTab === "assembly"} className="ribbon-panel">
-          <RibbonGroup label="零件装配">
-            {btn("file.importAsset", "导入 3D 模型", "assetImport", { variant: "primary" })}
-            {btn("panel.openAssembly", "装配结构", "assembly")}
-            {btn("assembly.addMate", "添加配合", "mate")}
+          <RibbonGroup label={t("workbench.ribbon.group.assembly")}>
+            {btn("file.importAsset", t("workbench.ribbon.button.importModel"), "assetImport", { variant: "primary" })}
+            {btn("panel.openAssembly", t("workbench.ribbon.button.assemblyTree"), "assembly")}
+            {btn("assembly.addMate", t("workbench.ribbon.button.mate"), "mate")}
           </RibbonGroup>
-          <RibbonGroup label="装配查看">
-            {btn("view.toggleExplode", "爆炸视图", "explode")}
+          <RibbonGroup label={t("workbench.ribbon.group.assemblyView")}>
+            {btn("view.toggleExplode", t("workbench.ribbon.button.explode"), "explode")}
             <RibbonStack>
-              {btn("display.isolate", "仅看选中", "isolate", { size: "compact" })}
-              {btn("display.toggleTranslucent", "半透明", "translucent", { size: "compact" })}
+              {btn("display.isolate", t("workbench.ribbon.button.isolate"), "isolate", { size: "compact" })}
+              {btn("display.toggleTranslucent", t("workbench.ribbon.button.translucent"), "translucent", { size: "compact" })}
             </RibbonStack>
-            {btn("display.showAll", "显示全部", "eye")}
+            {btn("display.showAll", t("workbench.ribbon.button.showAll"), "eye")}
           </RibbonGroup>
         </WorkbenchTabPanel>
 
         {/* 3. 检查 (Analysis) */}
         <WorkbenchTabPanel prefix="ribbon" id="analysis" active={activeTab === "analysis"} className="ribbon-panel">
-          <RibbonGroup label="尺寸测量">
-            {btn("inspect.measureCircle", "圆心距", "measureCircle")}
-            {btn("inspect.measureFace", "面间距", "measureFace")}
-            {btn("inspect.clearMeasurement", "清除测量", "trash")}
+          <RibbonGroup label={t("workbench.ribbon.group.measurement")}>
+            {btn("inspect.measureCircle", t("workbench.ribbon.button.circleDistance"), "measureCircle")}
+            {btn("inspect.measureFace", t("workbench.ribbon.button.faceDistance"), "measureFace")}
+            {btn("inspect.clearMeasurement", t("workbench.ribbon.button.clearMeasurement"), "trash")}
           </RibbonGroup>
-          <RibbonGroup label="质量检查">
-            {btn("analysis.verify", "运行检查", "shieldCheck", { variant: "primary" })}
-            {btn("analysis.addAssertion", "添加规则", "assertGate")}
-            {btn("panel.openChecks", "问题列表", "shieldCheck")}
+          <RibbonGroup label={t("workbench.ribbon.group.modelChecks")}>
+            {btn("analysis.verify", t("workbench.ribbon.button.runChecks"), "shieldCheck", { variant: "primary" })}
+            {btn("analysis.addAssertion", t("workbench.ribbon.button.addRule"), "assertGate")}
+            {btn("panel.openChecks", t("workbench.ribbon.button.issues"), "shieldCheck")}
           </RibbonGroup>
-          <RibbonGroup label="剖切与属性">
-            {btn("view.toggleSectionCut", "剖切查看", "sectionCut")}
-            {btn("view.toggleKeepInBox", "空间范围盒", "boundingBox")}
-            {btn("panel.openProperties", "重量与属性", "properties")}
+          <RibbonGroup label={t("workbench.ribbon.group.sectionProperties")}>
+            {btn("view.toggleSectionCut", t("workbench.ribbon.button.sectionView"), "sectionCut")}
+            {btn("view.toggleKeepInBox", t("workbench.ribbon.button.keepInBox"), "boundingBox")}
+            {btn("panel.openProperties", t("workbench.ribbon.button.massProperties"), "properties")}
           </RibbonGroup>
         </WorkbenchTabPanel>
 
         {/* 4. 出图 (Annotate & Drawing) */}
         <WorkbenchTabPanel prefix="ribbon" id="annotate" active={activeTab === "annotate"} className="ribbon-panel">
-          <RibbonGroup label="2D 工程图">
-            {btn("view.modeDrawing", "进入 2D 出图", "drawing2d", { variant: "primary" })}
+          <RibbonGroup label={t("workbench.ribbon.drawing2d")}>
+            {btn("view.modeDrawing", t("workbench.ribbon.button.enterDrawing"), "drawing2d", { variant: "primary" })}
             <RibbonStack>
-              {btn("export.drawing", "导出工程图 SVG", "drawing2d", { size: "compact" })}
-              {btn("export.dxf", "导出切割 DXF", "export", { size: "compact" })}
+              {btn("export.drawing", t("workbench.ribbon.button.exportDrawing"), "drawing2d", { size: "compact" })}
+              {btn("export.dxf", t("workbench.ribbon.button.exportDxf"), "export", { size: "compact" })}
             </RibbonStack>
           </RibbonGroup>
-          <RibbonGroup label="标注与 3D 交付">
-            {btn("annotate.tagTopology", "标记关键面", "tag")}
-            {btn("export.step", "导出 3D STEP", "export")}
+          <RibbonGroup label={t("workbench.ribbon.group.annotations")}>
+            {btn("annotate.tagTopology", t("workbench.ribbon.button.tagFaces"), "tag")}
+            {btn("export.step", t("workbench.ribbon.button.exportStep"), "export")}
           </RibbonGroup>
         </WorkbenchTabPanel>
 
         {/* 5. 视图 (View) */}
         <WorkbenchTabPanel prefix="ribbon" id="view" active={activeTab === "view"} className="ribbon-panel is-dense-tab">
-          <RibbonGroup label="视角控制">
+          <RibbonGroup label={t("workbench.ribbon.group.viewControls")}>
             <RibbonStack>
-              {btn("view.preset.iso", "等轴测", "viewIso", { size: "compact" })}
-              {btn("display.toggleProjection", context.projection === "perspective" ? "透视投影" : "正交投影", context.projection === "perspective" ? "perspective" : "orthographic", { size: "compact" })}
+              {btn("view.preset.iso", t("workbench.ribbon.button.iso"), "viewIso", { size: "compact" })}
+              {btn(
+                "display.toggleProjection",
+                t(perspective ? "workbench.ribbon.button.perspective" : "workbench.ribbon.button.orthographic"),
+                perspective ? "perspective" : "orthographic",
+                { size: "compact" },
+              )}
             </RibbonStack>
             <RibbonStack>
-              {btn("view.preset.front", "主视", "viewFront", { size: "compact" })}
-              {btn("view.preset.back", "后视", "viewFront", { size: "compact" })}
+              {btn("view.preset.front", t("workbench.ribbon.button.front"), "viewFront", { size: "compact" })}
+              {btn("view.preset.back", t("workbench.ribbon.button.back"), "viewFront", { size: "compact" })}
             </RibbonStack>
             <RibbonStack>
-              {btn("view.preset.top", "俯视", "viewTop", { size: "compact" })}
-              {btn("view.preset.bottom", "仰视", "viewTop", { size: "compact" })}
+              {btn("view.preset.top", t("workbench.ribbon.button.top"), "viewTop", { size: "compact" })}
+              {btn("view.preset.bottom", t("workbench.ribbon.button.bottom"), "viewTop", { size: "compact" })}
             </RibbonStack>
             <RibbonStack>
-              {btn("view.preset.right", "右视", "viewRight", { size: "compact" })}
-              {btn("view.preset.left", "左视", "viewRight", { size: "compact" })}
+              {btn("view.preset.right", t("workbench.ribbon.button.right"), "viewRight", { size: "compact" })}
+              {btn("view.preset.left", t("workbench.ribbon.button.left"), "viewRight", { size: "compact" })}
             </RibbonStack>
             <RibbonStack>
-              {btn("view.fit", "居中适配", "fitView", { size: "compact" })}
-              {btn("view.normalTo", "正视此面", "normalTo", { size: "compact" })}
+              {btn("view.fit", t("workbench.ribbon.button.fit"), "fitView", { size: "compact" })}
+              {btn("view.normalTo", t("workbench.ribbon.button.normalTo"), "normalTo", { size: "compact" })}
             </RibbonStack>
             <RibbonStack>
-              {btn("view.zoomIn", "放大", "zoomIn", { size: "compact" })}
-              {btn("view.zoomOut", "缩小", "zoomOut", { size: "compact" })}
+              {btn("view.zoomIn", t("workbench.ribbon.button.zoomIn"), "zoomIn", { size: "compact" })}
+              {btn("view.zoomOut", t("workbench.ribbon.button.zoomOut"), "zoomOut", { size: "compact" })}
             </RibbonStack>
             <RibbonStack>
-              {btn("view.rotateLeft", "左转90°", "rotateLeft", { size: "compact" })}
-              {btn("view.rotateRight", "右转90°", "rotateRight", { size: "compact" })}
-            </RibbonStack>
-          </RibbonGroup>
-          <RibbonGroup label="画面与显示">
-            <RibbonStack>
-              {btn("display.style.shadedEdges", "带边着色", "cube", { size: "compact" })}
-              {btn("display.style.shaded", "纯着色", "shaded", { size: "compact" })}
-            </RibbonStack>
-            <RibbonStack>
-              {btn("display.style.translucent", "半透明", "translucent", { size: "compact" })}
-              {btn("display.style.wireframe", "线框", "wireframe", { size: "compact" })}
-            </RibbonStack>
-            <RibbonStack>
-              {btn("display.style.hlr", "工程线稿", "drawing2d", { size: "compact" })}
-              {btn("view.toggleKeepInBox", "范围盒", "boundingBox", { size: "compact" })}
-            </RibbonStack>
-            <RibbonStack>
-              {btn("view.toggleSectionCut", "剖切", "sectionCut", { size: "compact" })}
-              {btn("view.toggleExplode", "爆炸视图", "explode", { size: "compact" })}
-            </RibbonStack>
-            <RibbonStack>
-              {btn("display.hideSelected", "隐藏选中", "eyeOff", { size: "compact" })}
-              {btn("display.showAll", "显示全部", "eye", { size: "compact" })}
-            </RibbonStack>
-            <RibbonStack>
-              {btn("view.mode3d", "三维视图", "view3d", { size: "compact" })}
-              {btn("view.modeDrawing", "2D 工程图", "drawing2d", { size: "compact" })}
+              {btn("view.rotateLeft", t("workbench.ribbon.button.rotateLeft", { angle: rightAngle }), "rotateLeft", { size: "compact" })}
+              {btn("view.rotateRight", t("workbench.ribbon.button.rotateRight", { angle: rightAngle }), "rotateRight", { size: "compact" })}
             </RibbonStack>
           </RibbonGroup>
-          <RibbonGroup label="工作区">
+          <RibbonGroup label={t("workbench.ribbon.group.appearance")}>
             <RibbonStack>
-              {btn("layout.preset.standard", "标准建模", "layout", { size: "compact" })}
-              {btn("layout.preset.code", "代码编辑", "code", { size: "compact" })}
+              {btn("display.style.shadedEdges", t("workbench.ribbon.button.shadedEdges"), "cube", { size: "compact" })}
+              {btn("display.style.shaded", t("workbench.ribbon.button.shaded"), "shaded", { size: "compact" })}
             </RibbonStack>
             <RibbonStack>
-              {btn("layout.preset.ai", "AI 辅助", "sparkles", { size: "compact" })}
-              {btn("layout.toggleZen", "全屏看图", "maximize", { size: "compact" })}
+              {btn("display.style.translucent", t("workbench.ribbon.button.translucent"), "translucent", { size: "compact" })}
+              {btn("display.style.wireframe", t("workbench.ribbon.button.wireframe"), "wireframe", { size: "compact" })}
             </RibbonStack>
             <RibbonStack>
-              {btn("layout.toggleLeft", "左侧栏", "sidebarLeft", { size: "compact" })}
-              {btn("layout.toggleRight", "右侧栏", "sidebarRight", { size: "compact" })}
+              {btn("display.style.hlr", t("workbench.ribbon.button.hiddenLines"), "drawing2d", { size: "compact" })}
+              {btn("view.toggleKeepInBox", t("workbench.ribbon.button.bounds"), "boundingBox", { size: "compact" })}
+            </RibbonStack>
+            <RibbonStack>
+              {btn("view.toggleSectionCut", t("workbench.ribbon.button.section"), "sectionCut", { size: "compact" })}
+              {btn("view.toggleExplode", t("workbench.ribbon.button.explode"), "explode", { size: "compact" })}
+            </RibbonStack>
+            <RibbonStack>
+              {btn("display.hideSelected", t("workbench.ribbon.button.hideSelected"), "eyeOff", { size: "compact" })}
+              {btn("display.showAll", t("workbench.ribbon.button.showAll"), "eye", { size: "compact" })}
+            </RibbonStack>
+            <RibbonStack>
+              {btn("view.mode3d", t("workbench.ribbon.button.view3d"), "view3d", { size: "compact" })}
+              {btn("view.modeDrawing", t("workbench.ribbon.drawing2d"), "drawing2d", { size: "compact" })}
+            </RibbonStack>
+          </RibbonGroup>
+          <RibbonGroup label={t("workbench.ribbon.group.workspace")}>
+            <RibbonStack>
+              {btn("layout.preset.standard", t("workbench.ribbon.button.standardLayout"), "layout", { size: "compact" })}
+              {btn("layout.preset.code", t("workbench.ribbon.button.codeLayout"), "code", { size: "compact" })}
+            </RibbonStack>
+            <RibbonStack>
+              {btn("layout.preset.ai", t("workbench.ribbon.button.aiLayout"), "sparkles", { size: "compact" })}
+              {btn("layout.toggleZen", t("workbench.ribbon.button.zen"), "maximize", { size: "compact" })}
+            </RibbonStack>
+            <RibbonStack>
+              {btn("layout.toggleLeft", t("workbench.ribbon.button.leftPanel"), "sidebarLeft", { size: "compact" })}
+              {btn("layout.toggleRight", t("workbench.ribbon.button.rightPanel"), "sidebarRight", { size: "compact" })}
             </RibbonStack>
           </RibbonGroup>
         </WorkbenchTabPanel>
 
         {/* 6. 代码与工具 (Tools) */}
         <WorkbenchTabPanel prefix="ribbon" id="tools" active={activeTab === "tools"} className="ribbon-panel">
-          <RibbonGroup label="源码与参数">
-            {btn("panel.openSource", "查看源码", "code", { variant: "primary" })}
+          <RibbonGroup label={t("workbench.ribbon.group.sourceParameters")}>
+            {btn("panel.openSource", t("workbench.ribbon.button.viewSource"), "code", { variant: "primary" })}
             <RibbonStack>
-              {btn("source.focusSelection", "定位代码", "code", { size: "compact" })}
-              {btn("file.loadSource", "导入脚本", "assetImport", { size: "compact" })}
+              {btn("source.focusSelection", t("workbench.ribbon.button.findCode"), "code", { size: "compact" })}
+              {btn("file.loadSource", t("workbench.ribbon.button.importScript"), "assetImport", { size: "compact" })}
             </RibbonStack>
             <RibbonStack>
-              {btn("file.downloadSource", "下载源码", "export", { size: "compact" })}
-              {btn("panel.openProperties", "参数列表", "properties", { size: "compact" })}
+              {btn("file.downloadSource", t("workbench.ribbon.button.downloadSource"), "export", { size: "compact" })}
+              {btn("panel.openProperties", t("workbench.ribbon.button.parameters"), "properties", { size: "compact" })}
             </RibbonStack>
-            {btn("panel.openChecks", "设计规则", "shieldCheck")}
+            {btn("panel.openChecks", t("workbench.ribbon.button.designRules"), "shieldCheck")}
           </RibbonGroup>
-          <RibbonGroup label="快捷工具">
-            {btn("command.openPalette", "搜索命令", "command")}
-            {btn("prefs.openSettings", "设置中心", "settings")}
+          <RibbonGroup label={t("workbench.ribbon.group.quickTools")}>
+            {btn("command.openPalette", t("workbench.ribbon.button.searchCommands"), "command")}
+            {btn("prefs.openSettings", t("workbench.ribbon.button.settings"), "settings")}
           </RibbonGroup>
         </WorkbenchTabPanel>
 
         {/* 7. AI 助手 (AI Studio) */}
         <WorkbenchTabPanel prefix="ribbon" id="ai" active={activeTab === "ai"} className="ribbon-panel">
-          <RibbonGroup label="AI 建模">
-            {btn("ai.openGenerate", "AI 新建零件", "sparkles", { variant: "ai" })}
-            {btn("ai.openEdit", "AI 修改当前", "sparkles", { variant: "ai" })}
-            {btn("ai.inlinePrompt", "画面快捷修改", "sparkles")}
+          <RibbonGroup label={t("workbench.ribbon.group.aiModeling")}>
+            {btn("ai.openGenerate", t("workbench.ribbon.button.aiGenerate"), "sparkles", { variant: "ai" })}
+            {btn("ai.openEdit", t("workbench.ribbon.button.aiEdit"), "sparkles", { variant: "ai" })}
+            {btn("ai.inlinePrompt", t("workbench.ribbon.button.inlineAi"), "sparkles")}
           </RibbonGroup>
-          <RibbonGroup label="任务操作">
-            {btn("ai.editSelected", "修改选中处", "sparkles")}
-            {btn("ai.cancel", "停止生成", "close")}
+          <RibbonGroup label={t("workbench.ribbon.group.aiTasks")}>
+            {btn("ai.editSelected", t("workbench.ribbon.button.editSelection"), "sparkles")}
+            {btn("ai.cancel", t("workbench.ribbon.button.stopAi"), "close")}
           </RibbonGroup>
         </WorkbenchTabPanel>
 
         {/* Contextual Tab A: Sketch */}
         {sketchActive && (
           <WorkbenchTabPanel prefix="ribbon" id="sketch" active={activeTab === "sketch"} className="ribbon-panel">
-            <RibbonGroup label="草图视角">
-              {btn("view.normalTo", "正视草图面", "normalTo", { variant: "sketch" })}
+            <RibbonGroup label={t("workbench.ribbon.group.sketchView")}>
+              {btn("view.normalTo", t("workbench.ribbon.button.sketchNormal"), "normalTo", { variant: "sketch" })}
             </RibbonGroup>
-            <RibbonGroup label="绘制图形">
-              {btn("sketch.addRect", "矩形", "boxPrimitive")}
-              {btn("sketch.addCircle", "圆", "measureCircle")}
+            <RibbonGroup label={t("workbench.ribbon.group.sketchDraw")}>
+              {btn("sketch.addRect", t("workbench.ribbon.button.rectangle"), "boxPrimitive")}
+              {btn("sketch.addCircle", t("workbench.ribbon.button.circle"), "measureCircle")}
               <RibbonStack>
-                {btn("sketch.addLine", "直线", "wireframe", { size: "compact" })}
-                {btn("sketch.addArc", "圆弧", "fillet", { size: "compact" })}
+                {btn("sketch.addLine", t("workbench.ribbon.button.line"), "wireframe", { size: "compact" })}
+                {btn("sketch.addArc", t("workbench.ribbon.button.arc"), "fillet", { size: "compact" })}
               </RibbonStack>
             </RibbonGroup>
-            <RibbonGroup label="添加约束">
+            <RibbonGroup label={t("workbench.ribbon.group.sketchConstraints")}>
               <RibbonStack>
-                {btn("sketch.constrainHorizontal", "水平 / 竖直", "flip", { size: "compact" })}
-                {btn("sketch.constrainDimension", "距离 / 直径", "measureFace", { size: "compact" })}
+                {btn("sketch.constrainHorizontal", t("workbench.ribbon.button.horizontalVertical"), "flip", { size: "compact" })}
+                {btn("sketch.constrainDimension", t("workbench.ribbon.button.dimension"), "measureFace", { size: "compact" })}
               </RibbonStack>
             </RibbonGroup>
-            <RibbonGroup label="完成草图">
-              {btn("dashboard.confirm", "完成草图", "check", { variant: "primary" })}
-              {btn("dashboard.cancel", "取消", "close")}
+            <RibbonGroup label={t("workbench.ribbon.group.sketchFinish")}>
+              {btn("dashboard.confirm", t("workbench.ribbon.button.finishSketch"), "check", { variant: "primary" })}
+              {btn("dashboard.cancel", t("workbench.ribbon.button.cancel"), "close")}
             </RibbonGroup>
           </WorkbenchTabPanel>
         )}
@@ -570,12 +600,12 @@ export function RibbonBar({
         {/* Contextual Tab B: 2D Drawing */}
         {drawingActive && (
           <WorkbenchTabPanel prefix="ribbon" id="drawing" active={activeTab === "drawing"} className="ribbon-panel">
-            <RibbonGroup label="返回视图">
-              {btn("view.mode3d", "返回 3D 模型", "view3d", { variant: "primary" })}
+            <RibbonGroup label={t("workbench.ribbon.group.modelView")}>
+              {btn("view.mode3d", t("workbench.ribbon.button.returnToModel"), "view3d", { variant: "primary" })}
             </RibbonGroup>
-            <RibbonGroup label="导出图纸">
-              {btn("export.drawing", "导出工程图 SVG", "drawing2d")}
-              {btn("export.dxf", "导出切割 DXF", "export")}
+            <RibbonGroup label={t("workbench.ribbon.group.drawingExport")}>
+              {btn("export.drawing", t("workbench.ribbon.button.exportDrawing"), "drawing2d")}
+              {btn("export.dxf", t("workbench.ribbon.button.exportDxf"), "export")}
             </RibbonGroup>
           </WorkbenchTabPanel>
         )}

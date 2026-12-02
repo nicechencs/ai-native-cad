@@ -1,3 +1,4 @@
+import { useI18n } from "../../core/i18n/i18nContext.tsx";
 /**
  * Change Preview for a candidate branch.
  * Confirm merges the preview. Discard drops it. Both actions are semantic session commands.
@@ -27,22 +28,23 @@ export function ChangePreviewCard({
   onCommit,
   onDiscard,
 }: ChangePreviewCardProps) {
-  const view = buildChangePreviewView(preview);
+  const { t, resolvedLocale } = useI18n();
+  const view = buildChangePreviewView(preview, resolvedLocale);
   return (
-    <section className="card change-preview-card" aria-label="变更预览">
+    <section className="card change-preview-card" aria-label={t("ai.preview.title")}>
       <div className="card-header">
-        <span className="card-title">变更预览</span>
+        <span className="card-title">{t("ai.preview.title")}</span>
         <span className="mini-badge">{view.previewBranch}</span>
         {showingCandidatePreview ? (
-          <span className="mini-badge is-ok">3D 实时预览</span>
+          <span className="mini-badge is-ok">{t("ai.preview.live3d")}</span>
         ) : canPreviewCandidate ? (
-          <span className="mini-badge">正在对比原模型</span>
+          <span className="mini-badge">{t("ai.preview.comparingOriginal")}</span>
         ) : null}
         <span className={verdictClassName(view.overall)}>{view.overall}</span>
       </div>
       <p className="contract-summary">{view.planSummary}</p>
-      <p className="validation-kernel">内核 {view.kernelLabel} · 体积 {view.volumeLabel}</p>
-      <ul className="validation-layers" aria-label="预览门禁">
+      <p className="validation-kernel">{t("ai.preview.kernelVolume", { kernel: view.kernelLabel, volume: view.volumeLabel })}</p>
+      <ul className="validation-layers" aria-label={t("ai.preview.gates")}>
         {view.badges.map((badge) => (
           <li key={badge.layer}>
             <span className="diag-code">{badge.shortLabel}</span>
@@ -52,33 +54,33 @@ export function ChangePreviewCard({
           </li>
         ))}
       </ul>
-      <h4 className="explain-heading">参数差异</h4>
+      <h4 className="explain-heading">{t("ai.preview.parameterDiff")}</h4>
       {view.parameterLines.length === 0 ? (
-        <p className="workbench-panel-empty">没有参数差异。</p>
+        <p className="workbench-panel-empty">{t("ai.preview.noParameters")}</p>
       ) : (
-        <ul className="explain-list" aria-label="参数差异">
+        <ul className="explain-list" aria-label={t("ai.preview.parameterDiff")}>
           {view.parameterLines.map((line) => <li key={line}><code>{line}</code></li>)}
         </ul>
       )}
-      <h4 className="explain-heading">特征差异</h4>
+      <h4 className="explain-heading">{t("ai.preview.featureDiff")}</h4>
       {view.featureLines.length === 0 ? (
-        <p className="workbench-panel-empty">没有特征差异。</p>
+        <p className="workbench-panel-empty">{t("ai.preview.noFeatures")}</p>
       ) : (
-        <ul className="explain-list" aria-label="特征差异">
+        <ul className="explain-list" aria-label={t("ai.preview.featureDiff")}>
           {view.featureLines.map((line) => <li key={line}>{line}</li>)}
         </ul>
       )}
       <div className="pill-group">
         {canPreviewCandidate && onTogglePreviewDisplayMode && (
           <button type="button" className="studio-btn studio-btn-sm" onClick={onTogglePreviewDisplayMode}>
-            {showingCandidatePreview ? "对比原模型" : "查看 AI 3D 预览"}
+            {showingCandidatePreview ? t("ai.preview.compareOriginal") : t("ai.preview.show3d")}
           </button>
         )}
         <button type="button" className="studio-btn studio-btn-sm" disabled={busy} onClick={() => void onCommit()}>
-          {busy ? "处理中…" : "确认合入"}
+          {busy ? t("ai.action.working") : t("ai.preview.merge")}
         </button>
         <button type="button" className="studio-btn studio-btn-sm" disabled={busy} onClick={() => void onDiscard()}>
-          放弃回滚
+          {t("ai.preview.discard")}
         </button>
       </div>
     </section>

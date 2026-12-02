@@ -11,16 +11,37 @@ const TEXT_STYLES: [[(&str, &str); 2]; 2] = [
 
 /// Write a metric engineering drawing with UTF-8 text and layer-based styling.
 pub fn render_dxf(sheet: &VectorSheet) -> String {
+    render_dxf_for_locale(sheet, None)
+}
+
+/// Write a metric DXF with CJK text styles suited to the drawing locale.
+pub fn render_dxf_for_locale(sheet: &VectorSheet, locale: Option<&str>) -> String {
+    let mut text_styles = TEXT_STYLES;
+    let has_kana = sheet.items.iter().any(|item| {
+        matches!(item, VectorPrimitive::Text { text, .. } if text.chars().any(super::pdf_ttf::is_kana))
+    });
+    let is_japanese = super::pdf_ttf::is_japanese_locale(locale) || (locale.is_none() && has_kana);
+    if is_japanese {
+        text_styles[1][0].1 = "meiryo.ttc";
+        text_styles[1][1].1 = "meiryob.ttc";
+    }
+    let codepage = if is_japanese {
+        "ANSI_932"
+    } else if locale.is_none_or(|value| super::pdf_ttf::locale_starts_with(value, "zh")) {
+        "ANSI_936"
+    } else {
+        "ANSI_1252"
+    };
     // AC1021 stores text as UTF-8 regardless of the legacy $DWGCODEPAGE value.
-    let mut out = String::from(
-        "0\nSECTION\n2\nHEADER\n9\n$ACADVER\n1\nAC1021\n9\n$DWGCODEPAGE\n3\nUTF-8\n9\n$INSUNITS\n70\n4\n9\n$MEASUREMENT\n70\n1\n9\n$LWDISPLAY\n290\n1\n",
+    let mut out = format!(
+        "0\nSECTION\n2\nHEADER\n9\n$ACADVER\n1\nAC1021\n9\n$DWGCODEPAGE\n3\n{codepage}\n9\n$INSUNITS\n70\n4\n9\n$MEASUREMENT\n70\n1\n9\n$LWDISPLAY\n290\n1\n",
     );
     let _ = write!(
         out,
         "9\n$LIMMIN\n10\n0.0\n20\n0.0\n9\n$LIMMAX\n10\n{:.9}\n20\n{:.9}\n0\nENDSEC\n",
         sheet.page_w_mm, sheet.page_h_mm,
     );
-    write_tables(&mut out);
+    write_tables(&mut out, &text_styles);
     out.push_str("0\nSECTION\n2\nENTITIES\n");
     for item in &sheet.items {
         match item {
@@ -101,9 +122,9 @@ pub fn render_dxf(sheet: &VectorSheet) -> String {
                     TextAnchor::End => 2,
                 };
                 let (style, _) =
-                    TEXT_STYLES[usize::from(text.chars().any(is_cjk))][usize::from(*bold)];
-                // A text DXF group value occupies exactly one line.
-                let text = text.replace(char::is_control, " ");
+                    text_styles[usize::from(text.chars().any(is_cjk))][usize::from(*bold)];
+                // A text DXF group value occupies exactly one line; map `⌀` to AutoCAD `%%c`.
+                let text = text.replace(char::is_control, " ").replace('⌀', "%%c");
                 let _ = write!(
                     out,
                     "10\n{x:.9}\n20\n{y:.9}\n30\n0.0\n40\n{size_mm:.9}\n1\n{text}\n50\n{angle_deg:.9}\n7\n{style}\n72\n{alignment}\n11\n{x:.9}\n21\n{y:.9}\n31\n0.0\n100\nAcDbText\n73\n0\n",
@@ -146,7 +167,7 @@ fn layer_aci_color(layer: &VectorLayer) -> i16 {
     }
 }
 
-fn write_tables(out: &mut String) {
+fn write_tables(out: &mut String, text_styles: &[[(&str, &str); 2]; 2]) {
     let mut dashed: Vec<(&str, &[f64])> = Vec::new();
     for layer in &VectorLayer::ALL {
         let pattern = layer.dash_mm();
@@ -199,9 +220,9 @@ fn write_tables(out: &mut String) {
     let _ = writeln!(
         out,
         "0\nENDTAB\n0\nTABLE\n2\nSTYLE\n70\n{}",
-        TEXT_STYLES.iter().flatten().count(),
+        text_styles.iter().flatten().count(),
     );
-    for &(name, font) in TEXT_STYLES.iter().flatten() {
+    for &(name, font) in text_styles.iter().flatten() {
         let _ = write!(
             out,
             "0\nSTYLE\n100\nAcDbSymbolTableRecord\n100\nAcDbTextStyleTableRecord\n2\n{name}\n70\n0\n40\n0.0\n41\n1.0\n50\n0.0\n71\n0\n42\n2.5\n3\n{font}\n4\n\n"

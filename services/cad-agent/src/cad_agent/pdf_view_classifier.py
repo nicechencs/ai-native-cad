@@ -10,6 +10,8 @@ for title blocks, BOM tables, technical notes, and per-view dimension halos.
 from __future__ import annotations
 
 import math
+import re
+import unicodedata
 from dataclasses import dataclass
 from typing import Any, Literal, Sequence
 
@@ -21,6 +23,31 @@ ProjectionSystem = Literal["first_angle", "third_angle", "unknown"]
 
 _DIAG_RATIO_THRESHOLD = 0.18
 _MIN_CLUSTER_SEGS = 3
+_VIEW_LABELS: dict[ViewRole, str] = {
+    "front": r"front(?: view)?|主视图|正视图|正面図|Vorderansicht",
+    "top": r"top(?: view)?|俯视图|顶视图|平面図|上面図|Draufsicht",
+    "right": r"right(?:[- ]side)?(?: view)?|右视图|右侧视图|右側面図|rechte\s+Seitenansicht|Seitenansicht\s+von\s+rechts|Ansicht\s+von\s+rechts",
+    "left": r"left(?:[- ]side)?(?: view)?|左视图|左侧视图|左側面図|linke\s+Seitenansicht|Seitenansicht\s+von\s+links|Ansicht\s+von\s+links",
+    "iso": r"iso(?:metric)?(?: view)?|等轴测图|轴测图|等角図|等角投影図|アイソメ図|Isometrie|isometrische Ansicht",
+    "section": r"section(?: view)?|剖视图|剖面图|断面図|Schnitt(?:ansicht)?",
+    "detail": r"detail(?: view)?|详图|局部放大图|詳細図|Detailansicht|Einzelheit",
+}
+_CALLOUT_TAG = r"[A-Z](?:[-–][A-Z])?"
+_SCALE_TAG = r"(?:\(\s*(?:(?:Scale|Maßstab|尺度|比例)\s*[:：]?\s*)?\d+\s*:\s*\d+\s*\)|(?:M\s*)?\d+\s*:\s*\d+)"
+_VIEW_LABEL_PATTERNS = {
+    role: re.compile(
+        rf"(?:{_CALLOUT_TAG}\s*[:：]?\s*)?(?:{labels})"
+        rf"(?:\s*[:：]?\s*{_CALLOUT_TAG})?"
+        rf"(?:\s*{_SCALE_TAG})?",
+        re.IGNORECASE,
+    )
+    for role, labels in _VIEW_LABELS.items()
+}
+
+
+def _role_from_label(label: str) -> ViewRole | None:
+    normalized = " ".join(unicodedata.normalize("NFKC", label).split())
+    return next((role for role, pattern in _VIEW_LABEL_PATTERNS.items() if pattern.fullmatch(normalized)), None)
 
 
 @dataclass(frozen=True, slots=True)
@@ -124,6 +151,7 @@ def classify_pdf_views(vec_doc: PdfVectorDocument) -> ClassifiedSheetLayout:
         )
 
     candidates: list[_CandidateCluster] = []
+    label_roles: dict[int, ViewRole] = {}
     used_ids: set[str] = set()
     for idx, cl in enumerate(split_clusters, start=1):
         vid = cl.view_id
@@ -131,6 +159,10 @@ def classify_pdf_views(vec_doc: PdfVectorDocument) -> ClassifiedSheetLayout:
             vid = f"{cl.view_id}_{idx}"
         used_ids.add(vid)
         is_iso, diag_score = _classify_isometric(cl.visible_segments, cl.circles, cl.width_mm, cl.height_mm)
+        label_role = _role_from_label(cl.label)
+        if label_role is not None:
+            label_roles[len(candidates)] = label_role
+            is_iso = label_role == "iso"
         candidates.append(
             _CandidateCluster(
                 view_id=vid,
@@ -145,8 +177,20 @@ def classify_pdf_views(vec_doc: PdfVectorDocument) -> ClassifiedSheetLayout:
         )
 
     iso_indices = {i for i, c in enumerate(candidates) if c.is_iso}
-    ortho_indices = [i for i in range(len(candidates)) if i not in iso_indices]
+    ortho_indices = [
+        i for i in range(len(candidates)) if i not in iso_indices and label_roles.get(i) not in {"section", "detail"}
+    ]
     roles, alignment_scores, projection_system = _assign_orthographic_roles(candidates, ortho_indices)
+    # Keep inferred roles where the title does not identify another view in that role.
+    labeled_axes = {label_roles[i] for i in ortho_indices if i in label_roles}
+    roles = {i: role for i, role in roles.items() if i in label_roles or role not in labeled_axes}
+    roles.update(label_roles)
+    front = next((i for i in ortho_indices if roles.get(i) == "front"), None)
+    top = next((i for i in ortho_indices if roles.get(i) == "top"), None)
+    if front is not None and top is not None and (front in label_roles or top in label_roles):
+        front_box, top_box = candidates[front].bbox_mm, candidates[top].bbox_mm
+        if _overlap_ratio_1d(front_box[0], front_box[2], top_box[0], top_box[2]) >= 0.35:
+            projection_system = "first_angle" if _center(top_box)[1] > _center(front_box)[1] else "third_angle"
 
     classified_views: list[ClassifiedPdfView] = []
     for idx, cand in enumerate(candidates):
@@ -211,7 +255,7 @@ def _split_cluster_recursive(
     for part_idx, part_segs in enumerate((left_segs, right_segs), start=1):
         sub_cluster = _cluster_from_segments(
             f"{cluster.view_id}_{part_idx}",
-            f"{cluster.label} ({part_idx})",
+            f"{cluster.label} [{part_idx}]" if cluster.label else "",
             part_segs,
             all_circles=all_circles,
         )

@@ -11,9 +11,14 @@ use cad_ir::{
 use cad_kernel_occt::{ComponentMeta, SolidShape};
 use cad_math::{cross3, dot3, norm3, sub3};
 
+use super::layout::stacked_table_anchor;
 use super::obstacle::{CpuGridObstacleField, ObstacleField2D, ObstacleKind, Point2, Rect2};
 use super::visibility::SolidVisibilityOracle;
-use crate::drawing_sheet::{GbtDrawingDocument, sheet_size, views::ProjectedViewContext};
+use crate::drawing_sheet::{
+    GbtDrawingDocument,
+    tables::{drawing_label, fill_drawing_template},
+    views::ProjectedViewContext,
+};
 
 const BALLOON_RADIUS_MM: f64 = 3.5;
 const BALLOON_MIN_PITCH_MM: f64 = 10.5;
@@ -115,7 +120,7 @@ pub(crate) fn collect_bom_items(
     items
 }
 
-/// Estimate vertical height (mm) of the GB/T 10609.2 BOM table so Pass 2 view
+/// Estimate vertical height (mm) of the BOM table so Pass 2 view
 /// packing reserves exact room above the title block.
 pub(crate) fn estimate_bom_table_height(
     solid: &SolidShape,
@@ -141,6 +146,7 @@ pub(crate) fn layout_assembly_balloons_and_bom(
     graph: Option<&CanonicalGraph>,
     default_material: &str,
     include_bom_table: bool,
+    locale: Option<&str>,
     max_threads: usize,
     field: &mut CpuGridObstacleField,
     placed_text_rects: &mut Vec<Rect2>,
@@ -167,13 +173,18 @@ pub(crate) fn layout_assembly_balloons_and_bom(
         } else {
             occluded_component_count += 1;
             let center = bom_items[bom_idx].representative_bbox_center;
+            let template = drawing_label(
+                locale,
+                "drawing.assembly.occludedSectionReason",
+                "装配体零件 `{partName}` 在当前正投影视图中被遮挡，建议启用剖视 A-A 暴露内部结构",
+            );
             section_suggestions.push(AutoDimSectionSuggestion {
                 label: "A-A".into(),
                 plane_origin_mm: center,
                 plane_normal: [0.0, 1.0, 0.0],
-                reason: format!(
-                    "装配体零件 `{}` 在当前正投影视图中被遮挡，建议启用剖视 A-A 暴露内部结构",
-                    bom_items[bom_idx].part_name
+                reason: fill_drawing_template(
+                    template,
+                    &[("partName", &bom_items[bom_idx].part_name)],
                 ),
                 exposed_feature_count: 1,
             });
@@ -294,7 +305,7 @@ pub(crate) fn layout_assembly_balloons_and_bom(
             item.item_number = next_item_no;
             next_item_no += 1;
             if item.note.is_empty() {
-                item.note = "内部件".into();
+                item.note = drawing_label(locale, "drawing.bom.internalPart", "内部件").into();
             }
         }
     }
@@ -302,7 +313,7 @@ pub(crate) fn layout_assembly_balloons_and_bom(
 
     let balloon_crossing_count = count_leader_crossings(&leader_segments_paper);
     let bom_table = if include_bom_table {
-        build_bom_table(&bom_items, doc)
+        build_bom_table(&bom_items, doc, locale)
     } else {
         None
     };
@@ -318,33 +329,17 @@ pub(crate) fn layout_assembly_balloons_and_bom(
     }
 }
 
-/// Build a GB/T 10609.2 BOM table (`明细栏`, `180 mm` wide) anchored directly
-/// above the title block (`TableRowDirection::Up`).
+/// Build the localized BOM using GB/T 10609.2 column proportions.
 pub(crate) fn build_bom_table(
     bom_items: &[BomItem],
     doc: &GbtDrawingDocument,
+    locale: Option<&str>,
 ) -> Option<DrawingTable> {
     if bom_items.is_empty() {
         return None;
     }
-    let (page_w, page_h) = sheet_size(&doc.sheet.base.paper_size);
-    let inset = if doc.gbt_frame {
-        if page_w.max(page_h) > 420.0 {
-            10.0
-        } else {
-            5.0
-        }
-    } else {
-        5.0
-    };
-    let (origin_x, base_y, width_scale) = if let Some(tb) = &doc.gbt_title_block {
-        let tb_origin = tb
-            .origin_mm
-            .unwrap_or([page_w - inset - tb.width_mm, inset]);
-        (tb_origin[0], tb_origin[1] + tb.height_mm, tb.width_mm / 180.0)
-    } else {
-        (page_w - inset - 180.0, inset, 1.0)
-    };
+    let (origin_x, base_y, width) = stacked_table_anchor(doc);
+    let width_scale = width / 180.0;
 
     // Standard GB/T 10609.2 column widths summing to 180 mm.
     let col_widths: Vec<f64> = [14.0, 34.0, 54.0, 14.0, 28.0, 18.0, 18.0]
@@ -358,12 +353,25 @@ pub(crate) fn build_bom_table(
     }
 
     let mut cells = Vec::with_capacity((bom_items.len() + 1) * 7);
-    let headers = ["序号", "代号", "名称", "数量", "材料", "单重kg", "备注"];
-    for (c, text) in headers.into_iter().enumerate() {
+    let headers = [
+        ("drawing.bom.item", "序号"),
+        ("drawing.bom.partNo", "代号"),
+        ("drawing.bom.name", "名称"),
+        ("drawing.bom.qty", "数量"),
+        ("drawing.bom.material", "材料"),
+        ("drawing.bom.unitMass", "单重kg"),
+        ("drawing.bom.remark", "备注"),
+    ];
+    for (c, (key, legacy)) in headers.into_iter().enumerate() {
+        let label = drawing_label(locale, key, legacy);
         cells.push(DrawingTableCell {
             row: 0,
             column: c,
-            text: text.to_owned(),
+            text: if c == 5 && locale.is_some() {
+                format!("{label} (kg)")
+            } else {
+                label.to_owned()
+            },
             row_span: 1,
             column_span: 1,
         });

@@ -1,3 +1,4 @@
+import { getActiveStudioLocale, translateStudio } from "../core/i18n/catalog.ts";
 import { useCallback, useEffect, useRef, useState, type RefObject } from "react";
 import { MATERIAL_PRESETS } from "../data/demoWorkbenchState.ts";
 import type { ChangePreviewInput } from "../core/session/engineeringSession.ts";
@@ -117,12 +118,12 @@ export interface ClassifyAiRunInput {
 function aiRecoveryAction(kind: "config_error" | "error" | "offline_error"): { label: string; onClick: () => void } {
   if (kind === "config_error") {
     return {
-      label: "配置密钥",
+      label: translateStudio("ai.action.configureKey"),
       onClick: () => window.dispatchEvent(new Event("aicad:open-ai-settings")),
     };
   }
   return {
-    label: "重试",
+    label: translateStudio("ai.action.retry"),
     onClick: () => window.dispatchEvent(new Event("aicad:retry-last-ai")),
   };
 }
@@ -165,11 +166,11 @@ export function classifyAiRunOutcome(input: ClassifyAiRunInput): AiRunOutcome {
   if (!hasResponse) {
     return {
       kind: "offline_error",
-      title: mode === "edit" ? "AI 增量修改不可用" : "AI 服务未连接",
+      title: mode === "edit" ? translateStudio("ai.run.editUnavailable") : translateStudio("ai.run.serviceDisconnected"),
       message:
         mode === "edit"
-          ? "工作台 AI 服务未连接，无法执行增量修改。请连接工作台服务并在 AI 设置中配置真实 LLM API Key 后重试。"
-          : "工作台 AI 服务未连接，无法生成模型（已禁用离线假模板兜底）。请连接工作台服务并在 AI 设置中配置真实 LLM API Key 后重试。",
+          ? translateStudio("ai.run.editOffline")
+          : translateStudio("ai.run.generationOffline"),
     };
   }
 
@@ -187,10 +188,10 @@ export function classifyAiRunOutcome(input: ClassifyAiRunInput): AiRunOutcome {
   if (errorCode === "llm_not_configured" || errorCode === "edit_requires_llm") {
     return {
       kind: "config_error",
-      title: "需要配置真实 LLM",
+      title: translateStudio("ai.run.llmRequired"),
       message:
         errorText ||
-        "当前未配置可用的 LLM（OpenAI / Gemini / 本地兼容接口），请点击 AI 设置填写 API Key 或模型端点后重试。",
+        translateStudio("ai.run.llmUnconfigured"),
       errorCode,
     };
   }
@@ -232,13 +233,13 @@ export function classifyAiRunOutcome(input: ClassifyAiRunInput): AiRunOutcome {
     const errMsg =
       errorText ||
       (isHardValidationFailure
-        ? "模型变更未通过编译或几何门禁校验，已保留当前工程状态。"
+        ? translateStudio("ai.run.validationFailed")
         : !sourceText.trim()
-          ? "AI 后端未返回有效 KCL 预览源码，已保留当前工程状态。"
-          : `AI 生成请求失败 (HTTP ${streamErrorStatus ?? responseStatus ?? 500})`);
+          ? translateStudio("ai.run.missingKcl")
+          : translateStudio("ai.run.httpFailure", { status: streamErrorStatus ?? responseStatus ?? 500 }));
     return {
       kind: "error",
-      title: mode === "edit" ? "AI 增量修改失败" : "AI 生成失败",
+      title: mode === "edit" ? translateStudio("ai.run.editFailed") : translateStudio("ai.run.generationFailed"),
       message: errMsg,
       drawingDiffBundle,
     };
@@ -272,10 +273,10 @@ export function classifyAiRunOutcome(input: ClassifyAiRunInput): AiRunOutcome {
       const verdict = parsedPreview.verificationReport.overall_status;
       const summaryMsg =
         verdict === "UNKNOWN"
-          ? "AI 变更预览已就绪（部分门禁 UNKNOWN，请审阅后确认合入）"
+          ? translateStudio("ai.run.previewUnknown")
           : mode === "edit"
-            ? "AI 增量修改预览已就绪，请审阅后确认合入"
-            : "AI 零件生成预览已就绪，请审阅后确认合入";
+            ? translateStudio("ai.run.editPreviewReady")
+            : translateStudio("ai.run.generationPreviewReady");
       return {
         kind: "preview_ready",
         preview: parsedPreview,
@@ -303,15 +304,15 @@ export function classifyAiRunOutcome(input: ClassifyAiRunInput): AiRunOutcome {
   if (payload?.ok === false) {
     return {
       kind: "error",
-      title: "已生成 KCL 源码，但服务端编译失败，请查看诊断。",
-      message: "已生成 KCL 源码，但服务端编译失败，请查看诊断。",
+      title: translateStudio("ai.run.compilationFailed"),
+      message: translateStudio("ai.run.compilationFailed"),
       source: sourceText,
       previewModel: generatedPreview,
       drawingDiffBundle,
     };
   }
 
-  const summaryMsg = mode === "edit" ? "AI 增量修改已通过门禁并同步模型" : "AI 新零件已生成并编译";
+  const summaryMsg = mode === "edit" ? translateStudio("ai.run.editSucceeded") : translateStudio("ai.run.generationSucceeded");
   return {
     kind: "direct_apply",
     source: sourceText,
@@ -455,8 +456,8 @@ export function useWorkbenchAi({
             if (saved.envStatus) setAiConfigStatus(saved.envStatus);
             notify({
               level: "success",
-              title: "AI 模型配置已安全保存",
-              detail: saved.storage === "server-file" ? "已写入本机配置文件 (~/.aicad-studio)" : "已保存到浏览器本地",
+              title: translateStudio("ai.notify.profilesSaved"),
+              detail: saved.storage === "server-file" ? translateStudio("ai.notify.profilesStoredInFile") : translateStudio("ai.notify.profilesStoredInBrowser"),
               source: "AI",
             });
             return true;
@@ -471,7 +472,7 @@ export function useWorkbenchAi({
       setActiveAiProfileId(localSaved.activeProfileId);
       notify({
         level: "success",
-        title: "AI 模型配置已保存到本地浏览器",
+        title: translateStudio("ai.notify.profilesSavedToBrowser"),
         source: "AI",
       });
       return true;
@@ -519,7 +520,7 @@ export function useWorkbenchAi({
           setAiProfileStorage(saved.storage);
           setAiProfiles(saved.profiles);
           setActiveAiProfileId(saved.activeProfileId);
-          notify({ level: "info", title: "已清空所有已保存的 AI 模型配置", source: "AI" });
+          notify({ level: "info", title: translateStudio("ai.notify.profilesCleared"), source: "AI" });
           return;
         }
       } catch {
@@ -528,7 +529,7 @@ export function useWorkbenchAi({
     }
     setAiProfiles([]);
     setActiveAiProfileId(null);
-    notify({ level: "info", title: "已重置 AI 模型配置", source: "AI" });
+    notify({ level: "info", title: translateStudio("ai.notify.profilesReset"), source: "AI" });
   }, [backend, notify]);
 
   const handleTestAiConnection = useCallback(
@@ -539,7 +540,7 @@ export function useWorkbenchAi({
       return {
         ok: false,
         provider: payload.provider,
-        message: "当前离线环境无法执行网络连通性测试。",
+        message: translateStudio("ai.settings.testOffline"),
       };
     },
     [backend],
@@ -586,7 +587,7 @@ export function useWorkbenchAi({
           ? {
               ...item,
               status: "cancelled",
-              feedback: { status: "error", message: "任务已取消", durationMs: Date.now() - item.createdAt },
+              feedback: { status: "error", message: translateStudio("ai.run.cancelled"), durationMs: Date.now() - item.createdAt },
             }
           : item,
       );
@@ -598,14 +599,14 @@ export function useWorkbenchAi({
     if (!abortAiRequest()) return;
     setAiGenerating(false);
     setAiProgressSteps([]);
-    notify({ level: "info", title: "源码已更新，已取消上次 AI 任务", source: "AI" });
+    notify({ level: "info", title: translateStudio("ai.run.staleCancelled"), source: "AI" });
   }, [abortAiRequest, notify]);
 
   const handleCancelAi = useCallback(() => {
     if (!abortAiRequest()) return;
     setAiGenerating(false);
     setAiProgressSteps([]);
-    notify({ level: "info", title: "已中止当前 AI 生成任务", source: "AI" });
+    notify({ level: "info", title: translateStudio("ai.run.aborted"), source: "AI" });
   }, [abortAiRequest, notify]);
 
   // The document supplies its writer at launch so all AI results use the normal source-update path.
@@ -638,7 +639,7 @@ export function useWorkbenchAi({
         id: runId,
         createdAt: startedAt,
         mode,
-        prompt: prompt.trim() || (options?.referenceImages?.length ? "[参考图建模]" : ""),
+        prompt: prompt.trim() || (options?.referenceImages?.length ? translateStudio("ai.run.imagePrompt") : ""),
         material,
         method: manufacturingMethod,
         ...(contextLabel ? { contextLabel } : {}),
@@ -653,7 +654,7 @@ export function useWorkbenchAi({
       setAiProgressSteps([]);
       notify({
         level: "info",
-        title: mode === "edit" ? "AI 正在增量修改当前模型…" : "AI 正在生成新零件 KCL…",
+        title: mode === "edit" ? translateStudio("ai.run.editing") : translateStudio("ai.run.generating"),
         source: "AI",
         showToast: false,
       });
@@ -699,7 +700,10 @@ export function useWorkbenchAi({
       });
 
       try {
-        const response = await backend.requestAi(requestBody, abort.signal);
+        const response = await backend.requestAi(
+          { ...requestBody, locale: options?.locale || getActiveStudioLocale() },
+          abort.signal,
+        );
         if (!isCurrent()) {
           void response?.body?.cancel().catch(() => {});
           return;
@@ -772,13 +776,13 @@ export function useWorkbenchAi({
               if (isCurrent()) {
                 const errMsg =
                   readErr instanceof Error && readErr.message
-                    ? `SSE 流读取中断: ${readErr.message}`
-                    : "SSE 流读取意外中断";
+                    ? translateStudio("ai.run.streamReadFailed", { reason: readErr.message })
+                    : translateStudio("ai.run.streamUnexpectedEnd");
                 finishError({ status: "error", message: errMsg });
                 const streamTrace = readTraceId(response.headers.get("x-trace-id"), null, "") || undefined;
                 notify({
                   level: "error",
-                  title: "AI 流式响应中断",
+                  title: translateStudio("ai.run.streamInterrupted"),
                   detail: errMsg,
                   source: "AI",
                   ...(streamTrace ? { traceId: streamTrace } : {}),
@@ -847,7 +851,7 @@ export function useWorkbenchAi({
             activeRunIdRef.current = null;
             setAiGenerating(false);
             const undoRevision = applySourceUpdate(outcome.source, {
-              summary: mode === "edit" ? "AI 增量修改" : "AI 生成新零件",
+              summary: mode === "edit" ? translateStudio("ai.run.editSummary") : translateStudio("ai.run.generationSummary"),
               previewModel: outcome.previewModel,
             });
             if (outcome.drawingDiffBundle) {
@@ -920,7 +924,7 @@ export function useWorkbenchAi({
         const sourceToApply =
           outcome.kind === "preview_ready" ? outcome.candidateSource : outcome.source;
         const undoRevision = applySourceUpdate(sourceToApply, {
-          summary: mode === "edit" ? "AI 增量修改" : "AI 生成新零件",
+          summary: mode === "edit" ? translateStudio("ai.run.editSummary") : translateStudio("ai.run.generationSummary"),
           previewModel: outcome.previewModel,
         });
         setVerifiedDrawingDiffBundle(outcome.drawingDiffBundle ?? null, sourceToApply);
@@ -943,7 +947,7 @@ export function useWorkbenchAi({
           finishError({ status: "error", message: msg });
           notify({
             level: "error",
-            title: "AI 请求异常",
+            title: translateStudio("ai.run.requestError"),
             detail: msg,
             source: "AI",
             action: aiRecoveryAction("error"),

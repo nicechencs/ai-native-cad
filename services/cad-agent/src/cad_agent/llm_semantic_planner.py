@@ -15,6 +15,7 @@ from typing import Any
 
 from .dfm_digest_tools import extract_l3_repair_hints
 from .drawing_pdf import crop_view_regions, is_pdf_bytes
+from .i18n_lexicon import normalize_locale
 from .llm import LLMClient
 from .pdf_vector_extract import extract_pdf_vector_document
 from .pdf_view_classifier import classify_pdf_views
@@ -146,6 +147,7 @@ class LLMSemanticPlanner:
         *,
         max_model_tries: int = 2,
         reference_images: Sequence[Any] = (),
+        user_locale: str | None = None,
     ) -> None:
         complete = getattr(client, "complete", None)
         if not callable(complete):
@@ -153,6 +155,7 @@ class LLMSemanticPlanner:
         if isinstance(max_model_tries, bool) or not isinstance(max_model_tries, int) or max_model_tries < 1:
             raise ValueError("max_model_tries must be an integer >= 1")
         self.client = client
+        self.user_locale = normalize_locale(user_locale) if user_locale is not None else None
         self.max_model_tries = max_model_tries
         self.reference_images: tuple[Any, ...] = tuple(reference_images)
         self.last_drawing_spec: CrossSectionDrawingSpec | None = None
@@ -304,7 +307,7 @@ class LLMSemanticPlanner:
             if fp_dict:
                 contract_payload["feature_params"] = fp_dict
 
-        digest = build_stdlib_digest(digest_text, contract)
+        digest = build_stdlib_digest(digest_text, contract, locale=self.user_locale)
         return self._plan(
             mode="create",
             attempt=attempt,
@@ -329,7 +332,7 @@ class LLMSemanticPlanner:
         """Plan a 1→N batch that may touch only the sliced edit set."""
         if not isinstance(context, Mapping):
             raise SemanticCommandError("plan_local_edit context must be a slice_context mapping")
-        digest = build_stdlib_digest(_local_digest_text(target, instruction, context))
+        digest = build_stdlib_digest(_local_digest_text(target, instruction, context), locale=self.user_locale)
         resolved_roi = _resolve_roi_digest_for_edit(context, roi_digest)
         return self._plan(
             mode="local_edit",
@@ -368,6 +371,7 @@ class LLMSemanticPlanner:
                 digest=digest,
                 diagnostics=pending,
                 roi_digest=roi_digest,
+                user_locale=self.user_locale,
             )
             try:
                 proposed = self._request_commands(
@@ -592,6 +596,7 @@ def _user_prompt(
     digest: str,
     diagnostics: Sequence[Mapping[str, Any]],
     roi_digest: Mapping[str, Any] | None = None,
+    user_locale: str | None = None,
 ) -> str:
     sections = [
         f"mode: {mode}",
@@ -627,6 +632,12 @@ def _user_prompt(
     )
     if mode == "local_edit":
         sections.append(_LOCAL_RULES)
+    if user_locale is not None:
+        sections.append(
+            f"user_locale: {user_locale}. Use this locale only for user-facing summaries, "
+            "explanations, and notes in existing free-text fields (such as contract.summary). "
+            "Keep semantic commands, parameter names, units, and IDs in canonical English."
+        )
     return "\n".join(sections)
 
 

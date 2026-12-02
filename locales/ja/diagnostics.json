@@ -2,5 +2,19 @@
   "diag.e102.unit_mismatch": "単位が適合しません。期待値は {expectedUnit}、実際の値は {actualUnit} です。",
   "diag.e404.node_not_found": "ノード {nodeId} が見つかりません。",
   "diag.e400.invalid_command": "コマンド {command} は無効です。理由：{reason}。",
-  "diag.e422.validation_failed": "モデルの検証に失敗しました。理由：{reason}。"
+  "diag.e422.validation_failed": "モデルの検証に失敗しました。理由：{reason}。",
+  "diag.e002.syntax_error": "構文エラー：{detail}",
+  "diag.e101.undefined_identifier": "未定義の識別子：{name}",
+  "diag.e102.dimensional_mismatch": "物理次元が一致しません：{detail}",
+  "diag.e103.type_mismatch": "型が一致しません。期待する型は {expected}、実際の型は {actual} です。",
+  "diag.e104.argument_error": "引数エラー：{detail}",
+  "diag.e105.division_by_zero": "ゼロで除算できません。",
+  "diag.e110.tier_violation": "編集同期レベル {tier} の要件を満たしていません：{detail}",
+  "diag.e120.constraint_error": "拘束エラー：{detail}",
+  "diag.e201.boolean_failed": "ブーリアン演算に失敗しました：{detail}",
+  "diag.e202.kernel_error": "幾何カーネルエラー：{detail}",
+  "diag.e203.import_failed": "形状のインポートに失敗しました：{detail}",
+  "diag.e204.mesh_failed": "メッシュ処理に失敗しました：{detail}",
+  "diag.e301.internal_error": "内部エラー：{detail}",
+  "diag.fallback.with_code": "[{code}] {message}"
 }

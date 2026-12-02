@@ -3,6 +3,9 @@ import { useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import "monaco-editor/esm/vs/editor/edcore.main.js";
 import * as monaco from "monaco-editor/esm/vs/editor/editor.api.js";
 import EditorWorker from "monaco-editor/esm/vs/editor/editor.worker.js?worker";
+import type { SupportedLocale } from "../../../../packages/workbench-shared/src/i18n/index.ts";
+import { formatCompilerDiagnostic } from "../core/i18n/diagnosticFormat.ts";
+import { useI18n } from "../core/i18n/i18nContext.tsx";
 import { KCL_LANGUAGE_ID, KCL_MONACO_EDITOR_OPTIONS, registerKclLanguage } from "../language/kclMonarch.ts";
 export { KCL_MONACO_EDITOR_OPTIONS };
 import type { WorkbenchBackend } from "../sync/workbenchBackend.ts";
@@ -53,25 +56,28 @@ function editorPosition(cursor: KclCursorPosition): monaco.IPosition {
 
 function registerLanguageServices(
   model: monaco.editor.ITextModel,
-  getAnalyzer: () => WorkbenchBackend["analyzeLsp"],
+  getContext: () => { props: KclMonacoEditorProps; locale: SupportedLocale },
 ): monaco.IDisposable[] {
   const query = async (position: monaco.Position, token: monaco.CancellationToken) => {
     if (token.isCancellationRequested) return;
     const source = model.getValue();
     const version = model.getVersionId();
     const { lineNumber, column } = position;
-    const analyzer = getAnalyzer();
+    const { props: { analyzeLsp }, locale } = getContext();
     const controller = new AbortController();
     const cancellation = token.onCancellationRequested(() => controller.abort());
+    const isCurrent = () => !token.isCancellationRequested && !model.isDisposed()
+      && model.getVersionId() === version && getContext().locale === locale;
     try {
       const prefix = model.getLineContent(lineNumber).slice(0, column - 1);
-      const result = await analyzer?.(source, lineNumber, Array.from(prefix).length + 1, controller.signal);
-      if (!token.isCancellationRequested && !model.isDisposed() && model.getVersionId() === version) {
-        return { result: result ?? analyzeKclLspFallback(source, lineNumber, column), fromBackend: Boolean(result) };
+      const col = Array.from(prefix).length + 1;
+      const result = await analyzeLsp?.(source, lineNumber, col, controller.signal, locale);
+      if (isCurrent()) {
+        return { result: result ?? analyzeKclLspFallback(source, lineNumber, column, locale), fromBackend: Boolean(result) };
       }
     } catch {
-      if (!token.isCancellationRequested && !model.isDisposed() && model.getVersionId() === version) {
-        return { result: analyzeKclLspFallback(source, lineNumber, column), fromBackend: false };
+      if (isCurrent()) {
+        return { result: analyzeKclLspFallback(source, lineNumber, column, locale), fromBackend: false };
       }
     } finally {
       cancellation.dispose();
@@ -130,10 +136,11 @@ export default function KclMonacoEditor(props: KclMonacoEditorProps) {
   const container = useRef<HTMLDivElement>(null);
   const instance = useRef<monaco.editor.IStandaloneCodeEditor | null>(null);
   const decorations = useRef<monaco.editor.IEditorDecorationsCollection | null>(null);
-  const latest = useRef(props);
+  const { resolvedLocale: locale } = useI18n();
+  const latest = useRef({ props, locale });
   const [failed, setFailed] = useState(false);
 
-  useLayoutEffect(() => { latest.current = props; });
+  useLayoutEffect(() => { latest.current = { props, locale }; });
 
   useLayoutEffect(() => {
     if (!container.current) return;
@@ -159,7 +166,7 @@ export default function KclMonacoEditor(props: KclMonacoEditorProps) {
         });
         registered = true;
       }
-      const initial = latest.current;
+      const initial = latest.current.props;
       model = monaco.editor.createModel(initial.source, KCL_LANGUAGE_ID);
       editor = monaco.editor.create(container.current, {
         ...KCL_MONACO_EDITOR_OPTIONS,
@@ -175,12 +182,13 @@ export default function KclMonacoEditor(props: KclMonacoEditorProps) {
         editor.onDidChangeModelContent((event) => {
           if (event.isFlush) return;
           const value = attachedModel.getValue();
-          if (value !== latest.current.source) latest.current.onChange(value);
+          const { source, onChange } = latest.current.props;
+          if (value !== source) onChange(value);
         }),
         editor.onDidChangeCursorPosition(({ position }) => {
-          latest.current.onCursorChange({ line: position.lineNumber, col: position.column });
+          latest.current.props.onCursorChange({ line: position.lineNumber, col: position.column });
         }),
-        ...registerLanguageServices(model, () => latest.current.analyzeLsp),
+        ...registerLanguageServices(model, () => latest.current),
       );
     } catch {
       dispose();
@@ -204,6 +212,10 @@ export default function KclMonacoEditor(props: KclMonacoEditorProps) {
   }, [props.readOnly]);
 
   useLayoutEffect(() => {
+    instance.current?.updateOptions({ ariaLabel: props.ariaLabel });
+  }, [props.ariaLabel]);
+
+  useLayoutEffect(() => {
     const editor = instance.current;
     const model = editor?.getModel();
     if (!editor || !model || !props.requestedCaret) return;
@@ -220,12 +232,12 @@ export default function KclMonacoEditor(props: KclMonacoEditorProps) {
     monaco.editor.setModelMarkers(model, markerOwner, props.diagnostics.map((diagnostic) => ({
       ...sourceRange(model, diagnostic.span),
       code: diagnostic.code,
-      message: diagnostic.message,
+      message: formatCompilerDiagnostic(diagnostic, locale),
       severity: diagnostic.severity === "error" ? monaco.MarkerSeverity.Error
         : diagnostic.severity === "warning" ? monaco.MarkerSeverity.Warning : monaco.MarkerSeverity.Info,
       source: markerOwner,
     })));
-  }, [props.diagnostics, props.source]);
+  }, [locale, props.diagnostics, props.source]);
 
   useLayoutEffect(() => {
     const editor = instance.current;

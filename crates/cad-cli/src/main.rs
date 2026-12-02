@@ -36,6 +36,7 @@ use cad_kernel_occt::{
     default_brep_kernel,
 };
 use cad_lsp::{LspPosition, LspServerState};
+use cad_observe::i18n_catalog::{format_diagnostic_message, normalize_locale};
 use cad_render::{
     CompactScene, DrawingOptions, build_scene_mesh, encode_cms2_envelope, render_dxf,
     render_dxf_view_with_kernel, try_render_drawing_svg_with_kernel,
@@ -61,6 +62,9 @@ struct Cli {
     /// Progress output on stderr (`auto`, `bar`, `plain`, `json`, `off`; also via CAD_CLI_PROGRESS)
     #[arg(long, global = true, value_enum)]
     progress: Option<progress::ProgressMode>,
+    /// Language for diagnostics and editor help (`en`, `zh-CN`, `ja`, `de`; also via AICAD_LOCALE)
+    #[arg(long, global = true)]
+    lang: Option<String>,
     #[command(subcommand)]
     command: Commands,
 }
@@ -440,8 +444,22 @@ fn main() -> ExitCode {
 }
 
 fn run_cli(cli: Cli) -> ExitCode {
+    let explicit_lang = cli
+        .lang
+        .as_deref()
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .map(normalize_locale);
+    let env_lang = std::env::var("AICAD_LOCALE")
+        .ok()
+        .map(|v| v.trim().to_owned())
+        .filter(|v| !v.is_empty())
+        .map(|v| normalize_locale(&v));
+    let locale = explicit_lang
+        .or(env_lang)
+        .unwrap_or("en");
     let command = match cli.command {
-        Commands::Lsp { stdio: true, .. } => return run_lsp_stdio(),
+        Commands::Lsp { stdio: true, .. } => return run_lsp_stdio(locale),
         Commands::Serve(args) => {
             return match run_serve(args) {
                 Ok(()) => ExitCode::SUCCESS,
@@ -491,9 +509,11 @@ fn run_cli(cli: Cli) -> ExitCode {
                 external,
                 engine,
                 json,
-            } => run_check(source, external, engine, json, kernel),
-            Commands::Build(args) => run_build(*args, kernel),
-            Commands::Drawing(args) => drawing_cmd::run_drawing(args, kernel),
+            } => run_check(source, external, engine, json, locale, kernel),
+            Commands::Build(args) => run_build(*args, locale, kernel),
+            Commands::Drawing(args) => {
+                drawing_cmd::run_drawing(args, kernel, explicit_lang, env_lang)
+            }
             Commands::Lsp {
                 file,
                 workspace_root,
@@ -510,6 +530,7 @@ fn run_cli(cli: Cli) -> ExitCode {
                     },
                     line.zip(col),
                     json,
+                    locale,
                 )
             }
             Commands::Inspect(args) => inspect::run(args, kernel),
@@ -656,18 +677,20 @@ fn evaluate_source_unified(
     }
 
     let mut diagnostics = Vec::new();
-    if let Some(err) = readiness.bridge_error.as_ref() {
+    if let Some(diag) = readiness.bridge_diagnostic.as_ref() {
+        diagnostics.push(diag.clone());
+    } else if let Some(err) = readiness.bridge_error.as_ref() {
         diagnostics.push(bridge_error_diagnostic(err));
     } else {
-        diagnostics.push(Diagnostic {
-            code: "E402_GRAPH_EVAL_UNSUPPORTED".to_owned(),
-            severity: Severity::Error,
-            message: format!(
+        diagnostics.push(Diagnostic::new(
+            "E402_GRAPH_EVAL_UNSUPPORTED",
+            Severity::Error,
+            format!(
                 "GraphEvaluator cannot evaluate unsupported constructs: {}",
                 readiness.fallback_reasons.join("; ")
             ),
-            span: Span::default(),
-        });
+            Span::default(),
+        ));
     }
     let part_name = readiness
         .graph
@@ -696,16 +719,17 @@ fn run_check(
     external: ExternalCheckArgs,
     engine: EvalEngineArgs,
     json: bool,
+    locale: &str,
     kernel: &dyn GeometryKernel,
 ) -> ExitCode {
     let file_str = source.file.to_string_lossy();
     let mode = match engine.resolve() {
         Ok(mode) => mode,
-        Err(e) => return emit_io_error(&file_str, &e, json),
+        Err(e) => return emit_io_error(&file_str, &e, json, locale),
     };
     let (src, resolver) = match read_source(&source) {
         Ok(input) => input,
-        Err(e) => return emit_io_error(&file_str, &e, json),
+        Err(e) => return emit_io_error(&file_str, &e, json, locale),
     };
     let ws_root = source
         .workspace_root
@@ -738,7 +762,7 @@ fn run_check(
             .extend(bound_parameter_pmi(&src, &unified.output.solid));
     }
     log_diagnostic_failure("check", &file_str, &unified.output);
-    print_output(&output, json);
+    print_output(&output, json, locale);
     exit_code(unified.output.status_ok)
 }
 
@@ -758,12 +782,8 @@ fn check_external_asset(
         ..ImportOptions::default()
     };
     let reference = evaluate_import_with_kernel(resolver, path, &options, span, kernel)?;
-    let diagnostic = |code: &str, message: String| Diagnostic {
-        severity: Severity::Error,
-        code: code.into(),
-        message,
-        span,
-    };
+    let diagnostic =
+        |code: &str, message: String| Diagnostic::new(code, Severity::Error, message, span);
     let kernel_error = |err: KernelError| {
         let code = match err {
             KernelError::BackendUnavailable => "E504_UNSUPPORTED_IMPORT_FORMAT",
@@ -806,15 +826,15 @@ fn check_external_asset(
     }
 }
 
-fn run_build(args: BuildArgs, kernel: &dyn GeometryKernel) -> ExitCode {
+fn run_build(args: BuildArgs, locale: &str, kernel: &dyn GeometryKernel) -> ExitCode {
     let file_str = args.source.file.to_string_lossy();
     let mode = match args.engine.resolve() {
         Ok(mode) => mode,
-        Err(e) => return emit_io_error(&file_str, &e, args.json),
+        Err(e) => return emit_io_error(&file_str, &e, args.json, locale),
     };
     let pmi = match args.pmi.as_deref().map(drawing_cmd::read_pmi).transpose() {
         Ok(pmi) => pmi,
-        Err(e) => return emit_io_error(&file_str, &e, args.json),
+        Err(e) => return emit_io_error(&file_str, &e, args.json, locale),
     };
     let ws_root = args
         .source
@@ -836,12 +856,12 @@ fn run_build(args: BuildArgs, kernel: &dyn GeometryKernel) -> ExitCode {
                     fallback_reasons: Vec::new(),
                 },
             ),
-            Err(err) => return emit_io_error(&file_str, &err.to_string(), args.json),
+            Err(err) => return emit_io_error(&file_str, &err.to_string(), args.json, locale),
         }
     } else {
         let (src, resolver) = match read_source(&args.source) {
             Ok(input) => input,
-            Err(e) => return emit_io_error(&file_str, &e, args.json),
+            Err(e) => return emit_io_error(&file_str, &e, args.json, locale),
         };
         let unified = evaluate_source_unified(&src, &resolver, Some(ws_root), kernel, mode);
         (src, unified)
@@ -1107,7 +1127,7 @@ fn run_build(args: BuildArgs, kernel: &dyn GeometryKernel) -> ExitCode {
             .extend(bound_parameter_pmi(&src, &eval.solid));
     }
     log_diagnostic_failure("build", &file_str, &eval);
-    print_output(&output, args.json);
+    print_output(&output, args.json, locale);
     exit_code(eval.status_ok)
 }
 
@@ -1389,12 +1409,12 @@ fn path_byte_size(path: &Path) -> Option<u64> {
 
 fn export_error(eval: &mut EvaluationOutput, message: String) {
     eval.status_ok = false;
-    eval.diagnostics.push(Diagnostic {
-        code: "E401_EXPORT_FAILED".into(),
-        severity: Severity::Error,
+    eval.diagnostics.push(Diagnostic::new(
+        "E401_EXPORT_FAILED",
+        Severity::Error,
         message,
-        span: Span::default(),
-    });
+        Span::default(),
+    ));
 }
 
 fn export_3mf_artifact(
@@ -1642,10 +1662,11 @@ fn cylinder_diameter_parameter(expr: &Expr, target: Span) -> Option<&str> {
     }
 }
 
-fn run_lsp_stdio() -> ExitCode {
+fn run_lsp_stdio(locale: &str) -> ExitCode {
     let stdin = std::io::stdin();
     let stdout = std::io::stdout();
-    match cad_lsp::serve_stdio(LspServerState::new(), stdin.lock(), stdout.lock()) {
+    let server = LspServerState::new().with_locale(locale);
+    match cad_lsp::serve_stdio(server, stdin.lock(), stdout.lock()) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             tracing::error!(
@@ -1659,9 +1680,9 @@ fn run_lsp_stdio() -> ExitCode {
     }
 }
 
-fn run_lsp(source: SourceArgs, cursor: Option<(u32, u32)>, json: bool) -> ExitCode {
+fn run_lsp(source: SourceArgs, cursor: Option<(u32, u32)>, json: bool, locale: &str) -> ExitCode {
     let file_str = source.file.to_string_lossy();
-    let mut server = LspServerState::new();
+    let mut server = LspServerState::new().with_locale(locale);
     // LSP is static: validate the same workspace boundary, without importing geometry.
     let (src, _resolver) = match read_source(&source) {
         Ok(input) => input,
@@ -1674,10 +1695,14 @@ fn run_lsp(source: SourceArgs, cursor: Option<(u32, u32)>, json: bool) -> ExitCo
                     "range":{"start":{"line":0,"character":0},"end":{"line":0,"character":0}}
                 }], "variables":[], "symbols":[], "completions":[], "hover":null})
                 );
-            } else {
             }
             eprintln!("error: {message}");
-            tracing::error!(code = cad_observe::codes::R016_IO_ERROR, error_type = "IoError", "{}", message);
+            tracing::error!(
+                code = cad_observe::codes::R016_IO_ERROR,
+                error_type = "IoError",
+                "{}",
+                message
+            );
             return ExitCode::from(2);
         }
     };
@@ -1715,7 +1740,7 @@ fn run_lsp(source: SourceArgs, cursor: Option<(u32, u32)>, json: bool) -> ExitCo
             println!("  {}", symbol.name);
         }
         for d in result.diagnostics {
-            eprintln!("  [{}] {}", d.code, d.message);
+            eprintln!("  [{}] {}", d.code, d.localized_message(locale));
         }
     }
     exit_code(ok)
@@ -1773,7 +1798,7 @@ fn build_cli_json_with_telemetry(
             kernel_fallback_reason: if matches!(eval.kernel_backend.as_str(), "occt" | "occt-ffi") {
                 None
             } else if fallback_reasons.is_empty() {
-                Some("当前为解析预览内核，不是权威 OCCT B-Rep。".to_string())
+                Some("Analytic preview kernel; not authoritative OCCT B-Rep.".to_string())
             } else {
                 Some(fallback_reasons.join("; "))
             },
@@ -1788,7 +1813,7 @@ fn build_cli_json_with_telemetry(
     }
 }
 
-fn print_output(output: &CliJsonOutput, json: bool) {
+fn print_output(output: &CliJsonOutput, json: bool, locale: &str) {
     if json {
         println!("{}", serde_json::to_string_pretty(output).unwrap());
     } else {
@@ -1803,26 +1828,31 @@ fn print_output(output: &CliJsonOutput, json: bool) {
             output.metrics.edge_count
         );
         for d in &output.diagnostics {
+            let localized = d
+                .message_key
+                .as_deref()
+                .and_then(|key| format_diagnostic_message(locale, key, &d.message_args));
+            let message = localized.as_deref().unwrap_or(&d.message);
             println!(
-                "  {:?} [{}] {}:{}: {}",
-                d.severity, d.code, d.span.start_line, d.span.start_col, d.message
+                "  {:?} [{}] {}:{}: {message}",
+                d.severity, d.code, d.span.start_line, d.span.start_col
             );
         }
     }
 }
 
-fn emit_io_error(file_str: &str, msg: &str, json: bool) -> ExitCode {
+fn emit_io_error(file_str: &str, msg: &str, json: bool, locale: &str) -> ExitCode {
     let output = CliJsonOutput {
         status: "error",
         file: file_str.to_string(),
         part_name: String::new(),
         kind: "part",
-        diagnostics: vec![Diagnostic {
-            code: "E001_IO_ERROR".to_string(),
-            severity: cad_hir::Severity::Error,
-            message: msg.into(),
-            span: cad_syntax::Span::default(),
-        }],
+        diagnostics: vec![Diagnostic::new(
+            "E001_IO_ERROR",
+            cad_hir::Severity::Error,
+            msg,
+            cad_syntax::Span::default(),
+        )],
         metrics: MetricsJson {
             watertight: false,
             volume_mm3: 0.0,
@@ -1837,7 +1867,9 @@ fn emit_io_error(file_str: &str, msg: &str, json: bool) -> ExitCode {
             compile_time_ms: 0.0,
             kernel_backend: "rust-brep-mvp".to_string(),
             kernel_authoritative: false,
-            kernel_fallback_reason: Some("当前为解析预览内核，不是权威 OCCT B-Rep。".to_string()),
+            kernel_fallback_reason: Some(
+                "Analytic preview kernel; not authoritative OCCT B-Rep.".to_string(),
+            ),
             eval_path: EvalPath::GraphEvaluator.as_str(),
             fallback_reasons: Vec::new(),
         },
@@ -1847,8 +1879,13 @@ fn emit_io_error(file_str: &str, msg: &str, json: bool) -> ExitCode {
         exports: Vec::new(),
         trace_id: cad_observe::current_trace_id().map(str::to_owned),
     };
-    print_output(&output, json);
+    print_output(&output, json, locale);
     eprintln!("error: {file_str}: {msg}");
-    tracing::error!(code = cad_observe::codes::R016_IO_ERROR, error_type = "IoError", "{}", format!("{file_str}: {msg}"));
+    tracing::error!(
+        code = cad_observe::codes::R016_IO_ERROR,
+        error_type = "IoError",
+        "{}",
+        format!("{file_str}: {msg}")
+    );
     ExitCode::from(2)
 }

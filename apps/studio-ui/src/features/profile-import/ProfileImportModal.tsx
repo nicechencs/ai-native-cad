@@ -1,3 +1,5 @@
+import { EngineeringNumberInput } from "../../components/EngineeringNumberInput.tsx";
+import { useI18n } from "../../core/i18n/i18nContext.tsx";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useStudioModalFocus } from "../../ui/chrome/StudioOverlays.tsx";
 import { CadIcon } from "../../ui/icons/CadIcons.tsx";
@@ -23,13 +25,13 @@ interface LoadedRaster {
   readonly sourceCanvas: HTMLCanvasElement;
 }
 
-async function decodeImageFileToRaster(file: File): Promise<LoadedRaster> {
+async function decodeImageFileToRaster(file: File, t: ReturnType<typeof useI18n>["t"]): Promise<LoadedRaster> {
   const url = URL.createObjectURL(file);
   try {
     const img = await new Promise<HTMLImageElement>((resolve, reject) => {
       const el = new Image();
       el.onload = () => resolve(el);
-      el.onerror = () => reject(new Error("无法解码所选图片文件（支持 PNG / JPG / SVG）。"));
+      el.onerror = () => reject(new Error(t("drawing.profileImport.decode")));
       el.src = url;
     });
     const rawW = img.naturalWidth || img.width || 512;
@@ -43,7 +45,7 @@ async function decodeImageFileToRaster(file: File): Promise<LoadedRaster> {
     canvas.width = width;
     canvas.height = height;
     const ctx = canvas.getContext("2d");
-    if (!ctx) throw new Error("浏览器不支持 2D Canvas 上下文。");
+    if (!ctx) throw new Error(t("drawing.profileImport.canvasUnavailable"));
     ctx.clearRect(0, 0, width, height);
     ctx.drawImage(img, 0, 0, width, height);
     const imageData = ctx.getImageData(0, 0, width, height);
@@ -72,6 +74,7 @@ export function ProfileImportModal({
   onGenerate,
   onImportTelemetry,
 }: ProfileImportModalProps) {
+  const { t } = useI18n();
   const fileInputRef = useRef<HTMLInputElement>(null);
   const previewCanvasRef = useRef<HTMLCanvasElement>(null);
 
@@ -154,7 +157,7 @@ export function ProfileImportModal({
       ctx.fillStyle = isLight ? "#64748b" : "#94a3b8";
       ctx.font = "13px system-ui, sans-serif";
       ctx.textAlign = "center";
-      ctx.fillText("请选择 PNG / JPG / SVG 截面图像以预览轮廓", cw / 2, ch / 2);
+      ctx.fillText(t("drawing.profileImport.previewHint"), cw / 2, ch / 2);
       return;
     }
 
@@ -274,7 +277,7 @@ export function ProfileImportModal({
       ctx.lineTo(cx, cy + 5);
       ctx.stroke();
     }
-  }, [cropBox, loaded, open, theme, vectorization.result]);
+  }, [cropBox, loaded, open, t, theme, vectorization.result]);
 
   if (!open) return null;
 
@@ -282,7 +285,7 @@ export function ProfileImportModal({
     if (!file) return;
     setDecodeError(null);
     try {
-      const decoded = await decodeImageFileToRaster(file);
+      const decoded = await decodeImageFileToRaster(file, t);
       setLoaded(decoded);
       setPartName(defaultPartNameFromFile(file.name));
     } catch (error) {
@@ -317,12 +320,12 @@ export function ProfileImportModal({
         <div className="modal-header">
           <div className="modal-header-title">
             <CadIcon name="sketch" size={16} />
-            <h2 id="profile-import-modal-title">导入 2D 型材截面 (PNG / JPG / SVG)</h2>
+            <h2 id="profile-import-modal-title">{t("drawing.profileImport.title")}</h2>
           </div>
           <button
             type="button"
             className="icon-ghost-btn"
-            aria-label="关闭导入 2D 截面弹窗"
+            aria-label={t("drawing.profileImport.closeAria")}
             onClick={onClose}
           >
             <CadIcon name="close" size={15} />
@@ -349,100 +352,93 @@ export function ProfileImportModal({
                 onClick={() => fileInputRef.current?.click()}
               >
                 <CadIcon name="assetImport" size={14} />
-                <span>选择截面图片…</span>
+                <span>{t("drawing.profileImport.chooseImage")}</span>
               </button>
               <span className="profile-import-filename">
                 {loaded
                   ? `${loaded.fileName} (${loaded.image.width}×${loaded.image.height} px)`
-                  : "未选择文件"}
+                  : t("drawing.profileImport.noFile")}
               </span>
             </div>
 
             <fieldset className="profile-import-fieldset">
-              <legend>ROI 裁剪区域 (左 / 上 / 右 / 下 %)</legend>
+              <legend>{t("drawing.profileImport.crop")}</legend>
               <div className="profile-import-grid-4">
                 <label className="profile-import-field">
-                  <span>左 %</span>
-                  <input
-                    type="number"
+                  <span>{t("drawing.profileImport.left")}</span>
+                  <EngineeringNumberInput
                     min={0}
                     max={98}
                     step={1}
                     value={cropLeftPct}
-                    onChange={(e) => setCropLeftPct(Number(e.currentTarget.value) || 0)}
+                    onCommit={setCropLeftPct}
                   />
                 </label>
                 <label className="profile-import-field">
-                  <span>上 %</span>
-                  <input
-                    type="number"
+                  <span>{t("drawing.profileImport.top")}</span>
+                  <EngineeringNumberInput
                     min={0}
                     max={98}
                     step={1}
                     value={cropTopPct}
-                    onChange={(e) => setCropTopPct(Number(e.currentTarget.value) || 0)}
+                    onCommit={setCropTopPct}
                   />
                 </label>
                 <label className="profile-import-field">
-                  <span>右 %</span>
-                  <input
-                    type="number"
+                  <span>{t("drawing.profileImport.right")}</span>
+                  <EngineeringNumberInput
                     min={2}
                     max={100}
                     step={1}
                     value={cropRightPct}
-                    onChange={(e) => setCropRightPct(Number(e.currentTarget.value) || 100)}
+                    onCommit={setCropRightPct}
                   />
                 </label>
                 <label className="profile-import-field">
-                  <span>下 %</span>
-                  <input
-                    type="number"
+                  <span>{t("drawing.profileImport.bottom")}</span>
+                  <EngineeringNumberInput
                     min={2}
                     max={100}
                     step={1}
                     value={cropBottomPct}
-                    onChange={(e) => setCropBottomPct(Number(e.currentTarget.value) || 100)}
+                    onCommit={setCropBottomPct}
                   />
                 </label>
               </div>
             </fieldset>
 
             <fieldset className="profile-import-fieldset">
-              <legend>物理尺寸与零件元数据</legend>
+              <legend>{t("drawing.profileImport.dimensions")}</legend>
               <div className="profile-import-grid-2">
                 <label className="profile-import-field">
-                  <span>截面宽 (mm)</span>
-                  <input
-                    type="number"
+                  <span>{t("drawing.profileImport.width")}</span>
+                  <EngineeringNumberInput
                     min={1}
                     step={1}
                     value={widthMm}
-                    onChange={(e) => setWidthMm(Number(e.currentTarget.value))}
+                    onCommit={setWidthMm}
                   />
                 </label>
                 <label className="profile-import-field">
-                  <span>截面高 (mm)</span>
-                  <input
-                    type="number"
+                  <span>{t("drawing.profileImport.height")}</span>
+                  <EngineeringNumberInput
                     min={1}
                     step={1}
                     value={heightMm}
-                    onChange={(e) => setHeightMm(Number(e.currentTarget.value))}
+                    onCommit={setHeightMm}
                   />
                 </label>
                 <label className="profile-import-field">
-                  <span>拉伸长度 (mm)</span>
-                  <input
-                    type="number"
+                  <span>{t("drawing.profileImport.extrude")}</span>
+                  <EngineeringNumberInput
                     min={0.5}
                     step={1}
                     value={extrudeMm}
-                    onChange={(e) => setExtrudeMm(Number(e.currentTarget.value))}
+                    onCommit={setExtrudeMm}
                   />
                 </label>
                 <label className="profile-import-field">
-                  <span>零件名称</span>
+                  <span>{t("drawing.drawing.titleBlock.partName")}</span>
                   <input
                     type="text"
                     value={partName}
@@ -465,18 +461,18 @@ export function ProfileImportModal({
               width={400}
               height={300}
               className="profile-import-canvas"
-              aria-label="2D 截面轮廓矢量化预览"
+              aria-label={t("drawing.profileImport.preview")}
             />
             <div className="profile-import-summary">
               {result ? (
                 <>
-                  <span>{result.outerLoops.length} 外轮廓</span>
-                  <span>{result.circleHoles.length} 圆孔</span>
-                  <span>{result.polygonHoles.length} 多边形孔</span>
-                  <span>{vertexCount} 顶点</span>
+                  <span>{t("drawing.profileImport.outer", { count: result.outerLoops.length })}</span>
+                  <span>{t("drawing.profileImport.circles", { count: result.circleHoles.length })}</span>
+                  <span>{t("drawing.profileImport.polygons", { count: result.polygonHoles.length })}</span>
+                  <span>{t("drawing.profileImport.vertices", { count: vertexCount })}</span>
                 </>
               ) : (
-                <span>等待载入并提取闭环轮廓</span>
+                <span>{t("drawing.profileImport.waiting")}</span>
               )}
             </div>
           </div>
@@ -484,7 +480,7 @@ export function ProfileImportModal({
 
         <div className="confirm-actions">
           <button type="button" className="pill-btn" onClick={onClose}>
-            取消
+            {t("drawing.profileImport.cancel")}
           </button>
           <button
             type="button"
@@ -499,7 +495,7 @@ export function ProfileImportModal({
               }
             }}
           >
-            生成 3D 型材
+            {t("drawing.profileImport.generate")}
           </button>
         </div>
       </div>

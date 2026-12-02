@@ -138,43 +138,38 @@ builtins! {
     "assert::no_interference" => "(a: Solid | Component, b: Solid | Component, min_clearance: Length) -> Bool; requires exact OCCT solids. Use 0mm for overlap only.",
 }
 
-const DIMENSIONS: &[Builtin] = &[
-    Builtin {
-        name: "Length",
-        signature: ": length (mm)",
-    },
-    Builtin {
-        name: "Angle",
-        signature: ": angle (deg)",
-    },
-    Builtin {
-        name: "Force",
-        signature: ": force (N)",
-    },
-    Builtin {
-        name: "Pressure",
-        signature: ": pressure (MPa)",
-    },
-    Builtin {
-        name: "Area",
-        signature: ": area (mm²)",
-    },
-    Builtin {
-        name: "Volume",
-        signature: ": volume (mm³)",
-    },
+// The DSL names and units are shared by every locale.
+const DIMENSIONS: &[(&str, [&str; 4], &str)] = &[
+    ("Length", ["length", "长度", "長さ", "Länge"], "mm"),
+    ("Angle", ["angle", "角度", "角度", "Winkel"], "deg"),
+    ("Force", ["force", "力", "力", "Kraft"], "N"),
+    ("Pressure", ["pressure", "压力", "圧力", "Druck"], "MPa"),
+    ("Area", ["area", "面积", "面積", "Fläche"], "mm²"),
+    ("Volume", ["volume", "体积", "体積", "Volumen"], "mm³"),
 ];
 
-pub(crate) fn builtin_completions(dimensions: bool) -> impl Iterator<Item = CompletionItem> {
+pub(crate) fn localized_text<'a>(locale: &str, [en, zh, ja, de]: [&'a str; 4]) -> &'a str {
+    match cad_observe::i18n_catalog::normalize_locale(locale) {
+        "zh-CN" => zh,
+        "ja" => ja,
+        "de" => de,
+        _ => en,
+    }
+}
+
+pub(crate) fn builtin_completions(
+    dimensions: bool,
+    locale: &str,
+) -> impl Iterator<Item = CompletionItem> + '_ {
     OPERATORS.iter().map(Builtin::completion).chain(
         DIMENSIONS
             .iter()
             .filter(move |_| dimensions)
-            .map(|dim| CompletionItem {
-                label: dim.name.into(),
+            .map(move |&(name, names, unit)| CompletionItem {
+                label: name.into(),
                 kind: "type",
-                detail: dim.signature.trim_start_matches(": ").into(),
-                insert_text: dim.name.into(),
+                detail: format!("{} ({unit})", localized_text(locale, names)),
+                insert_text: name.into(),
             }),
     )
 }
@@ -186,9 +181,110 @@ pub(crate) fn builtin_signature(name: &str) -> Option<&'static str> {
         .map(|op| op.signature)
 }
 
-pub(crate) fn dimension_description(name: &str) -> Option<&'static str> {
-    DIMENSIONS
-        .iter()
-        .find(|dim| dim.name == name)
-        .map(|dim| dim.signature)
+pub(crate) fn dimension_description(name: &str, locale: &str) -> Option<String> {
+    let &(_, names, unit) = DIMENSIONS.iter().find(|&&(label, _, _)| label == name)?;
+    Some(format!("{} ({unit})", localized_text(locale, names)))
+}
+
+pub(crate) fn builtin_summary(name: &str, signature: &str, locale: &str) -> String {
+    let Some((syntax, documentation)) = signature.split_once("; ") else {
+        return format!("{name}{signature}");
+    };
+    let translations = match name {
+        "face::offset" => [
+            documentation,
+            "从输入实体中选择一个完整的圆柱通孔壁。正的 `delta` 值会增大半径。",
+            "入力ソリッドの完全な円筒貫通穴の壁面を 1 つ選びます。`delta` が正の場合は半径が大きくなります。",
+            "Wählt die vollständige zylindrische Wand einer Durchgangsbohrung im Eingabekörper. Ein positives `delta` vergrößert den Radius.",
+        ],
+        "face::move" => [
+            documentation,
+            "沿垂直于孔轴的方向移动一个完整的圆柱通孔。",
+            "完全な円筒貫通穴を軸に垂直な方向へ移動します。",
+            "Verschiebt eine vollständige zylindrische Durchgangsbohrung senkrecht zu ihrer Achse.",
+        ],
+        "face::delete" => [
+            documentation,
+            "填平输入实体中的一个完整圆柱通孔。",
+            "入力ソリッドの完全な円筒貫通穴を埋めます。",
+            "Füllt eine vollständige zylindrische Durchgangsbohrung im Eingabekörper.",
+        ],
+        "assert::no_interference" => [
+            documentation,
+            "需要精确的 OCCT 实体。仅检查是否重叠时使用 `0mm`。",
+            "正確な OCCT ソリッドが必要です。重なりだけを確認するには `0mm` を指定します。",
+            "Erfordert exakte OCCT-Volumenkörper. Mit `0mm` wird nur auf Überschneidung geprüft.",
+        ],
+        _ => return format!("{name}{signature}"),
+    };
+    if cad_observe::i18n_catalog::normalize_locale(locale) == "en" {
+        format!("{name}{signature}")
+    } else {
+        format!("{name}{syntax}\n\n{}", localized_text(locale, translations))
+    }
+}
+
+pub(crate) fn import_parameter_documentation(
+    parameter: &cad_hir::ImportParameter,
+    locale: &str,
+) -> &'static str {
+    let en = parameter.documentation;
+    let translations = match parameter.name {
+        "path" => [
+            en,
+            "相对于工作区根目录的资产路径。",
+            "ワークスペースのルートからの相対アセットパス。",
+            "Pfad zur Datei relativ zum Stammverzeichnis des Arbeitsbereichs.",
+        ],
+        "sha256" => [
+            en,
+            "资产文件的预期 SHA-256 十六进制摘要。",
+            "アセットのバイト列に対する期待される SHA-256 ハッシュ（16 進数）。",
+            "Erwarteter SHA-256-Hash der Datei als Hexadezimalwert.",
+        ],
+        "allow_open_shell" => [
+            en,
+            "允许预览开放壳体。布尔运算仍要求封闭实体。默认值为 `false`。",
+            "開いたシェルのプレビューを許可します。ブーリアン演算には閉じたソリッドが必要です。既定値は `false` です。",
+            "Erlaubt offene Schalen in der Vorschau. Boolesche Operationen erfordern geschlossene Volumenkörper. Standard: `false`.",
+        ],
+        "deflection" => [
+            en,
+            "视口三角剖分的弦高偏差。默认值为 `0.05mm`。",
+            "ビューポートのテッセレーションに使う弦偏差。既定値は `0.05mm` です。",
+            "Sehnenabweichung bei der Tessellierung für die 3D-Ansicht. Standard: `0.05mm`.",
+        ],
+        "component" => [
+            en,
+            "按名称或 ID 选择一个装配体组件。",
+            "名前または ID でアセンブリ部品を 1 つ選択します。",
+            "Wählt eine Baugruppenkomponente anhand ihres Namens oder ihrer ID aus.",
+        ],
+        "heal" => [
+            en,
+            "修复并缝合精确几何，随后合并位于同一曲面上的面。默认值为 `false`。",
+            "正確な形状を修復して縫合し、同じ基底曲面上の面を結合します。既定値は `false` です。",
+            "Repariert und vernäht die exakte Geometrie und fasst anschließend Flächen mit derselben Grundfläche zusammen. Standard: `false`.",
+        ],
+        "sewing_tol" => [
+            en,
+            "`heal` 为 `true` 时使用的正缝合公差。默认值为 `0.001mm`。",
+            "`heal` が `true` のときに使う正の縫合公差。既定値は `0.001mm` です。",
+            "Positive Nähtoleranz bei `heal = true`. Standard: `0.001mm`.",
+        ],
+        "source_unit" => [
+            en,
+            "源文件的长度单位。STL 和 OBJ 默认使用 `mm`，glTF 和 GLB 使用 `m`，3MF 使用文件中指定的单位。",
+            "入力ファイルの長さ単位。STL と OBJ は `mm`、glTF と GLB は `m`、3MF はファイル内の単位が既定です。",
+            "Längeneinheit der Quelldatei. STL und OBJ verwenden standardmäßig `mm`, glTF und GLB `m`, 3MF die in der Datei angegebene Einheit.",
+        ],
+        "cluster_analytic_faces" => [
+            en,
+            "对近似平面和圆柱面的区域进行分组。默认值为 `true`。",
+            "平面や円筒面に近い領域をグループ化します。既定値は `true` です。",
+            "Gruppiert näherungsweise ebene und zylindrische Flächen. Standard: `true`.",
+        ],
+        _ => return en,
+    };
+    localized_text(locale, translations)
 }

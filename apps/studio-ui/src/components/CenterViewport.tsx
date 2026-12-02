@@ -1,3 +1,5 @@
+import { translateStudio } from "../core/i18n/catalog.ts";
+import { useI18n } from "../core/i18n/i18nContext.tsx";
 import {
   useCallback,
   useEffect,
@@ -27,6 +29,7 @@ import type {
   Vec3,
 } from "../types/scene.ts";
 import { AssociativeDrawingPanel } from "../features/drawing/AssociativeDrawingPanel.tsx";
+import type { AssociativeDrawingPanelProps } from "../features/drawing/AssociativeDrawingPanel.tsx";
 import { InteractiveSketchCanvas, type InteractiveSketchCanvasProps } from "../features/sketch/InteractiveSketchCanvas.tsx";
 import type {
   DrawingDiffBundleV1,
@@ -36,11 +39,9 @@ import type {
 import {
   sanitizeDrawingSvg,
   type AssociativeDrawingSheetData,
-  type AutoDimDetailLevel,
   type DimLayoutLock,
-  type FlatPatternDrawingMode,
 } from "../features/drawing/drawingSheetModel.ts";
-import { isCancelledDrawingExportError, type AuthoritativeDrawingExport } from "../features/drawing/svgToPdf.ts";
+import { isCancelledDrawingExportError, type AuthoritativeDrawingExport, type SvgToPdfOptions } from "../features/drawing/svgToPdf.ts";
 import { clipToSection, generateFallbackDrawingSvg, handleRange, normalizePolyline } from "../utils/studioHelpers.ts";
 import { createAssemblyRenderer } from "../utils/assemblyRenderer.ts";
 import { createCadWebglRenderer, renderCadWebglFrame, type CadWebglRenderer } from "../utils/cadWebglRenderer.ts";
@@ -91,7 +92,7 @@ import {
   isFastAssemblyGpuEligible,
   resolveEdgeDisplay,
   resolveFaceDisplay,
-  SELECTION_FILTER_OPTIONS,
+  getSelectionFilterOptions,
   type ProjectionMode,
   type SelectionFilterMode,
   type ViewportDisplayState,
@@ -140,6 +141,8 @@ import {
 
 export type { ViewPreset };
 
+type ViewportLocale = NonNullable<Parameters<typeof translateStudio>[2]>;
+
 type Point2D = readonly [number, number];
 
 type RenderedViewportBackend = ViewportRenderBackendStatus["backend"] | "assembly-gpu";
@@ -148,22 +151,24 @@ function describeViewportFrame(
   backend: RenderedViewportBackend,
   preferred: ViewportRenderBackendStatus,
   cadWebglRenderFailed: boolean,
+  t: ReturnType<typeof useI18n>["t"],
 ) {
+  const labelKey = {
+    "webgpu-cms2": "drawing.viewport.backend.webgpu",
+    "webgl2-fallback": "drawing.viewport.backend.webgl2",
+    "assembly-gpu": "drawing.viewport.backend.assemblyGpu",
+    "canvas2d-fallback": "drawing.viewport.backend.canvas2d",
+  }[backend];
+  const label = t(labelKey);
   if (backend === "canvas2d-fallback" && cadWebglRenderFailed) {
-    return { backend, label: "Canvas 2D Fallback", reason: "WebGL2 渲染失败，已切换到 Canvas 2D。" };
+    return { backend, label, reason: t("drawing.viewport.backend.webglFailed") };
   }
-  if (backend === preferred.backend) return { backend, label: preferred.label, reason: preferred.reason };
+  if (backend === preferred.backend) return { backend, label, reason: preferred.reason };
 
-  const reason = preferred.backend === "webgpu-cms2"
-    ? "WebGPU did not render the current frame"
-    : "The preferred renderer did not draw the current frame";
-  const labels = {
-    "webgpu-cms2": "WebGPU · CMS2",
-    "webgl2-fallback": "WebGL2 Fallback",
-    "assembly-gpu": "Assembly GPU",
-    "canvas2d-fallback": "Canvas 2D Fallback",
-  };
-  return { backend, label: labels[backend], reason };
+  const reason = t(preferred.backend === "webgpu-cms2"
+    ? "drawing.viewport.backend.webgpuFrameMissing"
+    : "drawing.viewport.backend.preferredFrameMissing");
+  return { backend, label, reason };
 }
 
 type RulerSelection =
@@ -253,7 +258,7 @@ export interface CenterViewportProps {
   /** Called on Creo/NX MMB single-click in empty canvas when a feature dashboard or modal tool is active. */
   readonly onConfirmActiveTool?: () => void;
   /** Called when an NX 8-way radial gesture or MiniToolbar action executes a command. */
-  readonly onExecuteViewportCommand?: (commandId: string, source?: CommandSource) => void;
+  readonly onExecuteViewportCommand?: (commandId: string, source?: CommandSource, args?: unknown) => void;
   /** True when a feature dashboard is active (suppresses MiniToolbar to keep canvas focused). */
   readonly dashboardActive?: boolean;
   /** Failed topology ids from a rolled-back feature. Empty hides the badge. */
@@ -280,12 +285,9 @@ export interface CenterViewportProps {
   readonly onExitSavedSheet?: () => void;
   readonly autoDraftingSheet?: boolean;
   readonly autoDraftStale?: boolean;
-  readonly onAutoDraftDrawing?: (options: {
-    readonly dimLevel: AutoDimDetailLevel;
-    readonly autoSection: boolean;
-    readonly flatPatternMode?: FlatPatternDrawingMode;
-    readonly assemblyBalloons?: boolean;
-  }) => void | Promise<void>;
+  readonly drawingStandard?: AssociativeDrawingPanelProps["drawingStandard"];
+  readonly pdfFontMode?: SvgToPdfOptions["fontMode"];
+  readonly onAutoDraftDrawing?: AssociativeDrawingPanelProps["onAutoDraftDrawing"];
   readonly onRefreshDrawing?: (drawingJson: string) => void | Promise<void>;
   readonly onToggleDimensionLock?: (dimensionId: string, nextLock: DimLayoutLock) => void | Promise<void>;
   readonly loadAuthoritativeDrawingSvg?: AuthoritativeDrawingExport["loadAuthoritativeDrawingSvg"];
@@ -301,6 +303,7 @@ export interface CenterViewportProps {
  */
 export function formatRollbackStatusLabel(
   failedTopoRefs: readonly string[] | null | undefined,
+  locale?: ViewportLocale,
 ): string | null {
   const refs: string[] = [];
   const seen = new Set<string>();
@@ -311,7 +314,7 @@ export function formatRollbackStatusLabel(
     refs.push(trimmed);
   }
   if (refs.length === 0) return null;
-  return "回退保护中 · 失效拓扑: " + refs.join(", ");
+  return translateStudio("drawing.viewport.rollback.status", { refs: refs.join(", ") }, locale);
 }
 
 /**
@@ -384,16 +387,17 @@ export function buildAssociativeDrawingSheet(
   metrics: GeometryMetrics,
   svgMarkup: string,
   failedTopoRefs?: readonly string[],
+  locale: ViewportLocale = "zh-CN",
 ): AssociativeDrawingSheetData {
   const axes: readonly {
     readonly id: string;
-    readonly label: string;
+    readonly symbol: "X" | "Y" | "Z";
     readonly axis: 0 | 1 | 2;
     readonly view: "front" | "top" | "right";
   }[] = [
-    { id: "envelope-x", label: "Overall X", axis: 0, view: "front" },
-    { id: "envelope-y", label: "Overall Y", axis: 1, view: "top" },
-    { id: "envelope-z", label: "Overall Z", axis: 2, view: "right" },
+    { id: "envelope-x", symbol: "X", axis: 0, view: "front" },
+    { id: "envelope-y", symbol: "Y", axis: 1, view: "top" },
+    { id: "envelope-z", symbol: "Z", axis: 2, view: "right" },
   ];
   const failed = new Set<string>();
   for (const topoRef of failedTopoRefs ?? []) {
@@ -444,7 +448,7 @@ export function buildAssociativeDrawingSheet(
       const topoRefId = anchorFaceId(axis.axis);
       return {
         id: axis.id,
-        label: axis.label,
+        label: translateStudio("drawing.viewport.drawing.overall", { axis: axis.symbol }, locale),
         nominalMm: axisLength(axis.axis),
         toleranceText: "",
         status: topoRefId !== "" && failed.has(topoRefId) ? "dangling" : "resolved",
@@ -911,6 +915,27 @@ function resolveHandleAnchor(
   return [r * Math.cos(angle), r * Math.sin(angle), z];
 }
 
+function parseDrawingSheetMeta(drawingJson: string | undefined): {
+  readonly locale?: string;
+  readonly drawingStandard?: AssociativeDrawingPanelProps["drawingStandard"];
+} {
+  if (!drawingJson?.trim()) return {};
+  try {
+    const parsed = JSON.parse(drawingJson) as { locale?: unknown; standard?: unknown } | null;
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return {};
+    const locale = typeof parsed.locale === "string" && parsed.locale.trim() ? parsed.locale.trim() : undefined;
+    const standard = parsed.standard === "gbt"
+      || parsed.standard === "din_iso"
+      || parsed.standard === "jis"
+      || parsed.standard === "asme"
+      ? parsed.standard
+      : undefined;
+    return { locale, drawingStandard: standard };
+  } catch {
+    return {};
+  }
+}
+
 export function CenterViewport({
   ref,
   viewportTab,
@@ -968,6 +993,8 @@ export function CenterViewport({
   onExitSavedSheet,
   autoDraftingSheet = false,
   autoDraftStale = false,
+  drawingStandard,
+  pdfFontMode,
   onAutoDraftDrawing,
   onRefreshDrawing,
   onToggleDimensionLock,
@@ -977,6 +1004,7 @@ export function CenterViewport({
   onSelectDiffView,
   onRequestFixDimension,
 }: CenterViewportProps) {
+  const { t, resolvedLocale, decimalSeparator } = useI18n();
   const sketchActive = viewportTab === "3d" && sketchCanvas !== null;
   const modelViewportActive = viewportTab === "3d" && !sketchActive;
   const hudOverlay = sketchActive ? null : viewportHudOverlay;
@@ -1178,9 +1206,9 @@ export function CenterViewport({
   ), [rawDrawingSvg, drawingStageSize]);
   const liveDrawingSheet = useMemo(() => (
     drawingSvg
-      ? buildAssociativeDrawingSheet(sceneMesh, metrics, drawingSvg, rollbackRefs)
+      ? buildAssociativeDrawingSheet(sceneMesh, metrics, drawingSvg, rollbackRefs, resolvedLocale)
       : null
-  ), [drawingSvg, metrics, rollbackRefs, sceneMesh]);
+  ), [drawingSvg, metrics, resolvedLocale, rollbackRefs, sceneMesh]);
   const drawingSheet = useMemo(() => {
     if (!savedDrawingSheet) return liveDrawingSheet;
     return {
@@ -1213,7 +1241,10 @@ export function CenterViewport({
     });
   }, [onRegisterExportCancel]);
 
-  const handleExportPdf = useCallback(async (svgMarkup: string) => {
+  const handleExportPdf = useCallback(async (
+    svgMarkup: string,
+    options?: { readonly drawingStandard?: AssociativeDrawingPanelProps["drawingStandard"] },
+  ) => {
     if (pdfExportRequest.current) return;
     const request = new AbortController();
     pdfExportRequest.current = request;
@@ -1224,10 +1255,24 @@ export function CenterViewport({
       const { resolveDrawingPdfExport } = await import("../features/drawing/svgToPdf.ts");
       // The on-screen SVG is resized for the viewport; preserve the original sheet size.
       const unscaledSvg = savedDrawingSheet?.svgMarkup ?? rawDrawingSvg;
+      const sheetMeta = parseDrawingSheetMeta(savedDrawingSheet?.drawingJson);
+      const effectiveStandard = options?.drawingStandard && options.drawingStandard !== "auto"
+        ? options.drawingStandard
+        : sheetMeta.drawingStandard ?? options?.drawingStandard ?? drawingStandard;
+      const pdfOptions = {
+        locale: sheetMeta.locale ?? resolvedLocale,
+        fontMode: pdfFontMode,
+        ...(savedDrawingSheet?.drawingJson !== undefined ? { drawingJson: savedDrawingSheet.drawingJson } : {}),
+        ...(effectiveStandard !== undefined ? { drawingStandard: effectiveStandard } : {}),
+      };
       const result = await resolveDrawingPdfExport(
         unscaledSvg ? sanitizeDrawingSvg(unscaledSvg) : svgMarkup,
-        savedDrawingSheet ? {} : { loadAuthoritativeDrawingSvg, exportAuthoritativeDrawingPdf },
+        {
+          exportAuthoritativeDrawingPdf,
+          loadAuthoritativeDrawingSvg: savedDrawingSheet ? undefined : loadAuthoritativeDrawingSvg,
+        },
         request.signal,
+        pdfOptions,
       );
       if (request.signal.aborted || result.kind === "native") return;
       const link = document.createElement("a");
@@ -1252,14 +1297,14 @@ export function CenterViewport({
         setPdfExporting(false);
       }
     }
-  }, [rawDrawingSvg, savedDrawingSheet, sceneMesh.part_name, loadAuthoritativeDrawingSvg, exportAuthoritativeDrawingPdf]);
+  }, [rawDrawingSvg, savedDrawingSheet, sceneMesh.part_name, loadAuthoritativeDrawingSvg, exportAuthoritativeDrawingPdf, resolvedLocale, pdfFontMode, drawingStandard]);
   const selectDrawingTopoRef = useCallback((topoRefId: string) => {
     const face = sceneMesh.faces.find((item) => item.face_id === topoRefId);
     if (!face) return;
     onSelectTarget({ kind: "face", face });
     if (!face.ast_span) return;
-    onFocusAstSpan(face.ast_span, "Drawing: " + face.face_id);
-  }, [onFocusAstSpan, onSelectTarget, sceneMesh]);
+    onFocusAstSpan(face.ast_span, t("drawing.viewport.drawing.focus", { face: face.face_id }));
+  }, [onFocusAstSpan, onSelectTarget, sceneMesh, t]);
   const [selectedDiffView, setSelectedDiffView] = useState<string | null>(null);
   const effectiveDiffBundle = useMemo(() => {
     if (!drawingDiffBundle) return null;
@@ -1335,8 +1380,8 @@ export function CenterViewport({
     ? sceneMesh.hole_offsets?.find((handle) => handle.face_id === selectedTarget.face.face_id)
     : undefined;
   const [rulerState, setRulerState] = useState<RulerState | null>(null);
-  const [rulerHint, setRulerHint] = useState<{ scene: SceneMeshPayload; text: string } | null>(null);
-  const [copyFeedback, setCopyFeedback] = useState<{ result: DistanceMeasurement; text: string } | null>(null);
+  const [rulerHint, setRulerHint] = useState<{ scene: SceneMeshPayload; key: string } | null>(null);
+  const [copyFeedback, setCopyFeedback] = useState<{ result: DistanceMeasurement; key: string } | null>(null);
   // Picks belong to a snapshot of the evaluated geometry; leave camera, view and tool mode intact.
   const ruler = rulerState?.scene === sceneMesh ? rulerState : null;
   const rulerSelection = ruler?.selection;
@@ -1575,9 +1620,9 @@ export function CenterViewport({
   const renderBackendStatus = useMemo(
     () => ({
       ...preferredRenderBackend,
-      ...(activeRenderBackend && describeViewportFrame(activeRenderBackend, preferredRenderBackend, cadWebglRenderFailed)),
+      ...(activeRenderBackend && describeViewportFrame(activeRenderBackend, preferredRenderBackend, cadWebglRenderFailed, t)),
     }),
-    [activeRenderBackend, preferredRenderBackend, cadWebglRenderFailed],
+    [activeRenderBackend, preferredRenderBackend, cadWebglRenderFailed, t],
   );
   // Renderer initialization still follows the capability and display policy.
   const shouldUseCadWebgl = renderBackendStatus.shouldUseCadWebgl;
@@ -2603,7 +2648,9 @@ export function CenterViewport({
       }
       if (primary) {
         const span = primary.kind === "face" ? primary.face.ast_span : primary.edge.ast_span;
-        const label = primary.kind === "face" ? `Face: ${primary.face.face_id}` : `Edge: ${primary.edge.edge_id}`;
+        const label = primary.kind === "face"
+          ? t("drawing.viewport.selection.focusFace", { id: primary.face.face_id })
+          : t("drawing.viewport.selection.focusEdge", { id: primary.edge.edge_id });
         onFocusAstSpan(span, label);
       }
     },
@@ -2614,6 +2661,7 @@ export function CenterViewport({
       measurementMode,
       onChangeSelectedTargets,
       onFocusAstSpan,
+      t,
       onSelectComponent,
       onSelectTarget,
     ],
@@ -2634,15 +2682,15 @@ export function CenterViewport({
           const dx = seg.b[0] - seg.a[0];
           const dy = seg.b[1] - seg.a[1];
           const lenSq = dx * dx + dy * dy;
-          const t = lenSq > 0 ? Math.min(1, Math.max(0, ((px - seg.a[0]) * dx + (py - seg.a[1]) * dy) / lenSq)) : 0;
-          const dist = Math.hypot(px - seg.a[0] - t * dx, py - seg.a[1] - t * dy);
+          const fraction = lenSq > 0 ? Math.min(1, Math.max(0, ((px - seg.a[0]) * dx + (py - seg.a[1]) * dy) / lenSq)) : 0;
+          const dist = Math.hypot(px - seg.a[0] - fraction * dx, py - seg.a[1] - fraction * dy);
           if (dist <= tol) {
             seen.add(`e:${seg.edge.edge_id}`);
             candidates.push({
               id: `e:${seg.edge.edge_id}`,
               target: { kind: "edge", edge: seg.edge },
               label: seg.edge.edge_id,
-              detail: `边 · ${seg.edge.curve_type}`,
+              detail: t("drawing.viewport.quickPick.edgeDetail", { type: seg.edge.curve_type }),
             });
           }
         }
@@ -2659,14 +2707,14 @@ export function CenterViewport({
               id: `f:${tri.face.face_id}`,
               target: { kind: "face", face: tri.face },
               label: tri.face.face_id,
-              detail: `面 · ${tri.face.surface_type}`,
+              detail: t("drawing.viewport.quickPick.faceDetail", { type: tri.face.surface_type }),
             });
           }
         }
       }
       return candidates.slice(0, 8);
     },
-    [ensurePickProjection, selectionFilter, viewportSize.height, viewportSize.width],
+    [ensurePickProjection, selectionFilter, t, viewportSize.height, viewportSize.width],
   );
 
   // Tab key invokes NX QuickPick / Creo Query Select cycle on hovered overlapping geometry.
@@ -2764,7 +2812,7 @@ export function CenterViewport({
           setHandlePanelOpen(true);
           onFocusAstSpan(
             anchor.handle.ast_span,
-            `3D 手柄: ${anchor.handle.param_name}`,
+            t("drawing.viewport.handle.focus", { name: anchor.handle.param_name }),
           );
           orbitDragRef.current.moved = true;
           handleDragRef.current = {
@@ -2836,7 +2884,7 @@ export function CenterViewport({
       }
       const delta = holeDragDelta(event.clientX - holeDrag.startX, holeDrag.handle.radius_mm);
       const radius = Number((holeDrag.handle.radius_mm + delta).toPrecision(6));
-      setDraggingBadge(`孔半径 ${radius} mm`);
+      setDraggingBadge(t("drawing.viewport.handle.holeRadius", { radius }));
       return;
     }
     const activeDrag = handleDragRef.current;
@@ -3157,7 +3205,7 @@ export function CenterViewport({
     const px = (event.clientX - rect.left) * scaleX;
     const py = (event.clientY - rect.top) * scaleY;
 
-    const rejectPick = (text: string) => setRulerHint({ scene: sceneMesh, text });
+    const rejectPick = (key: string) => setRulerHint({ scene: sceneMesh, key });
     const additive = event.ctrlKey || event.metaKey;
     const miniAnchor = { x: px, y: py };
 
@@ -3204,7 +3252,7 @@ export function CenterViewport({
       const pick = pickCircle(projectedCirclesRef.current, px, py);
       if (pick) {
         const first = rulerSelection?.kind === "circle" && !rulerResult ? rulerSelection.first : null;
-        if (first === pick) return rejectPick("请选择另一条圆边。");
+        if (first === pick) return rejectPick("drawing.viewport.measure.otherCircle");
         setRulerHint(null);
         setRulerState(first ? {
           scene: sceneMesh, selection: { kind: "circle", first, second: pick },
@@ -3220,7 +3268,7 @@ export function CenterViewport({
           .then((hit) => {
             if (cms2PickRequestIdRef.current !== requestId) return;
             const gpuPick = hit ? makeCirclePickFromCms2Hit(compactScene, hit, sceneMesh.units) : null;
-            if (!gpuPick) return rejectPick("请点击高亮的圆或圆弧边缘。");
+            if (!gpuPick) return rejectPick("drawing.viewport.measure.pickCircle");
             const first = rulerSelection?.kind === "circle" && !rulerResult ? rulerSelection.first : null;
             if (first && first.componentId === gpuPick.componentId &&
               Math.abs(first.radius - gpuPick.radius) < 1e-5 &&
@@ -3229,7 +3277,7 @@ export function CenterViewport({
                 first.point[1] - gpuPick.point[1],
                 first.point[2] - gpuPick.point[2],
               ) < 1e-5) {
-              return rejectPick("请选择另一条圆边。");
+              return rejectPick("drawing.viewport.measure.otherCircle");
             }
             setRulerHint(null);
             setRulerState(first ? {
@@ -3239,11 +3287,11 @@ export function CenterViewport({
           })
           .catch(() => {
             if (cms2PickRequestIdRef.current !== requestId) return;
-            rejectPick("请点击高亮的圆或圆弧边缘。");
+            rejectPick("drawing.viewport.measure.pickCircle");
           });
         return;
       }
-      return rejectPick("请点击高亮的圆或圆弧边缘。");
+      return rejectPick("drawing.viewport.measure.pickCircle");
     }
 
     if (
@@ -3268,19 +3316,19 @@ export function CenterViewport({
           if (cms2PickRequestIdRef.current !== requestId) return;
           if (measurementMode === "face") {
             if (!pick || pick.kind !== "face") {
-              return rejectPick("请点击视口中的平面。");
+              return rejectPick("drawing.viewport.measure.pickPlane");
             }
             const planePick = makePlanePickFromCms2Hit(compactScene, pick, sceneMesh);
             if (!planePick) {
-              return rejectPick("面间距仅支持平面，请选择平整的面。");
+              return rejectPick("drawing.viewport.measure.planarOnly");
             }
             const first = rulerSelection?.kind === "face" && !rulerResult ? rulerSelection.first : null;
             if (isSamePlanePick(first, planePick)) {
-              return rejectPick("请选择另一个平面。");
+              return rejectPick("drawing.viewport.measure.otherPlane");
             }
             if (first) {
               const result = measurePlanes(first, planePick, sceneMesh.units);
-              if (!result) return rejectPick("两面不平行，请选择与第一个面平行的面。");
+              if (!result) return rejectPick("drawing.viewport.measure.parallelOnly");
               setRulerState({ scene: sceneMesh, selection: { kind: "face", first, second: planePick }, result });
             } else {
               setRulerState({ scene: sceneMesh, selection: { kind: "face", first: planePick } });
@@ -3318,7 +3366,7 @@ export function CenterViewport({
         .catch(() => {
           if (cms2PickRequestIdRef.current !== requestId) return;
           if (measurementMode === "face") {
-            rejectPick("请点击视口中的平面。");
+            rejectPick("drawing.viewport.measure.pickPlane");
           } else if (!additive) {
             applySelectionPick(null, false, null);
           }
@@ -3365,12 +3413,12 @@ export function CenterViewport({
           a[2] * weights[0] + b[2] * weights[1] + c[2] * weights[2] - oz,
         ];
         const pick = makePlanePick(tri.face, point, sceneMesh.units);
-        if (!pick) return rejectPick("面间距仅支持平面，请选择平整的面。");
+        if (!pick) return rejectPick("drawing.viewport.measure.planarOnly");
         const first = rulerSelection?.kind === "face" && !rulerResult ? rulerSelection.first : null;
-        if (first?.face === pick.face) return rejectPick("请选择另一个平面。");
+        if (first?.face === pick.face) return rejectPick("drawing.viewport.measure.otherPlane");
         if (first) {
           const result = measurePlanes(first, pick, sceneMesh.units);
-          if (!result) return rejectPick("两面不平行，请选择与第一个面平行的面。");
+          if (!result) return rejectPick("drawing.viewport.measure.parallelOnly");
           setRulerState({ scene: sceneMesh, selection: { kind: "face", first, second: pick }, result });
         } else {
           setRulerState({ scene: sceneMesh, selection: { kind: "face", first: pick } });
@@ -3381,7 +3429,7 @@ export function CenterViewport({
       }
       return;
     }
-    if (measurementMode === "face") return rejectPick("请点击视口中的平面。");
+    if (measurementMode === "face") return rejectPick("drawing.viewport.measure.pickPlane");
     if (!additive) applySelectionPick(null, false, null);
   };
 
@@ -3462,55 +3510,58 @@ export function CenterViewport({
     if (!measurementMode || !rulerResult) return;
     try {
       await navigator.clipboard.writeText(measurementConst(measurementMode, rulerResult.distanceMm));
-      setCopyFeedback({ result: rulerResult, text: "已复制 DSL 常量。" });
+      setCopyFeedback({ result: rulerResult, key: "drawing.viewport.measure.copied" });
     } catch {
-      setCopyFeedback({ result: rulerResult, text: "无法访问剪贴板，请手动复制。" });
+      setCopyFeedback({ result: rulerResult, key: "drawing.viewport.measure.clipboardUnavailable" });
     }
   };
 
   const currentHandleValue = activeHandle
     ? (draftValues[activeHandle.handle_id] ?? activeHandle.current_value)
     : 0;
-  const measurementFeedback = copyFeedback?.result === rulerResult ? copyFeedback?.text : undefined;
-  const measurementHint = rulerHint?.scene === sceneMesh ? rulerHint.text : undefined;
+  const measurementFeedback = copyFeedback && copyFeedback.result === rulerResult ? t(copyFeedback.key) : undefined;
+  const measurementHint = rulerHint?.scene === sceneMesh ? t(rulerHint.key) : undefined;
   const measurementPrompt = measurementMode === "circle"
-    ? (circles.length === 0 ? "当前模型没有可测量的圆边。" : `请选择${rulerSelection ? "第二" : "第一"}条圆边或圆弧。圆心由视口采样点计算。`)
-    : `请选择第${rulerSelection ? "二" : "一"}个平面。仅测量平行平面之间的垂直距离。`;
+    ? (circles.length === 0 ? t("drawing.viewport.measure.noCircles") : t(rulerSelection ? "drawing.viewport.measure.circleSecond" : "drawing.viewport.measure.circleFirst"))
+    : t(rulerSelection ? "drawing.viewport.measure.faceSecond" : "drawing.viewport.measure.faceFirst");
 
-  const activeFilterMeta = SELECTION_FILTER_OPTIONS.find((item) => item.id === selectionFilter) ?? SELECTION_FILTER_OPTIONS[0];
+  const selectionFilters = useMemo(() => getSelectionFilterOptions(resolvedLocale), [resolvedLocale]);
+  const activeFilterMeta = selectionFilters.find((item) => item.id === selectionFilter) ?? selectionFilters[0];
   const isHlrStage = resolvedDisplay.visualStyle === "hlr";
   const backingWidth = Math.max(1, Math.round(viewportSize.width * dpr));
   const backingHeight = Math.max(1, Math.round(viewportSize.height * dpr));
 
   return (
-    <main className="panel panel-center" aria-label="3D 双轨视口与参数手柄交互区">
-      {/* 3D 视口画布 / 2D 工程图画布 */}
+    <main className="panel panel-center" aria-label={t("drawing.viewport.region")}>
       <div className={`canvas-stage${isHlrStage ? " is-hlr" : ""}`}>
         {measurementMode && modelViewportActive && (
-          <section className="viewport-measurement viewport-measurement-floating" aria-label="测量结果">
+          <section className="viewport-measurement viewport-measurement-floating" aria-label={t("drawing.viewport.measure.result")}>
             <div role="status">
               {rulerResult ? (
                 <>
-                  <strong>{measurementMode === "circle" ? "圆心距" : "平行面间距"} ≈ {measurementDecimal(rulerResult.distanceMm)} mm</strong>
-                  <span> · {measurementMode === "circle" ? "按视口采样点计算" : "按平面法向计算"}</span>
-                  {explodeFactor > 0 && isAssembly && <span> · 不计爆炸图位移</span>}
+                  <strong>{t("drawing.viewport.measure.distance", {
+                    label: t(measurementMode === "circle" ? "drawing.viewport.measure.circle" : "drawing.viewport.measure.face"),
+                    distance: measurementDecimal(rulerResult.distanceMm),
+                  })}</strong>
+                  <span> · {measurementMode === "circle" ? t("drawing.viewport.measure.sampled") : t("drawing.viewport.measure.normal")}</span>
+                  {explodeFactor > 0 && isAssembly && <span> · {t("drawing.viewport.measure.excludeExplode")}</span>}
                   {measurementFeedback && <span> · {measurementFeedback}</span>}
                 </>
               ) : (measurementHint ?? measurementPrompt)}
             </div>
             {rulerResult && (
               <>
-                <button type="button" className="pill-btn" onClick={copyMeasurement}>复制为 DSL const</button>
+                <button type="button" className="pill-btn" onClick={copyMeasurement}>{t("drawing.viewport.measure.copy")}</button>
                 <input
                   className="viewport-measurement-const"
-                  aria-label="测量 DSL 常量"
+                  aria-label={t("drawing.viewport.measure.const")}
                   readOnly
                   value={measurementConst(measurementMode, rulerResult.distanceMm)}
                   onFocus={(event) => event.currentTarget.select()}
                 />
               </>
             )}
-            {rulerSelection && <button type="button" className="pill-btn" onClick={clearRuler}>清除测量</button>}
+            {rulerSelection && <button type="button" className="pill-btn" onClick={clearRuler}>{t("drawing.viewport.measure.clear")}</button>}
             <button
               type="button"
               className="pill-btn viewport-exit-tool"
@@ -3519,7 +3570,7 @@ export function CenterViewport({
                 onExitMeasurement();
               }}
             >
-              退出测量 Esc
+              {t("drawing.viewport.measure.exit")}
             </button>
           </section>
         )}
@@ -3552,7 +3603,7 @@ export function CenterViewport({
               ref={canvasRef}
               width={backingWidth}
               height={backingHeight}
-              aria-label="交互式三维模型"
+              aria-label={t("drawing.viewport.modelAria")}
               className={`viewport-canvas${measurementMode ? " measuring" : ""}${holeDragRef.current && draggingBadge ? " resizing-hole" : ""}`}
               onClick={handleCanvasClick}
               onContextMenu={(event) => {
@@ -3612,7 +3663,7 @@ export function CenterViewport({
               }}
             />
             {draggingBadge && (
-              <div className="drag-hud-badge">拖拽参数: {draggingBadge}</div>
+              <div className="drag-hud-badge">{t("drawing.viewport.handle.dragging", { value: draggingBadge })}</div>
             )}
             <MiniToolbar
               target={selectedTarget}
@@ -3645,12 +3696,15 @@ export function CenterViewport({
           <div
             ref={drawingStageRef}
             className="drawing-stage"
-            aria-label="2D 工程图纸视图"
+            aria-label={t("drawing.viewport.drawingAria")}
             style={{ width: "100%", height: "100%", alignItems: "flex-start", justifyContent: "flex-start", overflow: "auto", padding: 12 }}
           >
             <div style={{ width: "100%", height: "100%", minWidth: 0 }}>
               <AssociativeDrawingPanel
                 sheet={drawingSheet}
+                locale={resolvedLocale}
+                decimalSeparator={decimalSeparator}
+                drawingStandard={drawingStandard}
                 diffBundle={effectiveDiffBundle}
                 diffBundleStale={diffBundleStale}
                 diffOverlay={drawingDiffOverlay ?? null}
@@ -3684,14 +3738,20 @@ export function CenterViewport({
                   }
                   onExecuteViewportCommand?.("export.drawing", "drawing");
                 }}
-                onExportDxf={() => onExecuteViewportCommand?.("export.dxf", "drawing")}
+                onExportDxf={(_sheet, exportOptions) => onExecuteViewportCommand?.(
+                  "export.dxf",
+                  "drawing",
+                  exportOptions?.drawingStandard && exportOptions.drawingStandard !== "auto"
+                    ? { drawingStandard: exportOptions.drawingStandard }
+                    : undefined,
+                )}
                 pdfExporting={pdfExporting}
                 onExportPdf={savedDrawingSheet?.svgMarkup || rawDrawingSvg || loadAuthoritativeDrawingSvg || exportAuthoritativeDrawingPdf ? handleExportPdf : undefined}
                 onSelectDiffView={handleSelectDiffView}
                 onRequestFixDimension={onRequestFixDimension}
               />
-              {pdfExportError ? <p role="alert" className="status-pill is-error">导出 PDF 失败：{pdfExportError}</p> : null}
-              {pdfUsedPreview ? <p role="status" className="status-pill is-warn">未能获取精确工程图，已导出预览 PDF。</p> : null}
+              {pdfExportError ? <p role="alert" className="status-pill is-error">{t("drawing.viewport.drawing.pdfError", { error: pdfExportError })}</p> : null}
+              {pdfUsedPreview ? <p role="status" className="status-pill is-warn">{t("drawing.viewport.drawing.pdfPreview")}</p> : null}
             </div>
           </div>
         )}
@@ -3705,7 +3765,7 @@ export function CenterViewport({
             onClick={() => setShow3dPmi((current) => !current)}
             style={{ position: "absolute", bottom: 64, left: 12, zIndex: 10 }}
           >
-            3D 标注
+            {t("drawing.viewport.pmi")}
           </button>
         )}
         {!sketchActive && rollbackLabel ? (
@@ -3714,8 +3774,8 @@ export function CenterViewport({
             role="status"
             data-node-id={rollbackNode ?? undefined}
             title={rollbackNode
-              ? "节点 " + rollbackNode + " 已回退，视口仍显示上一次成功的实体"
-              : "视口仍显示上一次成功的实体"}
+              ? t("drawing.viewport.rollback.node", { node: rollbackNode })
+              : t("drawing.viewport.rollback.lastSolid")}
             style={{
               position: "absolute",
               left: "50%",
@@ -3741,12 +3801,12 @@ export function CenterViewport({
         ) : null}
 
         {activeHandle && modelViewportActive && (
-          <section className={`handle-panel handle-panel-floating${handlePanelOpen ? " is-open" : " is-collapsed"}`} aria-label="模型参数">
+          <section className={`handle-panel handle-panel-floating${handlePanelOpen ? " is-open" : " is-collapsed"}`} aria-label={t("drawing.viewport.handle.region")}>
             {handlePanelOpen ? (
               <>
                 <div className="handle-overlay-header">
                   <span className={`tier-pill tier-${activeHandle.tier}`}>
-                    Tier {activeHandle.tier}
+                    {t("drawing.viewport.handle.tier", { tier: activeHandle.tier })}
                   </span>
                   <span className="handle-title">
                     {formatHandleTitle(activeHandle)}
@@ -3759,7 +3819,7 @@ export function CenterViewport({
                     className="pill-btn"
                     onClick={() => setHandlePanelOpen(false)}
                   >
-                    收起
+                    {t("drawing.viewport.handle.collapse")}
                   </button>
                 </div>
 
@@ -3800,7 +3860,7 @@ export function CenterViewport({
                         commitParameter(activeHandle, value);
                       }
                     }}
-                    aria-label={`${activeHandle.param_name} 滑块`}
+                    aria-label={t("drawing.viewport.handle.slider", { name: activeHandle.param_name })}
                   />
                 </div>
 
@@ -3827,10 +3887,15 @@ export function CenterViewport({
                 <button
                   type="button"
                   className="handle-chip active"
-                  title="展开 3D 参数手柄快速调节器"
+                  title={t("drawing.viewport.handle.expand")}
                   onClick={() => setHandlePanelOpen(true)}
                 >
-                  参数手柄 ({sceneMesh.edit_handles.length}) · {activeHandle.param_name}: {currentHandleValue.toFixed(1)}{activeHandle.unit ? ` ${activeHandle.unit}` : ""}
+                  {t("drawing.viewport.handle.summary", {
+                    count: sceneMesh.edit_handles.length,
+                    name: activeHandle.param_name,
+                    value: currentHandleValue.toFixed(1),
+                    unit: activeHandle.unit ? ` ${activeHandle.unit}` : "",
+                  })}
                 </button>
               </div>
             )}
@@ -3850,33 +3915,33 @@ export function CenterViewport({
         )}
 
         {!sketchActive && (selectedTarget !== null || hoveredTarget !== null || (modelViewportActive && selectionFilter !== "all")) && (
-          <section className="selection-status-bar selection-status-floating" aria-label="选择状态">
+          <section className="selection-status-bar selection-status-floating" aria-label={t("drawing.viewport.selection.region")}>
             <div className="selection-summary">
               {viewportTab === "3d" && selectionFilter !== "all" && (
                 <span className="badge badge-filter" title={activeFilterMeta.description}>
-                  过滤：{activeFilterMeta.label}
+                  {t("drawing.viewport.selection.filter", { filter: activeFilterMeta.label })}
                 </span>
               )}
               {selectedTarget ? (
                 selectedTarget.kind === "face" ? (
                   <>
-                    <span className="badge badge-accent">面</span>
+                    <span className="badge badge-accent">{t("drawing.viewport.filter.face.shortLabel")}</span>
                     <strong>{selectedTarget.face.face_id}</strong>
                     <span>({selectedTarget.face.surface_type})</span>
-                    {selectedHole && <span className="hole-offset-hint">左右拖动蓝色手柄调整孔径</span>}
+                    {selectedHole && <span className="hole-offset-hint">{t("drawing.viewport.selection.holeHint")}</span>}
                   </>
                 ) : (
                   <>
-                    <span className="badge badge-sync">边</span>
+                    <span className="badge badge-sync">{t("drawing.viewport.filter.edge.shortLabel")}</span>
                     <strong>{selectedTarget.edge.edge_id}</strong>
                     <span>({selectedTarget.edge.curve_type})</span>
                   </>
                 )
               ) : hoveredTarget ? (
                 <span className="muted-text">
-                  悬停：{hoveredTarget.kind === "face"
-                    ? `面 ${hoveredTarget.face.face_id} (${hoveredTarget.face.surface_type})`
-                    : `边 ${hoveredTarget.edge.edge_id} (${hoveredTarget.edge.curve_type})`}
+                  {hoveredTarget.kind === "face"
+                    ? t("drawing.viewport.selection.hoverFace", { id: hoveredTarget.face.face_id, type: hoveredTarget.face.surface_type })
+                    : t("drawing.viewport.selection.hoverEdge", { id: hoveredTarget.edge.edge_id, type: hoveredTarget.edge.curve_type })}
                 </span>
               ) : null}
             </div>

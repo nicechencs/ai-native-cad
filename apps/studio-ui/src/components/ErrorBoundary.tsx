@@ -1,3 +1,4 @@
+import { translateStudio } from "../core/i18n/catalog.ts";
 import { Component, Fragment, type ErrorInfo, type ReactNode } from "react";
 import type { UiLogRecord } from "../sync/workbenchBackend.ts";
 import {
@@ -51,13 +52,13 @@ export class ErrorBoundary extends Component<ErrorBoundaryProps, ErrorBoundarySt
     if (error && traceId) {
       return (
         <div className="error-boundary-fallback" role="alert">
-          <p className="error-boundary-kicker">工作台界面出现问题</p>
-          <h1>这一页没能画出来</h1>
-          <p className="error-boundary-message">{error.message || "渲染时发生未处理的异常。"}</p>
+          <p className="error-boundary-kicker">{translateStudio("common.errorBoundary.kicker")}</p>
+          <h1>{translateStudio("common.errorBoundary.heading")}</h1>
+          <p className="error-boundary-message">{error.message || translateStudio("common.errorBoundary.unhandled")}</p>
           <TraceIdChip traceId={traceId} />
           <div className="error-boundary-actions">
-            <button type="button" className="error-boundary-btn" onClick={this.retry}>重试</button>
-            <button type="button" className="error-boundary-btn error-boundary-btn-primary" onClick={this.reset}>重置</button>
+            <button type="button" className="error-boundary-btn" onClick={this.retry}>{translateStudio("common.retry")}</button>
+            <button type="button" className="error-boundary-btn error-boundary-btn-primary" onClick={this.reset}>{translateStudio("common.reset")}</button>
           </div>
         </div>
       );

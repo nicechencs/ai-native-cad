@@ -1,3 +1,5 @@
+import { EngineeringNumberInput } from "../../components/EngineeringNumberInput.tsx";
+import { useI18n } from "../../core/i18n/i18nContext.tsx";
 import { useState, type CSSProperties } from "react";
 import { experimentalTracksEnabled } from "../../core/session/experimentalTracks.ts";
 import {
@@ -17,21 +19,19 @@ export interface SubdAndFieldOverlayProps {
 
 const MODE_OPTIONS: readonly {
   readonly value: SubdFieldViewportState["mode"];
-  readonly label: string;
 }[] = [
-  { value: "brep_only", label: "B-Rep" },
-  { value: "subd_cage", label: "SubD Cage" },
-  { value: "hybrid_field", label: "Hybrid SDF Field" },
+  { value: "brep_only" },
+  { value: "subd_cage" },
+  { value: "hybrid_field" },
 ];
 
 const TPMS_VARIANTS: readonly {
   readonly value: SubdFieldViewportState["fieldPreview"]["variant"];
-  readonly label: string;
 }[] = [
-  { value: "gyroid", label: "Gyroid" },
-  { value: "schwarz_p", label: "Schwarz P" },
-  { value: "diamond", label: "Diamond" },
-  { value: "lidinoid", label: "Lidinoid" },
+  { value: "gyroid" },
+  { value: "schwarz_p" },
+  { value: "diamond" },
+  { value: "lidinoid" },
 ];
 
 type CoordinateAxis = 0 | 1 | 2;
@@ -160,20 +160,14 @@ const OVERLAY_STYLES: Record<string, CSSProperties> = {
   },
 };
 
-function finiteNumber(value: string): number | null {
-  if (value.trim() === "") return null;
-  const parsed = Number(value);
-  return Number.isFinite(parsed) ? parsed : null;
-}
-
 export function SubdAndFieldOverlay({
   state,
   onChangeState,
   onCommitSubdPatch,
 }: SubdAndFieldOverlayProps) {
+  const { t } = useI18n();
   const selectedVertex = state.vertices.find((vertex) => vertex.vertexIndex === state.selectedVertexIndex) ?? null;
   const selectedVertexIndex = selectedVertex?.vertexIndex ?? null;
-  const [periodDraft, setPeriodDraft] = useState<string | null>(null);
   const [activeEdgeId, setActiveEdgeId] = useState(() => state.creases[0]?.edgeId ?? "");
 
   const incidentCreases =
@@ -220,17 +214,6 @@ export function SubdAndFieldOverlay({
     onChangeState(updateTpmsFieldPreview(state, patch));
   };
 
-  const commitPeriod = () => {
-    if (periodDraft === null) return;
-    const periodMm = finiteNumber(periodDraft);
-    if (periodMm === null) {
-      setPeriodDraft(null);
-      return;
-    }
-    updateField({ periodMm: Math.max(0.5, periodMm) });
-    setPeriodDraft(null);
-  };
-
   const samplePoint = selectedVertex?.positionMm ?? ([0, 0, 0] as const);
   const fieldSample = evaluateTpmsPreviewSample(
     state.fieldPreview.variant,
@@ -242,8 +225,8 @@ export function SubdAndFieldOverlay({
 
   return (
     <div className="viewport-hud-sliders" style={OVERLAY_STYLES.container}>
-      <section className="hud-slider-card" style={OVERLAY_STYLES.section} aria-label="SubD 与场预览控制">
-        <div role="group" aria-label="视口显示模式" style={OVERLAY_STYLES.modeGroup}>
+      <section className="hud-slider-card" style={OVERLAY_STYLES.section} aria-label={t("drawing.viewport.subd.region")}>
+        <div role="group" aria-label={t("drawing.viewport.subd.viewMode")} style={OVERLAY_STYLES.modeGroup}>
           {MODE_OPTIONS.map((option) => (
             <button
               key={option.value}
@@ -253,29 +236,29 @@ export function SubdAndFieldOverlay({
               style={OVERLAY_STYLES.modeButton}
               onClick={() => selectMode(option.value)}
             >
-              {option.label}
+              {t(`drawing.viewport.subd.mode.${option.value}`)}
             </button>
           ))}
         </div>
       </section>
 
-      <section className="hud-slider-card" style={OVERLAY_STYLES.section} aria-label="SubD 控制笼手柄">
-        <span className="hud-slider-title">SubD Control Cage</span>
+      <section className="hud-slider-card" style={OVERLAY_STYLES.section} aria-label={t("drawing.viewport.subd.cageAria")}>
+        <span className="hud-slider-title">{t("drawing.viewport.subd.cage")}</span>
 
         {state.vertices.length > 0 ? (
           <label className="field-label" style={OVERLAY_STYLES.fieldLabel}>
-            Control vertex
+            {t("drawing.viewport.subd.vertex")}
             <select
               value={selectedVertexIndex === null ? "" : String(selectedVertexIndex)}
               style={OVERLAY_STYLES.control}
-              aria-label="选择 SubD 控制顶点"
+              aria-label={t("drawing.viewport.subd.vertexSelect")}
               onChange={(event) => {
                 const vertexIndex = Number(event.target.value);
                 if (Number.isFinite(vertexIndex)) selectVertex(vertexIndex);
               }}
             >
               <option value="" disabled>
-                Select a handle
+                {t("drawing.viewport.subd.handleSelect")}
               </option>
               {state.vertices.map((vertex) => (
                 <option key={vertex.vertexIndex} value={vertex.vertexIndex}>
@@ -285,7 +268,7 @@ export function SubdAndFieldOverlay({
             </select>
           </label>
         ) : (
-          <span style={OVERLAY_STYLES.mutedHint}>No control vertices in this object</span>
+          <span style={OVERLAY_STYLES.mutedHint}>{t("drawing.viewport.subd.noVertices")}</span>
         )}
 
         {selectedVertex ? (
@@ -297,7 +280,7 @@ export function SubdAndFieldOverlay({
                   <input
                     type="text"
                     value={selectedVertex.positionMm[axis].toFixed(2)}
-                    aria-label={`顶点 V${selectedVertex.vertexIndex} ${label} 坐标（毫米）`}
+                    aria-label={t("drawing.viewport.subd.vertexCoordinate", { index: selectedVertex.vertexIndex, axis: label })}
                     style={OVERLAY_STYLES.control}
                     readOnly
                   />
@@ -305,15 +288,15 @@ export function SubdAndFieldOverlay({
               ))}
             </div>
 
-            <div style={OVERLAY_STYLES.nudgeRow} aria-label="顶点坐标微调">
-              <span style={OVERLAY_STYLES.nudgeLabel}>Nudge</span>
+            <div style={OVERLAY_STYLES.nudgeRow} aria-label={t("drawing.viewport.subd.nudgeAria")}>
+              <span style={OVERLAY_STYLES.nudgeLabel}>{t("drawing.viewport.subd.nudge")}</span>
               {COORDINATE_LABELS.map((label, axis) => (
                 <span key={label} style={OVERLAY_STYLES.nudgePair}>
                   <button
                     type="button"
                     className="icon-ghost-btn"
                     onClick={() => nudgeVertex(axis as CoordinateAxis, -NUDGE_STEP_MM)}
-                    aria-label={`沿 ${label} 轴减少 ${NUDGE_STEP_MM} 毫米`}
+                    aria-label={t("drawing.viewport.subd.nudgeDown", { axis: label, step: NUDGE_STEP_MM })}
                   >
                     −{label}
                   </button>
@@ -321,7 +304,7 @@ export function SubdAndFieldOverlay({
                     type="button"
                     className="icon-ghost-btn"
                     onClick={() => nudgeVertex(axis as CoordinateAxis, NUDGE_STEP_MM)}
-                    aria-label={`沿 ${label} 轴增加 ${NUDGE_STEP_MM} 毫米`}
+                    aria-label={t("drawing.viewport.subd.nudgeUp", { axis: label, step: NUDGE_STEP_MM })}
                   >
                     +{label}
                   </button>
@@ -331,7 +314,7 @@ export function SubdAndFieldOverlay({
 
             <label className="field-label" style={OVERLAY_STYLES.rangeLabel}>
               <span style={OVERLAY_STYLES.rowBetween}>
-                <span>Crease weight</span>
+                <span>{t("drawing.viewport.subd.crease")}</span>
                 <span className="hud-slider-val">{selectedVertex.creaseWeight.toFixed(1)}</span>
               </span>
               <input
@@ -341,23 +324,23 @@ export function SubdAndFieldOverlay({
                 step={0.1}
                 value={selectedVertex.creaseWeight}
                 style={OVERLAY_STYLES.accentInput}
-                aria-label={`顶点 V${selectedVertex.vertexIndex} crease weight`}
+                aria-label={t("drawing.viewport.subd.vertexCrease", { index: selectedVertex.vertexIndex })}
                 onChange={(event) => setCreaseWeight(Number(event.target.value))}
               />
             </label>
           </>
         ) : (
-          <span style={OVERLAY_STYLES.mutedHint}>Select a handle to inspect coordinates</span>
+          <span style={OVERLAY_STYLES.mutedHint}>{t("drawing.viewport.subd.inspectHandle")}</span>
         )}
 
         {state.creases.length > 0 && (
           <div style={OVERLAY_STYLES.creaseDivider}>
             <label className="field-label" style={OVERLAY_STYLES.fieldLabel}>
-              {incidentCreases.length > 0 ? "Incident crease edges" : "Crease edge"}
+              {incidentCreases.length > 0 ? t("drawing.viewport.subd.incidentEdges") : t("drawing.viewport.subd.creaseEdge")}
               <select
                 value={activeEdge?.edgeId ?? ""}
                 style={OVERLAY_STYLES.control}
-                aria-label="选择 crease edge"
+                aria-label={t("drawing.viewport.subd.selectEdge")}
                 onChange={(event) => setActiveEdgeId(event.target.value)}
               >
                 {selectedEdgeOptions.map((edge) => (
@@ -369,7 +352,7 @@ export function SubdAndFieldOverlay({
             </label>
             {activeEdge && (
               <label key={activeEdge.edgeId} style={OVERLAY_STYLES.sharpnessRow}>
-                <span title={activeEdge.edgeId}>Sharpness</span>
+                <span title={activeEdge.edgeId}>{t("drawing.viewport.subd.sharpness")}</span>
                 <input
                   type="range"
                   min={0}
@@ -377,7 +360,7 @@ export function SubdAndFieldOverlay({
                   step={0.1}
                   value={activeEdge.sharpness}
                   style={OVERLAY_STYLES.accentInput}
-                  aria-label={`边 ${activeEdge.edgeId} sharpness`}
+                  aria-label={t("drawing.viewport.subd.edgeSharpness", { edge: activeEdge.edgeId })}
                   onChange={(event) => publishSubdState(setSubdEdgeSharpness(state, activeEdge.edgeId, Number(event.target.value)))}
                 />
                 <span className="hud-slider-val">{activeEdge.sharpness.toFixed(1)}</span>
@@ -387,7 +370,7 @@ export function SubdAndFieldOverlay({
         )}
       </section>
 
-      <section className="hud-slider-card" style={OVERLAY_STYLES.section} aria-label="TPMS 场预览">
+      <section className="hud-slider-card" style={OVERLAY_STYLES.section} aria-label={t("drawing.viewport.subd.fieldAria")}>
         <div style={OVERLAY_STYLES.rowBetween}>
           <label style={OVERLAY_STYLES.toggleHeading}>
             <input
@@ -396,20 +379,20 @@ export function SubdAndFieldOverlay({
               style={OVERLAY_STYLES.accentInput}
               onChange={(event) => updateField({ enabled: event.target.checked })}
             />
-            TPMS field preview
+            {t("drawing.viewport.subd.fieldPreview")}
           </label>
-          <span className="hud-slider-val" title="Sample at selected handle or origin">
+          <span className="hud-slider-val" title={t("drawing.viewport.subd.fieldSample")}>
             f(p) {fieldSample.toFixed(3)}
           </span>
         </div>
 
         <div style={OVERLAY_STYLES.fieldGrid}>
           <label className="field-label" style={OVERLAY_STYLES.fieldLabel}>
-            Variant
+            {t("drawing.viewport.subd.variant")}
             <select
               value={state.fieldPreview.variant}
               style={OVERLAY_STYLES.control}
-              aria-label="TPMS variant"
+              aria-label={t("drawing.viewport.subd.variantAria")}
               onChange={(event) => {
                 const variant = TPMS_VARIANTS.some((option) => option.value === event.target.value)
                   ? (event.target.value as SubdFieldViewportState["fieldPreview"]["variant"])
@@ -419,35 +402,27 @@ export function SubdAndFieldOverlay({
             >
               {TPMS_VARIANTS.map((option) => (
                 <option key={option.value} value={option.value}>
-                  {option.label}
+                  {t(`drawing.viewport.subd.tpms.${option.value}`)}
                 </option>
               ))}
             </select>
           </label>
           <label className="field-label" style={OVERLAY_STYLES.fieldLabel}>
-            Period (mm)
-            <input
-              type="number"
+            {t("drawing.viewport.subd.period")}
+            <EngineeringNumberInput
               min={0.5}
               step={0.5}
-              value={periodDraft ?? String(state.fieldPreview.periodMm)}
+              value={state.fieldPreview.periodMm}
               style={OVERLAY_STYLES.control}
-              aria-label="TPMS period in millimeters"
-              onChange={(event) => setPeriodDraft(event.target.value)}
-              onBlur={commitPeriod}
-              onKeyDown={(event) => {
-                if (event.key === "Enter") {
-                  event.preventDefault();
-                  commitPeriod();
-                }
-              }}
+              ariaLabel={t("drawing.viewport.subd.periodAria")}
+              onCommit={(periodMm) => updateField({ periodMm: Math.max(0.5, periodMm) })}
             />
           </label>
         </div>
 
         <label className="field-label" style={OVERLAY_STYLES.rangeLabel}>
           <span style={OVERLAY_STYLES.rowBetween}>
-            <span>Iso level</span>
+            <span>{t("drawing.viewport.subd.isoLevel")}</span>
             <span className="hud-slider-val">{state.fieldPreview.isoLevel.toFixed(2)}</span>
           </span>
           <input
@@ -457,7 +432,7 @@ export function SubdAndFieldOverlay({
             step={0.01}
             value={state.fieldPreview.isoLevel}
             style={OVERLAY_STYLES.accentInput}
-            aria-label="TPMS iso level"
+            aria-label={t("drawing.viewport.subd.isoLevelAria")}
             onChange={(event) => updateField({ isoLevel: Number(event.target.value) })}
           />
         </label>
@@ -469,7 +444,7 @@ export function SubdAndFieldOverlay({
             style={OVERLAY_STYLES.accentInput}
             onChange={(event) => updateField({ blendBrepDepth: event.target.checked })}
           />
-          Blend B-Rep depth
+          {t("drawing.viewport.subd.blendDepth")}
         </label>
       </section>
     </div>

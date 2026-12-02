@@ -1,3 +1,4 @@
+import { translateStudio } from "../../core/i18n/catalog.ts";
 /**
  * Pure state and summary logic for overlaying 2D reference drawing geometry on
  * 3D associative HLR views and reviewing per-dimension deviations.
@@ -6,6 +7,8 @@
  */
 
 import { sanitizeDrawingSvg } from "./drawingSheetModel.ts";
+
+type DrawingLocale = NonNullable<Parameters<typeof translateStudio>[2]>;
 
 export type DiffVerdict = "pass" | "fail" | "unknown";
 
@@ -136,16 +139,24 @@ export function sanitizeReferenceOverlaySvg(svgMarkup: string): string {
   return sanitizeDrawingSvg(svgMarkup);
 }
 
-export function buildAiFixPromptForDimension(item: DrawingDiffDimensionItem): string {
+export function buildAiFixPromptForDimension(
+  item: DrawingDiffDimensionItem,
+  locale: DrawingLocale = "zh-CN",
+): string {
   const delta = computeDeviationMm(item);
   const deltaText = Number.isFinite(delta)
-    ? `${delta >= 0 ? "+" : ""}${delta.toFixed(2)} mm`
-    : "未知偏差";
-  const featureHint = item.featureId?.trim() ? `（关联特征 ${item.featureId.trim()}）` : "";
-  return (
-    `请修正尺寸「${item.label || item.id}」${featureHint}：` +
-    `当前实测 ${item.measuredMm.toFixed(2)} mm，图纸目标 ${item.expectedMm.toFixed(2)} ± ${item.toleranceMm.toFixed(2)} mm（偏差 ${deltaText}）。`
-  );
+    ? translateStudio("drawing.diff.distance", { value: `${delta >= 0 ? "+" : ""}${delta.toFixed(2)}` }, locale)
+    : translateStudio("drawing.diff.unknownDeviation", undefined, locale);
+  const feature = item.featureId?.trim();
+  const featureHint = feature ? translateStudio("drawing.diff.relatedFeature", { feature }, locale) : "";
+  return translateStudio("drawing.diff.fixPrompt", {
+    dimension: item.label || item.id,
+    featureHint,
+    measured: item.measuredMm.toFixed(2),
+    expected: item.expectedMm.toFixed(2),
+    tolerance: item.toleranceMm.toFixed(2),
+    deviation: deltaText,
+  }, locale);
 }
 
 export type DfmSeverity = "info" | "warning" | "error";
@@ -210,19 +221,19 @@ export interface DfmFindingsSummary {
   readonly status?: DrawingDiffViewStatus;
 }
 
-const DIFF_VIEW_LABELS: Readonly<Record<string, string>> = {
-  front: "主视图",
-  top: "俯视图",
-  right: "右视图",
-  left: "左视图",
-  back: "后视图",
-  bottom: "仰视图",
-  iso: "轴测图",
+const DIFF_VIEW_KEYS: Readonly<Record<string, string>> = {
+  front: "drawing.diff.view.front",
+  top: "drawing.diff.view.top",
+  right: "drawing.diff.view.right",
+  left: "drawing.diff.view.left",
+  back: "drawing.diff.view.back",
+  bottom: "drawing.diff.view.bottom",
+  iso: "drawing.diff.view.iso",
 };
 
-export function formatDiffViewLabel(viewName: string): string {
-  const key = viewName.trim().toLowerCase();
-  return DIFF_VIEW_LABELS[key] ?? viewName;
+export function formatDiffViewLabel(viewName: string, locale: DrawingLocale = "zh-CN"): string {
+  const name = viewName.trim().toLowerCase();
+  return Object.hasOwn(DIFF_VIEW_KEYS, name) ? translateStudio(DIFF_VIEW_KEYS[name], undefined, locale) : viewName;
 }
 
 export function parseDrawingDiffBundleJson(raw: unknown): DrawingDiffBundleV1 | null {
@@ -273,6 +284,7 @@ export function parseDrawingDiffBundleJson(raw: unknown): DrawingDiffBundleV1 | 
 export function summarizeDfmFindings(
   findings: readonly DfmFindingSummary[],
   auditStatus?: DrawingDiffViewStatus,
+  locale: DrawingLocale = "zh-CN",
 ): DfmFindingsSummary {
   let errorCount = 0;
   let warningCount = 0;
@@ -285,8 +297,8 @@ export function summarizeDfmFindings(
     total === 0 ? "none" : errorCount > 0 ? "error" : warningCount > 0 ? "warning" : "info";
   const label =
     total === 0 && auditStatus === "UNKNOWN"
-      ? "拔模/钣金 DFM: 未检查"
-      : `拔模/钣金 DFM: ${total}项`;
+      ? translateStudio("drawing.diff.dfmUnchecked", undefined, locale)
+      : translateStudio("drawing.diff.dfmCount", { count: total }, locale);
   return {
     total,
     errorCount,

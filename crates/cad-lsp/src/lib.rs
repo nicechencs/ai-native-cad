@@ -1,6 +1,8 @@
+use cad_observe::i18n_catalog::{format_diagnostic_message, normalize_locale};
 use cad_syntax::Span;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::borrow::Cow;
+use std::collections::{BTreeMap, HashMap};
 use std::time::Instant;
 
 mod builtins;
@@ -44,6 +46,20 @@ pub struct LspDiagnostic {
     pub code: String,
     pub source: String,
     pub message: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message_key: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub message_args: BTreeMap<String, String>,
+}
+
+impl LspDiagnostic {
+    /// Format the display message without changing the stored diagnostic.
+    pub fn localized_message(&self, locale: &str) -> Cow<'_, str> {
+        self.message_key
+            .as_deref()
+            .and_then(|key| format_diagnostic_message(locale, key, &self.message_args))
+            .map_or_else(|| Cow::Borrowed(self.message.as_str()), Cow::Owned)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -102,14 +118,32 @@ pub struct QueryResult {
     pub diagnostics: Vec<LspDiagnostic>,
 }
 
-#[derive(Default)]
 pub struct LspServerState {
     docs: HashMap<String, features::DocState>,
+    pub locale: String,
+}
+
+impl Default for LspServerState {
+    fn default() -> Self {
+        Self {
+            docs: HashMap::new(),
+            locale: "en".into(),
+        }
+    }
 }
 
 impl LspServerState {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn with_locale(mut self, locale: &str) -> Self {
+        self.set_locale(locale);
+        self
+    }
+
+    pub fn set_locale(&mut self, locale: &str) {
+        self.locale = normalize_locale(locale).into();
     }
 
     pub fn open_or_update(&mut self, uri: impl Into<String>, source: &str) {

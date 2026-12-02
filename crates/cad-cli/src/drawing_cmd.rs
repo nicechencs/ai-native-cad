@@ -18,8 +18,9 @@ use cad_ir::{
 use cad_kernel_occt::xcaf::{XcafPmiItem, try_export_solid_step_xcaf};
 use cad_kernel_occt::{GeometryKernel, KernelError, KernelOperationError};
 use cad_render::drawing_sheet::{
-    AutoDraftOptions, GbtDrawingDocument, auto_draft_drawing_sheet, refresh_drawing_document,
-    render_drawing_bundle_with_kernel,
+    AutoDraftOptions, DrawingStandard, GbtDrawingDocument, PdfFontMode, PdfRenderOptions,
+    ProjectionStandard, auto_draft_drawing_sheet, refresh_drawing_document,
+    render_drawing_bundle_with_options, render_gbt_sheet_pdf_with_options,
 };
 use cad_topo::{EntityKind, TopoRef, TopoSnapshot};
 use clap::{Args, Subcommand, ValueEnum};
@@ -40,9 +41,9 @@ pub(super) struct DrawingArgs {
 
 #[derive(Subcommand)]
 enum DrawingCommand {
-    /// Export a GB/T drawing, STEP AP242 PMI, or a project containing both documents.
+    /// Export an engineering drawing, STEP AP242 PMI, or a project containing both documents.
     Render(RenderArgs),
-    /// Generate a first-angle drawing draft with automatic dimensioning and collision-free layout.
+    /// Generate a drawing draft with automatic dimensioning and collision-free layout.
     AutoDraft(AutoDraftArgs),
     /// Refresh associative dimensions on an existing drawing against updated 3D geometry.
     Refresh(RefreshArgs),
@@ -69,6 +70,12 @@ struct RenderArgs {
     out_dxf: Option<PathBuf>,
     #[arg(long, value_name = "FILE")]
     out_pdf: Option<PathBuf>,
+    /// How PDF text is represented. Defaults to embed-subset.
+    #[arg(long, value_enum)]
+    pdf_font_mode: Option<PdfFontModeArg>,
+    /// Language for drawing text and PDF font selection; defaults to the saved document locale.
+    #[arg(long)]
+    drawing_lang: Option<String>,
     #[arg(long, value_name = "FILE")]
     out_step_pmi: Option<PathBuf>,
     #[arg(long, value_name = "PATH")]
@@ -85,6 +92,16 @@ enum Paper {
     A2,
     A1,
     A0,
+    #[value(name = "ANSI-A")]
+    AnsiA,
+    #[value(name = "ANSI-B")]
+    AnsiB,
+    #[value(name = "ANSI-C")]
+    AnsiC,
+    #[value(name = "ANSI-D")]
+    AnsiD,
+    #[value(name = "ANSI-E")]
+    AnsiE,
 }
 
 impl Paper {
@@ -95,6 +112,11 @@ impl Paper {
             Self::A2 => ("A2", 594.0, 420.0),
             Self::A1 => ("A1", 841.0, 594.0),
             Self::A0 => ("A0", 1189.0, 841.0),
+            Self::AnsiA => ("ANSI-A", 279.4, 215.9),
+            Self::AnsiB => ("ANSI-B", 431.8, 279.4),
+            Self::AnsiC => ("ANSI-C", 558.8, 431.8),
+            Self::AnsiD => ("ANSI-D", 863.6, 558.8),
+            Self::AnsiE => ("ANSI-E", 1117.6, 863.6),
         }
     }
 }
@@ -155,12 +177,87 @@ impl From<FlatPatternArg> for FlatPatternDrawingMode {
     }
 }
 
+#[derive(Clone, Copy, ValueEnum)]
+#[value(rename_all = "kebab-case")]
+enum StandardArg {
+    Gbt,
+    #[value(alias = "din_iso")]
+    DinIso,
+    Jis,
+    Asme,
+}
+
+impl From<StandardArg> for DrawingStandard {
+    fn from(value: StandardArg) -> Self {
+        match value {
+            StandardArg::Gbt => Self::Gbt,
+            StandardArg::DinIso => Self::DinIso,
+            StandardArg::Jis => Self::Jis,
+            StandardArg::Asme => Self::Asme,
+        }
+    }
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+#[value(rename_all = "kebab-case")]
+enum ProjectionArg {
+    #[value(alias = "first_angle")]
+    FirstAngle,
+    #[value(alias = "third_angle")]
+    ThirdAngle,
+}
+
+impl From<ProjectionArg> for ProjectionStandard {
+    fn from(value: ProjectionArg) -> Self {
+        match value {
+            ProjectionArg::FirstAngle => Self::FirstAngle,
+            ProjectionArg::ThirdAngle => Self::ThirdAngle,
+        }
+    }
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+#[value(rename_all = "kebab-case")]
+pub(super) enum PdfFontModeArg {
+    #[value(alias = "embed_subset")]
+    EmbedSubset,
+    #[value(alias = "reference_only")]
+    ReferenceOnly,
+    #[value(alias = "outline_paths")]
+    OutlinePaths,
+}
+
+impl From<PdfFontModeArg> for PdfFontMode {
+    fn from(value: PdfFontModeArg) -> Self {
+        match value {
+            PdfFontModeArg::EmbedSubset => Self::EmbedSubset,
+            PdfFontModeArg::ReferenceOnly => Self::ReferenceOnly,
+            PdfFontModeArg::OutlinePaths => Self::OutlinePaths,
+        }
+    }
+}
+
 #[derive(Args)]
 struct AutoDraftArgs {
     /// KCL source or AICAD project (SQLite or directory).
     model: PathBuf,
-    #[arg(long, value_enum, default_value = "A3", ignore_case = true)]
-    paper: Paper,
+    #[arg(long, value_name = "DIR")]
+    workspace_root: Option<PathBuf>,
+    /// Paper size. Defaults to the selected standard's paper size.
+    #[arg(long, value_enum, ignore_case = true)]
+    paper: Option<Paper>,
+    /// Drawing standard. Defaults to GB/T.
+    #[arg(long, value_enum)]
+    standard: Option<StandardArg>,
+    /// Projection convention. Defaults to the selected standard's projection.
+    #[arg(long, value_enum)]
+    projection: Option<ProjectionArg>,
+    /// Language for drawing text and PDF font selection; defaults to the selected standard's locale.
+    #[arg(long)]
+    drawing_lang: Option<String>,
+    /// How PDF text is represented. Defaults to embed-subset.
+    #[arg(long, value_enum)]
+    pdf_font_mode: Option<PdfFontModeArg>,
     /// Paper millimetres per model millimetre. Defaults to the largest fitting standard scale.
     #[arg(long)]
     scale: Option<f64>,
@@ -202,6 +299,9 @@ struct AutoDraftArgs {
     /// Optional path to write the structured auto-dimension quality report JSON.
     #[arg(long, value_name = "FILE")]
     dim_report: Option<PathBuf>,
+    /// Optional path to render the draft as a vector PDF.
+    #[arg(long, value_name = "FILE")]
+    out_pdf: Option<PathBuf>,
     #[arg(long, value_name = "FILE")]
     out: PathBuf,
     #[arg(long)]
@@ -224,16 +324,35 @@ struct RefreshArgs {
     json: bool,
 }
 
-pub(super) fn run_drawing(args: DrawingArgs, kernel: &dyn GeometryKernel) -> ExitCode {
+pub(super) fn resolve_drawing_locale(
+    drawing_lang: Option<&str>,
+    cli_lang: Option<&str>,
+) -> Option<String> {
+    drawing_lang
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(cad_observe::i18n_catalog::normalize_locale)
+        .or(cli_lang)
+        .map(str::to_owned)
+}
+
+pub(super) fn run_drawing(
+    args: DrawingArgs,
+    kernel: &dyn GeometryKernel,
+    explicit_locale: Option<&str>,
+    env_locale: Option<&str>,
+) -> ExitCode {
     let result = match args.command {
         DrawingCommand::Render(args) => {
-            return match render(&args, kernel) {
+            return match render(&args, kernel, explicit_locale) {
                 Ok(report) => report.emit(args.json),
                 Err(e) => emit_error(e, args.json),
             };
         }
         DrawingCommand::AutoDraft(args) => {
-            let result = auto_draft(&args, kernel);
+            let effective_locale =
+                explicit_locale.or_else(|| if args.standard.is_none() { env_locale } else { None });
+            let result = auto_draft(&args, kernel, effective_locale);
             (result, args.json, "Wrote drawing draft to")
         }
         DrawingCommand::Refresh(args) => {
@@ -668,7 +787,11 @@ impl RenderReport<'_> {
     }
 }
 
-fn render<'a>(args: &'a RenderArgs, kernel: &dyn GeometryKernel) -> Result<RenderReport<'a>> {
+fn render<'a>(
+    args: &'a RenderArgs,
+    kernel: &dyn GeometryKernel,
+    locale: Option<&str>,
+) -> Result<RenderReport<'a>> {
     reject_colliding_outputs([
         ("--out-svg", args.out_svg.as_deref()),
         ("--out-dxf", args.out_dxf.as_deref()),
@@ -717,11 +840,15 @@ fn render<'a>(args: &'a RenderArgs, kernel: &dyn GeometryKernel) -> Result<Rende
         report.sheet_id = Some(doc.sheet.base.sheet_id.clone());
         let mut rendered = false;
         if vectors {
-            match render_drawing_bundle_with_kernel(
+            match render_drawing_bundle_with_options(
                 doc,
                 &model.eval.solid,
                 Some(&model.snapshot),
                 kernel,
+                &PdfRenderOptions {
+                    font_mode: args.pdf_font_mode.map(Into::into).unwrap_or_default(),
+                    locale: resolve_drawing_locale(args.drawing_lang.as_deref(), locale),
+                },
             ) {
                 Ok(bundle) => {
                     rendered = true;
@@ -1192,14 +1319,29 @@ fn payload_text(payload: &PmiPayload) -> String {
     }
 }
 
-fn auto_draft(args: &AutoDraftArgs, kernel: &dyn GeometryKernel) -> Result<serde_json::Value> {
-    let model = evaluate_model(&args.model, None, kernel)?;
+fn auto_draft(
+    args: &AutoDraftArgs,
+    kernel: &dyn GeometryKernel,
+    locale: Option<&str>,
+) -> Result<serde_json::Value> {
+    if args.out_pdf.is_some() {
+        reject_colliding_outputs([
+            ("--out", Some(args.out.as_path())),
+            ("--out-pdf", args.out_pdf.as_deref()),
+            ("--dim-report", args.dim_report.as_deref()),
+        ])?;
+    }
+    let model = evaluate_model(&args.model, args.workspace_root.as_deref(), kernel)?;
     let pmi = collect_pmi(&model, args.pmi.as_deref())?;
     let title = args
         .title
         .clone()
         .unwrap_or_else(|| model.eval.part_name.clone());
-    let (paper, _, _) = args.paper.dimensions();
+    let standard: DrawingStandard = args.standard.map(Into::into).unwrap_or_default();
+    let paper = args.paper.map_or_else(
+        || standard.default_paper_size(),
+        |paper| paper.dimensions().0,
+    );
     let flat_pattern_mode: FlatPatternDrawingMode = args.flat_pattern.into();
     let policy = AutoDimPolicy {
         detail_level: args.dim_level.into(),
@@ -1229,6 +1371,9 @@ fn auto_draft(args: &AutoDraftArgs, kernel: &dyn GeometryKernel) -> Result<serde
     };
     let options = AutoDraftOptions {
         paper_size: paper.into(),
+        standard,
+        projection: args.projection.map(Into::into),
+        locale: resolve_drawing_locale(args.drawing_lang.as_deref(), locale),
         requested_scale: args.scale,
         title,
         drawing_number: args.drawing_number.clone().unwrap_or_default(),
@@ -1251,7 +1396,7 @@ fn auto_draft(args: &AutoDraftArgs, kernel: &dyn GeometryKernel) -> Result<serde
         write_output(report_path, serde_json::to_vec_pretty(&output.report)?)
             .map_err(anyhow::Error::msg)?;
     }
-    Ok(json!({
+    let mut report = json!({
         "status": "ok",
         "out": args.out,
         "sheet_id": output.document.sheet.base.sheet_id,
@@ -1260,7 +1405,22 @@ fn auto_draft(args: &AutoDraftArgs, kernel: &dyn GeometryKernel) -> Result<serde
         "scale_label": output.scale_label,
         "pmi_count": pmi.as_ref().map_or(0, |doc| doc.annotations.len()),
         "auto_dim_report": output.report,
-    }))
+    });
+    if let Some(pdf_path) = &args.out_pdf {
+        let pdf = render_gbt_sheet_pdf_with_options(
+            &output.document,
+            &model.eval.solid,
+            Some(&model.snapshot),
+            kernel,
+            &PdfRenderOptions {
+                font_mode: args.pdf_font_mode.map(Into::into).unwrap_or_default(),
+                locale: options.locale,
+            },
+        )?;
+        write_output(pdf_path, pdf).map_err(anyhow::Error::msg)?;
+        report["out_pdf"] = json!(pdf_path);
+    }
+    Ok(report)
 }
 
 fn refresh_drawing(args: &RefreshArgs, kernel: &dyn GeometryKernel) -> Result<serde_json::Value> {

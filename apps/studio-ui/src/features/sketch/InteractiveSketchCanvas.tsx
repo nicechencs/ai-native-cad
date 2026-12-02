@@ -1,4 +1,6 @@
 import { useCallback, useEffect, useId, useMemo, useRef, useState, type CSSProperties, type PointerEvent } from "react";
+import { EngineeringNumberInput } from "../../components/EngineeringNumberInput.tsx";
+import { useI18n } from "../../core/i18n/i18nContext.tsx";
 import type { SketchEntity2D, Vec2 } from "../../types/apiCommands.ts";
 import {
   createSketchEntity,
@@ -42,21 +44,21 @@ export interface InteractiveSketchCanvasProps extends SketchCanvasData, Pick<Ske
 }
 
 const TOOLS: Readonly<Record<SketchTool, string>> = {
-  select: "选择", point: "点", line: "直线", rect: "矩形", circle: "圆", arc: "圆弧",
+  select: "modeling.sketch.select", point: "modeling.sketch.point", line: "modeling.sketch.line", rect: "modeling.sketch.rectangle", circle: "modeling.sketch.circle", arc: "modeling.sketch.arc",
 };
 const ENTITY_LABELS: Readonly<Record<SketchEntity2D["kind"], string>> = {
-  line: "直线", rectangle: "矩形", circle: "圆", arc: "圆弧", point: "点", ellipse: "椭圆",
-  parametric_curve: "参数曲线", spline: "样条", spline_blob: "样条",
+  line: "modeling.sketch.line", rectangle: "modeling.sketch.rectangle", circle: "modeling.sketch.circle", arc: "modeling.sketch.arc", point: "modeling.sketch.point", ellipse: "modeling.sketch.ellipse",
+  parametric_curve: "modeling.field.parametricCurve", spline: "modeling.sketch.spline", spline_blob: "modeling.sketch.spline",
 };
 const CONSTRAINTS: Readonly<Record<SketchCanvasConstraint, string>> = {
-  horizontal: "水平", vertical: "垂直", dimension: "尺寸约束", coincident: "重合",
+  horizontal: "modeling.sketch.horizontal", vertical: "modeling.sketch.vertical", dimension: "modeling.sketch.dimension", coincident: "modeling.sketch.coincident",
 };
 const DRAW_PROMPTS = {
-  point: ["选择点的位置"],
-  line: ["选择起点", "选择终点"],
-  rect: ["选择一个角点", "选择对角点"],
-  circle: ["选择圆心", "选择圆周上的点"],
-  arc: ["选择起点", "选择弧上的中间点", "选择终点"],
+  point: ["modeling.sketch.prompt.point"],
+  line: ["modeling.sketch.prompt.start", "modeling.sketch.prompt.end"],
+  rect: ["modeling.sketch.prompt.corner", "modeling.sketch.prompt.opposite"],
+  circle: ["modeling.sketch.prompt.center", "modeling.sketch.prompt.onCircle"],
+  arc: ["modeling.sketch.prompt.start", "modeling.sketch.prompt.onArc", "modeling.sketch.prompt.end"],
 } as const;
 const PALETTES = {
   light: { background: "#e8eef5", grid: "#d0d9e4", axis: "#8394a9", entity: "#263b55", active: "#1459b7", endpoint: "#087e65" },
@@ -177,9 +179,10 @@ function SketchPatternMarks({ copies, view, color }: {
 export function SketchPatternPreview({ entities, patterns, parameters }: Pick<SketchCanvasData, "entities" | "patterns"> & {
   readonly parameters?: SketchPreviewParameters;
 }) {
+  const { t } = useI18n();
   const shapes = entities.map((entity) => sketchShape(entity, parameters));
   const copies = sketchPatternCopies(entities, patterns, parameters);
-  if (!copies.length) return <p className="muted-text">当前参数无法预览阵列副本。</p>;
+  if (!copies.length) return <p className="muted-text">{t("modeling.sketch.patternUnavailable")}</p>;
   let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
   const extend = ([x, y]: Vec2) => {
     if (!Number.isFinite(x) || !Number.isFinite(y)) return;
@@ -199,7 +202,7 @@ export function SketchPatternPreview({ entities, patterns, parameters }: Pick<Sk
   const pixelsPerMm = Math.min((width - 20) / Math.max(1, maxX - minX), (height - 20) / Math.max(1, maxY - minY));
   const view: SketchCanvasView = { width, height, pixelsPerMm,
     offset: [-(minX / 2 + maxX / 2) * pixelsPerMm, (minY / 2 + maxY / 2) * pixelsPerMm] };
-  return <svg role="img" aria-label="草图阵列只读预览（虚线为副本）" viewBox={`0 0 ${width} ${height}`} width="100%">
+  return <svg role="img" aria-label={t("modeling.sketch.patternPreview")} viewBox={`0 0 ${width} ${height}`} width="100%">
     <g stroke="currentColor" fill="none" pointerEvents="none">
       <SketchPatternMarks copies={copies} view={view} color="currentColor" />
       {shapes.map((shape, i) => <SketchMark key={entities[i].id} shape={shape} view={view} />)}
@@ -212,31 +215,14 @@ function NumberField({ label, value, onCommit }: {
   readonly value: number;
   readonly onCommit: (value: number) => void;
 }) {
-  const [draft, setDraft] = useState<string | null>(null);
   return (
     <label style={{ display: "inline-flex", alignItems: "center", gap: 3 }}>
       {label}
-      <input
-        type="number"
-        step="any"
+      <EngineeringNumberInput
+        value={value}
         style={INPUT_STYLE}
-        value={draft ?? Number(value.toFixed(6))}
-        onChange={(event) => setDraft(event.currentTarget.value)}
-        onBlur={() => {
-          const next = draft === null || draft.trim() === "" ? NaN : Number(draft);
-          setDraft(null);
-          if (Number.isFinite(next) && next !== value) onCommit(next);
-        }}
-        onKeyDown={(event) => {
-          if (event.key === "Enter") {
-            event.preventDefault();
-            event.currentTarget.blur();
-          } else if (event.key === "Escape") {
-            event.preventDefault();
-            event.stopPropagation();
-            setDraft(null);
-          }
-        }}
+        ariaLabel={label}
+        onCommit={onCommit}
       />
     </label>
   );
@@ -253,6 +239,7 @@ export function InteractiveSketchCanvas({
   entities, constraints, profiles, patterns, parameters, onChange, onSelectionChange, tool: controlledTool, onToolChange,
   gridStepMm = DEFAULT_SKETCH_GRID_MM, snapToGrid = true, snapToEndpoints = true, theme = "light",
 }: InteractiveSketchCanvasProps) {
+  const { t, resolvedLocale } = useI18n();
   const svgRef = useRef<SVGSVGElement | null>(null);
   const promptId = useId();
   const [internalTool, setInternalTool] = useState<SketchTool>("select");
@@ -277,7 +264,7 @@ export function InteractiveSketchCanvas({
   const copies = useMemo(() => sketchPatternCopies(displayedEntities, patterns, parameters), [displayedEntities, patterns, parameters]);
   const hasUnavailableCurve = entities.some((entity, index) => entity.kind === "parametric_curve" && !shapes[index]);
   const selected = entities.find((entity) => entity.id === selectedId);
-  const dof = estimateSketchDof(entities, constraints);
+  const dof = estimateSketchDof(entities, constraints, resolvedLocale);
   const palette = PALETTES[theme];
 
   useEffect(() => {
@@ -393,7 +380,7 @@ export function InteractiveSketchCanvas({
     const snap = snapPoint(point);
     setHover(snap);
     if (points.some(([x, y]) => x === snap.point[0] && y === snap.point[1])) {
-      setFeedback("请选择不同的点。");
+      setFeedback("modeling.sketch.feedback.distinctPoints");
       return;
     }
     const nextPoints = [...points, snap.point];
@@ -403,7 +390,7 @@ export function InteractiveSketchCanvas({
     }
     const entity = createSketchEntity(tool, nextSketchEntityId(tool, entities), nextPoints);
     if (!entity) {
-      setFeedback("这些点无法形成有效图元，请选择另一个点。");
+      setFeedback("modeling.sketch.feedback.invalidGeometry");
       return;
     }
     onChange({ ...data, entities: [...entities, entity] });
@@ -458,17 +445,17 @@ export function InteractiveSketchCanvas({
   }
 
   const dimension = selected ? findSketchDimension(selected, constraints) : undefined;
-  const dimensionLabel = dimension?.kind === "diameter" ? "直径 (mm)" : dimension?.kind === "radius" ? "半径 (mm)" : "长度 (mm)";
+  const dimensionLabel = dimension?.kind === "diameter" ? t("modeling.sketch.diameterMm") : dimension?.kind === "radius" ? t("modeling.sketch.radiusMm") : t("modeling.sketch.lengthMm");
   const preview = tool !== "select" && hover ? createSketchEntity(tool, "preview", [...points, hover.point]) : null;
   const snapMarker = hover && (tool !== "select" || dragPreview) && hover.kind !== "none" ? sketchToScreen(hover.point, view) : null;
-  const selectedControls = selected && tool === "select" ? getSketchControls(dragPreview ?? selected) : [];
+  const selectedControls = selected && tool === "select" ? getSketchControls(dragPreview ?? selected, resolvedLocale) : [];
   return (
-    <section aria-label="草图编辑器"
+    <section aria-label={t("modeling.sketch.editor")}
       style={{ position: "absolute", inset: 0, zIndex: 2, display: "flex", flexDirection: "column", background: palette.background }}>
       <div style={{ position: "relative", flex: "1 1 0", minHeight: 0 }}>
         <svg
           ref={svgRef}
-          aria-label="交互式草图画布"
+          aria-label={t("modeling.sketch.canvas")}
           aria-describedby={promptId}
           tabIndex={0}
           viewBox={`0 0 ${view.width} ${view.height}`}
@@ -539,38 +526,38 @@ export function InteractiveSketchCanvas({
       <div style={{ display: "grid", gap: 6, padding: "6px 8px", maxHeight: "45%", overflow: "auto",
         background: "var(--bg-hud)", color: "var(--text-primary, CanvasText)", fontSize: 12 }}>
         <div style={CONTROLS_STYLE}>
-          <div role="group" aria-label="草图绘制工具" style={CONTROLS_STYLE}>
+          <div role="group" aria-label={t("modeling.sketch.tools")} style={CONTROLS_STYLE}>
             {(Object.entries(TOOLS) as [SketchTool, string][]).map(([id, label]) => (
               <button key={id} type="button" className={`pill-btn${tool === id ? " active" : ""}`}
-                aria-pressed={tool === id} onClick={() => changeTool(id)}>{label}</button>
+                aria-pressed={tool === id} onClick={() => changeTool(id)}>{t(label)}</button>
             ))}
           </div>
           <button type="button" className="pill-btn" onClick={() => {
             setCamera(DEFAULT_CAMERA);
             setHover(null);
-          }}>重置视图</button>
-          <output aria-label="草图自由度" data-dof={dof.degreesOfFreedom} data-status={dof.status}>
+          }}>{t("modeling.sketch.resetView")}</button>
+          <output aria-label={t("modeling.sketch.dof.label")} data-dof={dof.degreesOfFreedom} data-status={dof.status}>
             {dof.label}
           </output>
           <span id={promptId} role="status">
-            {feedback ?? (tool === "select" ? "选择图元后可编辑控制点" : DRAW_PROMPTS[tool][points.length])}
+            {feedback ? t(feedback) : t(tool === "select" ? "modeling.sketch.editControls" : DRAW_PROMPTS[tool][points.length])}
           </span>
-          {hasUnavailableCurve && <span>部分参数曲线无法预览</span>}
+          {hasUnavailableCurve && <span>{t("modeling.sketch.unavailableCurves")}</span>}
         </div>
         {tool === "select" && selected && (
-          <div key={selected.id} aria-label="选中图元属性" role="group" style={CONTROLS_STYLE}>
-            <strong>{ENTITY_LABELS[selected.kind]} · {selected.id}</strong>
-            <button type="button" className="pill-btn" onClick={deleteSelected}>删除图元</button>
-            {getSketchControls(selected).map((control) => {
+          <div key={selected.id} aria-label={t("modeling.sketch.selectedProperties")} role="group" style={CONTROLS_STYLE}>
+            <strong>{t(ENTITY_LABELS[selected.kind])} · {selected.id}</strong>
+            <button type="button" className="pill-btn" onClick={deleteSelected}>{t("modeling.sketch.deleteEntity")}</button>
+            {getSketchControls(selected, resolvedLocale).map((control) => {
               if (control.id === "radius" && selected.kind === "circle") {
-                return dimension ? null : <NumberField key={control.id} label="半径 (mm)" value={selected.radius_mm}
+                return dimension ? null : <NumberField key={control.id} label={t("modeling.sketch.radiusMm")} value={selected.radius_mm}
                   onCommit={(radius) => {
                     if (radius > 0) commitEntity(selected, editSketchControl(selected, control.id,
                       [selected.center_mm[0] + radius, selected.center_mm[1]], constraints));
                   }} />;
               }
               return ([0, 1] as const).map((axis) => (
-                <NumberField key={`${control.id}:${axis}`} label={`${control.label} ${axis === 0 ? "X" : "Y"} (mm)`}
+                <NumberField key={`${control.id}:${axis}`} label={t("modeling.sketch.axisMm", { label: control.label, axis: axis === 0 ? "X" : "Y" })}
                   value={control.point[axis]} onCommit={(value) => {
                     const point: Vec2 = axis === 0 ? [value, control.point[1]] : [control.point[0], value];
                     commitEntity(selected, editSketchControl(selected, control.id, point, constraints));
@@ -582,16 +569,16 @@ export function InteractiveSketchCanvas({
               return (
                 <button key={kind} type="button" className={`pill-btn${active ? " active" : ""}`}
                   aria-pressed={active}
-                  title={kind === "coincident" ? "约束最近的一对端点，提交时求解" : undefined}
+                  title={kind === "coincident" ? t("modeling.sketch.coincidentHint") : undefined}
                   onClick={() => {
                     const next = toggleSketchConstraint(data, selected.id, kind);
                     if (next === data) {
-                      setFeedback(kind === "coincident" ? "没有可配对的端点，请先添加另一个图元。" : "无法应用此约束。");
+                      setFeedback(kind === "coincident" ? "modeling.sketch.feedback.noEndpoints" : "modeling.sketch.feedback.failedConstraint");
                     } else {
                       setFeedback(null);
                       onChange(next);
                     }
-                  }}>{CONSTRAINTS[kind]}</button>
+                  }}>{t(CONSTRAINTS[kind])}</button>
               );
             })}
             {dimension?.value.binding === "literal" && dimension.value.dimension === "length" && dimension.value.unit === "mm" && (

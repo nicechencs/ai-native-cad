@@ -286,19 +286,19 @@ impl GraphEvalReport {
                             total_instances = pat.total_instances,
                             "{reason}"
                         );
-                        scene.diagnostics.push(Diagnostic {
-                            code: "W_SCENE_INSTANCE_LIMIT".to_owned(),
-                            severity: Severity::Warning,
-                            message: format!(
+                        scene.diagnostics.push(Diagnostic::new(
+                            "W_SCENE_INSTANCE_LIMIT",
+                            Severity::Warning,
+                            format!(
                                 "node `{}` ({} instances) omitted: {reason}",
                                 id.0, pat.total_instances
                             ),
-                            span: graph
+                            graph
                                 .nodes
                                 .get(&id.0)
                                 .and_then(source_node_span)
                                 .unwrap_or_default(),
-                        });
+                        ));
                     }
                 }
                 continue;
@@ -335,19 +335,19 @@ impl GraphEvalReport {
                     max_instances,
                     "scene instance limit reached; omitting output node"
                 );
-                scene.diagnostics.push(Diagnostic {
-                    code: "W_SCENE_INSTANCE_LIMIT".to_owned(),
-                    severity: Severity::Warning,
-                    message: format!(
+                scene.diagnostics.push(Diagnostic::new(
+                    "W_SCENE_INSTANCE_LIMIT",
+                    Severity::Warning,
+                    format!(
                         "node `{}` omitted: scene instance limit ({max_instances}) reached",
                         id.0
                     ),
-                    span: graph
+                    graph
                         .nodes
                         .get(&id.0)
                         .and_then(source_node_span)
                         .unwrap_or_default(),
-                });
+                ));
                 continue;
             }
             scene.is_assembly |= is_component;

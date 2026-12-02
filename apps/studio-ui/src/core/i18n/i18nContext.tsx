@@ -19,9 +19,15 @@ interface I18nPreferences {
   readonly defaultDrawingStandard: DrawingStandardId;
 }
 
+export interface StudioTranslateFn {
+  (key: I18nMessageKey, params?: Parameters<I18nEngine["t"]>[1]): string;
+  // Allow dynamic template keys while keeping autocomplete on I18nMessageKey.
+  (key: string, params?: Parameters<I18nEngine["t"]>[1]): string;
+}
+
 interface I18nContextValue extends I18nPreferences {
   readonly pseudo: boolean;
-  readonly t: (key: I18nMessageKey | (string & {}), params?: Parameters<I18nEngine["t"]>[1]) => string;
+  readonly t: StudioTranslateFn;
   readonly formatNumber: I18nEngine["formatNumber"];
   readonly parseNumber: I18nEngine["parseNumber"];
   readonly setLocalePreference: (preference: LocalePreference) => void;

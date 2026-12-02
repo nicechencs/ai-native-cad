@@ -4,6 +4,8 @@
 
 `cad-cli` is the unified command-line tool for AI-Native CAD, covering model checks, exports, `.aicad` project management, external model repair, MCP gateway hosting, and 5-tier verification. All core subcommands support deterministic `--json` output.
 
+Use the global `--lang <TAG>` option or set `AICAD_LOCALE` to choose the language for supported diagnostics and editor help. `--lang` takes precedence. The catalogs are `en`, `zh-CN`, `ja`, and `de`. Tags such as `de-DE` resolve to `de`, and unsupported requests fall back to English. For example, run `cad-cli --lang de check model.kcl` or `cad-cli --lang ja lsp --stdio`. Diagnostic codes and machine-readable output fields stay stable. For drawing commands, the locale sets generated text when drafting and can select the PDF font locale when rendering. [Locale resolution and drawing examples](i18n-and-drawing-standards.md)
+
 ---
 
 ## 1. All 19 Top-Level Subcommands
@@ -16,7 +18,7 @@
 | `check` | Compile `.kcl` and check syntax, units, sketch constraints, and watertightness | `cad-cli check model.kcl --json` |
 | `build` | Compile `.kcl` and export STEP, 3MF, SceneMesh, DXF, SVG drawings, and PNGs | `cad-cli build model.kcl --out-step out/part.step --json` |
 | `lsp` | Query completions/unit hover at a cursor position, or run a full stdio LSP server (`--stdio`) | `cad-cli lsp model.kcl --line 12 --col 10 --json` / `cad-cli lsp --stdio` |
-| `drawing` | Generate a GB/T drawing draft or export drawing sheets and STEP PMI (Section 4) | `cad-cli drawing auto-draft model.kcl --out drawing.json` |
+| `drawing` | Draft an engineering drawing or export drawing sheets and STEP PMI (Section 4) | `cad-cli drawing auto-draft model.kcl --out drawing.json` |
 
 ### `.aicad` Project Management
 | Subcommand | What It Does | Example |
@@ -115,45 +117,53 @@ cad-cli build examples/mvp-tier3-advanced/13_bearing_housing_assembly.kcl \
 | `unfold <PATH> [--mode auto\|history\|brep] [--k-factor <K>] [--out-dxf <FILE>] [--out-json <FILE>]` | Unfold sheet-metal `.aicad`/`.kcl` history or `.step`/`.brep` B-Rep models (`--mode brep`) using K-factor allowance into flat-pattern DXF layers (`CUT_OUTER`, `CUT_HOLES`, `BEND_UP`, `BEND_DOWN`, `BEND_NOTE`) |
 | `stdlib` | Query the 7 built-in stdlib kinds (`cbore`, `csink`, `tap`, `bearing`, `material`, `profile`, `iso286`); electromechanical specs (`electromech`) live in `cad-stdlib` and the Python SDK/agent catalog |
 | `dfm-check` / `slice` | Run DFM audits or generate additive slices (`--beam-offset-mm`, `--hatch-spacing-mm`, `--hatch-angle-deg`, `--verify-contours`) |
-| `render-drawing <PATH> --sheet <ID> --out-svg <FILE> [--out-dxf <FILE>] [--out-pdf <FILE>]` | Export a stored drawing sheet by ID. SVG is required; DXF and PDF are optional. |
+| `render-drawing <PATH> --sheet <ID> --out-svg <FILE> [--out-dxf <FILE>] [--out-pdf <FILE>] [--pdf-font-mode embed-subset\|reference-only\|outline-paths] [--drawing-lang <TAG>]` | Export a stored drawing sheet by ID. SVG is required; DXF, PDF, `--pdf-font-mode`, and `--drawing-lang` are optional. |
 | `export-cadpack` / `cadpack-tree` / `cadpack-digest` | Build and query `.cadpack` streaming assembly packs |
 
 ---
 
-## 4. GB/T Drawings, Auto-Dimensioning & 3D PMI
+## 4. Engineering Drawings, Auto-Dimensioning & 3D PMI
 
-Use `drawing auto-draft` to generate an editable GB/T drawing with topology-bound associative feature dimensions (hole pattern folding, PCD bolt circles, planar steps, 3D PMI projection, and collision-free layout), `drawing refresh` to update dimensions after 3D edits while preserving user layout locks, and `drawing render` to export SVG/DXF/PDF/STEP AP242. `MODEL` is a `.kcl` source file or an `.aicad` project.
+Use `drawing auto-draft` to generate an editable drawing with topology-bound associative feature dimensions (hole pattern folding, PCD bolt circles, planar steps, 3D PMI projection, and collision-free layout). Use `drawing refresh` to update dimensions after 3D edits while preserving user layout locks, and `drawing render` to export SVG, DXF, PDF, or STEP AP242. `MODEL` is a `.kcl` source file or an `.aicad` project.
 
 ```text
-cad-cli drawing auto-draft MODEL --out FILE [--paper A4|A3|A2|A1|A0]
+cad-cli drawing auto-draft MODEL --out FILE
+    [--standard gbt|din-iso|din_iso|jis|asme] [--projection first-angle|third-angle]
+    [--paper A0|A1|A2|A3|A4|ANSI-A|ANSI-B|ANSI-C|ANSI-D|ANSI-E]
+    [--drawing-lang TAG] [--out-pdf FILE]
+    [--pdf-font-mode embed-subset|reference-only|outline-paths]
     [--scale FLOAT] [--title STR] [--drawing-number STR] [--material STR]
     [--pmi FILE] [--dim-level envelope|essential|full]
     [--dim-style auto|baseline|chain] [--auto-section]
     [--allow-hidden-dims] [--no-group-patterns]
     [--flat-pattern auto|combined|flat-only|off] [--no-bend-table]
     [--no-balloons] [--no-bom] [--dim-report FILE] [--json]
-cad-cli drawing refresh MODEL --drawing FILE [--out FILE] [--json]
+cad-cli drawing refresh MODEL --out FILE [--drawing FILE] [--workspace-root DIR] [--json]
 cad-cli drawing render MODEL [--drawing FILE] [--pmi FILE] [--workspace-root DIR]
     [--out-svg FILE] [--out-dxf FILE] [--out-pdf FILE] [--out-step-pmi FILE]
+    [--drawing-lang TAG] [--pdf-font-mode embed-subset|reference-only|outline-paths]
     [--out-aicad FILE] [--json]
 ```
 
-- `auto-draft --out` writes a `GbtDrawingDocument` JSON with first-angle front, top, right, and isometric views packed with coupled dimension margins, plus associative envelope, hole/counterbore pattern, PCD bolt-circle, step, fillet/chamfer, and projected 3D PMI dimensions. Paper defaults to `A3`, choosing the largest standard scale that fits unless `--scale` is set.
-  - `--dim-level` selects detail granularity: `envelope` (L/W/H bounds only), `essential` (default), or `full`.
-  - `--dim-style` selects linear style (`auto`, `baseline`, `chain`); `--auto-section` converts the front view to Section A-A when internal features are occluded in all orthographic views; `--no-group-patterns` disables `N×⌀`/`N×R` folding; `--dim-report <FILE>` writes the structured quality audit report (overlaps, out-of-sheet count, binding breakdown, bend/BOM/balloon metrics, and omission reasons).
-  - **Sheet-metal flat pattern & bend table**: `--flat-pattern` supports `auto` (default, unfolds sheet-metal bodies automatically), `combined` (3D folded views + 2D flat pattern on one sheet), `flat-only` (dedicated flat blank sheet), and `off`; emits `BEND_UP`/`BEND_DOWN` dashed bend lines, baseline bend-line datum dimensions, bend direction/angle/radius callouts, folded hole callouts, and a GB/T bend process table (`--no-bend-table` to omit).
-  - **Assembly balloons & GB/T 10609.2 BOM table**: Multi-component assemblies automatically select BVH-verified visible surface anchors, lay out clockwise crossing-free GB/T 4458.2 balloons (folding identical fasteners into one BOM line with quantity), and place a GB/T 10609.2 BOM table directly above the title block (`--no-balloons` / `--no-bom` to disable).
-- `refresh --drawing` re-resolves `TopoRef` bindings on an existing drawing against a modified 3D model, updating nominal values and witness coordinates while preserving `TextPositionLocked`/`UserLocked` placements and `Suppressed` flags. Broken anchors are flagged `Dangling` and rendered in warning red on the `DIM_DANGLING` layer across SVG/DXF/PDF. Omit `--out` to update `--drawing` in place.
-- `render --drawing` accepts a `GbtDrawingDocument` JSON file or a legacy `DrawingSheetExt` or `DrawingSheet` JSON file. Omit the flag to reuse a single stored GB/T drawing, or a single legacy sheet if there is no GB/T drawing. If multiple GB/T drawings are stored, supply a drawing JSON file or use `project render-drawing --sheet <ID>` to select one by ID. A STEP-only export does not need a drawing.
-- `--pmi` takes a `PmiDocument` JSON object with `part_name`; `annotations` defaults to an empty list, and `schema_version`, `material`, and `general_tolerance` are optional. The file's annotations override model annotations with matching IDs. Without a file, the command uses the stored `pmi:document` when present alongside the model's annotations.
-- Specify at least one `render` output. `--out-svg`, `--out-dxf`, and `--out-pdf` write vector drawing sheets. `--out-step-pmi` writes STEP AP242 with PMI and requires native OCCT (`occt-ffi`). For export and round-trip limits, see [Import/Export & Verification](import-export-and-verification.md#4-export-formats--preservation-boundaries).
-- `--out-aicad` saves the drawing and PMI with the model. A `.aicad` output path writes SQLite unless it is an existing directory; an extensionless path writes a directory project. `--workspace-root` sets the root for resolving external assets; `--json` returns a structured command report.
+- `auto-draft --out` writes a `GbtDrawingDocument` JSON with front, top, right, and isometric views plus associative dimensions. The flag `--standard` selects GB/T (default), DIN/ISO (`din-iso` or `din_iso`), JIS, or ASME. GB/T and DIN/ISO default to first-angle projection, and JIS and ASME default to third-angle projection. Use `--projection` to override that default and `--drawing-lang <TAG>` to override the standard's default drawing language (taking precedence over global `--lang`). Paper defaults to `ANSI-B` for ASME and `A3` for the other standards. Omit `--scale` to use the largest standard scale that fits.
+  - `--dim-level` selects detail granularity. Use `envelope` for L/W/H bounds, `essential` for the default level, or `full` for all dimensions.
+  - `--dim-style` selects linear style (`auto`, `baseline`, `chain`). `--auto-section` converts the front view to Section A-A when internal features are occluded in all orthographic views. `--no-group-patterns` disables `N×⌀`/`N×R` folding. `--dim-report <FILE>` writes the structured quality audit report with overlaps, out-of-sheet counts, binding states, bend/BOM/balloon metrics, and omission reasons.
+  - `--flat-pattern` supports `auto` (default, unfolds sheet-metal bodies automatically), `combined` (folded views and flat pattern on one sheet), `flat-only` (dedicated flat blank sheet), and `off`. Flat patterns include `BEND_UP`/`BEND_DOWN` dashed lines, bend-line datum dimensions, bend direction/angle/radius and folded hole callouts, and a localized bend table (`--no-bend-table` to omit).
+  - Multi-component assemblies automatically use visible surface anchors for clockwise balloons, group identical fasteners by quantity, and place a localized bill of materials above the title block. Use `--no-balloons` or `--no-bom` to omit either feature.
+- `refresh` re-resolves `TopoRef` bindings against a modified 3D model, updating nominal values and witness coordinates while preserving `TextPositionLocked`/`UserLocked` placements and `Suppressed` flags. Broken anchors are flagged `Dangling` and rendered in warning red on the `DIM_DANGLING` layer across SVG/DXF/PDF. Supply the existing drawing with `--drawing` or use one stored in the project. Write the refreshed JSON with `--out`.
+- `render --drawing` accepts a `GbtDrawingDocument` JSON file or a legacy `DrawingSheetExt` or `DrawingSheet` JSON file. Omit the flag to reuse a single stored engineering drawing, with a single legacy sheet as fallback. If multiple engineering drawings are stored, supply a drawing JSON file or use `project render-drawing --sheet <ID>` to select one by ID. A STEP-only export does not need a drawing.
+- `--pmi` takes a `PmiDocument` JSON object with `part_name`. `annotations` defaults to an empty list, and `schema_version`, `material`, and `general_tolerance` are optional. The file's annotations override model annotations with matching IDs. Without a file, the command uses the stored `pmi:document` when present alongside the model's annotations.
+- Specify at least one `render` output. `--out-svg`, `--out-dxf`, and `--out-pdf` write vector drawing sheets. `--out-step-pmi` writes STEP AP242 with PMI and requires native OCCT (`occt-ffi`). [Export and round-trip limits](import-export-and-verification.md#4-export-formats--preservation-boundaries)
+- **`--drawing-lang` / `--pdf-font-mode`**: On `drawing render` and `project render-drawing`, `--drawing-lang <TAG>` overrides the saved sheet locale for drawing text and PDF font selection (ambient `AICAD_LOCALE` never overwrites a saved sheet's locale). `--pdf-font-mode` controls PDFs written by `auto-draft`, `drawing render`, or `project render-drawing` (`embed-subset` by default, `reference-only` for viewer font references, or `outline-paths` for vector glyph outlines). [PDF font modes](i18n-and-drawing-standards.md#pdf-fonts-and-export-modes)
+- `--out-aicad` saves the drawing and PMI with the model. A `.aicad` output path writes SQLite unless it is an existing directory. An extensionless path writes a directory project. `--workspace-root` sets the root for resolving external assets. `--json` returns a structured command report.
 
 ```sh
-cad-cli drawing auto-draft bracket.kcl --out bracket.drawing.json --paper A3 --title "Bracket" --dim-report bracket.report.json
-cad-cli drawing refresh bracket.kcl --drawing bracket.drawing.json --json
-cad-cli drawing render bracket.kcl --drawing bracket.drawing.json \
-  --out-svg bracket.svg --out-dxf bracket.dxf --out-pdf bracket.pdf --out-aicad bracket.aicad
+cad-cli --lang en drawing auto-draft bracket.kcl --out bracket.drawing.json \
+  --standard asme --projection third-angle --paper ANSI-B --title "Bracket"
+cad-cli drawing refresh bracket.kcl --drawing bracket.drawing.json --out bracket.refreshed.json --json
+cad-cli drawing render bracket.kcl --drawing bracket.refreshed.json \
+  --out-svg bracket.svg --out-dxf bracket.dxf --out-pdf bracket.pdf \
+  --pdf-font-mode outline-paths --out-aicad bracket.aicad
 ```
 
 ---
@@ -215,6 +225,9 @@ cad-cli telemetry --export-summary tmp_out/usage-summary.zip --json
 - **`AICAD_TELEMETRY` / `DO_NOT_TRACK`**: Setting `AICAD_TELEMETRY=0` or `DO_NOT_TRACK=1` acts as an environment fuse that disables usage telemetry, crash reporting, local usage summary updates, and network exports.
 - **`AICAD_TELEMETRY_ENDPOINT`**: Explicit OTLP/HTTP endpoint URL override (required for `online` or `intranet-relay` network export unless configured in settings).
 - **`AICAD_TELEMETRY_DIR` / `AICAD_LOG_DIR`**: Override the per-user telemetry state directory (`settings.json`, `usage-summary.json`, `breaker-state.json`, `spool/`) and runtime JSONL/crash directory (`<component>-<pid>.jsonl`, `crash-*.json`).
+- **`AICAD_LOCALE`**: Default locale for human-readable CLI diagnostics, `cad-cli lsp --stdio`, and `cad-agent` (`en`, `zh-CN`, `ja`, `de`; overridden by explicit `--lang` / `--drawing-lang` / `--locale`; ignored on `drawing render` when a sheet already records its locale).
+- **`CAD_PDF_FONT_DIR`**: Directory searched first (before bundled `fonts/` and system fonts) when locating static TrueType PDF fonts.
+- **`CAD_PDF_FONT_PATH` / `CAD_PDF_CJK_FONT`**: Explicit TrueType `.ttf` font file override for PDF rendering (setting `none` or `disabled` suppresses automatic font discovery).
 - **`AICAD_LOG` / `AICAD_TRACE_ID`**: Configure runtime log level filter and propagate cross-process `trace_id` correlation across `cad-cli`, `cad-agent`, `aicad` Python SDK, and `cad-geomd`.
 - **Exit Codes**:
   - `0`: Command succeeded; `cad-cli verify` uses tri-state semantics and exits `0` for both `PASS` and `UNKNOWN` by default (use `--require-pass` or check `report.overall_status == "PASS"` in strict release gates), and `telemetry flush` / `submit-rollup` skipped cleanly by `PrivacyGate` or an open circuit breaker, plus `telemetry status` when built without `telemetry`, also exit `0`.

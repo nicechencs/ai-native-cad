@@ -1,13 +1,40 @@
 //! Tables, notes and charts in lower-left paper millimetres.
 
 use super::{
-    GbtStandardTitleBlock, Point, ProjectionStandard, TextAnchor, VectorLayer, VectorSheet,
-    positive, symbols, text_width,
+    DrawingStandard, GbtStandardTitleBlock, GeneralRoughnessCorner, Point, ProjectionStandard,
+    TextAnchor, VectorLayer, VectorSheet, positive, symbols, text_width,
 };
 use cad_ir::{
     DrawingChart, DrawingChartKind, DrawingChartSeries, DrawingTable, DrawingTableCell,
     TableRowDirection, TechnicalNotesBlock,
 };
+use cad_observe::i18n_catalog::lookup_drawing_label;
+
+pub(super) fn drawing_label<'a>(locale: Option<&str>, key: &str, legacy: &'a str) -> &'a str {
+    locale
+        .and_then(|locale| lookup_drawing_label(locale, key))
+        .unwrap_or(legacy)
+}
+
+pub(super) fn fill_drawing_template(template: &str, values: &[(&str, &str)]) -> String {
+    let mut text = String::with_capacity(template.len());
+    for segment in template.split_inclusive('}') {
+        if let Some((prefix, token)) = segment.rsplit_once('{')
+            && let Some(name) = token.strip_suffix('}')
+            && let Some((_, value)) = values.iter().find(|(key, _)| *key == name)
+        {
+            text.push_str(prefix);
+            text.push_str(value);
+        } else {
+            text.push_str(segment);
+        }
+    }
+    text
+}
+
+const SPRING_TITLE: &str = "弹簧特性";
+const DEFLECTION_AXIS: &str = "变形 (mm)";
+const FORCE_AXIS: &str = "力 (N)";
 
 /// A spring force plot and the named stations to label along its curve.
 #[derive(Debug, Clone, PartialEq)]
@@ -24,7 +51,7 @@ pub struct SpringCharacteristic {
 impl From<SpringCharacteristic> for DrawingChart {
     fn from(value: SpringCharacteristic) -> Self {
         let series = std::iter::once(DrawingChartSeries {
-            label: "弹簧特性".into(),
+            label: SPRING_TITLE.into(),
             points: value.points,
         })
         .chain(
@@ -42,9 +69,9 @@ impl From<SpringCharacteristic> for DrawingChart {
             kind: DrawingChartKind::Line,
             origin_mm: value.origin_mm,
             size_mm: value.size_mm,
-            title: Some("弹簧特性".into()),
-            x_label: Some("变形 (mm)".into()),
-            y_label: Some("力 (N)".into()),
+            title: Some(SPRING_TITLE.into()),
+            x_label: Some(DEFLECTION_AXIS.into()),
+            y_label: Some(FORCE_AXIS.into()),
             series,
         }
     }
@@ -212,17 +239,22 @@ fn fit_text(
 pub(super) fn render_standard_title(
     scene: &mut VectorSheet,
     spec: &GbtStandardTitleBlock,
+    origin: Point,
+    [w, h]: Point,
     projection: ProjectionStandard,
-    inset: f64,
+    standard: DrawingStandard,
+    locale: Option<&str>,
 ) {
-    let w = spec.width_mm;
-    let h = spec.height_mm;
     if !positive(w) || !positive(h) {
         return;
     }
-    let origin = spec
-        .origin_mm
-        .unwrap_or([scene.page_w_mm - inset - w, inset]);
+    let locale = standard.effective_locale(locale);
+    let projection = spec.projection.unwrap_or(projection);
+    if standard != DrawingStandard::Gbt {
+        render_international_title(scene, spec, origin, [w, h], projection, standard, locale);
+        return;
+    }
+    let label = |key, legacy| drawing_label(locale, &format!("drawing.titleBlock.{key}"), legacy);
     let widths =
         [10.0, 10.0, 12.0, 25.0, 14.0, 17.0, 20.0, 22.0, 18.0, 32.0].map(|v| w * v / 180.0);
     let heights = [7.0, 7.0, 7.0, 7.0, 8.0, 9.0, 11.0].map(|v| h * v / 56.0);
@@ -243,11 +275,18 @@ pub(super) fn render_standard_title(
             column_span,
         })
     };
-    for (i, label) in ["标记", "处数", "分区", "更改文件号", "签名", "年月日"]
-        .into_iter()
-        .enumerate()
+    for (i, (key, legacy)) in [
+        ("mark", "标记"),
+        ("qty", "处数"),
+        ("zone", "分区"),
+        ("changeDoc", "更改文件号"),
+        ("signature", "签名"),
+        ("date", "年月日"),
+    ]
+    .into_iter()
+    .enumerate()
     {
-        cell(0, i, 1, 1, label.into());
+        cell(0, i, 1, 1, label(key, legacy).into());
     }
     let field = |prefix: &str, value: &str| {
         if spec.omit_field_prefixes {
@@ -261,40 +300,52 @@ pub(super) fn render_standard_title(
     } else {
         &spec.drafter
     };
-    cell(0, 6, 2, 4, field("单位", &spec.organization));
-    cell(2, 0, 1, 2, "设计".into());
-    cell(2, 2, 1, 2, spec.designer.clone());
-    cell(2, 4, 1, 1, "制图".into());
-    cell(2, 5, 1, 1, drafter.clone());
-    cell(3, 0, 1, 2, "审核".into());
-    cell(3, 2, 1, 2, spec.checker.clone());
-    cell(3, 4, 1, 1, "工艺".into());
-    cell(3, 5, 1, 1, spec.process.clone());
-    cell(4, 0, 1, 2, "标准化".into());
-    cell(4, 2, 1, 2, spec.standardizer.clone());
-    cell(4, 4, 1, 1, "审定".into());
-    cell(4, 5, 1, 1, spec.reviewer.clone());
-    cell(5, 0, 1, 2, "批准".into());
-    cell(5, 2, 1, 2, spec.approver.clone());
     cell(
-        5,
-        4,
-        1,
+        0,
+        6,
         2,
-        format!("共 {} 张 第 {} 张", spec.sheet_total, spec.sheet_index),
+        4,
+        field(label("organization", "单位"), &spec.organization),
     );
-    cell(6, 0, 1, 6, field("材料", &spec.material));
-    cell(2, 6, 2, 4, field("图名", &spec.part_name));
-    cell(4, 6, 1, 4, field("图号", &spec.drawing_number));
+    cell(2, 0, 1, 2, label("designer", "设计").into());
+    cell(2, 2, 1, 2, spec.designer.clone());
+    cell(2, 4, 1, 1, label("drafter", "制图").into());
+    cell(2, 5, 1, 1, drafter.clone());
+    cell(3, 0, 1, 2, label("checker", "审核").into());
+    cell(3, 2, 1, 2, spec.checker.clone());
+    cell(3, 4, 1, 1, label("process", "工艺").into());
+    cell(3, 5, 1, 1, spec.process.clone());
+    cell(4, 0, 1, 2, label("standardizer", "标准化").into());
+    cell(4, 2, 1, 2, spec.standardizer.clone());
+    cell(4, 4, 1, 1, label("reviewer", "审定").into());
+    cell(4, 5, 1, 1, spec.reviewer.clone());
+    cell(5, 0, 1, 2, label("approver", "批准").into());
+    cell(5, 2, 1, 2, spec.approver.clone());
+    cell(5, 4, 1, 2, title_sheet_count(spec, locale));
+    cell(6, 0, 1, 6, field(label("material", "材料"), &spec.material));
+    cell(
+        2,
+        6,
+        2,
+        4,
+        field(label("partName", "图名"), &spec.part_name),
+    );
+    cell(
+        4,
+        6,
+        1,
+        4,
+        field(label("drawingNumber", "图号"), &spec.drawing_number),
+    );
     for (i, (label, value)) in [
-        ("阶段标记", spec.stage.clone()),
+        (label("stage", "阶段标记"), spec.stage.clone()),
         (
-            "质量",
+            label("mass", "质量"),
             spec.mass_kg
                 .map(|mass| format!("{mass} kg"))
                 .unwrap_or_default(),
         ),
-        ("比例", spec.scale.clone()),
+        (label("scale", "比例"), spec.scale.clone()),
     ]
     .into_iter()
     .enumerate()
@@ -312,17 +363,199 @@ pub(super) fn render_standard_title(
             origin[1] + symbol_height * 0.5,
         ],
         (widths[9] / 32.0).min(symbol_height / 16.0),
-        spec.projection.unwrap_or(projection),
+        projection,
+    );
+}
+
+fn title_sheet_count(spec: &GbtStandardTitleBlock, locale: Option<&str>) -> String {
+    fill_drawing_template(
+        drawing_label(
+            locale,
+            "drawing.titleBlock.sheetCount",
+            "共 {total} 张 第 {index} 张",
+        ),
+        &[
+            ("index", &spec.sheet_index.to_string()),
+            ("total", &spec.sheet_total.to_string()),
+        ],
+    )
+}
+
+fn render_international_title(
+    scene: &mut VectorSheet,
+    spec: &GbtStandardTitleBlock,
+    [x, y]: Point,
+    [w, h]: Point,
+    projection: ProjectionStandard,
+    standard: DrawingStandard,
+    locale: Option<&str>,
+) {
+    let (columns, rows, symbol_row, symbol_span) = match standard {
+        DrawingStandard::DinIso => (
+            [38.0, 38.0, 40.0, 34.0, 30.0],
+            [13.0, 16.0, 13.0, 12.0],
+            3,
+            1,
+        ),
+        DrawingStandard::Jis => (
+            [38.0, 38.0, 41.0, 36.0, 32.0],
+            [16.0, 13.0, 13.0, 13.0],
+            2,
+            2,
+        ),
+        DrawingStandard::Asme => (
+            [44.45, 44.45, 38.1, 25.4, 25.4],
+            [13.0, 13.0, 12.0, 12.8],
+            1,
+            2,
+        ),
+        DrawingStandard::Gbt => unreachable!("GB/T uses its own title block"),
+    };
+    let mut table = DrawingTable {
+        id: "standard_title_block".into(),
+        origin_mm: [x, y + h],
+        column_widths_mm: columns.to_vec(),
+        row_heights_mm: rows.to_vec(),
+        row_direction: TableRowDirection::Down,
+        cells: Vec::new(),
+    };
+    let sheet_count = title_sheet_count(spec, locale);
+    let mut field = |row, column, column_span, key, value: &str| {
+        let label = drawing_label(locale, key, "");
+        let text = if label.is_empty() || spec.omit_field_prefixes {
+            value.to_owned()
+        } else if value.is_empty() {
+            label.to_owned()
+        } else {
+            format!("{label}\n{value}")
+        };
+        table.cells.push(DrawingTableCell {
+            row,
+            column,
+            column_span,
+            row_span: 1,
+            text,
+        });
+    };
+    match standard {
+        DrawingStandard::DinIso => {
+            // ISO 7200 identification fields sit above the administrative fields.
+            field(
+                0,
+                0,
+                3,
+                "drawing.titleBlock.organization",
+                &spec.organization,
+            );
+            field(0, 3, 2, "drawing.titleBlock.date", &spec.date);
+            field(1, 0, 3, "drawing.titleBlock.partName", &spec.part_name);
+            field(
+                1,
+                3,
+                2,
+                "drawing.titleBlock.drawingNumber",
+                &spec.drawing_number,
+            );
+            field(2, 0, 2, "drawing.titleBlock.material", &spec.material);
+            field(2, 2, 1, "drawing.titleBlock.scale", &spec.scale);
+            field(2, 3, 2, "", &sheet_count);
+            field(3, 0, 1, "drawing.titleBlock.designer", &spec.designer);
+            field(3, 1, 1, "drawing.titleBlock.checker", &spec.checker);
+            field(3, 2, 2, "drawing.titleBlock.approver", &spec.approver);
+        }
+        DrawingStandard::Jis => {
+            field(0, 0, 3, "drawing.titleBlock.partName", &spec.part_name);
+            field(
+                0,
+                3,
+                2,
+                "drawing.titleBlock.drawingNumber",
+                &spec.drawing_number,
+            );
+            field(
+                1,
+                0,
+                2,
+                "drawing.titleBlock.organization",
+                &spec.organization,
+            );
+            field(1, 2, 3, "drawing.titleBlock.material", &spec.material);
+            field(2, 0, 1, "drawing.titleBlock.designer", &spec.designer);
+            field(2, 1, 1, "drawing.titleBlock.checker", &spec.checker);
+            field(2, 2, 2, "drawing.titleBlock.approver", &spec.approver);
+            field(3, 0, 2, "drawing.titleBlock.scale", &spec.scale);
+            field(3, 2, 2, "", &sheet_count);
+        }
+        DrawingStandard::Asme => {
+            let drafter = if spec.drafter.is_empty() {
+                &spec.designer
+            } else {
+                &spec.drafter
+            };
+            field(
+                0,
+                0,
+                3,
+                "drawing.titleBlock.organization",
+                &spec.organization,
+            );
+            field(0, 3, 2, "drawing.titleBlock.revision", &spec.revision);
+            field(1, 0, 2, "drawing.titleBlock.partName", &spec.part_name);
+            field(
+                1,
+                2,
+                2,
+                "drawing.titleBlock.drawingNumber",
+                &spec.drawing_number,
+            );
+            field(2, 0, 1, "drawing.titleBlock.drafter", drafter);
+            field(2, 1, 1, "drawing.titleBlock.checker", &spec.checker);
+            field(2, 2, 1, "drawing.titleBlock.approver", &spec.approver);
+            field(2, 3, 1, "drawing.titleBlock.scale", &spec.scale);
+            field(3, 0, 1, "drawing.titleBlock.material", &spec.material);
+            field(
+                3,
+                1,
+                2,
+                "drawing.dimension.tolerance",
+                &spec.tolerances_note,
+            );
+            field(3, 3, 2, "", &sheet_count);
+        }
+        DrawingStandard::Gbt => unreachable!(),
+    }
+    table.cells.push(DrawingTableCell {
+        row: symbol_row,
+        column: 4,
+        row_span: symbol_span,
+        column_span: 1,
+        text: String::new(),
+    });
+    render_table(scene, &table, VectorLayer::TitleBlock);
+    let symbol_w = columns[4];
+    let symbol_h: f64 = rows[symbol_row..symbol_row + symbol_span].iter().sum();
+    let symbol_top = y + h - rows[..symbol_row].iter().sum::<f64>();
+    symbols::projection_symbol(
+        scene,
+        [x + w - symbol_w * 0.5, symbol_top - symbol_h * 0.5],
+        (symbol_w / 32.0).min(symbol_h / 16.0),
+        projection,
     );
 }
 
 /// The notes origin is the heading baseline; rows advance down the paper.
-pub(super) fn render_notes(scene: &mut VectorSheet, notes: &TechnicalNotesBlock) {
+pub(super) fn render_notes(
+    scene: &mut VectorSheet,
+    notes: &TechnicalNotesBlock,
+    standard: DrawingStandard,
+    locale: Option<&str>,
+) {
     let [x, y] = notes.origin_mm;
+    let heading = notes_heading(notes, standard.effective_locale(locale));
     scene.text(
         VectorLayer::Text,
         [x, y],
-        notes.heading.as_deref().unwrap_or("技术要求"),
+        heading,
         4.0,
         TextAnchor::Start,
         true,
@@ -345,6 +578,36 @@ pub(super) fn render_notes(scene: &mut VectorSheet, notes: &TechnicalNotesBlock)
             );
             row += 1;
         }
+    }
+}
+
+pub(super) fn notes_heading<'a>(notes: &'a TechnicalNotesBlock, locale: Option<&str>) -> &'a str {
+    notes
+        .heading
+        .as_deref()
+        .unwrap_or_else(|| drawing_label(locale, "drawing.notes.heading", "技术要求"))
+}
+
+pub(super) fn render_roughness_corner(
+    scene: &mut VectorSheet,
+    roughness: &GeneralRoughnessCorner,
+    [right, top]: Point,
+    standard: DrawingStandard,
+    locale: Option<&str>,
+) {
+    let placement = roughness
+        .placement_mm
+        .unwrap_or([scene.page_w_mm - right - 15.0, scene.page_h_mm - top - 15.0]);
+    if let Some(locale) = standard.effective_locale(locale)
+        && roughness.spec.value_um.is_some()
+        && roughness.spec.extra_note.is_none()
+        && let Some(label) = lookup_drawing_label(locale, "drawing.dimension.roughness")
+    {
+        let mut localized = roughness.clone();
+        localized.spec.extra_note = Some(label.into());
+        symbols::render_general_roughness(scene, &localized, placement);
+    } else {
+        symbols::render_general_roughness(scene, roughness, placement);
     }
 }
 
@@ -432,7 +695,40 @@ fn station_label_position(
 
 /// Plot in a lower-left paper rectangle; the series values are axis units.
 /// Named singleton line-series are annotated stations, not separate curves.
-pub(super) fn render_chart(scene: &mut VectorSheet, chart: &DrawingChart) {
+pub(super) fn render_chart(
+    scene: &mut VectorSheet,
+    chart: &DrawingChart,
+    standard: DrawingStandard,
+    locale: Option<&str>,
+) {
+    let locale = standard.effective_locale(locale);
+    let mut title = chart.title.as_deref();
+    let mut x_label = chart.x_label.as_deref();
+    let mut y_label = chart.y_label.as_deref();
+    let (localized_x, localized_y);
+    // Recognize the default labels produced by SpringCharacteristic, including
+    // in saved documents. Authored chart and station text stays verbatim.
+    let localized_spring = locale.is_some()
+        && chart.kind == DrawingChartKind::Line
+        && (title, x_label, y_label)
+            == (Some(SPRING_TITLE), Some(DEFLECTION_AXIS), Some(FORCE_AXIS));
+    if localized_spring {
+        title = Some(drawing_label(
+            locale,
+            "drawing.chart.springTitle",
+            SPRING_TITLE,
+        ));
+        localized_x = format!(
+            "{} (mm)",
+            drawing_label(locale, "drawing.chart.deflectionAxis", "变形")
+        );
+        localized_y = format!(
+            "{} (N)",
+            drawing_label(locale, "drawing.chart.forceAxis", "力")
+        );
+        x_label = Some(&localized_x);
+        y_label = Some(&localized_y);
+    }
     let [x, y] = chart.origin_mm;
     let [w, h] = chart.size_mm;
     if !x.is_finite() || !y.is_finite() || !w.is_finite() || !h.is_finite() || w < 25.0 || h < 22.0
@@ -537,13 +833,18 @@ pub(super) fn render_chart(scene: &mut VectorSheet, chart: &DrawingChart) {
         })
         .collect();
     for (index, (series, points)) in chart.series.iter().zip(&series_points).enumerate() {
+        let series_label = if localized_spring && index == 0 && series.label == SPRING_TITLE {
+            title.unwrap_or(SPRING_TITLE)
+        } else {
+            &series.label
+        };
         let layer = [
             VectorLayer::Visible,
             VectorLayer::Hidden,
             VectorLayer::Center,
         ][index % 3];
         match chart.kind {
-            DrawingChartKind::Line if points.len() == 1 && !series.label.is_empty() => {
+            DrawingChartKind::Line if points.len() == 1 && !series_label.is_empty() => {
                 let [px, py] = points[0];
                 scene.line(VectorLayer::Center, [px, plot[1]], [px, py]);
                 scene.circle(VectorLayer::Visible, [px, py], 0.55, true);
@@ -552,14 +853,14 @@ pub(super) fn render_chart(scene: &mut VectorSheet, chart: &DrawingChart) {
                     [px, py],
                     &x_grid,
                     &y_grid,
-                    text_width(&series.label, STATION_SIZE),
+                    text_width(series_label, STATION_SIZE),
                     STATION_SIZE,
                     &series_points,
                 );
                 scene.text(
                     VectorLayer::Text,
                     position,
-                    &series.label,
+                    series_label,
                     STATION_SIZE,
                     anchor,
                     false,
@@ -585,7 +886,7 @@ pub(super) fn render_chart(scene: &mut VectorSheet, chart: &DrawingChart) {
             }
         }
     }
-    if let Some(title) = &chart.title {
+    if let Some(title) = title {
         scene.text(
             VectorLayer::Text,
             [x + w * 0.5, y + h - 3.0],
@@ -595,7 +896,7 @@ pub(super) fn render_chart(scene: &mut VectorSheet, chart: &DrawingChart) {
             true,
         );
     }
-    if let Some(x_label) = &chart.x_label {
+    if let Some(x_label) = x_label {
         scene.text(
             VectorLayer::Text,
             [plot[0] + pw * 0.5, y + 0.5],
@@ -605,7 +906,7 @@ pub(super) fn render_chart(scene: &mut VectorSheet, chart: &DrawingChart) {
             false,
         );
     }
-    if let Some(y_label) = &chart.y_label {
+    if let Some(y_label) = y_label {
         scene.rotated_text(
             VectorLayer::Text,
             [x + 1.5, plot[1] + ph * 0.5],

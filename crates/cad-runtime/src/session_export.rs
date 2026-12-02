@@ -1018,6 +1018,10 @@ fn text_bytes(text: &str) -> Vec<u8> {
 #[serde(default, deny_unknown_fields)]
 pub struct SessionDrawingExportOptions {
     pub paper_size: Option<String>,
+    pub standard: Option<String>,
+    pub projection: Option<String>,
+    pub locale: Option<String>,
+    pub pdf_font_mode: Option<String>,
     pub scale: Option<f64>,
     pub title: Option<String>,
     pub drawing_number: Option<String>,
@@ -1084,6 +1088,27 @@ pub fn export_auto_drawing_artifact(
     let selected = order_selected_by_graph_outputs(&session.graph, selected);
     let (exported_node_id, solid) = primary_solid(&session.graph, session.kernel.as_ref(), &selected)?;
     let kernel = session.kernel.as_ref();
+
+    let requested_locale = options
+        .locale
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| cad_observe::i18n_catalog::normalize_locale(s).to_owned());
+    let pdf_font_mode = match options
+        .pdf_font_mode
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        None => cad_render::PdfFontMode::default(),
+        Some(raw) => cad_render::PdfFontMode::parse_loose(raw)
+            .ok_or_else(|| RuntimeError::Invalid(format!("unknown pdf_font_mode `{raw}`")))?,
+    };
+    let pdf_options = cad_render::PdfRenderOptions {
+        font_mode: pdf_font_mode,
+        locale: requested_locale.clone(),
+    };
 
     let (doc, scale, scale_label, auto_dim_report, refresh_report) =
         if let Some(ref_path_str) = options.refresh_drawing_path.as_deref() {
@@ -1158,11 +1183,46 @@ pub fn export_auto_drawing_artifact(
                     allow_brep,
                 )
             };
+            let standard = match options
+                .standard
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                None => cad_render::DrawingStandard::default(),
+                Some(raw) => cad_render::DrawingStandard::parse_loose(raw).ok_or_else(|| {
+                    RuntimeError::Invalid(format!("unknown drawing standard `{raw}`"))
+                })?,
+            };
+            let projection = match options
+                .projection
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                None => None,
+                Some(raw) => match raw.to_ascii_lowercase().replace('-', "_").as_str() {
+                    "first_angle" | "first" => Some(cad_render::ProjectionStandard::FirstAngle),
+                    "third_angle" | "third" => Some(cad_render::ProjectionStandard::ThirdAngle),
+                    _ => {
+                        return Err(RuntimeError::Invalid(format!(
+                            "unknown drawing projection `{raw}`"
+                        )));
+                    }
+                },
+            };
+            let paper_size = options
+                .paper_size
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .unwrap_or_else(|| standard.default_paper_size().to_owned());
             let draft_opts = cad_render::AutoDraftOptions {
-                paper_size: options
-                    .paper_size
-                    .clone()
-                    .unwrap_or_else(|| "A3".to_owned()),
+                paper_size,
+                standard,
+                projection,
+                locale: requested_locale,
                 requested_scale: options.scale,
                 title: options
                     .title
@@ -1173,6 +1233,7 @@ pub fn export_auto_drawing_artifact(
                 material: options.material.clone().unwrap_or_default(),
                 policy,
                 flat_pattern,
+                ..cad_render::AutoDraftOptions::default()
             };
             let output = cad_render::auto_draft_drawing_sheet(
                 Some(&session.graph),
@@ -1195,35 +1256,21 @@ pub fn export_auto_drawing_artifact(
     let bytes: Vec<u8> = match fmt {
         "gbt_drawing_json" => serde_json::to_vec_pretty(&doc)
             .map_err(|err| RuntimeError::Eval(format!("serialize drawing json: {err}")))?,
-        "gbt_svg" => {
-            let bundle = cad_render::render_drawing_bundle_with_kernel(
+        "gbt_svg" | "gbt_dxf" | "gbt_pdf" => {
+            let bundle = cad_render::render_drawing_bundle_with_options(
                 &doc,
                 solid,
                 Some(session.topo_snapshot()),
                 kernel,
+                &pdf_options,
             )
             .map_err(|err| RuntimeError::Eval(err.to_string()))?;
-            bundle.svg.into_bytes()
-        }
-        "gbt_dxf" => {
-            let bundle = cad_render::render_drawing_bundle_with_kernel(
-                &doc,
-                solid,
-                Some(session.topo_snapshot()),
-                kernel,
-            )
-            .map_err(|err| RuntimeError::Eval(err.to_string()))?;
-            bundle.dxf.into_bytes()
-        }
-        "gbt_pdf" => {
-            let bundle = cad_render::render_drawing_bundle_with_kernel(
-                &doc,
-                solid,
-                Some(session.topo_snapshot()),
-                kernel,
-            )
-            .map_err(|err| RuntimeError::Eval(err.to_string()))?;
-            bundle.pdf
+            match fmt {
+                "gbt_svg" => bundle.svg.into_bytes(),
+                "gbt_dxf" => bundle.dxf.into_bytes(),
+                "gbt_pdf" => bundle.pdf,
+                _ => unreachable!(),
+            }
         }
         _ => unreachable!(),
     };

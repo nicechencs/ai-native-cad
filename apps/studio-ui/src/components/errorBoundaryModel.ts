@@ -1,3 +1,4 @@
+import { translateStudio } from "../core/i18n/catalog.ts";
 import type { UiLogRecord } from "../sync/workbenchBackend.ts";
 import { createTraceId } from "../utils/trace.ts";
 
@@ -59,7 +60,7 @@ export function deriveErrorBoundaryState(error: unknown): { readonly error: Erro
   const normalized =
     error instanceof Error
       ? error
-      : new Error(typeof error === "string" ? error : "工作台界面渲染失败");
+      : new Error(typeof error === "string" ? error : translateStudio("common.errorBoundary.renderFailed"));
   return { error: normalized, traceId: createTraceId() };
 }
 

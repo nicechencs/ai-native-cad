@@ -39,8 +39,8 @@ use cad_mesh_io::{
     Mesh, ThreeMfBuildItemSpec, ThreeMfExportOptions, ThreeMfMeshObject, write_3mf_objects_file,
 };
 use cad_render::{
-    DimensionStatus, render_associative_sheet_svg, render_drawing_bundle_with_kernel,
-    render_flat_pattern_dxf, resolve_drawing_sheet,
+    DimensionStatus, PdfRenderOptions, render_associative_sheet_svg,
+    render_drawing_bundle_with_options, render_flat_pattern_dxf, resolve_drawing_sheet,
 };
 use cad_slicer::gpu_slicer::{
     SlicerComputeBackend, StreamingSliceConfig, TpmsDomainKind, TpmsSliceSpec, TpmsVariant,
@@ -337,6 +337,12 @@ enum ProjectCommand {
         out_dxf: Option<PathBuf>,
         #[arg(long)]
         out_pdf: Option<PathBuf>,
+        /// How PDF text is represented. Defaults to embed-subset.
+        #[arg(long, value_enum)]
+        pdf_font_mode: Option<crate::drawing_cmd::PdfFontModeArg>,
+        /// Language for drawing text and PDF font selection; defaults to the sheet's saved locale.
+        #[arg(long)]
+        drawing_lang: Option<String>,
     },
     /// Export the primary evaluated project mesh as a 3MF archive.
     #[command(name = "export-3mf")]
@@ -714,12 +720,16 @@ fn dispatch(
             out_svg,
             out_dxf,
             out_pdf,
+            pdf_font_mode,
+            drawing_lang,
         } => render_drawing_project(
             &path,
             &sheet,
             &out_svg,
             out_dxf.as_deref(),
             out_pdf.as_deref(),
+            pdf_font_mode,
+            drawing_lang.as_deref(),
             kernel,
         ),
         ProjectCommand::Export3mf {
@@ -2524,6 +2534,8 @@ fn render_drawing_project(
     out_svg: &Path,
     out_dxf: Option<&Path>,
     out_pdf: Option<&Path>,
+    pdf_font_mode: Option<crate::drawing_cmd::PdfFontModeArg>,
+    drawing_lang: Option<&str>,
     kernel: &dyn GeometryKernel,
 ) -> Result<CommandOutput> {
     use crate::drawing_cmd::{DrawingDiagnostics, reject_colliding_outputs};
@@ -2554,8 +2566,18 @@ fn render_drawing_project(
         legacy_project_drawing_geometry(path, &project, kernel)?
     };
     let (resolved_dimensions, dangling_dimensions, diagnostics) = if let Some(document) = document {
-        let bundle = render_drawing_bundle_with_kernel(&document, &solid, Some(&snapshot), kernel)
-            .with_context(|| format!("cannot render GB/T drawing sheet `{sheet_id}`"))?;
+        let pdf_options = PdfRenderOptions {
+            font_mode: pdf_font_mode.map(Into::into).unwrap_or_default(),
+            locale: crate::drawing_cmd::resolve_drawing_locale(drawing_lang, None),
+        };
+        let bundle = render_drawing_bundle_with_options(
+            &document,
+            &solid,
+            Some(&snapshot),
+            kernel,
+            &pdf_options,
+        )
+        .with_context(|| format!("cannot render GB/T drawing sheet `{sheet_id}`"))?;
         let mut errors = Vec::new();
         for (format, output) in [
             ("SVG", Some((out_svg, bundle.svg.as_bytes()))),

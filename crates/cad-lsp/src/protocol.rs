@@ -13,6 +13,7 @@ pub(crate) enum Lifecycle {
 
 pub(crate) enum Output {
     Message(Value),
+    Messages(Vec<Value>),
     Silent,
     Exit,
 }
@@ -52,20 +53,32 @@ impl LspServerState {
         let result = match method_name {
             "textDocument/didOpen" => {
                 self.open_or_update(uri, params["textDocument"]["text"].as_str().unwrap_or(""));
-                Ok(json!({"diagnostics": self.diagnostics(uri)}))
+                Ok(json!({"diagnostics": self.diagnostics_json(uri, false)}))
             }
-            "initialize" => Ok(capabilities()),
-            "textDocument/didChange" | "textDocument/didClose" => {
-                if let Output::Message(message) =
-                    self.sync(request["method"].as_str().unwrap(), params)
-                {
-                    Ok(json!({"diagnostics": message["params"]["diagnostics"]}))
-                } else {
-                    Ok(Value::Null)
+            "initialize" => Ok(self.initialize(params)),
+            "textDocument/didChange"
+            | "textDocument/didClose"
+            | "$/cad/setLocale"
+            | "workspace/didChangeConfiguration" => {
+                match self.sync_with_wire(method_name, params, false) {
+                    Output::Message(message) => {
+                        Ok(json!({"diagnostics": message["params"]["diagnostics"]}))
+                    }
+                    Output::Messages(messages) => {
+                        let first = messages
+                            .first()
+                            .map(|m| m["params"]["diagnostics"].clone())
+                            .unwrap_or_else(|| json!([]));
+                        Ok(json!({
+                            "diagnostics": first,
+                            "published": messages.into_iter().map(|m| m["params"].clone()).collect::<Vec<_>>()
+                        }))
+                    }
+                    Output::Silent | Output::Exit => Ok(Value::Null),
                 }
             }
-            "textDocument/completion" => Ok(self.completions(uri, position(), false)),
-            "textDocument/hover" => Ok(json!(self.hover(uri, position()))),
+            "textDocument/completion" => Ok(self.completions(uri, position(), true)),
+            "textDocument/hover" => Ok(json!(self.hover_with_dimensions(uri, position(), true))),
             "textDocument/documentSymbol" => Ok(json!(self.document_symbols(uri))),
             method => match self.request(method, params, false) {
                 Err(METHOD_NOT_FOUND) => Ok(Value::Null),
@@ -105,7 +118,7 @@ impl LspServerState {
         let result = match (&*lifecycle, method) {
             (Lifecycle::Starting, "initialize") => {
                 *lifecycle = Lifecycle::Running;
-                Ok(capabilities())
+                Ok(self.initialize(params))
             }
             (Lifecycle::Starting, _) => Err((-32002, "Server not initialized")),
             (Lifecycle::Running, "shutdown") => {
@@ -127,7 +140,34 @@ impl LspServerState {
         Output::Message(response(method, id.clone(), result))
     }
 
+    fn initialize(&mut self, params: &Value) -> Value {
+        if let Some(locale) = params["locale"]
+            .as_str()
+            .or_else(|| params["initializationOptions"]["locale"].as_str())
+        {
+            self.set_locale(locale);
+        }
+        capabilities()
+    }
+
     fn sync(&mut self, method: &str, params: &Value) -> Output {
+        self.sync_with_wire(method, params, true)
+    }
+
+    fn sync_with_wire(&mut self, method: &str, params: &Value, wire: bool) -> Output {
+        match method {
+            "$/cad/setLocale" => {
+                return self.apply_locale_change(params["locale"].as_str(), wire);
+            }
+            "workspace/didChangeConfiguration" => {
+                let locale = params["settings"]["aicad"]["locale"]
+                    .as_str()
+                    .or_else(|| params["settings"]["locale"].as_str())
+                    .or_else(|| params["locale"].as_str());
+                return self.apply_locale_change(locale, wire);
+            }
+            _ => {}
+        }
         let document = &params["textDocument"];
         let Some(uri) = document["uri"].as_str() else {
             return Output::Silent;
@@ -158,25 +198,59 @@ impl LspServerState {
             }
             _ => return Output::Silent,
         }
-        let mut diagnostics = json!({"uri": uri, "diagnostics": self.diagnostics(uri)});
-        if let Some(doc) = self.docs.get(uri) {
-            let wire = TextPositions::new(&doc.source, true);
-            let scalar = TextPositions::new(&doc.source, false);
-            for (entry, diag) in diagnostics["diagnostics"]
-                .as_array_mut()
-                .unwrap()
-                .iter_mut()
-                .zip(&doc.diagnostics)
-            {
-                entry["range"] = json!(wire.range_from(&scalar, diag.range));
-            }
+        let version = document.get("version").filter(|v| v.is_i64());
+        Output::Message(self.publish_diagnostics_message(uri, version, wire))
+    }
+
+    fn apply_locale_change(&mut self, locale: Option<&str>, wire: bool) -> Output {
+        let Some(locale) = locale.map(str::trim).filter(|s| !s.is_empty()) else {
+            return Output::Silent;
+        };
+        let previous = self.locale.clone();
+        self.set_locale(locale);
+        if self.locale == previous || self.docs.is_empty() {
+            return Output::Silent;
         }
-        if document["version"].is_i64() {
-            diagnostics["version"] = document["version"].clone();
+        let mut uris: Vec<&str> = self.docs.keys().map(String::as_str).collect();
+        uris.sort_unstable();
+        let messages = uris
+            .into_iter()
+            .map(|uri| self.publish_diagnostics_message(uri, None, wire))
+            .collect();
+        Output::Messages(messages)
+    }
+
+    fn publish_diagnostics_message(&self, uri: &str, version: Option<&Value>, wire: bool) -> Value {
+        let mut diagnostics = json!({"uri": uri, "diagnostics": self.diagnostics_json(uri, wire)});
+        if let Some(version) = version {
+            diagnostics["version"] = version.clone();
         }
-        Output::Message(
-            json!({"jsonrpc": "2.0", "method": "textDocument/publishDiagnostics", "params": diagnostics}),
-        )
+        json!({"jsonrpc": "2.0", "method": "textDocument/publishDiagnostics", "params": diagnostics})
+    }
+
+    fn diagnostics_json(&self, uri: &str, wire: bool) -> Vec<Value> {
+        let Some(doc) = self.docs.get(uri) else {
+            return Vec::new();
+        };
+        let positions = wire.then(|| {
+            (
+                TextPositions::new(&doc.source, true),
+                TextPositions::new(&doc.source, false),
+            )
+        });
+        doc.diagnostics
+            .iter()
+            .map(|diag| {
+                let mut entry = json!(diag);
+                if let Some((wire, scalar)) = &positions {
+                    entry["range"] = json!(wire.range_from(scalar, diag.range));
+                }
+                if let std::borrow::Cow::Owned(message) = diag.localized_message(&self.locale) {
+                    entry["message"] = Value::String(message);
+                }
+                entry
+            })
+            .collect()
     }
 
     fn completions(&self, uri: &str, position: LspPosition, wire: bool) -> Value {

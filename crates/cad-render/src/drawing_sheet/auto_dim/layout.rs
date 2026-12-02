@@ -15,8 +15,8 @@ use super::extract::{LinearSpanProbe, RequirementGeometry, format_clean_mm};
 use super::obstacle::{CpuGridObstacleField, ObstacleField2D, ObstacleKind, Point2, Rect2};
 use super::visibility::VisibilityClass;
 use crate::drawing_sheet::{
-    CenterlineSpec, DimDrawKind, ExplicitDimensionSpec, GbtDrawingDocument, sheet_size, text_width,
-    views::ProjectedViewContext,
+    CenterlineSpec, DimDrawKind, ExplicitDimensionSpec, GbtDrawingDocument, ProjectionStandard,
+    sheet_size, tables::notes_heading, text_width, views::ProjectedViewContext,
 };
 
 const TEXT_SIZE_MM: f64 = 3.5;
@@ -106,17 +106,11 @@ pub(crate) fn estimate_view_margins(
                 let p1 = views[vi].project_model_to_view_rel(*p1_3d);
                 let p2 = views[vi].project_model_to_view_rel(*p2_3d);
                 let vertical = (p2[1] - p1[1]).abs() > (p2[0] - p1[0]).abs();
-                let is_envelope = probe.is_envelope();
-                if vertical {
-                    if is_envelope || 0.5 * (p1[0] + p2[0]) >= 0.0 {
-                        right_n[vi] += 1;
-                    } else {
-                        left_n[vi] += 1;
-                    }
-                } else if is_envelope || 0.5 * (p1[1] + p2[1]) <= 0.0 {
-                    bot_n[vi] += 1;
-                } else {
-                    top_n[vi] += 1;
+                match choose_linear_side(p1, p2, vertical, probe.is_envelope()) {
+                    PerimeterSide::Left => left_n[vi] += 1,
+                    PerimeterSide::Right => right_n[vi] += 1,
+                    PerimeterSide::Top => top_n[vi] += 1,
+                    PerimeterSide::Bottom => bot_n[vi] += 1,
                 }
             }
             RequirementGeometry::Diameter { axis_dir, .. }
@@ -155,161 +149,211 @@ pub(crate) fn estimate_view_margins(
         .collect()
 }
 
-/// Pass 2 coupled view-placement optimizer for standard 4-view first-angle sheets.
-/// Computes the largest standard scale (or verifies a requested scale) and
-/// positions `(front, top, right, iso)` so every view plus its reserved dimension
-/// margins fits inside the inner GB/T frame without colliding with the title
-/// block, technical notes, or neighboring views.
-pub(crate) fn pack_first_angle_four_views(
+/// A projected view's model-space span and its paper-space annotation margins.
+#[derive(Clone, Copy, Default)]
+struct ViewFootprint {
+    size: Point2,
+    margins: ViewMargins,
+}
+
+pub(crate) struct PackedViews {
+    pub scale: f64,
+    pub scale_label: String,
+    pub companion_position_mm: Point2,
+}
+
+/// Fit either projection's four-view grid. A flat pattern can occupy the
+/// companion cell in place of the isometric view.
+pub(crate) fn pack_views_with_margins(
     doc: &mut GbtDrawingDocument,
     contexts: &mut [ProjectedViewContext],
     margins: &[ViewMargins],
     requested_scale: Option<f64>,
     extra_bottom_table_height_mm: f64,
-) -> Result<(f64, String), String> {
-    let idx_front = contexts.iter().position(|v| v.view_id == "front");
-    let idx_top = contexts.iter().position(|v| v.view_id == "top");
-    let idx_right = contexts.iter().position(|v| v.view_id == "right");
-    let idx_iso = contexts.iter().position(|v| v.view_id == "iso");
-    let (Some(i_f), Some(i_t), Some(i_r), Some(i_i)) = (idx_front, idx_top, idx_right, idx_iso)
-    else {
-        let scale = contexts.first().map_or(1.0, |v| v.scale);
-        return Ok((scale, format_scale_label(scale)));
+    flat_pattern: Option<(Point2, ViewMargins)>,
+) -> Result<PackedViews, String> {
+    let companion = if flat_pattern.is_some() {
+        "flat_pattern"
+    } else {
+        "iso"
     };
+    let ids = match doc.projection {
+        ProjectionStandard::FirstAngle => [["right", "front"], [companion, "top"]],
+        ProjectionStandard::ThirdAngle => [["top", companion], ["front", "right"]],
+    };
+    let mut grid = [[ViewFootprint::default(); 2]; 2];
+    for (row, ids) in ids.iter().enumerate() {
+        for (col, &id) in ids.iter().enumerate() {
+            grid[row][col] = if id == "flat_pattern" {
+                let (size, margins) = flat_pattern.expect("flat-pattern footprint");
+                ViewFootprint { size, margins }
+            } else {
+                let (i, view) = contexts
+                    .iter()
+                    .enumerate()
+                    .find(|(_, view)| view.view_id == id)
+                    .ok_or_else(|| format!("missing view {id} for drawing layout"))?;
+                ViewFootprint {
+                    size: std::array::from_fn(|axis| {
+                        (view.projected_max[axis] - view.projected_min[axis]).max(1.0e-3)
+                    }),
+                    margins: margins[i],
+                }
+            };
+        }
+    }
 
-    let (usable, title_rect, notes_rect) = compute_sheet_regions(doc);
-    let tables_top = doc
-        .sheet
-        .tables
-        .iter()
-        .map(table_rect)
-        .map(|r| r.max[1])
-        .fold(usable.min[1], f64::max);
-    // Reserve vertical room above the title block, BOM/bend tables, and notes block.
-    let bottom_floor = title_rect
-        .map_or(usable.min[1], |r| {
-            r.max[1] + extra_bottom_table_height_mm.max(0.0) + 4.0
-        })
-        .max(notes_rect.map_or(usable.min[1], |r| r.max[1] + 4.0))
-        .max(tables_top + 4.0);
-    let avail_x0 = usable.min[0] + 4.0;
-    let avail_x1 = usable.max[0] - 4.0;
-    let avail_y0 = bottom_floor;
-    let avail_y1 = usable.max[1] - 12.0; // leave clearance for upper-right general roughness
-
-    let avail_w = avail_x1 - avail_x0;
-    let avail_h = avail_y1 - avail_y0;
-    if avail_w <= 20.0 || avail_h <= 20.0 {
+    let area = available_view_area(doc, extra_bottom_table_height_mm);
+    let avail = [area.max[0] - area.min[0], area.max[1] - area.min[1]];
+    if avail[0] <= 20.0 || avail[1] <= 20.0 {
         return Err(format!(
             "model bounds and notes do not fit on {}; use a larger paper size",
             doc.sheet.base.paper_size
         ));
     }
 
-    let model_span = |i: usize| -> (f64, f64) {
-        let w = (contexts[i].projected_max[0] - contexts[i].projected_min[0]).max(1.0e-3);
-        let h = (contexts[i].projected_max[1] - contexts[i].projected_min[1]).max(1.0e-3);
-        (w, h)
-    };
-    let (fw, fh) = model_span(i_f);
-    let (tw, th) = model_span(i_t);
-    let (rw, rh) = model_span(i_r);
-    let (iw, ih) = model_span(i_i);
-
-    let mf = margins[i_f];
-    let mt = margins[i_t];
-    let mr = margins[i_r];
-    let mi = margins[i_i];
-
-    let col_gap_x = (mr.right + mf.left).max(mi.right + mt.left) + VIEW_CLEARANCE_MM;
-    let left_pad = mr.left.max(mi.left);
-    let right_pad = mf.right.max(mt.right);
-    let row_gap_y = (mf.bottom + mt.top).max(mr.bottom + mi.top) + VIEW_CLEARANCE_MM;
-    let top_pad = mf.top.max(mr.top);
-    let bot_pad = mt.bottom.max(mi.bottom);
-
-    let net_w = (avail_w - left_pad - col_gap_x - right_pad).max(1.0);
-    let net_h = (avail_h - top_pad - row_gap_y - bot_pad).max(1.0);
-
-    let col_left_model = rw.max(iw);
-    let col_right_model = fw.max(tw);
-    let row_top_model = fh.max(rh);
-    let row_bot_model = th.max(ih);
-
-    // Conservative unconstrained max scale (for requested --scale validation).
-    let max_fit_scale = (net_w / (col_left_model + col_right_model))
-        .min(net_h / (row_top_model + row_bot_model));
-    // Fallback slack scale using half margins if caller explicitly forced a tight scale.
-    let relaxed_max_scale = ((avail_w - 24.0).max(1.0) / (col_left_model + col_right_model))
-        .min((avail_h - 20.0).max(1.0) / (row_top_model + row_bot_model));
-
-    let (scale, scale_label) = if let Some(req) = requested_scale {
-        if !req.is_finite() || req <= 0.0 || req > relaxed_max_scale {
-            return Err(format!(
-                "--scale must be finite, positive and fit on {} (maximum {:.4})",
-                doc.sheet.base.paper_size, relaxed_max_scale
-            ));
-        }
-        (req, format_scale_label(req))
-    } else if let Some((s, lbl)) = STANDARD_SCALES
-        .into_iter()
-        .find(|(s, _)| *s <= max_fit_scale)
-    {
-        (s, lbl.to_owned())
-    } else if let Some((s, lbl)) = STANDARD_SCALES
-        .into_iter()
-        .find(|(s, _)| *s <= relaxed_max_scale)
-    {
-        (s, lbl.to_owned())
-    } else {
-        return Err(format!(
-            "no standard scale fits on {}; use larger paper or specify --scale",
-            doc.sheet.base.paper_size
-        ));
-    };
-
-    // Place columns & rows with strict first-angle alignment:
-    //   Right (x_left, y_top)   | Front (x_right, y_top)
-    //   Iso   (x_left, y_bot)   | Top   (x_right, y_bot)
-    let left_col_w = col_left_model * scale;
-    let right_col_w = col_right_model * scale;
-    let top_row_h = row_top_model * scale;
-    let bot_row_h = row_bot_model * scale;
-
-    let used_w = left_pad + left_col_w + col_gap_x + right_col_w + right_pad;
-    let used_h = bot_pad + bot_row_h + row_gap_y + top_row_h + top_pad;
-    let slack_x = (avail_w - used_w).max(0.0);
-    let slack_y = (avail_h - used_h).max(0.0);
-
-    let x_left = avail_x0 + slack_x * 0.35 + left_pad + left_col_w * 0.5;
-    let x_right = (avail_x0 + slack_x * 0.35 + left_pad + left_col_w + col_gap_x + right_col_w * 0.5)
-        .min(avail_x1 - right_pad - right_col_w * 0.5);
-    let y_bot = avail_y0 + slack_y * 0.35 + bot_pad + bot_row_h * 0.5;
-    let y_top = (avail_y0 + slack_y * 0.35 + bot_pad + bot_row_h + row_gap_y + top_row_h * 0.5)
-        .min(avail_y1 - top_pad - top_row_h * 0.5);
-
-    let placements = [
-        ("front", [x_right, y_top]),
-        ("top", [x_right, y_bot]),
-        ("right", [x_left, y_top]),
-        ("iso", [x_left, y_bot]),
+    let [[tl, tr], [bl, br]] = grid;
+    let col_width = [tl.size[0].max(bl.size[0]), tr.size[0].max(br.size[0])];
+    let row_height = [bl.size[1].max(br.size[1]), tl.size[1].max(tr.size[1])];
+    let x_pad = [
+        tl.margins.left.max(bl.margins.left),
+        (tl.margins.right + tr.margins.left).max(bl.margins.right + br.margins.left),
+        tr.margins.right.max(br.margins.right),
     ];
-
-    for (vid, pos) in placements {
-        if let Some(view) = doc.sheet.base.views.iter_mut().find(|v| v.view_id == vid) {
-            view.placement_mm = pos;
-            view.scale = scale;
-        }
-        if let Some(ctx) = contexts.iter_mut().find(|c| c.view_id == vid) {
-            ctx.placement_mm = pos;
-            ctx.scale = scale;
+    let y_pad = [
+        bl.margins.bottom.max(br.margins.bottom),
+        (bl.margins.top + tl.margins.bottom).max(br.margins.top + tr.margins.bottom),
+        tl.margins.top.max(tr.margins.top),
+    ];
+    let clearance = if flat_pattern.is_some() {
+        6.0
+    } else {
+        VIEW_CLEARANCE_MM
+    };
+    let width = col_width.iter().sum::<f64>();
+    let height = row_height.iter().sum::<f64>();
+    let max_fit_scale = ((avail[0] - x_pad.iter().sum::<f64>() - clearance) / width)
+        .min((avail[1] - y_pad.iter().sum::<f64>() - clearance) / height);
+    let relaxed_max = ((avail[0] - 24.0) / width).min((avail[1] - 20.0) / height);
+    let (scale, scale_label) = choose_view_scale(
+        requested_scale,
+        max_fit_scale,
+        relaxed_max,
+        &doc.sheet.base.paper_size,
+    )?;
+    let x = pack_axis(
+        area.min[0],
+        avail[0],
+        col_width.map(|v| v * scale),
+        x_pad,
+        clearance,
+    );
+    let [y_bottom, y_top] = pack_axis(
+        area.min[1],
+        avail[1],
+        row_height.map(|v| v * scale),
+        y_pad,
+        clearance,
+    );
+    let mut companion_position_mm = [0.0; 2];
+    for (row, y) in ids.into_iter().zip([y_top, y_bottom]) {
+        for (id, x) in row.into_iter().zip(x) {
+            let position = [x, y];
+            if id == companion {
+                companion_position_mm = position;
+            }
+            if let Some(view) = doc
+                .sheet
+                .base
+                .views
+                .iter_mut()
+                .find(|view| view.view_id == id)
+            {
+                view.placement_mm = position;
+                view.scale = scale;
+            }
+            if let Some(view) = contexts.iter_mut().find(|view| view.view_id == id) {
+                view.placement_mm = position;
+                view.scale = scale;
+            }
         }
     }
     if let Some(tb) = &mut doc.gbt_title_block {
         tb.scale = scale_label.clone();
     }
+    Ok(PackedViews {
+        scale,
+        scale_label,
+        companion_position_mm,
+    })
+}
 
-    Ok((scale, scale_label))
+/// Retain geometry clearance when a requested scale requires tighter annotation margins.
+fn pack_axis(
+    start: f64,
+    length: f64,
+    [first, second]: Point2,
+    pad: [f64; 3],
+    clearance: f64,
+) -> Point2 {
+    let free = (length - first - second - clearance).max(0.0);
+    let pad_sum = pad.iter().sum::<f64>();
+    let [before, between, after] = pad.map(|p| p * (free / pad_sum).min(1.0));
+    let slack = (free - before - between - after).max(0.0);
+    let left = start + slack * 0.35 + before;
+    [
+        left + first * 0.5,
+        left + first + between + clearance + second * 0.5,
+    ]
+}
+
+pub(crate) fn choose_view_scale(
+    requested_scale: Option<f64>,
+    max_fit_scale: f64,
+    relaxed_max: f64,
+    paper_size: &str,
+) -> Result<(f64, String), String> {
+    let max_scale = max_fit_scale.max(relaxed_max);
+    if let Some(scale) = requested_scale {
+        if scale.is_finite() && scale > 0.0 && scale <= max_scale {
+            return Ok((scale, format_scale_label(scale)));
+        }
+        return Err(format!(
+            "--scale must be finite, positive and fit on {paper_size} (maximum {max_scale:.4})"
+        ));
+    }
+    for limit in [max_fit_scale, relaxed_max] {
+        if let Some((scale, label)) = STANDARD_SCALES
+            .into_iter()
+            .find(|(scale, _)| *scale <= limit)
+        {
+            return Ok((scale, label.to_owned()));
+        }
+    }
+    Err(format!(
+        "no standard scale fits on {paper_size}; use larger paper or specify --scale"
+    ))
+}
+
+pub(crate) fn available_view_area(doc: &GbtDrawingDocument, extra_table_height: f64) -> Rect2 {
+    let (usable, title, notes) = compute_sheet_regions(doc);
+    let mut bottom = usable.min[1];
+    for rect in title
+        .into_iter()
+        .chain(notes)
+        .chain(doc.sheet.tables.iter().map(table_rect))
+    {
+        bottom = bottom.max(rect.max[1]);
+    }
+    if extra_table_height > 0.0 {
+        let (_, stack_top, _) = stacked_table_anchor(doc);
+        bottom = bottom.max(stack_top + extra_table_height);
+    }
+    // Keep each grid row above the notes/tables and below the corner annotation.
+    Rect2 {
+        min: [usable.min[0] + 4.0, bottom + 4.0],
+        max: [usable.max[0] - 4.0, usable.max[1] - 12.0],
+    }
 }
 
 /// Execute deterministic 2D layout across all assigned dimensions and PMI overlays,
@@ -320,9 +364,13 @@ pub(crate) fn layout_sheet_dimensions(
     views: &[ProjectedViewContext],
     plan: &ViewAssignmentPlan,
     policy: &AutoDimPolicy,
+    bom_rect: Option<Rect2>,
 ) -> LayoutResult {
     let (usable_rect, title_rect, notes_rect) = compute_sheet_regions(doc);
     let mut field = build_static_obstacle_field(doc, views, title_rect, notes_rect);
+    if let Some(rect) = bom_rect {
+        field.insert_rect(rect.expand(1.5), ObstacleKind::TitleBlock);
+    }
 
     let mut emitted_dims: Vec<ExplicitDimensionSpec> = Vec::new();
     let mut emitted_overlays: Vec<DrawingOverlay> = Vec::new();
@@ -484,16 +532,12 @@ pub(crate) fn layout_sheet_dimensions(
         title_rect,
     );
 
-    let mut blocked_rects = Vec::new();
-    if let Some(tr) = title_rect {
-        blocked_rects.push(tr);
-    }
-    if let Some(nr) = notes_rect {
-        blocked_rects.push(nr);
-    }
-    for table in &doc.sheet.tables {
-        blocked_rects.push(table_rect(table));
-    }
+    let blocked_rects = title_rect
+        .into_iter()
+        .chain(notes_rect)
+        .chain(bom_rect)
+        .chain(doc.sheet.tables.iter().map(table_rect))
+        .collect();
 
     LayoutResult {
         dimensions: emitted_dims,
@@ -1001,46 +1045,80 @@ pub(crate) fn table_rect(table: &DrawingTable) -> Rect2 {
     }
 }
 
-pub(crate) fn compute_sheet_regions(doc: &GbtDrawingDocument) -> (Rect2, Option<Rect2>, Option<Rect2>) {
+fn title_block_rect(doc: &GbtDrawingDocument, w: f64, h: f64) -> Option<Rect2> {
+    doc.title_block_geometry(w, h)
+        .map(|(origin, size)| Rect2::new(origin, [origin[0] + size[0], origin[1] + size[1]]))
+        .or_else(|| {
+            doc.sheet
+                .title_block
+                .as_ref()
+                .map(|title| table_rect(&title.table))
+        })
+}
+
+/// Lower-left anchor and width for the next table in the title-block column.
+pub(crate) fn stacked_table_anchor(doc: &GbtDrawingDocument) -> (f64, f64, f64) {
     let (w, h) = sheet_size(&doc.sheet.base.paper_size);
-    let inset = if doc.gbt_frame {
-        if w.max(h) > 420.0 { 10.0 } else { 5.0 }
+    let (_, right, _, bottom) = doc.frame_margins(w, h);
+    let title = title_block_rect(doc, w, h);
+    let (x, base, width) = title.map_or_else(
+        || {
+            let width = doc
+                .standard
+                .title_block_size()
+                .map_or(180.0, |size| size[0]);
+            (w - right - width, bottom, width)
+        },
+        |rect| (rect.min[0], rect.max[1], rect.max[0] - rect.min[0]),
+    );
+    let top = doc
+        .sheet
+        .tables
+        .iter()
+        .map(table_rect)
+        .filter(|rect| rect.min[0] < x + width && rect.max[0] > x)
+        .fold(base, |top, rect| top.max(rect.max[1]));
+    (x, top, width)
+}
+
+pub(crate) fn compute_sheet_regions(
+    doc: &GbtDrawingDocument,
+) -> (Rect2, Option<Rect2>, Option<Rect2>) {
+    let (w, h) = sheet_size(&doc.sheet.base.paper_size);
+    let (left, right, top, bottom) = if doc.gbt_frame {
+        doc.frame_margins(w, h)
     } else {
-        5.0
+        (5.0, 5.0, 5.0, 5.0)
     };
-    let left_margin = if doc.gbt_frame { 25.0 } else { 5.0 };
-    let usable = Rect2::new([left_margin + 2.0, inset + 2.0], [w - inset - 2.0, h - inset - 2.0]);
+    let usable = Rect2::new([left + 2.0, bottom + 2.0], [w - right - 2.0, h - top - 2.0]);
+    let title_rect = title_block_rect(doc, w, h);
 
-    let title_rect = doc.gbt_title_block.as_ref().map(|tb| {
-        let origin = tb
-            .origin_mm
-            .unwrap_or([w - inset - tb.width_mm, inset]);
-        Rect2::new(origin, [origin[0] + tb.width_mm, origin[1] + tb.height_mm])
-    });
-
-    let notes_rect = doc.sheet.technical_notes.as_ref().and_then(|notes| {
-        if notes.notes.is_empty() {
-            return None;
-        }
-        let lines: usize = notes
-            .notes
-            .iter()
-            .map(|n| n.lines().count().max(1))
-            .sum();
+    let notes_rect = doc.sheet.technical_notes.as_ref().map(|notes| {
+        let lines: usize = notes.notes.iter().map(|n| n.split('\n').count()).sum();
         let max_w = notes
             .notes
             .iter()
-            .flat_map(|n| n.lines())
-            .map(|l| text_width(l, 3.2) + 8.0)
-            .fold(40.0_f64, f64::max)
-            .min(180.0);
+            .enumerate()
+            .flat_map(|(i, note)| {
+                note.split('\n').enumerate().map(move |(j, line)| {
+                    let prefix = if j == 0 {
+                        format!("{}. ", i + 1)
+                    } else {
+                        "   ".into()
+                    };
+                    text_width(&prefix, 3.2) + text_width(line, 3.2)
+                })
+            })
+            .fold(
+                text_width(notes_heading(notes, doc.effective_locale()), 4.0),
+                f64::max,
+            );
         let [x, y] = notes.origin_mm;
-        Some(Rect2::new(
+        Rect2::new(
             [x, y - (lines as f64 + 1.0) * 5.0],
-            [x + max_w, y + 5.0],
-        ))
+            [x + max_w + 2.0, y + 5.0],
+        )
     });
-
     (usable, title_rect, notes_rect)
 }
 
@@ -1062,9 +1140,9 @@ pub(crate) fn build_static_obstacle_field(
     }
     if doc.general_roughness.is_some() {
         let (w, h) = sheet_size(&doc.sheet.base.paper_size);
-        let inset = if w.max(h) > 420.0 { 10.0 } else { 5.0 };
+        let (_, right, top, _) = doc.frame_margins(w, h);
         field.insert_rect(
-            Rect2::new([w - inset - 42.0, h - inset - 24.0], [w - inset, h - inset]),
+            Rect2::new([w - right - 42.0, h - top - 24.0], [w - right, h - top]),
             ObstacleKind::Symbol,
         );
     }

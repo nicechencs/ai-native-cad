@@ -57,12 +57,7 @@ struct DecompileCliOutput {
 }
 
 fn diag(code: &str, message: impl Into<String>) -> Diagnostic {
-    Diagnostic {
-        code: code.into(),
-        severity: Severity::Error,
-        message: message.into(),
-        span: Span::default(),
-    }
+    Diagnostic::new(code, Severity::Error, message, Span::default())
 }
 
 fn load_input_solid(

@@ -371,6 +371,8 @@ export interface CompilerDiagnostic {
   readonly code: string;
   readonly severity: DiagnosticSeverity;
   readonly message: string;
+  readonly message_key?: string;
+  readonly message_args?: Readonly<Record<string, string>>;
   readonly hint?: string;
   readonly rule_layer?: "L0" | "L1" | "L2" | "L3" | "L4";
   readonly span: SourceSpan;
@@ -549,6 +551,7 @@ export interface AiReferenceImageAttachment extends AiReferenceImagePayload {
 export type AiRequestOptions = {
   mode: AiGenerateMode;
   llm: AiLlmConfig;
+  readonly locale?: string;
   readonly selectedTopoRefs?: readonly string[];
   readonly selectedNodeIds?: readonly string[];
   readonly referenceImages?: readonly AiReferenceImagePayload[];

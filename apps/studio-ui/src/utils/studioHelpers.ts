@@ -9,10 +9,13 @@ import type {
   Vec3,
 } from "../types/scene.ts";
 
+import zhCommon from "../../../../locales/zh-CN/common.json" with { type: "json" };
+import { translateStudio } from "../core/i18n/catalog.ts";
 import { isExportDiscardError } from "../../../desktop/src/ipcBridge.ts";
 import type { WorkbenchBackend } from "../sync/workbenchBackend.ts";
 
-export const EXPORT_CANCELLED_MESSAGE = "导出已取消";
+// Some export consumers also recognize the original message on legacy errors.
+export const EXPORT_CANCELLED_MESSAGE = zhCommon["workbenchAction.exportCancelled"];
 
 /** Keep export cancellation on the existing backend and document cleanup paths. */
 export function createCancellableArtifactExport(backend: WorkbenchBackend) {
@@ -184,78 +187,84 @@ const KCL_BUILTIN_COMPLETIONS: readonly LspCompletionItem[] = [
   },
 ];
 
-const BUILTIN_HOVER_DOCS: Readonly<Record<string, LspHoverInfo>> = {
+type BuiltinHoverDoc = Pick<LspHoverInfo, "symbol"> & {
+  readonly dimension_type?: string;
+  readonly dimensionTypeKey?: string;
+  readonly summaryKey: string;
+};
+
+const BUILTIN_HOVER_DOCS: Readonly<Record<string, BuiltinHoverDoc>> = {
   shell: {
     symbol: "shell",
     dimension_type: "(thickness: Length, open_faces?: Face[]) -> Solid",
-    summary: "等壁厚抽壳算子：生成闭合流形内外壁薄壳，自动校验壁厚合法性。",
+    summaryKey: "common.kclHover.shell",
   },
   sweep: {
     symbol: "sweep",
     dimension_type: "(profile: Sketch, path: Edge[]) -> Solid",
-    summary: "路径扫掠算子：沿 3D 折线或圆弧路径扫掠二维闭合草图生成管道/流道。",
+    summaryKey: "common.kclHover.sweep",
   },
   loft: {
     symbol: "loft",
     dimension_type: "(sections: Sketch[]) -> Solid",
-    summary: "多截面放样算子：在多个有序草图截面间生成平滑过渡实体。",
+    summaryKey: "common.kclHover.loft",
   },
   mirror: {
     symbol: "mirror",
     dimension_type: "(plane: PlaneConstant) -> Solid",
-    summary: "对称镜像算子：关于 XY_PLANE / XZ_PLANE / YZ_PLANE 镜像并合并特征。",
+    summaryKey: "common.kclHover.mirror",
   },
   "hole::tapped": {
     symbol: "hole::tapped",
     dimension_type: "(spec: String, depth: Length) -> Solid",
-    summary: "ISO 公制螺纹底孔算子（M2–M20 自动匹配底孔径并附加 PMI 螺纹语义）。",
+    summaryKey: "common.kclHover.tappedHole",
   },
   "mate::coaxial": {
     symbol: "mate::coaxial",
     dimension_type: "(a: Component, b: Component, axis?: Axis) -> Mate",
-    summary: "装配体同轴配合约束：对齐两个子组件的旋转轴线。",
+    summaryKey: "common.kclHover.coaxialMate",
   },
   "mate::coincident": {
     symbol: "mate::coincident",
     dimension_type: "(a: Face, b: Face, offset?: Length) -> Mate",
-    summary: "装配体贴合/重合配合约束：锁定子组件装配基准面。",
+    summaryKey: "common.kclHover.coincidentMate",
   },
   assembly: {
     symbol: "assembly",
-    dimension_type: "Assembly Declaration",
-    summary: "声明多子组件装配体，支持 BOM 拆件、爆炸视图与 STEP AP242 装配树导出。",
+    dimensionTypeKey: "common.kclHover.assemblyDeclaration",
+    summaryKey: "common.kclHover.assembly",
   },
   ellipse: {
     symbol: "ellipse",
     dimension_type: "(rx: Length, ry: Length, center?: Length[2], segments?: u32) -> SketchEntity",
-    summary: "草图椭圆轮廓原语：通过正长短半轴 rx / ry 生成逆时针闭合椭圆边界。",
+    summaryKey: "common.kclHover.ellipse",
   },
   "profile::ellipse": {
     symbol: "profile::ellipse",
     dimension_type: "(rx: Length, ry: Length, center?: Length[2], segments?: u32, plane?: Plane) -> Sketch2D",
-    summary: "快捷二维椭圆截面原语：直接返回可传入 extrude / loft / sweep 的闭合 Sketch2D 截面。",
+    summaryKey: "common.kclHover.ellipseProfile",
   },
   spline: {
     symbol: "spline",
     dimension_type: "(points: Length[2][], closed?: bool, segments_per_span?: u32) -> SketchEntity",
-    summary: "草图样条曲线原语：基于控制点环生成平滑 Catmull-Rom 三次插值闭合曲线。",
+    summaryKey: "common.kclHover.spline",
   },
   "profile::spline": {
     symbol: "profile::spline",
     dimension_type: "(points: Length[2][], closed?: bool, segments_per_span?: u32, plane?: Plane) -> Sketch2D",
-    summary: "快捷二维闭合样条截面原语：直接返回可传入 extrude / loft 的平滑样条 Sketch2D 截面。",
+    summaryKey: "common.kclHover.splineProfile",
   },
   "path::helix": {
     symbol: "path::helix",
     dimension_type:
       "(radius: Length, pitch: Length, turns?: f64, origin?: Length[3], segments_per_turn?: u32) -> Length[3][]",
-    summary: "三维圆柱螺旋路径原语：生成可传入 sweep(profile, path) 的空间螺旋扫掠中心线点列。",
+    summaryKey: "common.kclHover.helix",
   },
   "path::spline3d": {
     symbol: "path::spline3d",
     dimension_type:
       "(points: Length[3][], closed?: bool, segments_per_span?: u32) -> Length[3][]",
-    summary: "三维 Catmull-Rom 空间样条路径原语：通过 3D 控制点序列插值生成平滑空间扫掠轨迹。",
+    summaryKey: "common.kclHover.spline3d",
   },
 };
 
@@ -320,7 +329,9 @@ export function analyzeKclLspFallback(
   source: string,
   line = 1,
   col = 1,
+  locale?: Parameters<typeof translateStudio>[2],
 ): LspQueryResponse {
+  const t = (key: string, params?: Parameters<typeof translateStudio>[1]) => translateStudio(key, params, locale);
   const symbolMap = new Map<string, LspHoverInfo>();
   const variableCompletions: LspCompletionItem[] = [];
   const lines = source.split(/\r?\n/);
@@ -339,7 +350,7 @@ export function analyzeKclLspFallback(
       symbolMap.set(name, {
         symbol: name,
         dimension_type: ty,
-        summary: `参数声明：${name}: ${ty} = ${rhs}`,
+        summary: t("common.kclHover.parameter", { name, type: ty, value: rhs }),
         span: {
           start_line: lineNum,
           start_col: 1,
@@ -350,7 +361,7 @@ export function analyzeKclLspFallback(
       variableCompletions.push({
         label: name,
         kind: "variable",
-        detail: `${ty} (line ${lineNum})`,
+        detail: t("common.kclHover.atLine", { type: ty, line: lineNum }),
         insert_text: name,
       });
       continue;
@@ -364,7 +375,7 @@ export function analyzeKclLspFallback(
       symbolMap.set(name, {
         symbol: name,
         dimension_type: dimType,
-        summary: `绑定变量：${name} (${dimType}) = ${rhs}`,
+        summary: t("common.kclHover.binding", { name, type: dimType, value: rhs }),
         span: {
           start_line: lineNum,
           start_col: 1,
@@ -375,15 +386,19 @@ export function analyzeKclLspFallback(
       variableCompletions.push({
         label: name,
         kind: "variable",
-        detail: `${dimType} (line ${lineNum})`,
+        detail: t("common.kclHover.atLine", { type: dimType, line: lineNum }),
         insert_text: name,
       });
     }
   }
 
   const word = extractWordAtPosition(source, line, col);
-  const hover =
-    (word ? symbolMap.get(word) ?? BUILTIN_HOVER_DOCS[word] ?? null : null);
+  const builtin = word && Object.hasOwn(BUILTIN_HOVER_DOCS, word) ? BUILTIN_HOVER_DOCS[word] : undefined;
+  const hover = symbolMap.get(word) ?? (builtin ? {
+    symbol: builtin.symbol,
+    dimension_type: builtin.dimensionTypeKey ? t(builtin.dimensionTypeKey) : builtin.dimension_type ?? "",
+    summary: t(builtin.summaryKey),
+  } : null);
 
   const prefix = word.toLowerCase();
   const allCompletions = [...variableCompletions, ...KCL_BUILTIN_COMPLETIONS];
@@ -873,6 +888,15 @@ export function topoEdgeListForSelection(selectionId: string, targetSolid: strin
   return `[@topo(${JSON.stringify(kernelId)})]`;
 }
 
+function quickFeatureSummary(
+  change: "added" | "updated",
+  target: string,
+  feature: string,
+  operation: string,
+): string {
+  return translateStudio(`common.quickFeature.${change}`, { target, feature, operation });
+}
+
 function applyIrDressupFeature(
   kclSource: string,
   selectionId: string,
@@ -881,20 +905,20 @@ function applyIrDressupFeature(
   valueText: string,
   featureLabel: string,
 ): { nextSource: string; summary: string } {
-  const faceLabel = selectionId && selectionId.trim() ? selectionId.trim() : "当前实体";
+  const faceLabel = selectionId && selectionId.trim() ? selectionId.trim() : translateStudio("common.quickFeature.currentSolid");
   const targetVar = mapIrSelectionToSolid(selectionId, kclSource) ?? "";
   if (!targetVar) {
-    return { nextSource: kclSource, summary: `无法应用该特征` };
+    return { nextSource: kclSource, summary: translateStudio("common.workbenchAction.featureUnavailable") };
   }
   if (isOcctEdgeSelectionId(selectionId) && !topoEdgeListForSelection(selectionId, targetVar)) {
-    return { nextSource: kclSource, summary: `无法应用该特征` };
+    return { nextSource: kclSource, summary: translateStudio("common.workbenchAction.featureUnavailable") };
   }
   const stripped = stripIllegalPipeDressup(kclSource, targetVar);
   const updated = updateIrDressupField(stripped, operator, targetVar, field, valueText);
   if (updated) {
     return {
       nextSource: updated,
-      summary: `已在 ${faceLabel} 更新${featureLabel} ${operator}(${field} = ${valueText})`,
+      summary: quickFeatureSummary("updated", faceLabel, featureLabel, `${operator}(${field} = ${valueText})`),
     };
   }
   let freshName = "";
@@ -918,16 +942,16 @@ function applyIrDressupFeature(
     selectionId,
   );
   if (inserted === stripped || !freshName || insertedSolidName !== targetVar) {
-    return { nextSource: kclSource, summary: `无法应用该特征` };
+    return { nextSource: kclSource, summary: translateStudio("common.workbenchAction.featureUnavailable") };
   }
   if (isOcctEdgeSelectionId(selectionId) && !wroteEdges) {
-    return { nextSource: kclSource, summary: `无法应用该特征` };
+    return { nextSource: kclSource, summary: translateStudio("common.workbenchAction.featureUnavailable") };
   }
   return {
     nextSource: rewriteReturnIdent(inserted, targetVar, freshName),
     summary: wroteEdges
-      ? `已在 ${faceLabel} 添加${featureLabel} ${operator}(${field} = ${valueText})`
-      : `已在 ${targetVar} 添加${featureLabel} ${operator}(${field} = ${valueText})`,
+      ? quickFeatureSummary("added", faceLabel, featureLabel, `${operator}(${field} = ${valueText})`)
+      : quickFeatureSummary("added", targetVar, featureLabel, `${operator}(${field} = ${valueText})`),
   };
 }
 
@@ -937,7 +961,7 @@ export function applyFaceQuickFeatureToKcl(
   featureKind: QuickFeatureKind,
   paramValueMm?: number,
 ): { nextSource: string; summary: string } {
-  const faceLabel = faceId && faceId.trim() ? faceId.trim() : "当前实体";
+  const faceLabel = faceId && faceId.trim() ? faceId.trim() : translateStudio("common.quickFeature.currentSolid");
 
   if (featureKind === "fillet_edges") {
     const rVal =
@@ -946,14 +970,14 @@ export function applyFaceQuickFeatureToKcl(
         : 2.0;
     const rText = `${rVal.toFixed(1)}mm`;
     if (isIrSchemaKcl(kclSource)) {
-      return applyIrDressupFeature(kclSource, faceId, "fillet", "radius", rText, "圆角特征");
+      return applyIrDressupFeature(kclSource, faceId, "fillet", "radius", rText, translateStudio("common.quickFeature.fillet"));
     }
     const existingFilletRe = /(\|>\s*fillet\(\s*(?:r\s*=\s*)?)(\d+(?:\.\d+)?)mm(\s*\))/;
     if (existingFilletRe.test(kclSource)) {
       const nextSource = kclSource.replace(existingFilletRe, `$1${rText}$3`);
       return {
         nextSource,
-        summary: `已在 ${faceLabel} 更新圆角特征 fillet(r = ${rText})`,
+        summary: quickFeatureSummary("updated", faceLabel, translateStudio("common.quickFeature.fillet"), `fillet(r = ${rText})`),
       };
     }
     const nextSource = insertQuickFeatureBeforeReturn(
@@ -965,7 +989,7 @@ export function applyFaceQuickFeatureToKcl(
     );
     return {
       nextSource,
-      summary: `已在 ${faceLabel} 添加圆角特征 fillet(r = ${rText})`,
+      summary: quickFeatureSummary("added", faceLabel, translateStudio("common.quickFeature.fillet"), `fillet(r = ${rText})`),
     };
   }
 
@@ -976,14 +1000,14 @@ export function applyFaceQuickFeatureToKcl(
         : 1.5;
     const dText = `${dVal.toFixed(1)}mm`;
     if (isIrSchemaKcl(kclSource)) {
-      return applyIrDressupFeature(kclSource, faceId, "chamfer", "distance", dText, "倒角特征");
+      return applyIrDressupFeature(kclSource, faceId, "chamfer", "distance", dText, translateStudio("common.quickFeature.chamfer"));
     }
     const existingChamferRe = /(\|>\s*chamfer\(\s*(?:d\s*=\s*)?)(\d+(?:\.\d+)?)mm(\s*\))/;
     if (existingChamferRe.test(kclSource)) {
       const nextSource = kclSource.replace(existingChamferRe, `$1${dText}$3`);
       return {
         nextSource,
-        summary: `已在 ${faceLabel} 更新倒角特征 chamfer(d = ${dText})`,
+        summary: quickFeatureSummary("updated", faceLabel, translateStudio("common.quickFeature.chamfer"), `chamfer(d = ${dText})`),
       };
     }
     const nextSource = insertQuickFeatureBeforeReturn(
@@ -995,7 +1019,7 @@ export function applyFaceQuickFeatureToKcl(
     );
     return {
       nextSource,
-      summary: `已在 ${faceLabel} 添加倒角特征 chamfer(d = ${dText})`,
+      summary: quickFeatureSummary("added", faceLabel, translateStudio("common.quickFeature.chamfer"), `chamfer(d = ${dText})`),
     };
   }
 
@@ -1008,7 +1032,7 @@ export function applyFaceQuickFeatureToKcl(
     if (isIrSchemaKcl(kclSource)) {
       const targetVar = mapIrSelectionToSolid(faceId, kclSource) ?? "";
       if (!targetVar) {
-        return { nextSource: kclSource, summary: `无法应用该特征` };
+        return { nextSource: kclSource, summary: translateStudio("common.workbenchAction.featureUnavailable") };
       }
       const updated = updateIrHoleBinding(kclSource, "quick_through_hole", targetVar, (body) =>
         replaceIrHoleDiameter(body, dText),
@@ -1016,7 +1040,7 @@ export function applyFaceQuickFeatureToKcl(
       if (updated) {
         return {
           nextSource: updated,
-          summary: `已在 ${faceLabel} 更新定位通孔 hole(diameter = ${dText})`,
+          summary: quickFeatureSummary("updated", faceLabel, translateStudio("common.quickFeature.throughHole"), `hole(diameter = ${dText})`),
         };
       }
       let freshName = "";
@@ -1029,11 +1053,11 @@ export function applyFaceQuickFeatureToKcl(
         faceId,
       );
       if (inserted === kclSource || !freshName) {
-        return { nextSource: kclSource, summary: `无法应用该特征` };
+        return { nextSource: kclSource, summary: translateStudio("common.workbenchAction.featureUnavailable") };
       }
       return {
         nextSource: rewriteReturnIdent(inserted, targetVar, freshName),
-        summary: `已在 ${faceLabel} 添加定位通孔 hole(diameter = ${dText})`,
+        summary: quickFeatureSummary("added", faceLabel, translateStudio("common.quickFeature.throughHole"), `hole(diameter = ${dText})`),
       };
     }
     const existingHoleRe =
@@ -1042,7 +1066,7 @@ export function applyFaceQuickFeatureToKcl(
       const nextSource = kclSource.replace(existingHoleRe, `$1${dText}`);
       return {
         nextSource,
-        summary: `已在 ${faceLabel} 更新定位通孔 hole::simple(d = ${dText}, depth = 15.0mm)`,
+        summary: quickFeatureSummary("updated", faceLabel, translateStudio("common.quickFeature.throughHole"), `hole::simple(d = ${dText}, depth = 15.0mm)`),
       };
     }
     const nextSource = insertQuickFeatureBeforeReturn(
@@ -1055,7 +1079,7 @@ export function applyFaceQuickFeatureToKcl(
     );
     return {
       nextSource,
-      summary: `已在 ${faceLabel} 添加定位通孔 hole::simple(d = ${dText}, depth = 15.0mm)`,
+      summary: quickFeatureSummary("added", faceLabel, translateStudio("common.quickFeature.throughHole"), `hole::simple(d = ${dText}, depth = 15.0mm)`),
     };
   }
 
@@ -1076,7 +1100,7 @@ export function applyFaceQuickFeatureToKcl(
   if (isIrSchemaKcl(kclSource)) {
     const targetVar = mapIrSelectionToSolid(faceId, kclSource) ?? "";
     if (!targetVar) {
-      return { nextSource: kclSource, summary: `无法应用该特征` };
+      return { nextSource: kclSource, summary: translateStudio("common.workbenchAction.featureUnavailable") };
     }
     const updated = updateIrHoleBinding(kclSource, "quick_cbore_hole", targetVar, (body) => {
       const withDiameter = replaceIrHoleDiameter(body, dThroughText);
@@ -1086,7 +1110,7 @@ export function applyFaceQuickFeatureToKcl(
     if (updated) {
       return {
         nextSource: updated,
-        summary: `已在 ${faceLabel} 更新沉头孔 hole(diameter = ${dThroughText}, profile = counterbore(diameter = ${dCboreText}, depth = ${depthCboreText}))`,
+        summary: quickFeatureSummary("updated", faceLabel, translateStudio("modeling.featureName.counterbore"), `hole(diameter = ${dThroughText}, profile = counterbore(diameter = ${dCboreText}, depth = ${depthCboreText}))`),
       };
     }
     let freshName = "";
@@ -1102,11 +1126,11 @@ export function applyFaceQuickFeatureToKcl(
       faceId,
     );
     if (inserted === kclSource || !freshName) {
-      return { nextSource: kclSource, summary: `无法应用该特征` };
+      return { nextSource: kclSource, summary: translateStudio("common.workbenchAction.featureUnavailable") };
     }
     return {
       nextSource: rewriteReturnIdent(inserted, targetVar, freshName),
-      summary: `已在 ${faceLabel} 添加沉头孔 hole(diameter = ${dThroughText}, profile = counterbore(diameter = ${dCboreText}, depth = ${depthCboreText}))`,
+      summary: quickFeatureSummary("added", faceLabel, translateStudio("modeling.featureName.counterbore"), `hole(diameter = ${dThroughText}, profile = counterbore(diameter = ${dCboreText}, depth = ${depthCboreText}))`),
     };
   }
   const existingCboreRe =
@@ -1118,7 +1142,7 @@ export function applyFaceQuickFeatureToKcl(
     );
     return {
       nextSource,
-      summary: `已在 ${faceLabel} 更新沉头孔 hole::counterbore(d_through = ${dThroughText}, d_cbore = ${dCboreText}, depth_cbore = ${depthCboreText})`,
+      summary: quickFeatureSummary("updated", faceLabel, translateStudio("modeling.featureName.counterbore"), `hole::counterbore(d_through = ${dThroughText}, d_cbore = ${dCboreText}, depth_cbore = ${depthCboreText})`),
     };
   }
   const nextSource = insertQuickFeatureBeforeReturn(
@@ -1131,7 +1155,7 @@ export function applyFaceQuickFeatureToKcl(
   );
   return {
     nextSource,
-    summary: `已在 ${faceLabel} 添加沉头孔 hole::counterbore(d_through = ${dThroughText}, d_cbore = ${dCboreText}, depth_cbore = ${depthCboreText})`,
+    summary: quickFeatureSummary("added", faceLabel, translateStudio("modeling.featureName.counterbore"), `hole::counterbore(d_through = ${dThroughText}, d_cbore = ${dCboreText}, depth_cbore = ${depthCboreText})`),
   };
 }
 
@@ -1634,7 +1658,7 @@ export function generateFallbackDrawingSvg(
   ): string => {
     const root = /<svg\b([^>]*)>([\s\S]*)<\/svg>/i.exec(svgText ?? "");
     const viewBox = root?.[1].match(/\bviewBox=["']([\d.eE+\- ,]+)["']/i)?.[1];
-    let inner = `<text x="208" y="120" fill="#64748b" font-size="13" text-anchor="middle">暂无视图</text>`;
+    let inner = `<text x="208" y="120" fill="#64748b" font-size="13" text-anchor="middle">${translateStudio("common.previewSheet.empty")}</text>`;
     let bounds = viewBox ?? "0 0 416 230";
     if (root) {
       const width = root[1].match(/\bwidth=["']([\d.]+)(?:px)?["']/i)?.[1];
@@ -1682,20 +1706,21 @@ export function generateFallbackDrawingSvg(
       <svg x="2" y="26" width="416" height="232" viewBox="${bounds}" overflow="hidden">${inner}</svg>
     </g>`;
   };
+  const kind = translateStudio(sceneMesh.kind === "assembly" ? "common.previewSheet.assemblyKind" : "common.previewSheet.partKind");
   const partName = sceneMesh.part_name.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
 
   return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 920 640" width="920" height="640">
   <rect x="0" y="0" width="920" height="640" fill="${palette.sheetBg}"/>
   <rect x="14" y="14" width="892" height="612" fill="none" stroke="${palette.sheetBorder}" stroke-width="2"/>
-  ${embedView(views.front, 30, 28, "FRONT VIEW (X–Z)", ([x, , z]) => [x, -z])}
-  ${embedView(views.top, 470, 28, "TOP VIEW (X–Y)", ([x, y]) => [x, -y])}
-  ${embedView(views.right, 30, 302, "RIGHT VIEW (Y–Z)", ([, y, z]) => [y, -z])}
-  ${embedView(views.iso, 470, 302, "ISOMETRIC VIEW", ([x, y, z]) => [(x - y) * Math.sqrt(3) / 2, (x + y) / 2 - z])}
+  ${embedView(views.front, 30, 28, translateStudio("common.previewSheet.front"), ([x, , z]) => [x, -z])}
+  ${embedView(views.top, 470, 28, translateStudio("common.previewSheet.top"), ([x, y]) => [x, -y])}
+  ${embedView(views.right, 30, 302, translateStudio("common.previewSheet.right"), ([, y, z]) => [y, -z])}
+  ${embedView(views.iso, 470, 302, translateStudio("common.previewSheet.isometric"), ([x, y, z]) => [(x - y) * Math.sqrt(3) / 2, (x + y) / 2 - z])}
   <g transform="translate(30, 574)">
     <rect x="0" y="0" width="860" height="42" fill="${palette.titleBg}" stroke="${palette.titleBorder}" stroke-width="1"/>
-    <text x="14" y="17" fill="${palette.titlePrimary}" font-size="13" font-family="monospace" font-weight="bold">PART: ${partName} (${sceneMesh.kind ?? "part"})</text>
-    <text x="14" y="34" fill="${palette.titleSub}" font-size="11" font-family="monospace">BBOX: ${sx} x ${sy} x ${sz} mm | VOL: ${metrics.volume_mm3.toFixed(1)} mm3 | ISO 2768-mK</text>
-    <text x="640" y="26" fill="${palette.titleAccent}" font-size="12" font-family="monospace">FACES: ${metrics.face_count} / EDGES: ${metrics.edge_count}</text>
+    <text x="14" y="17" fill="${palette.titlePrimary}" font-size="13" font-family="monospace" font-weight="bold">${translateStudio("common.previewSheet.part", { name: partName, kind })}</text>
+    <text x="14" y="34" fill="${palette.titleSub}" font-size="11" font-family="monospace">${translateStudio("common.previewSheet.metrics", { x: sx, y: sy, z: sz, volume: metrics.volume_mm3.toFixed(1) })}</text>
+    <text x="640" y="26" fill="${palette.titleAccent}" font-size="12" font-family="monospace">${translateStudio("common.previewSheet.counts", { faces: metrics.face_count, edges: metrics.edge_count })}</text>
   </g>
 </svg>`;
 }

@@ -1,6 +1,8 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { AssemblyTreeMountProvider, FeatureTreeMountProvider } from "./components/LeftPanel.tsx";
-import { WorkbenchLayout } from "./components/WorkbenchLayout.tsx";
+import { WorkbenchLayout, WorkbenchLocaleProvider } from "./components/WorkbenchLayout.tsx";
+import { translateStudio as t } from "./core/i18n/catalog.ts";
+import { useI18n } from "./core/i18n/i18nContext.tsx";
 import {
   createInitialNotificationState,
   pushNotification,
@@ -94,7 +96,7 @@ export async function initRemoteProjectWithFallback(
       mode: "local_fallback",
       accepted: false,
       projectPath: null,
-      notice: "请填写工程目录和名称。",
+      notice: t("common.project.required"),
       kcl: null,
     };
   }
@@ -114,12 +116,13 @@ export async function initRemoteProjectWithFallback(
       traceId = actionTraceId(created);
     }
     const projectPath = retainWorkspaceRelativePath(rawPath, relative);
-    const located = projectPath === rawPath ? "" : "（" + rawPath + "）";
     return {
       mode: "remote",
       accepted: true,
       projectPath,
-      notice: "已初始化远程工程 " + createdName + located,
+      notice: projectPath === rawPath
+        ? t("common.project.initialized", { name: createdName })
+        : t("common.project.initializedAt", { name: createdName, path: rawPath }),
       kcl: null,
       ...(traceId ? { traceId } : {}),
     };
@@ -133,7 +136,7 @@ export async function initRemoteProjectWithFallback(
         mode: "local_fallback",
         accepted: true,
         projectPath: relative,
-        notice: "开发服务未连接，工程保留在本地，特征图仍可编辑。",
+        notice: t("common.project.initOffline"),
         kcl: null,
         ...(traceId ? { traceId } : {}),
       };
@@ -143,7 +146,7 @@ export async function initRemoteProjectWithFallback(
       mode: "local_fallback",
       accepted: false,
       projectPath: null,
-      notice: "远程初始化失败：" + message,
+      notice: t("common.project.initFailed", { message }),
       kcl: null,
       ...(traceId ? { traceId } : {}),
     };
@@ -165,7 +168,7 @@ export async function syncRemotePatchWithFallback(
       mode: "local_fallback",
       accepted: true,
       projectPath: null,
-      notice: "尚未初始化 .aicad 工程，补丁只写在本地特征图。",
+      notice: t("common.project.patchWithoutProject"),
       kcl: null,
     };
   }
@@ -194,7 +197,7 @@ export async function syncRemotePatchWithFallback(
         mode: "local_fallback",
         accepted: true,
         projectPath: relative,
-        notice: "开发服务未连接，补丁只写在本地特征图。",
+        notice: t("common.project.patchOffline"),
         kcl: null,
         ...(traceId ? { traceId } : {}),
       };
@@ -204,7 +207,7 @@ export async function syncRemotePatchWithFallback(
       mode: "local_fallback",
       accepted: false,
       projectPath: null,
-      notice: "远程同步失败：" + message,
+      notice: t("common.project.patchFailed", { message }),
       kcl: null,
       ...(traceId ? { traceId } : {}),
     };
@@ -220,7 +223,7 @@ export async function syncRemotePatchWithFallback(
       mode: "remote",
       accepted: true,
       projectPath,
-      notice: "已同步补丁 " + patchId + "，已导出 KCL",
+      notice: t("common.project.patchSynced", { id: patchId }),
       kcl: emitted.kcl,
       ...(traceId ? { traceId } : {}),
     };
@@ -235,8 +238,8 @@ export async function syncRemotePatchWithFallback(
       accepted: true,
       projectPath,
       notice: offline
-        ? "已同步补丁 " + patchId + "，导出 KCL 时开发服务断开。"
-        : "已同步补丁 " + patchId + "，KCL 尚未导出：" + message,
+        ? t("common.project.patchSyncedExportOffline", { id: patchId })
+        : t("common.project.patchSyncedExportFailed", { id: patchId, message }),
       kcl: null,
       ...(traceId ? { traceId } : {}),
     };
@@ -283,11 +286,8 @@ export function resolveAssemblySessionId(
 }
 
 export function formatAssemblyInstanceNotice(node: VirtualTreeNode): string {
-  const name = node.name.trim();
-  if (name) return "已选择装配实例 " + name;
-  const part = node.part_number.trim();
-  if (part) return "已选择装配实例 " + part;
-  return "已选择装配实例 #" + String(node.instance_id);
+  const name = node.name.trim() || node.part_number.trim() || `#${node.instance_id}`;
+  return t("common.assemblyNotice.selected", { name });
 }
 
 export function resolvePrototypeChunkIds(
@@ -316,6 +316,8 @@ export function prefetchCandidatesForPrototype(
     .map((level) => ({ chunkId: chunkIdsByLevel[level]!, distanceMm: cameraDistanceMm }));
 }
 
+class MissingPrototypeChunksError extends Error {}
+
 export interface AssemblyDigestNotice {
   readonly title: string;
   readonly detail: string;
@@ -326,24 +328,27 @@ export function formatAssemblyDigestNotice(componentCount: number): AssemblyDige
     ? Math.trunc(componentCount)
     : 0;
   return {
-    title: "装配接口摘要已就绪",
-    detail: String(count) + " 个组件",
+    title: t("common.assemblyNotice.digestReady"),
+    detail: t("common.assemblyNotice.componentCount", { count }),
   };
 }
 
 function noticeLine(title: string, detail?: string): string {
-  return detail ? `${title}：${detail}` : title;
+  return detail ? t("common.project.noticeWithDetail", { title, detail }) : title;
 }
 
 export function App({ backend = defaultBackend }: { readonly backend?: WorkbenchBackend }) {
   return (
     <EngineeringSessionProvider>
-      <StudioDocumentLifecycle backend={backend} />
+      <WorkbenchLocaleProvider>
+        <StudioDocumentLifecycle backend={backend} />
+      </WorkbenchLocaleProvider>
     </EngineeringSessionProvider>
   );
 }
 
 function StudioDocumentLifecycle({ backend }: { readonly backend: WorkbenchBackend }) {
+  const { t } = useI18n();
   const [openPrompt, setOpenPrompt] = useState<{ fileName: string; discard: boolean } | null>(null);
   const pendingDecision = useRef<((decision: DesktopOpenDecision) => void) | null>(null);
   const finish = useCallback((decision: DesktopOpenDecision) => {
@@ -367,6 +372,7 @@ function StudioDocumentLifecycle({ backend }: { readonly backend: WorkbenchBacke
   }, []);
   const exportModel = useCallback((kind: ExportKind) => exportHandler.current?.(kind), []);
   const discard = openPrompt?.discard ?? false;
+  const projectName = openPrompt?.fileName ?? t("common.project.name");
 
   return (
     <DesktopOpenConfirmContext.Provider value={confirm}>
@@ -378,12 +384,12 @@ function StudioDocumentLifecycle({ backend }: { readonly backend: WorkbenchBacke
       <ConfirmDialog
         key={discard ? "discard" : "save"}
         open={openPrompt !== null}
-        title={discard ? "放弃未保存的更改？" : "打开另一个工程"}
+        title={discard ? t("common.project.discardTitle") : t("common.project.openOther")}
         description={discard
-          ? `放弃当前更改并打开 ${openPrompt?.fileName ?? "工程"}？此操作不能撤销。`
-          : `当前文档有未保存的更改。打开 ${openPrompt?.fileName ?? "工程"} 前是否保存？`}
-        confirmLabel={discard ? "放弃更改并打开" : "保存并打开"}
-        cancelLabel={discard ? "取消打开" : "不保存…"}
+          ? t("common.project.discardDescription", { name: projectName })
+          : t("common.project.saveDescription", { name: projectName })}
+        confirmLabel={discard ? t("common.project.discardAndOpen") : t("common.project.saveAndOpen")}
+        cancelLabel={discard ? t("common.project.cancelOpen") : t("common.project.dontSave")}
         onConfirm={() => finish(discard ? "discard" : "save")}
         onCancel={() => {
           if (discard) finish("cancel");
@@ -409,12 +415,12 @@ function WorkbenchApp({ backend }: { readonly backend: WorkbenchBackend }) {
   const graphCacheStatus: CacheStatus = revision === 0 ? "fresh_exact_match" : "graph_modified";
   // Toasts stay in WorkbenchLayout. This log is the feature-tree notice source.
   const [notifications, setNotifications] = useState(createInitialNotificationState);
-  const latestFeatureNotice = notifications.logs.find((item) => item.source === "特征图");
+  const latestFeatureNotice = notifications.logs.find((item) => item.source === "featureGraph");
   const patchNotice = latestFeatureNotice === undefined
     ? undefined
     : noticeLine(latestFeatureNotice.title, latestFeatureNotice.detail);
   const patchTraceId = latestFeatureNotice?.traceId;
-  const latestAssemblyNotice = notifications.logs.find((item) => item.source === "装配树");
+  const latestAssemblyNotice = notifications.logs.find((item) => item.source === "assemblyTree");
   const assemblyNotice = latestAssemblyNotice === undefined
     ? undefined
     : noticeLine(latestAssemblyNotice.title, latestAssemblyNotice.detail);
@@ -451,7 +457,7 @@ function WorkbenchApp({ backend }: { readonly backend: WorkbenchBackend }) {
     level: "info" | "error",
     title: string,
     detail?: string,
-    source = "特征图",
+    source: "featureGraph" | "assemblyTree" = "featureGraph",
     traceId?: string,
   ) => {
     setNotifications((current) => pushNotification(current, {
@@ -471,13 +477,13 @@ function WorkbenchApp({ backend }: { readonly backend: WorkbenchBackend }) {
       const current = assemblyFocus.current;
       if (!current || current.sessionId !== assemblySessionId || current.level) return;
       setAssemblyPreview({ scene, level, sessionId: current.sessionId });
-      if (level !== "hlod2") logNotice("info", "装配预览已细化", level.toUpperCase(), "装配树");
+      if (level !== "hlod2") logNotice("info", t("common.assemblyNotice.refined"), level.toUpperCase(), "assemblyTree");
     },
     onError(error) {
       const protoId = assemblyFocus.current?.node.prototype_id;
       const hasExplicitMapping = protoId !== undefined && prototypeChunksRef.current[String(protoId)] !== undefined;
       if (error instanceof CadSessionTransportError && (error.status === 0 || (error.status === 404 && !hasExplicitMapping))) return;
-      logNotice("error", "装配预览加载失败", error instanceof Error ? error.message : String(error), "装配树", actionTraceId(error));
+      logNotice("error", t("common.assemblyNotice.previewFailed"), error instanceof Error ? error.message : String(error), "assemblyTree", actionTraceId(error));
     },
   }), [assemblySessionId, hlodStreamer, logNotice]);
 
@@ -493,13 +499,13 @@ function WorkbenchApp({ backend }: { readonly backend: WorkbenchBackend }) {
     }
     const fetched = resolvePrototypeChunkIds(prototypeChunksRef.current, prototypeId);
     if (!fetched) {
-      throw new Error(`Prototype ${prototypeId} 缺少 HLOD chunk 映射`);
+      throw new MissingPrototypeChunksError(t("common.assemblyNotice.missingChunks", { id: prototypeId }));
     }
     return fetched;
   }, [sessionTransport]);
 
   const onSelectAssemblyInstance = useCallback((node: VirtualTreeNode) => {
-    logNotice("info", formatAssemblyInstanceNotice(node), undefined, "装配树");
+    logNotice("info", formatAssemblyInstanceNotice(node), undefined, "assemblyTree");
     if (!assemblySessionId) return;
     const request = { node, sessionId: assemblySessionId };
     assemblyFocus.current = request;
@@ -517,8 +523,8 @@ function WorkbenchApp({ backend }: { readonly backend: WorkbenchBackend }) {
     }).catch((error: unknown) => {
       if (assemblyFocus.current !== request) return;
       if (error instanceof CadSessionTransportError && (error.status === 0 || error.status === 404)) return;
-      if (error instanceof Error && error.message.includes("缺少 HLOD chunk 映射")) {
-        logNotice("error", "装配预览加载失败", error.message, "装配树", actionTraceId(error));
+      if (error instanceof MissingPrototypeChunksError) {
+        logNotice("error", t("common.assemblyNotice.previewFailed"), error.message, "assemblyTree", actionTraceId(error));
       }
       /* Other progressive request errors are handled by progressiveController.onError. */
     });
@@ -533,7 +539,7 @@ function WorkbenchApp({ backend }: { readonly backend: WorkbenchBackend }) {
     void ensurePrototypeChunkIds(request.sessionId, request.node.prototype_id).then((chunkIdsByLevel) => {
       const chunkId = chunkIdsByLevel[level];
       if (chunkId === undefined) {
-        throw new Error(`Prototype ${request.node.prototype_id} 缺少 ${level.toUpperCase()} chunk 映射`);
+        throw new Error(t("common.assemblyNotice.missingLevelChunk", { id: request.node.prototype_id, level: level.toUpperCase() }));
       }
       return hlodStreamer.loadChunk(request.sessionId, chunkId, undefined, {
         expectedPrototypeId: request.node.prototype_id,
@@ -545,13 +551,13 @@ function WorkbenchApp({ backend }: { readonly backend: WorkbenchBackend }) {
     }).catch((error: unknown) => {
       if (assemblyFocus.current !== request) return;
       setRequestedAssemblyLevel(undefined);
-      logNotice("error", "装配预览加载失败", error instanceof Error ? error.message : String(error), "装配树", actionTraceId(error));
+      logNotice("error", t("common.assemblyNotice.previewFailed"), error instanceof Error ? error.message : String(error), "assemblyTree", actionTraceId(error));
     });
   }, [assemblySessionId, ensurePrototypeChunkIds, hlodStreamer, logNotice]);
 
   const onAssemblyDigestReady = useCallback((digest: RoiInterfaceDigest) => {
     const notice = formatAssemblyDigestNotice(digest.component_count);
-    logNotice("info", notice.title, notice.detail, "装配树");
+    logNotice("info", notice.title, notice.detail, "assemblyTree");
   }, [logNotice]);
 
   const [pendingState, setPendingState] = useState<{
@@ -582,7 +588,7 @@ function WorkbenchApp({ backend }: { readonly backend: WorkbenchBackend }) {
       queueGraphPatch(patch);
       logNotice("info", patchNoticeTitle(patch));
     } catch (err) {
-      logNotice("error", "特征图补丁未应用", err instanceof Error ? err.message : String(err), "特征图", actionTraceId(err));
+      logNotice("error", t("common.featureNotice.patchRejected"), err instanceof Error ? err.message : String(err), "featureGraph", actionTraceId(err));
     }
   }, [applySemanticCommands, logNotice, queueGraphPatch]);
 
@@ -598,9 +604,9 @@ function WorkbenchApp({ backend }: { readonly backend: WorkbenchBackend }) {
         description: `Rename ${nodeId}`,
         ops: [{ op: "update_node", value: { id: nodeId, name, inputs: null, kind: null } }],
       });
-      logNotice("info", `已重命名 ${nodeId}`);
+      logNotice("info", t("common.featureNotice.renamed", { id: nodeId }));
     } catch (err) {
-      logNotice("error", "重命名失败", err instanceof Error ? err.message : String(err));
+      logNotice("error", t("common.featureNotice.renameFailed"), err instanceof Error ? err.message : String(err));
     }
   }, [dispatchSemanticCommand, logNotice, queueGraphPatch]);
 
@@ -615,9 +621,9 @@ function WorkbenchApp({ backend }: { readonly backend: WorkbenchBackend }) {
           value: { id: nodeId, state: { status: suppressed ? "suppressed" : "stale" } },
         }],
       });
-      logNotice("info", suppressed ? `已抑制 ${nodeId}` : `已取消抑制 ${nodeId}，节点待重算`);
+      logNotice("info", suppressed ? t("common.featureNotice.suppressed", { id: nodeId }) : t("common.featureNotice.unsuppressed", { id: nodeId }));
     } catch (err) {
-      logNotice("error", "抑制状态未更新", err instanceof Error ? err.message : String(err));
+      logNotice("error", t("common.featureNotice.suppressionFailed"), err instanceof Error ? err.message : String(err));
     }
   }, [dispatchSemanticCommand, logNotice, queueGraphPatch]);
 
@@ -629,9 +635,9 @@ function WorkbenchApp({ backend }: { readonly backend: WorkbenchBackend }) {
         description: `Update parameter ${value.name}`,
         ops: [{ op: "upsert_parameter", value }],
       });
-      logNotice("info", `已更新参数 ${value.name}`);
+      logNotice("info", t("common.featureNotice.parameterUpdated", { name: value.name }));
     } catch (err) {
-      logNotice("error", "参数未更新", err instanceof Error ? err.message : String(err));
+      logNotice("error", t("common.featureNotice.parameterFailed"), err instanceof Error ? err.message : String(err));
     }
   }, [dispatchSemanticCommand, logNotice, queueGraphPatch]);
 
@@ -647,7 +653,7 @@ function WorkbenchApp({ backend }: { readonly backend: WorkbenchBackend }) {
   const onInitRemoteProject = useCallback((relativeDir: string, name: string) => {
     return initRemoteProjectWithFallback(relativeDir, name, { backend }).then((result) => {
       if (result.projectPath) setActiveProjectPath(result.projectPath);
-      logNotice(result.accepted ? "info" : "error", result.notice, undefined, "特征图", result.traceId);
+      logNotice(result.accepted ? "info" : "error", result.notice, undefined, "featureGraph", result.traceId);
     });
   }, [backend, logNotice, setActiveProjectPath]);
 
@@ -684,10 +690,10 @@ function WorkbenchApp({ backend }: { readonly backend: WorkbenchBackend }) {
       });
     }
     if (latestKcl) {
-      dispatchSemanticCommand({ op: "sync_kcl_view", source: latestKcl, recordHistory: false }, "同步远端 KCL 视图");
+      dispatchSemanticCommand({ op: "sync_kcl_view", source: latestKcl, recordHistory: false }, t("common.project.syncKcl"));
     }
     if (lastResult) {
-      logNotice(lastResult.accepted ? "info" : "error", lastResult.notice, undefined, "特征图", lastResult.traceId);
+      logNotice(lastResult.accepted ? "info" : "error", lastResult.notice, undefined, "featureGraph", lastResult.traceId);
     }
   }, [activeProjectPath, backend, dispatchSemanticCommand, logNotice, pendingPatches, setActiveProjectPath]);
 
@@ -773,11 +779,11 @@ function patchNoticeTitle(patch: GraphPatch): string {
     const op = patch.ops[0];
     if (op?.op === "set_node_state") {
       return op.value.state.status === "suppressed"
-        ? `已抑制 ${op.value.id}`
-        : `已取消抑制 ${op.value.id}，节点待重算`;
+        ? t("common.featureNotice.suppressed", { id: op.value.id })
+        : t("common.featureNotice.unsuppressed", { id: op.value.id });
     }
     if (op?.op === "upsert_parameter") {
-      return `已更新参数 ${op.value.name}`;
+      return t("common.featureNotice.parameterUpdated", { name: op.value.name });
     }
   }
   return patch.description;

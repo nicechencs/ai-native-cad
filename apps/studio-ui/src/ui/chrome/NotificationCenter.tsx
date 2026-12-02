@@ -1,8 +1,11 @@
 import { useEffect, useRef, useState } from "react";
+import { TraceIdChip } from "../../components/TraceIdChip.tsx";
+import { useI18n } from "../../core/i18n/i18nContext.tsx";
 import { loadWorkbenchUiPrefs, updateWorkbenchUiPrefs } from "../../core/layout/workbenchPrefsStore.ts";
 import type { NotificationItem, NotificationLevel } from "../../core/notifications/notificationStore.ts";
 import { CadIcon, type CadIconName } from "../icons/CadIcons.tsx";
-import { TraceIdChip } from "../../components/TraceIdChip.tsx";
+
+const NOTIFICATION_FILTERS = ["all", "error", "warning", "success", "info"] as const;
 
 function levelIcon(level: NotificationLevel): CadIconName {
   switch (level) {
@@ -17,11 +20,6 @@ function levelIcon(level: NotificationLevel): CadIconName {
   }
 }
 
-function formatTime(timestamp: number): string {
-  const date = new Date(timestamp);
-  return date.toLocaleTimeString("zh-CN", { hour12: false });
-}
-
 export function ToastStack({
   toasts,
   sourceRevision,
@@ -33,6 +31,7 @@ export function ToastStack({
   readonly onDismiss: (id: string) => void;
   readonly onExecuteCommand: (commandId: string, sourceRevision?: number) => void;
 }) {
+  const { t } = useI18n();
   const [pausedId, setPausedId] = useState<string | null>(null);
 
   useEffect(() => {
@@ -50,7 +49,7 @@ export function ToastStack({
   if (toasts.length === 0) return null;
 
   return (
-    <div className="toast-stack" role="region" aria-label="系统提示">
+    <div className="toast-stack" role="region" aria-label={t("workbench.notifications.toastRegionLabel")}>
       {toasts.map((item) => (
         <div
           key={item.id}
@@ -83,7 +82,7 @@ export function ToastStack({
           <button
             type="button"
             className="icon-ghost-btn"
-            aria-label="关闭提示"
+            aria-label={t("workbench.notifications.dismissToastLabel")}
             onClick={() => onDismiss(item.id)}
           >
             <CadIcon name="close" size={13} />
@@ -105,6 +104,7 @@ export function NotificationDrawer({
   readonly onClose: () => void;
   readonly onClear: () => void;
 }) {
+  const { t, formatNumber, resolvedLocale } = useI18n();
   const [filter, setFilterState] = useState<"all" | NotificationLevel>(() => loadWorkbenchUiPrefs().notificationFilter);
   const drawerRef = useRef<HTMLElement | null>(null);
   const onCloseRef = useRef(onClose);
@@ -144,33 +144,25 @@ export function NotificationDrawer({
   const visible = filter === "all" ? logs : logs.filter((item) => item.level === filter);
 
   return (
-    <aside ref={drawerRef} className="notification-drawer" role="dialog" aria-label="通知中心与事件日志">
+    <aside ref={drawerRef} className="notification-drawer" role="dialog" aria-label={t("workbench.notifications.drawerLabel")}>
       <div className="drawer-header">
         <div className="drawer-title">
           <CadIcon name="bell" size={15} />
-          <span>通知与事件日志</span>
-          <span className="count-pill">{logs.length}</span>
+          <span>{t("workbench.notifications.drawerTitle")}</span>
+          <span className="count-pill">{formatNumber(logs.length)}</span>
         </div>
         <div className="drawer-actions">
-          <button type="button" className="icon-ghost-btn" onClick={onClear} title="清空日志">
+          <button type="button" className="icon-ghost-btn" onClick={onClear} title={t("workbench.notifications.clearLog")}>
             <CadIcon name="trash" size={14} />
           </button>
-          <button type="button" className="icon-ghost-btn" onClick={onClose} title="关闭">
+          <button type="button" className="icon-ghost-btn" onClick={onClose} title={t("workbench.notifications.closeDrawer")}>
             <CadIcon name="close" size={14} />
           </button>
         </div>
       </div>
 
       <div className="drawer-filters">
-        {(
-          [
-            ["all", "全部"],
-            ["error", "错误"],
-            ["warning", "警告"],
-            ["success", "成功"],
-            ["info", "信息"],
-          ] as const
-        ).map(([id, label]) => (
+        {NOTIFICATION_FILTERS.map((id) => (
           <button
             key={id}
             type="button"
@@ -178,14 +170,14 @@ export function NotificationDrawer({
             aria-pressed={filter === id}
             onClick={() => setFilter(id)}
           >
-            {label}
+            {t(`workbench.notifications.filter.${id}`)}
           </button>
         ))}
       </div>
 
       <div className="drawer-list">
         {visible.length === 0 ? (
-          <div className="drawer-empty">暂无事件记录</div>
+          <div className="drawer-empty">{t("workbench.notifications.empty")}</div>
         ) : (
           visible.map((item) => (
             <div key={item.id} className={`log-entry log-${item.level}`}>
@@ -195,7 +187,9 @@ export function NotificationDrawer({
               <div className="log-content">
                 <div className="log-header">
                   <strong>{item.title}</strong>
-                  <span className="log-time tabular-nums">{formatTime(item.timestamp)}</span>
+                  <span className="log-time tabular-nums">
+                    {new Date(item.timestamp).toLocaleTimeString(resolvedLocale, { hour12: false })}
+                  </span>
                 </div>
                 {item.detail && <div className="log-detail">{item.detail}</div>}
                 {item.traceId && <TraceIdChip traceId={item.traceId} />}
